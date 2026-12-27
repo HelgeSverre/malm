@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Menu bar</title>
+<script src="./states.js"></script>
+<script src="./runtime.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet><style>
+
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#090909;--panel:#101010;--border:#262524;--muted:#888582;--text:#e8e6e3;--orange:#ff8b43;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+body{margin:0;background:#1b1a1a;color:var(--text);font:12px -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+button:hover{background:#ffffff0a;color:#fff}
+button:focus-visible,textarea:focus-visible,select:focus-visible{outline:1px solid var(--orange)}
+button:disabled{opacity:.4;cursor:default}
+svg{display:block;flex-shrink:0}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+.orange{color:var(--orange)}
+.spacer{flex:1}
+.row{display:flex;align-items:center;gap:8px}
+.between{display:flex;align-items:center;justify-content:space-between;gap:8px}
+[hidden]{display:none!important}
+.board{max-width:1300px;margin:auto;padding:28px 30px 44px}
+.sectiontitle{display:flex;align-items:center;gap:12px;margin:0 0 20px;color:#b9b5b1;font-size:13px;font-weight:500}
+.sectiontitle:after{content:"";height:1px;background:#32302f;flex:1}
+.sectiontitle small{font:10px var(--mono);color:#77736f}
+.popoverGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;align-items:start;margin-bottom:46px}
+.example{min-width:0}
+.caption{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#9b9793;margin-bottom:10px}
+.caption span:last-child{font:10px var(--mono);color:#6c6966}
+.desktop{min-height:465px;position:relative;border-radius:12px;background:radial-gradient(ellipse at 20% 15%,#473027 0%,transparent 65%),radial-gradient(ellipse at 90% 85%,#2c201f,transparent 65%),#211b1a;border:1px solid #3a3230;overflow:hidden}
+.menubar{height:29px;background:#12100f8a;display:flex;align-items:center;padding:0 10px;justify-content:flex-end;gap:13px;color:#e8e4e1;font-size:11px;white-space:nowrap}
+.menuicon{height:23px;display:flex;align-items:center;gap:5px;border-radius:5px;padding:0 7px;background:#ffffff20;margin-right:auto;margin-left:8%}
+.menuicon svg{width:15px;height:15px}
+.menubar .clock{font-size:11px;font-weight:500}
+.popover{position:relative;margin:12px auto 18px;width:calc(100% - 22px);max-width:285px;background:#101010f7;border:1px solid #3b3836;border-radius:12px;box-shadow:0 14px 30px #0007,0 3px 8px #0005;overflow:visible}
+.popover:before{content:"";position:absolute;width:12px;height:12px;border-left:1px solid #3b3836;border-top:1px solid #3b3836;background:#101010;transform:rotate(45deg);top:-7px;left:13%}
+.pophead{padding:13px 13px 12px;position:relative}
+.dot{width:7px;height:7px;display:inline-block;border-radius:50%;background:#59c994;flex-shrink:0}
+.dot.busy{background:#ff8b43;box-shadow:0 0 9px #ff8b4380;animation:pulse 1.8s ease-in-out infinite}
+.dot.off{background:#6e6c69}
+@keyframes pulse{50%{box-shadow:0 0 3px #ff8b4322;opacity:.7}}
+.status{font-weight:550;font-size:12px}
+.model{font:10px var(--mono);color:#888582;margin-top:5px}
+.control{background:#1b1b1b;border:1px solid #30302f;border-radius:5px;font-size:11px;padding:6px 9px;color:#d7d4d0}
+.control:hover{background:#292827}
+.stop{font-size:10px;padding:5px 8px;gap:6px}
+.stop i{display:inline-block;width:6px;height:6px;background:currentColor;border-radius:1px}
+.primary{background:var(--orange);color:#241005;font-weight:600;border-color:#ff974f}
+.primary:hover{background:#ffa05e;color:#170a02}
+.popbody{padding:0 13px 12px}
+.popvalue{font-size:29px;font-weight:550;letter-spacing:-1.2px;font-variant-numeric:tabular-nums;margin-bottom:2px}
+.popvalue small{font:11px var(--mono);letter-spacing:0;color:#999590}
+.tag{font-size:10px;color:#777471}
+.miniGraph{height:64px;margin:9px 0 6px;position:relative}
+.miniGraph svg{width:100%;height:100%}
+.axis{display:flex;justify-content:space-between;font:9px var(--mono);color:#797572}
+.pairs{margin-top:11px;padding-top:4px}
+.pair{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;color:#96928e;margin:9px 0}
+.pair:last-child{margin-bottom:0}
+.pair b{font:11px var(--mono);font-weight:400;color:#dedbd7}
+.sep{height:1px;background:#292827;margin:0 11px}
+.commands{padding:5px}
+.commands button{display:flex;width:100%;text-align:left;justify-content:flex-start;padding:7px 8px;border-radius:5px;font-size:11.5px;gap:9px;color:#d9d6d2}
+.commands button:hover{background:#913e1e;color:#fff}
+.commands button svg{color:#96938f}
+.commands button:hover svg,.commands button:hover kbd{color:#fff}
+kbd{font:11px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#777471;margin-left:auto}
+.stoppedbody{padding:4px 13px 14px}
+.stoppedbody p{font-size:11px;line-height:1.6;color:#96928e;margin:7px 0 0}
+.stoppedbody .modelname{font-size:12px;font-weight:500;color:#e2dfdb}
+.stoppedbody .chip{border:1px solid #302e2c;border-radius:6px;background:#151414;padding:10px}
+.stoppedbody .model{margin-top:6px}
+.ghostGraph{height:38px;opacity:.3;margin:8px 0 1px}
+.ghostGraph svg{width:100%;height:100%}
+.bar{background:#2a2826;overflow:hidden;height:4px;border-radius:2px;margin:9px 0}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#a43b22,#f98a3f)}
+.window{border:1px solid #393735;overflow:hidden;border-radius:13px;background:var(--bg);box-shadow:0 20px 50px #0004}
+header{display:flex;align-items:center;height:52px;border-bottom:1px solid var(--border);background:#101010;padding:0 17px;gap:22px;position:relative;z-index:5}
+.lights{display:flex;gap:7px}
+.lights i{height:11px;width:11px;border-radius:50%;background:#ff605b}
+.lights i:nth-child(2){background:#ffbd44}
+.lights i:nth-child(3){background:#29c840}
+.brand{font-weight:750;font-size:23px;color:#f5f3f0;letter-spacing:-1.5px;display:flex;align-items:center;gap:9px}
+#embers{width:66px;height:30px}
+nav{display:flex;gap:4px;height:100%}
+nav a{height:100%;padding:0 14px;position:relative;color:#8c8986;font-weight:500}
+nav a.active{color:#ff9656}
+nav a.active:after{content:"";height:2px;background:var(--orange);position:absolute;bottom:-1px;left:8px;right:8px}
+.tools{display:flex;align-items:center;gap:7px;position:relative}
+.tools .control{padding:7px 10px;background:#171717;border-color:#2c2b2b}
+.tools .control:hover{background:#252525}
+.popup{position:absolute;background:#191919;border:1px solid #393736;border-radius:9px;padding:5px;box-shadow:0 12px 30px #0009;top:38px;right:0;width:210px;z-index:10}
+.popup button{width:100%;padding:9px;justify-content:flex-start;border-radius:5px}
+.chat{display:grid;grid-template-columns:minmax(0,1fr) 245px}
+main{min-width:0;display:flex;flex-direction:column;padding:0 23px}
+.chathead{height:48px;border-bottom:1px solid #1e1e1e}
+.chathead h2{font-size:12px;letter-spacing:-.1px;font-weight:550;margin:0}
+.chathead .control{background:#141414}
+.messages{margin:0 auto;width:100%;max-width:760px;padding:23px 0 8px;font-size:13px;line-height:1.62;color:#d4d1cd;flex:1}
+.bubble{background:#241b15;border:1px solid #3b2b20;border-radius:10px 10px 3px 10px;padding:9px 14px;width:fit-content;max-width:85%;margin:0 0 20px auto;color:#f0dfd1}
+.reply{margin:0 0 23px}
+.by{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;color:#efedea;margin-bottom:6px}
+.by svg{color:var(--orange)}
+.reply ol{padding-left:21px;margin:7px 0}
+.reply li{padding-left:3px;margin-bottom:2px}
+.reply li::marker{color:#938e88;font-family:var(--mono);font-size:11px}
+.reply strong{font-weight:550;color:#ebe8e4}
+.reply p{margin:8px 0}
+code{font:11.5px var(--mono);background:#191817;border:1px solid #272523;border-radius:4px;padding:2px 4px;color:#e5b18d}
+.stats{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font:10px var(--mono);color:#777370;margin-top:11px}
+.stats .speed{color:#c48c67}
+.stats button{padding:2px;color:#777}
+.stats button:hover{color:#e8e6e3}
+.thought{font-size:11px;color:#888581;cursor:pointer;margin:7px 0 9px}
+.composer{border:1px solid #34312e;background:#121212;border-radius:10px;padding:12px;margin:4px auto 0;width:100%;max-width:760px}
+.composer:focus-within{border-color:#564236}
+.attachment{display:inline-flex;align-items:center;gap:9px;padding:7px 9px;background:#1b1917;border:1px solid #342c26;border-radius:6px}
+.attachment .filename{font-size:11px;color:#dad4ce}
+.attachment small{display:block;font:9px var(--mono);margin-top:3px;color:#867c74}
+.attachment button{padding:2px;color:#8a827b}
+.composer textarea{resize:vertical;background:none;border:0;color:#dedbd8;font-size:12.5px;line-height:1.6;width:100%;outline:none;min-height:87px;margin:9px 0 7px}
+.composer textarea:focus-visible{outline:0}
+.composer .control{padding:6px 9px}
+.segment{display:flex;gap:2px;background:#0e0e0e;border:1px solid #2b2928;border-radius:6px;padding:2px}
+.segment button{font-size:10.5px;color:#898581;border-radius:4px;padding:5px 10px}
+.segment button.active{background:#42291a;color:#ffac75;font-weight:500}
+.send{background:var(--orange);color:#210e02;font-weight:600;padding:7px 14px;border-radius:6px}
+.send:hover{background:#ffa05c;color:#210e02}
+.composerhint{font-size:10.5px;color:#797570;padding:9px 1px 15px;margin:0 auto;width:100%;max-width:760px}
+.composerhint button{color:#cb8d63;padding:0;font-size:10.5px}
+aside{background:#0e0e0e;border-left:1px solid var(--border);padding:0 18px}
+.block{padding:18px 0;border-bottom:1px solid var(--border)}
+.block:last-child{border:0}
+.kicker{font-size:10px;text-transform:uppercase;letter-spacing:1px;font-weight:550;color:#817e7b;margin-bottom:13px}
+.big{font-size:27px;font-weight:550;letter-spacing:-1px;font-variant-numeric:tabular-nums}
+.big small{font:11px var(--mono);color:#8b8783;letter-spacing:0}
+aside .pair{font-size:11.5px;margin:11px 0}
+aside .pair:last-child{margin-bottom:0}
+.note{font-size:10.5px;line-height:1.55;color:#7c7976}
+select,.system{border:1px solid #302e2d;background:#171717;border-radius:5px;padding:6px 8px;font-size:11px}
+select{min-width:102px}
+.system{width:100%;resize:vertical;min-height:104px;padding:9px;line-height:1.55}
+.system::placeholder{color:#6d6966}
+footer{border-top:1px solid var(--border);background:#101010;height:29px;display:flex;align-items:center;gap:15px;padding:0 17px;color:#817e7b;font:10px var(--mono)}
+footer span{display:flex;align-items:center;gap:6px}
+footer button{color:#85817e;font:10px var(--mono);padding:3px}
+.history{position:absolute;top:44px;left:0;width:230px;background:#191919;border:1px solid #353331;z-index:4;border-radius:8px;padding:6px;box-shadow:0 12px 30px #0008}
+.history button{display:flex;justify-content:flex-start;width:100%;padding:9px;border-radius:4px}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#262320;border:1px solid #4c4035;border-radius:7px;padding:10px 14px;color:#e4d8cf;z-index:30;box-shadow:0 6px 20px #0008;font-size:12px}
+.monitorView{padding:22px;min-height:490px}
+.monitorMetrics{display:grid;grid-template-columns:repeat(5,1fr);gap:16px;margin:12px 0 24px}
+.monitorMetrics>div{border-right:1px solid #242424}
+.monitorMetrics>div:last-child{border:0}
+.monitorMetrics .big{margin-top:8px}
+#largeGraph{height:230px;margin:20px 0}
+#largeGraph svg{width:100%;height:100%}
+@media(max-width:1000px){.board{padding:20px}.popoverGrid{gap:13px}.chat{grid-template-columns:minmax(0,1fr) 215px}aside{padding:0 14px}header{gap:15px}.pophead{padding:12px 10px}.popbody{padding:0 10px 12px}.model{font-size:9px}.stop{font-size:10px}.menubar{gap:9px}.menuicon{margin-left:2%}.apiText{display:none}.messages{font-size:12.5px}.segment button{padding:5px 7px}}
+@media(max-width:800px){.popoverGrid{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:10px}.example{min-width:280px;flex:1;scroll-snap-align:start}.chat{display:block}aside{display:grid;grid-template-columns:1fr 1fr;gap:0 20px;border-top:1px solid var(--border);border-left:0}.lights,#embers{display:none}header{gap:12px;padding:0 14px}.board{padding:15px}nav a{padding:0 9px}.monitorMetrics{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:540px){.board{padding:12px 8px}.modelText,.apiBtn,.optional,nav svg{display:none}.brand{font-size:20px}header{gap:6px;padding:0 10px}.tools{gap:4px}.tools .control{padding:7px}.messages{font-size:12px}main{padding:0 13px}.composer .control{font-size:0;gap:0}.segment button{padding:5px 6px}.thinkingLabel{display:none}.composerhint{font-size:10px}.composerhint .optional{display:none}aside{grid-template-columns:1fr}.sectiontitle{font-size:12px}.sectiontitle small{font-size:9px}.stats{gap:8px}.chathead h2{font-size:11px}.send{padding:7px 10px}.monitorMetrics{grid-template-columns:repeat(2,1fr)}}
+
+:root{--orange:#ff8b43;--line:#262524;--border:#262524;--muted:#898784}
+@media(min-width:971px){.brand{gap:10px}nav{gap:5px}nav a{color:#92908e}.tools{gap:8px}header button{gap:7px}aside{padding:0 18px;background:#0e0e0e}footer{gap:14px;color:#817e7b}footer button{padding:4px;color:#888}.big{font-size:27px;font-weight:550;letter-spacing:-1px}.kicker{color:#817e7b;margin-bottom:13px}}
+header{height:52px;background:#101010}
+.app{background:var(--bg);color:var(--text);min-height:100vh;display:flex;flex-direction:column;font:12px -apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+.app>header,.app>footer{flex:none}
+nav a{display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;font-size:12px}
+nav a:hover{color:#fff}
+.tools .control{border:1px solid #2c2b2b;background:#171717;border-radius:6px;padding:7px 10px;font-size:11.5px;color:#d6d4d1}
+.tools .control:hover{background:#252525}
+.dot{display:inline-block;flex-shrink:0;border-radius:50%;width:6px;height:6px;background:#59c893}
+.dot.off{background:#6e6c69;box-shadow:none}
+.dot.bad{background:#e5534b;box-shadow:none}
+.dot.busy{background:#ff8b43;box-shadow:0 0 9px #ff8b4380;animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.7}}
+.popup{position:absolute;right:0;top:39px;z-index:20;width:250px;border:1px solid #393736;border-radius:9px;background:#181818;box-shadow:0 12px 40px #000a;padding:6px}
+.popup button,.popup a{display:flex;width:100%;box-sizing:border-box;align-items:center;justify-content:flex-start;padding:9px;border-radius:5px;color:var(--text);text-decoration:none;font-size:12px}
+.popup a:hover{background:#ffffff0a}
+.popup kbd,.dim{color:#898784}
+.popup hr{border:0;border-top:1px solid #303030;margin:5px}
+.veil{position:fixed;inset:0;z-index:4;width:100%;cursor:default}
+.veil:hover{background:none}
+a:focus-visible,label:focus-within{outline:1px solid var(--orange)}
+select{-webkit-appearance:none;appearance:none;border:1px solid #302e2d;border-radius:5px;padding:6px 26px 6px 9px;font-size:11px;min-width:108px;cursor:pointer;background:#171717 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6' fill='none' stroke='%23938f8b' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l3.5 3.500L8 1'/%3E%3C/svg%3E") no-repeat right 9px center}
+.hid{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);margin:0}
+.toast{position:fixed;bottom:44px;left:50%;transform:translateX(-50%);background:#262320;border:1px solid #4c4035;border-radius:7px;padding:10px 14px;color:#e4d8cf;z-index:30;box-shadow:0 6px 20px #0008;font-size:12px}
+@media(max-width:760px){.embers{display:none}}
+@media(prefers-reduced-motion:reduce){.dot.busy{animation:none!important}}
+
+.miniGraph svg{display:block}
+.commands a{display:flex;align-items:center;padding:7px 8px;border-radius:5px;font-size:11.5px;gap:9px;color:#d9d6d2;text-decoration:none}
+.commands a svg{color:#96938f}.commands a:hover{background:#913e1e;color:#fff}.commands a:hover svg,.commands a:hover kbd{color:#fff}
+.dot.off{background:#6e6c69}.dot.bad{background:#e5534b}
+
+</style></helmet>
+<div class="app" style="background:#1b1a1a"><h1 class="hid">Menu bar</h1><div class="popoverGrid" style="padding:24px;margin:0"><div class="example"><div class="caption"><span>Answering</span></div><div class="desktop"><div class="menubar"><div class="menuicon" style="color:{{p0.ic}}"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><sc-if value="{{p0.busy}}" hint-placeholder-val="{{false}}"><span style="font-size:10px">Busy</span></sc-if></div><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="13" r="1" fill="currentColor"/></svg><svg aria-hidden="true" width="20" height="11" viewBox="0 0 22 11" fill="none"><rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/><rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/><path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/></svg><span class="clock">15:12</span></div>
+<div class="popover"><div class="pophead between"><div class="row" style="gap:9px"><i class="{{p0.dot}}"></i><div><div class="status">{{p0.name}}</div><div class="model">{{p0.sub}}</div></div></div><sc-if value="{{p0.up}}" hint-placeholder-val="{{true}}"><button class="control stop" onClick="{{p0.toggle}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><rect x="3.500" y="3.500" width="9" height="9" rx="1.3" fill="currentColor"/></svg>Stop engine</button></sc-if><sc-if value="{{p0.off}}" hint-placeholder-val="{{false}}"><button class="control stop primary" onClick="{{p0.toggle}}" disabled="{{p0.wait}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><path d="M4.500 2.800v10.400l8.500-5.200z" fill="currentColor"/></svg>{{p0.start}}</button></sc-if></div>
+<sc-if value="{{p0.off}}" hint-placeholder-val="{{false}}"><div class="stoppedbody"><div class="chip"><div class="row"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><span class="modelname">qwen4-35b-a3b</span></div><div class="model">19.2 GiB · Metal</div></div><p style="color:{{p0.msgC}}">{{p0.msg}}</p></div></sc-if>
+<sc-if value="{{p0.up}}" hint-placeholder-val="{{true}}"><div class="popbody"><div class="between" style="align-items:baseline"><div class="popvalue">77.3 <small>tok/s</small></div><span class="tag">Last decode</span></div><div class="miniGraph"><svg role="img" aria-label="Decode speed, last 24 requests" viewBox="0 0 216 63" preserveAspectRatio="none"><defs><linearGradient id="q0f" gradientUnits="userSpaceOnUse" x1="0" y1="63" x2="0" y2="13.86"><stop offset="0" stop-color="#70251b"/><stop offset=".41" stop-color="#c24420"/><stop offset=".82" stop-color="#f77a2f"/><stop offset="1" stop-color="#ffb45e"/></linearGradient><pattern id="q0p" width="2.25" height="2.25" patternUnits="userSpaceOnUse"><rect width="1.7" height="1.7" rx=".5" fill="#fff"/></pattern><mask id="q0m" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="63"><rect width="1100" height="63" fill="url(#q0p)"/></mask></defs><path d="M0 .5H216M0 15.75H216M0 31.5H216M0 47.25H216M0 62.5H216" stroke="#272523" stroke-width=".7"/><g mask="url(#q0m)"><path d="M0 20.2h6.75V63h-6.75zM9 17.6h6.75V63h-6.75zM18 15.8h6.75V63h-6.75zM27 22.7h6.75V63h-6.75zM36 14.5h6.75V63h-6.75zM45 17.0h6.75V63h-6.75zM54 21.4h6.75V63h-6.75zM63 18.9h6.75V63h-6.75zM72 15.1h6.75V63h-6.75zM81 20.2h6.75V63h-6.75zM90 23.9h6.75V63h-6.75zM99 17.6h6.75V63h-6.75zM108 12.0h6.75V63h-6.75zM117 15.8h6.75V63h-6.75zM126 20.2h6.75V63h-6.75zM135 17.6h6.75V63h-6.75zM144 22.0h6.75V63h-6.75zM153 13.9h6.75V63h-6.75zM162 11.3h6.75V63h-6.75zM171 18.9h6.75V63h-6.75zM180 17.0h6.75V63h-6.75zM189 22.7h6.75V63h-6.75zM198 15.1h6.75V63h-6.75zM207 14.3h6.75V63h-6.75z" fill="url(#q0f)"/></g></svg></div><div class="axis"><span>Last 24 requests</span><span>0–100 tok/s</span></div><div class="pairs"><div class="pair"><span>First token</span><b>2.94 s</b></div><div class="pair"><span>Prefill</span><b>66.6 tok/s</b></div><div class="pair"><span>Drafts accepted</span><b>64%</b></div><div class="pair"><span>Metal memory</span><b>19.2 / 21.3 GiB</b></div><div class="bar" style="margin-bottom:0"><i style="width:90%"></i></div></div></div></sc-if>
+<div class="sep"></div><div class="commands"><a href="monitor.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>Open Monitor<kbd>⌘1</kbd></a><a href="chat.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/></svg>Open Chat<kbd>⌘2</kbd></a></div><div class="sep"></div><div class="commands"><button onClick="{{copy}}"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.2"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 3V2H2v9h1"/></g></svg>Copy API URL<kbd>⌘⇧C</kbd></button></div><div class="sep"></div><div class="commands"><button><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>Quit malm<kbd>⌘Q</kbd></button></div></div></div></div><div class="example"><div class="caption"><span>Ready</span></div><div class="desktop"><div class="menubar"><div class="menuicon" style="color:{{p1.ic}}"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><sc-if value="{{p1.busy}}" hint-placeholder-val="{{false}}"><span style="font-size:10px">Busy</span></sc-if></div><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="13" r="1" fill="currentColor"/></svg><svg aria-hidden="true" width="20" height="11" viewBox="0 0 22 11" fill="none"><rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/><rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/><path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/></svg><span class="clock">15:12</span></div>
+<div class="popover"><div class="pophead between"><div class="row" style="gap:9px"><i class="{{p1.dot}}"></i><div><div class="status">{{p1.name}}</div><div class="model">{{p1.sub}}</div></div></div><sc-if value="{{p1.up}}" hint-placeholder-val="{{true}}"><button class="control stop" onClick="{{p1.toggle}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><rect x="3.500" y="3.500" width="9" height="9" rx="1.3" fill="currentColor"/></svg>Stop engine</button></sc-if><sc-if value="{{p1.off}}" hint-placeholder-val="{{false}}"><button class="control stop primary" onClick="{{p1.toggle}}" disabled="{{p1.wait}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><path d="M4.500 2.800v10.400l8.500-5.200z" fill="currentColor"/></svg>{{p1.start}}</button></sc-if></div>
+<sc-if value="{{p1.off}}" hint-placeholder-val="{{false}}"><div class="stoppedbody"><div class="chip"><div class="row"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><span class="modelname">qwen4-35b-a3b</span></div><div class="model">19.2 GiB · Metal</div></div><p style="color:{{p1.msgC}}">{{p1.msg}}</p></div></sc-if>
+<sc-if value="{{p1.up}}" hint-placeholder-val="{{true}}"><div class="popbody"><div class="between" style="align-items:baseline"><div class="popvalue">77.3 <small>tok/s</small></div><span class="tag">Last decode</span></div><div class="miniGraph"><svg role="img" aria-label="Decode speed, last 24 requests" viewBox="0 0 216 63" preserveAspectRatio="none"><defs><linearGradient id="q1f" gradientUnits="userSpaceOnUse" x1="0" y1="63" x2="0" y2="13.86"><stop offset="0" stop-color="#70251b"/><stop offset=".41" stop-color="#c24420"/><stop offset=".82" stop-color="#f77a2f"/><stop offset="1" stop-color="#ffb45e"/></linearGradient><pattern id="q1p" width="2.25" height="2.25" patternUnits="userSpaceOnUse"><rect width="1.7" height="1.7" rx=".5" fill="#fff"/></pattern><mask id="q1m" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="63"><rect width="1100" height="63" fill="url(#q1p)"/></mask></defs><path d="M0 .5H216M0 15.75H216M0 31.5H216M0 47.25H216M0 62.5H216" stroke="#272523" stroke-width=".7"/><g mask="url(#q1m)"><path d="M0 20.2h6.75V63h-6.75zM9 17.6h6.75V63h-6.75zM18 15.8h6.75V63h-6.75zM27 22.7h6.75V63h-6.75zM36 14.5h6.75V63h-6.75zM45 17.0h6.75V63h-6.75zM54 21.4h6.75V63h-6.75zM63 18.9h6.75V63h-6.75zM72 15.1h6.75V63h-6.75zM81 20.2h6.75V63h-6.75zM90 23.9h6.75V63h-6.75zM99 17.6h6.75V63h-6.75zM108 12.0h6.75V63h-6.75zM117 15.8h6.75V63h-6.75zM126 20.2h6.75V63h-6.75zM135 17.6h6.75V63h-6.75zM144 22.0h6.75V63h-6.75zM153 13.9h6.75V63h-6.75zM162 11.3h6.75V63h-6.75zM171 18.9h6.75V63h-6.75zM180 17.0h6.75V63h-6.75zM189 22.7h6.75V63h-6.75zM198 15.1h6.75V63h-6.75zM207 14.3h6.75V63h-6.75z" fill="url(#q1f)"/></g></svg></div><div class="axis"><span>Last 24 requests</span><span>0–100 tok/s</span></div><div class="pairs"><div class="pair"><span>First token</span><b>2.94 s</b></div><div class="pair"><span>Prefill</span><b>66.6 tok/s</b></div><div class="pair"><span>Drafts accepted</span><b>64%</b></div><div class="pair"><span>Metal memory</span><b>19.2 / 21.3 GiB</b></div><div class="bar" style="margin-bottom:0"><i style="width:90%"></i></div></div></div></sc-if>
+<div class="sep"></div><div class="commands"><a href="monitor.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>Open Monitor<kbd>⌘1</kbd></a><a href="chat.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/></svg>Open Chat<kbd>⌘2</kbd></a></div><div class="sep"></div><div class="commands"><button onClick="{{copy}}"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.2"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 3V2H2v9h1"/></g></svg>Copy API URL<kbd>⌘⇧C</kbd></button></div><div class="sep"></div><div class="commands"><button><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>Quit malm<kbd>⌘Q</kbd></button></div></div></div></div><div class="example"><div class="caption"><span>Stopped</span></div><div class="desktop"><div class="menubar"><div class="menuicon" style="color:{{p2.ic}}"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><sc-if value="{{p2.busy}}" hint-placeholder-val="{{false}}"><span style="font-size:10px">Busy</span></sc-if></div><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="13" r="1" fill="currentColor"/></svg><svg aria-hidden="true" width="20" height="11" viewBox="0 0 22 11" fill="none"><rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/><rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/><path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/></svg><span class="clock">15:12</span></div>
+<div class="popover"><div class="pophead between"><div class="row" style="gap:9px"><i class="{{p2.dot}}"></i><div><div class="status">{{p2.name}}</div><div class="model">{{p2.sub}}</div></div></div><sc-if value="{{p2.up}}" hint-placeholder-val="{{true}}"><button class="control stop" onClick="{{p2.toggle}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><rect x="3.500" y="3.500" width="9" height="9" rx="1.3" fill="currentColor"/></svg>Stop engine</button></sc-if><sc-if value="{{p2.off}}" hint-placeholder-val="{{false}}"><button class="control stop primary" onClick="{{p2.toggle}}" disabled="{{p2.wait}}"><svg aria-hidden="true" width="9" height="9" viewBox="0 0 16 16"><path d="M4.500 2.800v10.400l8.500-5.200z" fill="currentColor"/></svg>{{p2.start}}</button></sc-if></div>
+<sc-if value="{{p2.off}}" hint-placeholder-val="{{false}}"><div class="stoppedbody"><div class="chip"><div class="row"><svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="2" cy="12" r="1.1"/><circle cx="2" cy="9" r="1.1"/><circle cx="6" cy="12" r="1.1"/><circle cx="6" cy="9" r="1.1"/><circle cx="6" cy="6" r="1.1"/><circle cx="6" cy="3" r="1.1"/><circle cx="10" cy="12" r="1.1"/><circle cx="10" cy="9" r="1.1"/><circle cx="10" cy="6" r="1.1"/><circle cx="14" cy="12" r="1.1"/><circle cx="14" cy="9" r="1.1"/><circle cx="14" cy="6" r="1.1"/><circle cx="14" cy="3" r="1.1"/></g></svg><span class="modelname">qwen4-35b-a3b</span></div><div class="model">19.2 GiB · Metal</div></div><p style="color:{{p2.msgC}}">{{p2.msg}}</p></div></sc-if>
+<sc-if value="{{p2.up}}" hint-placeholder-val="{{true}}"><div class="popbody"><div class="between" style="align-items:baseline"><div class="popvalue">77.3 <small>tok/s</small></div><span class="tag">Last decode</span></div><div class="miniGraph"><svg role="img" aria-label="Decode speed, last 24 requests" viewBox="0 0 216 63" preserveAspectRatio="none"><defs><linearGradient id="q2f" gradientUnits="userSpaceOnUse" x1="0" y1="63" x2="0" y2="13.86"><stop offset="0" stop-color="#70251b"/><stop offset=".41" stop-color="#c24420"/><stop offset=".82" stop-color="#f77a2f"/><stop offset="1" stop-color="#ffb45e"/></linearGradient><pattern id="q2p" width="2.25" height="2.25" patternUnits="userSpaceOnUse"><rect width="1.7" height="1.7" rx=".5" fill="#fff"/></pattern><mask id="q2m" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="63"><rect width="1100" height="63" fill="url(#q2p)"/></mask></defs><path d="M0 .5H216M0 15.75H216M0 31.5H216M0 47.25H216M0 62.5H216" stroke="#272523" stroke-width=".7"/><g mask="url(#q2m)"><path d="M0 20.2h6.75V63h-6.75zM9 17.6h6.75V63h-6.75zM18 15.8h6.75V63h-6.75zM27 22.7h6.75V63h-6.75zM36 14.5h6.75V63h-6.75zM45 17.0h6.75V63h-6.75zM54 21.4h6.75V63h-6.75zM63 18.9h6.75V63h-6.75zM72 15.1h6.75V63h-6.75zM81 20.2h6.75V63h-6.75zM90 23.9h6.75V63h-6.75zM99 17.6h6.75V63h-6.75zM108 12.0h6.75V63h-6.75zM117 15.8h6.75V63h-6.75zM126 20.2h6.75V63h-6.75zM135 17.6h6.75V63h-6.75zM144 22.0h6.75V63h-6.75zM153 13.9h6.75V63h-6.75zM162 11.3h6.75V63h-6.75zM171 18.9h6.75V63h-6.75zM180 17.0h6.75V63h-6.75zM189 22.7h6.75V63h-6.75zM198 15.1h6.75V63h-6.75zM207 14.3h6.75V63h-6.75z" fill="url(#q2f)"/></g></svg></div><div class="axis"><span>Last 24 requests</span><span>0–100 tok/s</span></div><div class="pairs"><div class="pair"><span>First token</span><b>2.94 s</b></div><div class="pair"><span>Prefill</span><b>66.6 tok/s</b></div><div class="pair"><span>Drafts accepted</span><b>64%</b></div><div class="pair"><span>Metal memory</span><b>19.2 / 21.3 GiB</b></div><div class="bar" style="margin-bottom:0"><i style="width:90%"></i></div></div></div></sc-if>
+<div class="sep"></div><div class="commands"><a href="monitor.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/></svg>Open Monitor<kbd>⌘1</kbd></a><a href="chat.html"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/></svg>Open Chat<kbd>⌘2</kbd></a></div><div class="sep"></div><div class="commands"><button onClick="{{copy}}"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.2"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 3V2H2v9h1"/></g></svg>Copy API URL<kbd>⌘⇧C</kbd></button></div><div class="sep"></div><div class="commands"><button><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>Quit malm<kbd>⌘Q</kbd></button></div></div></div></div></div><sc-if value="{{toast}}" hint-placeholder-val="{{false}}"><div class="toast">{{toast}}</div></sc-if></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1200,"height":590}}'>
+const num=n=>Math.round(n).toLocaleString('en-US');
+const engine=(m,t,busy)=>({up:m==='ready',down:m!=='ready',loading:m==='loading',start:m==='loading'?'Starting':'Start engine',err:m==='failed',dot:'dot'+(m==='failed'?' bad':m==='stopped'?' off':m==='loading'||busy?' busy':''),label:m==='failed'?'Not running':m==='stopped'?'Stopped':m==='loading'?'Loading '+t.toFixed(0)+' s':'qwen4-35b-a3b',title:m==='failed'?'Engine did not start':m==='stopped'?'Engine stopped':m==='loading'?'Loading model':busy?'Engine answering':'Engine ready',name:m==='failed'?'Engine did not start':m==='stopped'?'Stopped':m==='loading'?'Loading model':busy||'Ready'});
+class Base extends DCLogic{
+componentWillUnmount(){clearInterval(this.iv);clearInterval(this.ld);clearTimeout(this.tt)}
+note(toast){this.setState({toast,menu:false});clearTimeout(this.tt);this.tt=setTimeout(()=>this.setState({toast:''}),2300)}
+clip(t,msg){try{navigator.clipboard.writeText(t).catch(()=>{})}catch(e){}this.note(msg)}
+power(){clearInterval(this.ld);if(this.state.mode==='ready'){this.halt&&this.halt();this.setState({mode:'stopped',menu:false});return}
+this.setState({mode:'loading',t:0,menu:false});this.ld=setInterval(()=>{const t=this.state.t+.25;if(t>=6.7){clearInterval(this.ld);this.setState({mode:'ready',t:0})}else this.setState({t})},250)}
+shell(busy){const s=this.state;return{eng:engine(s.mode,s.t,busy),menuShown:!!s.menu,menuOpen:String(!!s.menu),anyOpen:!!(s.menu||s.hist),closeAll:()=>this.setState({menu:false,hist:false}),menu:()=>this.setState({menu:!s.menu,hist:false}),copy:()=>this.clip('http://127.0.0.1:7420/v1','API URL copied'),power:()=>this.power(),toast:s.toast||''}}
+}
+class Component extends Base{state={mode:'ready',t:0,el:0,m:['busy','ready','off']};
+put(i,v){this.setState({m:this.state.m.map((x,j)=>j===i?v:x)})}
+flip(i){const up=['ready','busy'].includes(this.state.m[i]);if(up)return this.put(i,'off');clearInterval(this.iv);this.put(i,'load');this.setState({el:0});this.iv=setInterval(()=>{const el=this.state.el+.1;if(el>=6.7){clearInterval(this.iv);this.put(i,'ready')}else this.setState({el})},100)}
+renderVals(){const m=this.state.m,o={};m.forEach((s,i)=>o['p'+i]={busy:s==='busy',off:s!=='ready'&&s!=='busy',up:s==='ready'||s==='busy',wait:s==='load',start:s==='load'?'Starting':'Start engine',msgC:s==='fail'?'#ff8f73':'#96928e',msg:s==='fail'?'malm binary not found. Run just build, then start the engine again.':s==='load'?'Loading the model into memory. Last cold start took 6.7 seconds.':'Starting loads the model into memory. Last cold start took 6.7 seconds.',ic:s!=='ready'&&s!=='busy'?'#9b9895':'#e8e4e1',dot:'dot'+({busy:' busy',load:' busy',off:' off',fail:' bad'}[s]||''),name:{busy:'Answering',load:'Loading model',off:'Stopped',fail:'Engine did not start'}[s]||'Ready',sub:{busy:'4.2 s elapsed',load:(this.state.el||0).toFixed(1)+' s elapsed',off:'Model unloaded',fail:'Model unloaded'}[s]||'qwen4-35b-a3b',toggle:()=>this.flip(i)});return{...this.shell(''),...o}}}
+</script>
+</body>
+</html>

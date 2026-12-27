@@ -1,0 +1,668 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="789" viewBox="0 0 900 789">
+<defs><clipPath id="c1"><path d="M0 0h900v789.2h-900z"/></clipPath><filter id="sh2" filterUnits="userSpaceOnUse" x="655.33" y="8.5" width="34" height="34"><feGaussianBlur stdDeviation="3.5"/></filter><clipPath id="c3"><path d="M559 390.2h102v15h-102z"/></clipPath><clipPath id="c4"><path d="M701 135H885a2 2 0 0 1 2 2V138a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V137a2 2 0 0 1 2 -2z"/></clipPath><clipPath id="c5"><path d="M701 273H885a2 2 0 0 1 2 2V276a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V275a2 2 0 0 1 2 -2z"/></clipPath><clipPath id="c6"><path d="M701 321H885a2 2 0 0 1 2 2V324a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V323a2 2 0 0 1 2 -2z"/></clipPath><linearGradient id="g7" gradientUnits="userSpaceOnUse" x1="699" y1="0" x2="868.19" y2="0"><stop offset="0" stop-color="#b34724"/><stop offset="1" stop-color="#fa8c43"/></linearGradient><filter id="sh8" filterUnits="userSpaceOnUse" x="3" y="758.2" width="34" height="34"><feGaussianBlur stdDeviation="3.5"/></filter></defs>
+<path d="M0 0h900v789.2h-900z" fill="#171717"/>
+<path d="M0 0h900v789.2h-900z" fill="#090909"/>
+<g clip-path="url(#c1)">
+<path d="M15 144.5L670 144.5" stroke="#262524" stroke-width="1"/>
+<path d="M15 367.7L670 367.7" stroke="#262524" stroke-width="1"/>
+<text x="15" y="180.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" letter-spacing="-0.1" fill="#e8e6e3" xml:space="preserve">Decode throughput</text>
+<path d="M452.11 176L467.11 176" stroke="#b3aba1" stroke-width="1" stroke-dasharray="3 1.5"/>
+<text x="473.11" y="179.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8b8985" xml:space="preserve">avg 71.6 tok/s</text>
+<path d="M572.41 163H665a5 5 0 0 1 5 5V184a5 5 0 0 1 -5 5H572.41a5 5 0 0 1 -5 -5V168a5 5 0 0 1 5 -5z" fill="#111111"/>
+<path d="M572.41 163.5H665a4.5 4.5 0 0 1 4.5 4.5V184a4.5 4.5 0 0 1 -4.5 4.5H572.41a4.5 4.5 0 0 1 -4.5 -4.5V168a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#242424" stroke-width="1"/>
+<text x="579.41" y="180" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#858585" xml:space="preserve">24</text>
+<path d="M605.97 166H631.03a3 3 0 0 1 3 3V183a3 3 0 0 1 -3 3H605.97a3 3 0 0 1 -3 -3V169a3 3 0 0 1 3 -3z" fill="#292827"/>
+<text x="611.97" y="180" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#efedea" xml:space="preserve">48</text>
+<text x="645.03" y="180" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#858585" xml:space="preserve">96</text>
+<text x="18.94" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#736f6b" xml:space="preserve">100</text>
+<text x="24.95" y="240.55" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#736f6b" xml:space="preserve">75</text>
+<text x="24.95" y="273.11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#736f6b" xml:space="preserve">50</text>
+<text x="24.95" y="305.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#736f6b" xml:space="preserve">25</text>
+<text x="30.97" y="338.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#736f6b" xml:space="preserve">0</text>
+<text x="45.48" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">49</text>
+<text x="110.59" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">54</text>
+<text x="188.73" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">60</text>
+<text x="266.88" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">66</text>
+<text x="345.02" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">72</text>
+<text x="423.16" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">78</text>
+<text x="501.28" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">84</text>
+<text x="579.38" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#77736f" xml:space="preserve">90</text>
+<text x="657.47" y="353.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#f49a60" xml:space="preserve">96</text>
+<text x="15" y="402.2" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" letter-spacing="-0.1" fill="#e8e6e3" xml:space="preserve">Requests</text>
+<text x="76.72" y="402.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="-0.1" fill="#777777" xml:space="preserve">96</text>
+<path d="M537 384.2H665a5 5 0 0 1 5 5V406.2a5 5 0 0 1 -5 5H537a5 5 0 0 1 -5 -5V389.2a5 5 0 0 1 5 -5z" fill="#101010"/>
+<path d="M537 384.7H665a4.5 4.5 0 0 1 4.5 4.5V406.2a4.5 4.5 0 0 1 -4.5 4.5H537a4.5 4.5 0 0 1 -4.5 -4.5V389.2a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#282828" stroke-width="1"/>
+<svg width="12" height="12" viewBox="0 0 16 16" x="541" y="391.7" color="#727272">
+<g fill="none" stroke="currentColor" stroke-width="1.5">
+<circle cx="6.5" cy="6.5" r="4.8"/>
+<path d="m10 10 4 4"/>
+</g>
+</svg>
+<g clip-path="url(#c3)">
+<text x="561" y="402.2" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#757575" xml:space="preserve">Filter requests</text>
+</g>
+<path d="M15 449.2L63.41 449.2" stroke="#282725" stroke-width="1"/>
+<text x="19" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">ID</text>
+<path d="M63.41 449.2L169.31 449.2" stroke="#282725" stroke-width="1"/>
+<text x="67.41" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Time</text>
+<path d="M169.31 449.2L246.83 449.2" stroke="#282725" stroke-width="1"/>
+<text x="206.19" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Prompt</text>
+<path d="M246.83 449.2L321.42 449.2" stroke="#282725" stroke-width="1"/>
+<text x="282.47" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Output</text>
+<path d="M321.42 449.2L427.78 449.2" stroke="#282725" stroke-width="1"/>
+<text x="370.53" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">First token</text>
+<path d="M427.78 449.2L491.81 449.2" stroke="#282725" stroke-width="1"/>
+<text x="458.94" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Prefill</text>
+<path d="M491.81 449.2L572.94 449.2" stroke="#282725" stroke-width="1"/>
+<text x="530.22" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Decode</text>
+<path d="M572.94 449.2L670 449.2" stroke="#282725" stroke-width="1"/>
+<text x="618.14" y="439.2" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="10.5" fill="#84817e" xml:space="preserve">Accepted</text>
+<path d="M15 449.7h48.41v30h-48.41z" fill="#211811"/>
+<path d="M15 479.2L63.41 479.2" stroke="#312219" stroke-width="1"/>
+<text x="19" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#ff8b43" xml:space="preserve">#96</text>
+<path d="M63.41 449.7h105.91v30h-105.91z" fill="#211811"/>
+<path d="M63.41 479.2L169.31 479.2" stroke="#312219" stroke-width="1"/>
+<text x="67.41" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">15:12:07</text>
+<path d="M169.31 449.7h77.52v30h-77.52z" fill="#211811"/>
+<path d="M169.31 479.2L246.83 479.2" stroke="#312219" stroke-width="1"/>
+<text x="222.95" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">219</text>
+<path d="M246.83 449.7h74.59v30h-74.59z" fill="#211811"/>
+<path d="M246.83 479.2L321.42 479.2" stroke="#312219" stroke-width="1"/>
+<text x="297.55" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">164</text>
+<path d="M321.42 449.7h106.36v30h-106.36z" fill="#211811"/>
+<path d="M321.42 479.2L427.78 479.2" stroke="#312219" stroke-width="1"/>
+<text x="384.03" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">3.19 s</text>
+<path d="M427.78 449.7h64.03v30h-64.03z" fill="#211811"/>
+<path d="M427.78 479.2L491.81 479.2" stroke="#312219" stroke-width="1"/>
+<text x="461.31" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">68.7</text>
+<path d="M491.81 449.7h81.13v30h-81.13z" fill="#211811"/>
+<path d="M491.81 479.2L572.94 479.2" stroke="#312219" stroke-width="1"/>
+<text x="542.44" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#ffa361" xml:space="preserve">67.5</text>
+<path d="M572.94 449.7h97.06v30h-97.06z" fill="#211811"/>
+<path d="M572.94 479.2L670 479.2" stroke="#312219" stroke-width="1"/>
+<text x="646.13" y="468.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#f5e7da" xml:space="preserve">53%</text>
+<path d="M15 509.2L63.41 509.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#95</text>
+<path d="M63.41 509.2L169.31 509.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:11:06</text>
+<path d="M169.31 509.2L246.83 509.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">224</text>
+<path d="M246.83 509.2L321.42 509.2" stroke="#191919" stroke-width="1"/>
+<text x="304.17" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">84</text>
+<path d="M321.42 509.2L427.78 509.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">3.34 s</text>
+<path d="M427.78 509.2L491.81 509.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">67.1</text>
+<path d="M491.81 509.2L572.94 509.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">62.0</text>
+<path d="M572.94 509.2L670 509.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="498.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">37%</text>
+<path d="M15 539.2L63.41 539.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#94</text>
+<path d="M63.41 539.2L169.31 539.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:10:05</text>
+<path d="M169.31 539.2L246.83 539.2" stroke="#191919" stroke-width="1"/>
+<text x="229.58" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">67</text>
+<path d="M246.83 539.2L321.42 539.2" stroke="#191919" stroke-width="1"/>
+<text x="304.17" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">96</text>
+<path d="M321.42 539.2L427.78 539.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">0.94 s</text>
+<path d="M427.78 539.2L491.81 539.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">71.5</text>
+<path d="M491.81 539.2L572.94 539.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">73.1</text>
+<path d="M572.94 539.2L670 539.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="528.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">58%</text>
+<path d="M15 569.2L63.41 569.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#93</text>
+<path d="M63.41 569.2L169.31 569.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:09:04</text>
+<path d="M169.31 569.2L246.83 569.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">192</text>
+<path d="M246.83 569.2L321.42 569.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">354</text>
+<path d="M321.42 569.2L427.78 569.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">2.52 s</text>
+<path d="M427.78 569.2L491.81 569.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">76.3</text>
+<path d="M491.81 569.2L572.94 569.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">75.5</text>
+<path d="M572.94 569.2L670 569.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="558.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">66%</text>
+<path d="M15 599.2L63.41 599.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#92</text>
+<path d="M63.41 599.2L169.31 599.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:08:03</text>
+<path d="M169.31 599.2L246.83 599.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">196</text>
+<path d="M246.83 599.2L321.42 599.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">222</text>
+<path d="M321.42 599.2L427.78 599.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">2.94 s</text>
+<path d="M427.78 599.2L491.81 599.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">66.6</text>
+<path d="M491.81 599.2L572.94 599.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">77.3</text>
+<path d="M572.94 599.2L670 599.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="588.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">64%</text>
+<path d="M15 629.2L63.41 629.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#91</text>
+<path d="M63.41 629.2L169.31 629.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:07:02</text>
+<path d="M169.31 629.2L246.83 629.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">199</text>
+<path d="M246.83 629.2L321.42 629.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">218</text>
+<path d="M321.42 629.2L427.78 629.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">2.88 s</text>
+<path d="M427.78 629.2L491.81 629.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">69.2</text>
+<path d="M491.81 629.2L572.94 629.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">64.2</text>
+<path d="M572.94 629.2L670 629.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="618.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">44%</text>
+<path d="M15 659.2L63.41 659.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#90</text>
+<path d="M63.41 659.2L169.31 659.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:06:01</text>
+<path d="M169.31 659.2L246.83 659.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">209</text>
+<path d="M246.83 659.2L321.42 659.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">356</text>
+<path d="M321.42 659.2L427.78 659.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">2.70 s</text>
+<path d="M427.78 659.2L491.81 659.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">77.3</text>
+<path d="M491.81 659.2L572.94 659.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">66.8</text>
+<path d="M572.94 659.2L670 659.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="648.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">43%</text>
+<path d="M15 689.2L63.41 689.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#89</text>
+<path d="M63.41 689.2L169.31 689.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:05:00</text>
+<path d="M169.31 689.2L246.83 689.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">346</text>
+<path d="M246.83 689.2L321.42 689.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">121</text>
+<path d="M321.42 689.2L427.78 689.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">4.53 s</text>
+<path d="M427.78 689.2L491.81 689.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">76.5</text>
+<path d="M491.81 689.2L572.94 689.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">75.7</text>
+<path d="M572.94 689.2L670 689.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="678.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">71%</text>
+<path d="M15 719.2L63.41 719.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#88</text>
+<path d="M63.41 719.2L169.31 719.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:03:59</text>
+<path d="M169.31 719.2L246.83 719.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">122</text>
+<path d="M246.83 719.2L321.42 719.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">290</text>
+<path d="M321.42 719.2L427.78 719.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">1.69 s</text>
+<path d="M427.78 719.2L491.81 719.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">72.2</text>
+<path d="M491.81 719.2L572.94 719.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">68.3</text>
+<path d="M572.94 719.2L670 719.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="708.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">43%</text>
+<path d="M15 749.2L63.41 749.2" stroke="#191919" stroke-width="1"/>
+<text x="19" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#85817e" xml:space="preserve">#87</text>
+<path d="M63.41 749.2L169.31 749.2" stroke="#191919" stroke-width="1"/>
+<text x="67.41" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">15:02:58</text>
+<path d="M169.31 749.2L246.83 749.2" stroke="#191919" stroke-width="1"/>
+<text x="222.95" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">275</text>
+<path d="M246.83 749.2L321.42 749.2" stroke="#191919" stroke-width="1"/>
+<text x="297.55" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">332</text>
+<path d="M321.42 749.2L427.78 749.2" stroke="#191919" stroke-width="1"/>
+<text x="384.03" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">4.11 s</text>
+<path d="M427.78 749.2L491.81 749.2" stroke="#191919" stroke-width="1"/>
+<text x="461.31" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">66.9</text>
+<path d="M491.81 749.2L572.94 749.2" stroke="#191919" stroke-width="1"/>
+<text x="542.44" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">74.9</text>
+<path d="M572.94 749.2L670 749.2" stroke="#191919" stroke-width="1"/>
+<text x="646.13" y="738.2" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" style="font-variant-numeric:tabular-nums" fill="#c8c5c0" xml:space="preserve">65%</text>
+<path d="M685 52h215v708.2h-215z" fill="#0d0d0d"/>
+<path d="M685.5 52L685.5 760.2" stroke="#262524" stroke-width="1"/>
+<path d="M699 205.5L887 205.5" stroke="#262524" stroke-width="1"/>
+<text x="699" y="80" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">REQUEST #96</text>
+<text x="842.64" y="80" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#ff8b43" xml:space="preserve">LATEST</text>
+<text x="699" y="119" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="25" font-weight="500" letter-spacing="-0.8" style="font-variant-numeric:tabular-nums" fill="#e8e6e3" xml:space="preserve">5.62</text>
+<text x="753.58" y="119" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#898784" xml:space="preserve">s total</text>
+<path d="M701 135H885a2 2 0 0 1 2 2V138a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V137a2 2 0 0 1 2 -2z" fill="#292724"/>
+<g clip-path="url(#c4)">
+<path d="M699 135h106.78v5h-106.78z" fill="#ad3824"/>
+<path d="M805.78 135h81.2v5h-81.2z" fill="#f58438"/>
+</g>
+<path d="M700 156H704a1 1 0 0 1 1 1V161a1 1 0 0 1 -1 1H700a1 1 0 0 1 -1 -1V157a1 1 0 0 1 1 -1z" fill="#ad3824"/>
+<text x="711" y="162" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Reading prompt</text>
+<text x="847.25" y="161" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">3.19 s</text>
+<path d="M700 179H704a1 1 0 0 1 1 1V184a1 1 0 0 1 -1 1H700a1 1 0 0 1 -1 -1V180a1 1 0 0 1 1 -1z" fill="#f58438"/>
+<text x="711" y="185" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Writing reply</text>
+<text x="847.25" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">2.43 s</text>
+<path d="M699 371.77L887 371.77" stroke="#262524" stroke-width="1"/>
+<text x="699" y="234" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">RESOURCES</text>
+<text x="699" y="260" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Context</text>
+<text x="814.14" y="259" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">383 / 8,192</text>
+<path d="M701 273H885a2 2 0 0 1 2 2V276a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V275a2 2 0 0 1 2 -2z" fill="#292724"/>
+<g clip-path="url(#c5)">
+<path d="M699 273h8.8v5h-8.8z" fill="#f58438"/>
+</g>
+<text x="699" y="308" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Metal memory</text>
+<text x="787.66" y="307" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">19.2 / 21.3 GiB</text>
+<path d="M701 321H885a2 2 0 0 1 2 2V324a2 2 0 0 1 -2 2H701a2 2 0 0 1 -2 -2V323a2 2 0 0 1 2 -2z" fill="#292724"/>
+<g clip-path="url(#c6)">
+<path d="M699 321h169.19v5h-169.19z" fill="url(#g7)"/>
+</g>
+<text x="699" y="349" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#797775" xml:space="preserve">2.1 GiB available</text>
+<path d="M699 561.77L887 561.77" stroke="#262524" stroke-width="1"/>
+<text x="699" y="400.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">ENGINE</text>
+<text x="699" y="426.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Model</text>
+<text x="800.91" y="425.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">qwen4-35b-a3b</text>
+<text x="699" y="449.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Backend</text>
+<text x="807.52" y="448.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">qwen4-metal3</text>
+<text x="699" y="472.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">GPU</text>
+<text x="807.52" y="471.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">Apple M2 Max</text>
+<text x="699" y="495.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Engram cache</text>
+<text x="840.64" y="494.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">256 MiB</text>
+<text x="699" y="518.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Vision</text>
+<text x="814.14" y="517.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#777777" xml:space="preserve">Unavailable</text>
+<text x="699" y="541.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Version</text>
+<text x="853.88" y="540.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">0.1.0</text>
+<text x="699" y="590.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">SESSION</text>
+<text x="699" y="616.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Requests</text>
+<text x="873.75" y="615.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">96</text>
+<text x="699" y="639.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Tokens written</text>
+<text x="847.25" y="638.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">20,209</text>
+<text x="699" y="662.27" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#92908d" xml:space="preserve">Uptime</text>
+<text x="834.02" y="661.27" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dad7d1" xml:space="preserve">01:42:18</text>
+<path d="M0 760.2h900v29h-900z" fill="#101010"/>
+<path d="M0 760.7L900 760.7" stroke="#262524" stroke-width="1"/>
+<path d="M20 772.2H20a3 3 0 0 1 3 3V775.2a3 3 0 0 1 -3 3H20a3 3 0 0 1 -3 -3V775.2a3 3 0 0 1 3 -3z" fill="#59c893" fill-opacity="0.21" filter="url(#sh8)"/>
+<path d="M20 772.2H20a3 3 0 0 1 3 3V775.2a3 3 0 0 1 -3 3H20a3 3 0 0 1 -3 -3V775.2a3 3 0 0 1 3 -3z" fill="#59c893"/>
+<text x="29" y="778.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#807e7c" xml:space="preserve">Ready</text>
+<text x="77.11" y="778.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888888" xml:space="preserve">127.0.0.1:7420</text>
+<text x="179.41" y="778.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#807e7c" xml:space="preserve">Metal · Apple M2 Max</text>
+<text x="766.64" y="778.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#807e7c" xml:space="preserve">Sample data</text>
+<text x="846.88" y="778.7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#807e7c" xml:space="preserve">v0.1.0</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M17.5 74.5H17.5a2.5 2.5 0 0 1 2.5 2.5V77a2.5 2.5 0 0 1 -2.5 2.5H17.5a2.5 2.5 0 0 1 -2.5 -2.5V77a2.5 2.5 0 0 1 2.5 -2.5z" fill="#ff8b43"/>
+<text x="26" y="81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#ff8b43" xml:space="preserve">Decode</text>
+<text x="15" y="109" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="21" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#f1efeb" xml:space="preserve">67.5</text>
+<text x="59.97" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#888582" xml:space="preserve">tok/s</text>
+<text x="15" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#777572" xml:space="preserve">Last request</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M146.5 70L146.5 129" stroke="#222222" stroke-width="1"/>
+<text x="156" y="81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#969390" xml:space="preserve">Prefill</text>
+<text x="156" y="109" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="21" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#f1efeb" xml:space="preserve">68.7</text>
+<text x="200.97" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#888582" xml:space="preserve">tok/s</text>
+<text x="156" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#777572" xml:space="preserve">Last request</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M277.5 70L277.5 129" stroke="#222222" stroke-width="1"/>
+<text x="287" y="81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#969390" xml:space="preserve">First token</text>
+<text x="287" y="109" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="21" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#f1efeb" xml:space="preserve">3.19</text>
+<text x="331.97" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#888582" xml:space="preserve">s</text>
+<text x="287" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#777572" xml:space="preserve">Last request</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M408.5 70L408.5 129" stroke="#222222" stroke-width="1"/>
+<text x="418" y="81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#969390" xml:space="preserve">Drafts accepted</text>
+<text x="418" y="109" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="21" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#f1efeb" xml:space="preserve">53</text>
+<text x="446.22" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#888582" xml:space="preserve">%</text>
+<text x="418" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#777572" xml:space="preserve">Last request</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M539.5 70L539.5 129" stroke="#222222" stroke-width="1"/>
+<text x="549" y="81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#969390" xml:space="preserve">Cache hits</text>
+<text x="549" y="109" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="21" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#f1efeb" xml:space="preserve">13.2</text>
+<text x="593.97" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#888582" xml:space="preserve">%</text>
+<text x="549" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#777572" xml:space="preserve">Since start</text>
+</g>
+<g clip-path="url(#c1)">
+<g clip-path="url(#c1)">
+<path d="M656.98 205h13.02v130.2h-13.02z" fill="#ff8a39" fill-opacity="0.09"/>
+</g>
+<g clip-path="url(#c1)">
+<svg viewBox="0 0 1008 210" x="45" y="205" width="625" height="130.2" color="#e8e6e3" overflow="visible">
+<defs>
+<linearGradient id="cf" gradientUnits="userSpaceOnUse" x1="0" y1="210" x2="0" y2="46.2">
+<stop offset="0" stop-color="#70251b"/>
+<stop offset=".41" stop-color="#c24420"/>
+<stop offset=".82" stop-color="#f77a2f"/>
+<stop offset="1" stop-color="#ffb45e"/>
+</linearGradient>
+<pattern id="cp" width="3.5" height="3.5" patternUnits="userSpaceOnUse">
+<rect width="2.6" height="2.6" rx=".5" fill="#fff"/>
+</pattern>
+<mask id="cm" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="210">
+<rect width="1100" height="210" fill="url(#cp)"/>
+</mask>
+</defs>
+<path d="M0 .5H1008M0 52.5H1008M0 105H1008M0 157.5H1008M0 209.5H1008" stroke="#232221"/>
+<g mask="url(#cm)">
+<path d="M3.5 61.1h14V210h-14zM24.5 51.0h14V210h-14zM45.5 52.7h14V210h-14zM66.5 59.4h14V210h-14zM87.5 59.2h14V210h-14zM108.5 68.5h14V210h-14zM129.5 63.8h14V210h-14zM150.5 77.9h14V210h-14zM171.5 54.0h14V210h-14zM192.5 69.7h14V210h-14zM213.5 44.1h14V210h-14zM234.5 52.7h14V210h-14zM255.5 47.5h14V210h-14zM276.5 54.2h14V210h-14zM297.5 52.1h14V210h-14zM318.5 69.3h14V210h-14zM339.5 63.8h14V210h-14zM360.5 79.4h14V210h-14zM381.5 56.3h14V210h-14zM402.5 69.5h14V210h-14zM423.5 61.3h14V210h-14zM444.5 66.6h14V210h-14zM465.5 42.4h14V210h-14zM486.5 52.5h14V210h-14zM507.5 67.2h14V210h-14zM528.5 52.3h14V210h-14zM549.5 46.6h14V210h-14zM570.5 67.0h14V210h-14zM591.5 54.4h14V210h-14zM612.5 60.7h14V210h-14zM633.5 68.0h14V210h-14zM654.5 49.6h14V210h-14zM675.5 59.2h14V210h-14zM696.5 64.5h14V210h-14zM717.5 61.5h14V210h-14zM738.5 54.2h14V210h-14zM759.5 41.8h14V210h-14zM780.5 72.0h14V210h-14zM801.5 52.7h14V210h-14zM822.5 66.6h14V210h-14zM843.5 51.0h14V210h-14zM864.5 69.7h14V210h-14zM885.5 75.2h14V210h-14zM906.5 47.7h14V210h-14zM927.5 51.4h14V210h-14zM948.5 56.5h14V210h-14zM969.5 79.8h14V210h-14zM990.5 68.3h14V210h-14z" fill="url(#cf)"/>
+</g>
+<path d="M990.5 66.3h13.1v2h-13.1z" fill="#ffc17f"/>
+<path d="M0 59.7H1008" stroke="#d7b99a" stroke-dasharray="3 4" stroke-opacity=".6"/>
+</svg>
+</g>
+</g>
+<g clip-path="url(#c1)">
+<path d="M0 0h900v52h-900z" fill="#101010"/>
+<path d="M0 51.5L900 51.5" stroke="#262524" stroke-width="1"/>
+<path d="M22 20.5H22a5 5 0 0 1 5 5V25.5a5 5 0 0 1 -5 5H22a5 5 0 0 1 -5 -5V25.5a5 5 0 0 1 5 -5z" fill="#ff605b"/>
+<path d="M37 20.5H37a5 5 0 0 1 5 5V25.5a5 5 0 0 1 -5 5H37a5 5 0 0 1 -5 -5V25.5a5 5 0 0 1 5 -5z" fill="#ffbd44"/>
+<path d="M52 20.5H52a5 5 0 0 1 5 5V25.5a5 5 0 0 1 -5 5H52a5 5 0 0 1 -5 -5V25.5a5 5 0 0 1 5 -5z" fill="#29c840"/>
+<g clip-path="url(#c1)">
+<text x="70" y="34" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="23" font-weight="750" letter-spacing="-1.5" fill="#f8f7f5" xml:space="preserve">malm</text>
+<svg width="66" height="30" viewBox="0 0 180 80" preserveAspectRatio="none" x="134.02" y="10.5" color="#f8f7f5">
+<circle cx="8" cy="44" r="1.6" fill="rgb(255,69,25)" opacity="0.08"/>
+<circle cx="8" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.09"/>
+<circle cx="8" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.07"/>
+<circle cx="8" cy="62" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="14" cy="32" r="1.6" fill="rgb(255,67,24)" opacity="0.04"/>
+<circle cx="14" cy="38" r="1.6" fill="rgb(255,72,26)" opacity="0.11"/>
+<circle cx="14" cy="44" r="1.6" fill="rgb(255,78,28)" opacity="0.10"/>
+<circle cx="14" cy="50" r="1.7" fill="rgb(255,81,29)" opacity="0.23"/>
+<circle cx="14" cy="56" r="1.7" fill="rgb(255,80,29)" opacity="0.21"/>
+<circle cx="14" cy="62" r="1.6" fill="rgb(255,75,27)" opacity="0.12"/>
+<circle cx="14" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.09"/>
+<circle cx="14" cy="74" r="1.5" fill="rgb(255,64,24)" opacity="0.05"/>
+<circle cx="20" cy="32" r="1.6" fill="rgb(255,72,26)" opacity="0.11"/>
+<circle cx="20" cy="38" r="1.7" fill="rgb(255,81,29)" opacity="0.21"/>
+<circle cx="20" cy="44" r="1.7" fill="rgb(255,89,32)" opacity="0.25"/>
+<circle cx="20" cy="50" r="1.7" fill="rgb(255,92,33)" opacity="0.19"/>
+<circle cx="20" cy="56" r="1.7" fill="rgb(255,88,32)" opacity="0.18"/>
+<circle cx="20" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.21"/>
+<circle cx="20" cy="68" r="1.6" fill="rgb(255,72,26)" opacity="0.13"/>
+<circle cx="20" cy="74" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="26" cy="20" r="1.5" fill="rgb(255,64,23)" opacity="0.04"/>
+<circle cx="26" cy="26" r="1.6" fill="rgb(255,70,25)" opacity="0.09"/>
+<circle cx="26" cy="32" r="1.7" fill="rgb(255,80,29)" opacity="0.18"/>
+<circle cx="26" cy="38" r="1.7" fill="rgb(255,92,33)" opacity="0.27"/>
+<circle cx="26" cy="44" r="1.8" fill="rgb(255,100,36)" opacity="0.42"/>
+<circle cx="26" cy="50" r="1.8" fill="rgb(255,101,36)" opacity="0.28"/>
+<circle cx="26" cy="56" r="1.8" fill="rgb(255,94,33)" opacity="0.22"/>
+<circle cx="26" cy="62" r="1.7" fill="rgb(255,82,29)" opacity="0.20"/>
+<circle cx="26" cy="68" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="26" cy="74" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="32" cy="20" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="32" cy="26" r="1.6" fill="rgb(255,78,28)" opacity="0.17"/>
+<circle cx="32" cy="32" r="1.7" fill="rgb(255,92,33)" opacity="0.23"/>
+<circle cx="32" cy="38" r="1.9" fill="rgb(255,105,37)" opacity="0.26"/>
+<circle cx="32" cy="44" r="1.9" fill="rgb(255,111,39)" opacity="0.30"/>
+<circle cx="32" cy="50" r="1.9" fill="rgb(255,107,38)" opacity="0.52"/>
+<circle cx="32" cy="56" r="1.8" fill="rgb(255,94,34)" opacity="0.39"/>
+<circle cx="32" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="32" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="38" cy="20" r="1.6" fill="rgb(255,75,27)" opacity="0.10"/>
+<circle cx="38" cy="26" r="1.7" fill="rgb(255,90,32)" opacity="0.32"/>
+<circle cx="38" cy="32" r="1.9" fill="rgb(255,107,38)" opacity="0.41"/>
+<circle cx="38" cy="38" r="2.0" fill="rgb(255,119,42)" opacity="0.42"/>
+<circle cx="38" cy="44" r="2.0" fill="rgb(255,119,42)" opacity="0.61"/>
+<circle cx="38" cy="50" r="1.9" fill="rgb(255,107,38)" opacity="0.26"/>
+<circle cx="38" cy="56" r="1.7" fill="rgb(255,90,32)" opacity="0.25"/>
+<circle cx="38" cy="62" r="1.6" fill="rgb(255,76,27)" opacity="0.09"/>
+<circle cx="44" cy="14" r="1.6" fill="rgb(255,73,26)" opacity="0.07"/>
+<circle cx="44" cy="20" r="1.7" fill="rgb(255,88,31)" opacity="0.17"/>
+<circle cx="44" cy="26" r="1.9" fill="rgb(255,107,38)" opacity="0.54"/>
+<circle cx="44" cy="32" r="2.0" fill="rgb(255,123,44)" opacity="0.64"/>
+<circle cx="44" cy="38" r="2.0" fill="rgb(255,129,45)" opacity="0.75"/>
+<circle cx="44" cy="44" r="2.0" fill="rgb(255,120,42)" opacity="0.32"/>
+<circle cx="44" cy="50" r="1.8" fill="rgb(255,102,36)" opacity="0.42"/>
+<circle cx="44" cy="56" r="1.7" fill="rgb(255,83,30)" opacity="0.22"/>
+<circle cx="44" cy="62" r="1.6" fill="rgb(255,70,26)" opacity="0.12"/>
+<circle cx="50" cy="8" r="1.6" fill="rgb(255,71,26)" opacity="0.12"/>
+<circle cx="50" cy="14" r="1.7" fill="rgb(255,84,30)" opacity="0.29"/>
+<circle cx="50" cy="20" r="1.8" fill="rgb(255,104,37)" opacity="0.50"/>
+<circle cx="50" cy="26" r="2.0" fill="rgb(255,125,44)" opacity="0.53"/>
+<circle cx="50" cy="32" r="2.1" fill="rgb(255,136,48)" opacity="0.53"/>
+<circle cx="50" cy="38" r="2.1" fill="rgb(255,132,46)" opacity="0.44"/>
+<circle cx="50" cy="44" r="1.9" fill="rgb(255,114,40)" opacity="0.62"/>
+<circle cx="50" cy="50" r="1.8" fill="rgb(255,92,33)" opacity="0.37"/>
+<circle cx="50" cy="56" r="1.6" fill="rgb(255,76,27)" opacity="0.09"/>
+<circle cx="50" cy="62" r="1.5" fill="rgb(255,66,24)" opacity="0.04"/>
+<circle cx="56" cy="2" r="1.6" fill="rgb(255,68,25)" opacity="0.07"/>
+<circle cx="56" cy="8" r="1.7" fill="rgb(255,80,29)" opacity="0.11"/>
+<circle cx="56" cy="14" r="1.8" fill="rgb(255,99,35)" opacity="0.30"/>
+<circle cx="56" cy="20" r="2.0" fill="rgb(255,123,43)" opacity="0.71"/>
+<circle cx="56" cy="26" r="2.1" fill="rgb(255,140,49)" opacity="0.73"/>
+<circle cx="56" cy="32" r="2.1" fill="rgb(255,142,50)" opacity="0.68"/>
+<circle cx="56" cy="38" r="2.0" fill="rgb(255,127,45)" opacity="0.68"/>
+<circle cx="56" cy="44" r="1.8" fill="rgb(255,104,37)" opacity="0.44"/>
+<circle cx="56" cy="50" r="1.7" fill="rgb(255,83,30)" opacity="0.15"/>
+<circle cx="56" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.08"/>
+<circle cx="62" cy="2" r="1.6" fill="rgb(255,75,27)" opacity="0.10"/>
+<circle cx="62" cy="8" r="1.7" fill="rgb(255,92,33)" opacity="0.29"/>
+<circle cx="62" cy="14" r="1.9" fill="rgb(255,116,41)" opacity="0.46"/>
+<circle cx="62" cy="20" r="2.1" fill="rgb(255,139,49)" opacity="0.75"/>
+<circle cx="62" cy="26" r="2.2" fill="rgb(255,149,52)" opacity="0.53"/>
+<circle cx="62" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.73"/>
+<circle cx="62" cy="38" r="2.0" fill="rgb(255,118,42)" opacity="0.52"/>
+<circle cx="62" cy="44" r="1.8" fill="rgb(255,94,33)" opacity="0.25"/>
+<circle cx="62" cy="50" r="1.6" fill="rgb(255,76,27)" opacity="0.19"/>
+<circle cx="68" cy="2" r="1.7" fill="rgb(255,83,30)" opacity="0.19"/>
+<circle cx="68" cy="8" r="1.9" fill="rgb(255,105,37)" opacity="0.47"/>
+<circle cx="68" cy="14" r="2.1" fill="rgb(255,132,46)" opacity="0.72"/>
+<circle cx="68" cy="20" r="2.2" fill="rgb(255,151,53)" opacity="1.00"/>
+<circle cx="68" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.86"/>
+<circle cx="68" cy="32" r="2.1" fill="rgb(255,135,47)" opacity="0.83"/>
+<circle cx="68" cy="38" r="1.9" fill="rgb(255,108,38)" opacity="0.32"/>
+<circle cx="68" cy="44" r="1.7" fill="rgb(255,85,31)" opacity="0.28"/>
+<circle cx="68" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.09"/>
+<circle cx="74" cy="2" r="1.7" fill="rgb(255,91,33)" opacity="0.30"/>
+<circle cx="74" cy="8" r="1.9" fill="rgb(255,117,41)" opacity="0.33"/>
+<circle cx="74" cy="14" r="2.1" fill="rgb(255,143,50)" opacity="0.67"/>
+<circle cx="74" cy="20" r="2.3" fill="rgb(255,158,55)" opacity="0.63"/>
+<circle cx="74" cy="26" r="2.2" fill="rgb(255,151,53)" opacity="0.54"/>
+<circle cx="74" cy="32" r="2.0" fill="rgb(255,128,45)" opacity="0.50"/>
+<circle cx="74" cy="38" r="1.8" fill="rgb(255,101,36)" opacity="0.34"/>
+<circle cx="74" cy="44" r="1.7" fill="rgb(255,80,29)" opacity="0.14"/>
+<circle cx="74" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="80" cy="2" r="1.8" fill="rgb(255,98,35)" opacity="0.32"/>
+<circle cx="80" cy="8" r="2.0" fill="rgb(255,125,44)" opacity="0.66"/>
+<circle cx="80" cy="14" r="2.2" fill="rgb(255,151,53)" opacity="0.97"/>
+<circle cx="80" cy="20" r="2.3" fill="rgb(255,161,56)" opacity="0.55"/>
+<circle cx="80" cy="26" r="2.2" fill="rgb(255,150,53)" opacity="1.00"/>
+<circle cx="80" cy="32" r="2.0" fill="rgb(255,124,44)" opacity="0.68"/>
+<circle cx="80" cy="38" r="1.8" fill="rgb(255,97,34)" opacity="0.44"/>
+<circle cx="80" cy="44" r="1.6" fill="rgb(255,77,28)" opacity="0.15"/>
+<circle cx="80" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.07"/>
+<circle cx="86" cy="2" r="1.8" fill="rgb(255,100,36)" opacity="0.43"/>
+<circle cx="86" cy="8" r="2.0" fill="rgb(255,128,45)" opacity="0.45"/>
+<circle cx="86" cy="14" r="2.2" fill="rgb(255,153,54)" opacity="1.00"/>
+<circle cx="86" cy="20" r="2.3" fill="rgb(255,162,57)" opacity="0.57"/>
+<circle cx="86" cy="26" r="2.2" fill="rgb(255,150,52)" opacity="0.74"/>
+<circle cx="86" cy="32" r="2.0" fill="rgb(255,123,43)" opacity="0.75"/>
+<circle cx="86" cy="38" r="1.8" fill="rgb(255,95,34)" opacity="0.24"/>
+<circle cx="86" cy="44" r="1.6" fill="rgb(255,76,27)" opacity="0.18"/>
+<circle cx="86" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.07"/>
+<circle cx="92" cy="2" r="1.8" fill="rgb(255,98,35)" opacity="0.36"/>
+<circle cx="92" cy="8" r="2.0" fill="rgb(255,126,45)" opacity="0.75"/>
+<circle cx="92" cy="14" r="2.2" fill="rgb(255,152,53)" opacity="0.82"/>
+<circle cx="92" cy="20" r="2.3" fill="rgb(255,163,57)" opacity="0.60"/>
+<circle cx="92" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.71"/>
+<circle cx="92" cy="32" r="2.0" fill="rgb(255,126,44)" opacity="0.54"/>
+<circle cx="92" cy="38" r="1.8" fill="rgb(255,98,35)" opacity="0.30"/>
+<circle cx="92" cy="44" r="1.6" fill="rgb(255,77,28)" opacity="0.17"/>
+<circle cx="92" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="98" cy="2" r="1.8" fill="rgb(255,93,33)" opacity="0.27"/>
+<circle cx="98" cy="8" r="2.0" fill="rgb(255,120,42)" opacity="0.41"/>
+<circle cx="98" cy="14" r="2.2" fill="rgb(255,147,52)" opacity="0.47"/>
+<circle cx="98" cy="20" r="2.3" fill="rgb(255,162,57)" opacity="0.78"/>
+<circle cx="98" cy="26" r="2.2" fill="rgb(255,155,54)" opacity="0.74"/>
+<circle cx="98" cy="32" r="2.1" fill="rgb(255,132,46)" opacity="0.53"/>
+<circle cx="98" cy="38" r="1.8" fill="rgb(255,103,37)" opacity="0.26"/>
+<circle cx="98" cy="44" r="1.7" fill="rgb(255,81,29)" opacity="0.21"/>
+<circle cx="98" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="104" cy="2" r="1.7" fill="rgb(255,85,30)" opacity="0.18"/>
+<circle cx="104" cy="8" r="1.9" fill="rgb(255,109,39)" opacity="0.44"/>
+<circle cx="104" cy="14" r="2.1" fill="rgb(255,137,48)" opacity="0.48"/>
+<circle cx="104" cy="20" r="2.3" fill="rgb(255,157,55)" opacity="1.00"/>
+<circle cx="104" cy="26" r="2.3" fill="rgb(255,158,55)" opacity="1.00"/>
+<circle cx="104" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.88"/>
+<circle cx="104" cy="38" r="1.9" fill="rgb(255,112,40)" opacity="0.58"/>
+<circle cx="104" cy="44" r="1.7" fill="rgb(255,87,31)" opacity="0.25"/>
+<circle cx="104" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.13"/>
+<circle cx="104" cy="56" r="1.5" fill="rgb(255,64,23)" opacity="0.04"/>
+<circle cx="110" cy="2" r="1.6" fill="rgb(255,77,28)" opacity="0.09"/>
+<circle cx="110" cy="8" r="1.8" fill="rgb(255,96,34)" opacity="0.37"/>
+<circle cx="110" cy="14" r="2.0" fill="rgb(255,123,43)" opacity="0.57"/>
+<circle cx="110" cy="20" r="2.2" fill="rgb(255,148,52)" opacity="0.59"/>
+<circle cx="110" cy="26" r="2.3" fill="rgb(255,158,55)" opacity="0.59"/>
+<circle cx="110" cy="32" r="2.2" fill="rgb(255,147,52)" opacity="0.80"/>
+<circle cx="110" cy="38" r="2.0" fill="rgb(255,122,43)" opacity="0.45"/>
+<circle cx="110" cy="44" r="1.8" fill="rgb(255,96,34)" opacity="0.38"/>
+<circle cx="110" cy="50" r="1.6" fill="rgb(255,76,28)" opacity="0.11"/>
+<circle cx="110" cy="56" r="1.5" fill="rgb(255,66,24)" opacity="0.06"/>
+<circle cx="116" cy="2" r="1.6" fill="rgb(255,70,25)" opacity="0.08"/>
+<circle cx="116" cy="8" r="1.7" fill="rgb(255,84,30)" opacity="0.20"/>
+<circle cx="116" cy="14" r="1.9" fill="rgb(255,107,38)" opacity="0.52"/>
+<circle cx="116" cy="20" r="2.1" fill="rgb(255,133,47)" opacity="0.43"/>
+<circle cx="116" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.86"/>
+<circle cx="116" cy="32" r="2.2" fill="rgb(255,151,53)" opacity="0.68"/>
+<circle cx="116" cy="38" r="2.1" fill="rgb(255,133,47)" opacity="0.85"/>
+<circle cx="116" cy="44" r="1.9" fill="rgb(255,107,38)" opacity="0.36"/>
+<circle cx="116" cy="50" r="1.7" fill="rgb(255,84,30)" opacity="0.28"/>
+<circle cx="116" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.10"/>
+<circle cx="122" cy="2" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="122" cy="8" r="1.6" fill="rgb(255,75,27)" opacity="0.14"/>
+<circle cx="122" cy="14" r="1.7" fill="rgb(255,92,33)" opacity="0.24"/>
+<circle cx="122" cy="20" r="1.9" fill="rgb(255,116,41)" opacity="0.34"/>
+<circle cx="122" cy="26" r="2.1" fill="rgb(255,139,49)" opacity="0.62"/>
+<circle cx="122" cy="32" r="2.2" fill="rgb(255,149,52)" opacity="0.95"/>
+<circle cx="122" cy="38" r="2.1" fill="rgb(255,141,49)" opacity="0.70"/>
+<circle cx="122" cy="44" r="2.0" fill="rgb(255,118,42)" opacity="0.69"/>
+<circle cx="122" cy="50" r="1.8" fill="rgb(255,94,33)" opacity="0.38"/>
+<circle cx="122" cy="56" r="1.6" fill="rgb(255,76,27)" opacity="0.14"/>
+<circle cx="122" cy="62" r="1.5" fill="rgb(255,66,24)" opacity="0.04"/>
+<circle cx="128" cy="8" r="1.6" fill="rgb(255,68,25)" opacity="0.05"/>
+<circle cx="128" cy="14" r="1.7" fill="rgb(255,80,29)" opacity="0.20"/>
+<circle cx="128" cy="20" r="1.8" fill="rgb(255,100,35)" opacity="0.40"/>
+<circle cx="128" cy="26" r="2.0" fill="rgb(255,123,43)" opacity="0.49"/>
+<circle cx="128" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.70"/>
+<circle cx="128" cy="38" r="2.1" fill="rgb(255,142,50)" opacity="0.58"/>
+<circle cx="128" cy="44" r="2.0" fill="rgb(255,127,45)" opacity="0.57"/>
+<circle cx="128" cy="50" r="1.8" fill="rgb(255,104,37)" opacity="0.38"/>
+<circle cx="128" cy="56" r="1.7" fill="rgb(255,83,30)" opacity="0.21"/>
+<circle cx="128" cy="62" r="1.6" fill="rgb(255,70,25)" opacity="0.09"/>
+<circle cx="134" cy="14" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="134" cy="20" r="1.7" fill="rgb(255,87,31)" opacity="0.23"/>
+<circle cx="134" cy="26" r="1.9" fill="rgb(255,107,38)" opacity="0.57"/>
+<circle cx="134" cy="32" r="2.0" fill="rgb(255,127,45)" opacity="0.73"/>
+<circle cx="134" cy="38" r="2.1" fill="rgb(255,136,48)" opacity="0.48"/>
+<circle cx="134" cy="44" r="2.0" fill="rgb(255,130,46)" opacity="0.84"/>
+<circle cx="134" cy="50" r="1.9" fill="rgb(255,111,39)" opacity="0.37"/>
+<circle cx="134" cy="56" r="1.7" fill="rgb(255,90,32)" opacity="0.19"/>
+<circle cx="134" cy="62" r="1.6" fill="rgb(255,74,27)" opacity="0.13"/>
+<circle cx="140" cy="14" r="1.6" fill="rgb(255,67,24)" opacity="0.05"/>
+<circle cx="140" cy="20" r="1.6" fill="rgb(255,77,28)" opacity="0.11"/>
+<circle cx="140" cy="26" r="1.8" fill="rgb(255,94,34)" opacity="0.36"/>
+<circle cx="140" cy="32" r="1.9" fill="rgb(255,113,40)" opacity="0.38"/>
+<circle cx="140" cy="38" r="2.0" fill="rgb(255,127,45)" opacity="0.80"/>
+<circle cx="140" cy="44" r="2.0" fill="rgb(255,127,45)" opacity="0.51"/>
+<circle cx="140" cy="50" r="1.9" fill="rgb(255,114,40)" opacity="0.52"/>
+<circle cx="140" cy="56" r="1.8" fill="rgb(255,95,34)" opacity="0.21"/>
+<circle cx="140" cy="62" r="1.6" fill="rgb(255,78,28)" opacity="0.19"/>
+<circle cx="140" cy="68" r="1.6" fill="rgb(255,67,25)" opacity="0.08"/>
+<circle cx="146" cy="20" r="1.6" fill="rgb(255,72,26)" opacity="0.13"/>
+<circle cx="146" cy="26" r="1.7" fill="rgb(255,85,30)" opacity="0.17"/>
+<circle cx="146" cy="32" r="1.8" fill="rgb(255,102,36)" opacity="0.50"/>
+<circle cx="146" cy="38" r="1.9" fill="rgb(255,116,41)" opacity="0.45"/>
+<circle cx="146" cy="44" r="2.0" fill="rgb(255,120,43)" opacity="0.62"/>
+<circle cx="146" cy="50" r="1.9" fill="rgb(255,112,40)" opacity="0.50"/>
+<circle cx="146" cy="56" r="1.8" fill="rgb(255,96,34)" opacity="0.43"/>
+<circle cx="146" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.12"/>
+<circle cx="146" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.08"/>
+<circle cx="152" cy="20" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="152" cy="26" r="1.6" fill="rgb(255,78,28)" opacity="0.19"/>
+<circle cx="152" cy="32" r="1.8" fill="rgb(255,92,33)" opacity="0.18"/>
+<circle cx="152" cy="38" r="1.9" fill="rgb(255,106,38)" opacity="0.51"/>
+<circle cx="152" cy="44" r="1.9" fill="rgb(255,111,39)" opacity="0.33"/>
+<circle cx="152" cy="50" r="1.9" fill="rgb(255,106,38)" opacity="0.48"/>
+<circle cx="152" cy="56" r="1.8" fill="rgb(255,94,33)" opacity="0.25"/>
+<circle cx="152" cy="62" r="1.7" fill="rgb(255,79,29)" opacity="0.20"/>
+<circle cx="152" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="158" cy="20" r="1.6" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="158" cy="26" r="1.6" fill="rgb(255,74,27)" opacity="0.10"/>
+<circle cx="158" cy="32" r="1.7" fill="rgb(255,86,31)" opacity="0.18"/>
+<circle cx="158" cy="38" r="1.8" fill="rgb(255,97,34)" opacity="0.20"/>
+<circle cx="158" cy="44" r="1.8" fill="rgb(255,102,36)" opacity="0.48"/>
+<circle cx="158" cy="50" r="1.8" fill="rgb(255,98,35)" opacity="0.41"/>
+<circle cx="158" cy="56" r="1.7" fill="rgb(255,88,32)" opacity="0.26"/>
+<circle cx="158" cy="62" r="1.6" fill="rgb(255,76,28)" opacity="0.16"/>
+<circle cx="158" cy="68" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="164" cy="20" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="164" cy="26" r="1.6" fill="rgb(255,72,26)" opacity="0.10"/>
+<circle cx="164" cy="32" r="1.7" fill="rgb(255,80,29)" opacity="0.14"/>
+<circle cx="164" cy="38" r="1.7" fill="rgb(255,88,32)" opacity="0.34"/>
+<circle cx="164" cy="44" r="1.7" fill="rgb(255,92,33)" opacity="0.30"/>
+<circle cx="164" cy="50" r="1.7" fill="rgb(255,89,32)" opacity="0.22"/>
+<circle cx="164" cy="56" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="164" cy="62" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="164" cy="68" r="1.5" fill="rgb(255,65,24)" opacity="0.06"/>
+<circle cx="170" cy="20" r="1.5" fill="rgb(255,64,24)" opacity="0.05"/>
+<circle cx="170" cy="26" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="170" cy="32" r="1.6" fill="rgb(255,75,27)" opacity="0.11"/>
+<circle cx="170" cy="38" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="170" cy="44" r="1.7" fill="rgb(255,81,29)" opacity="0.23"/>
+<circle cx="170" cy="50" r="1.6" fill="rgb(255,78,28)" opacity="0.17"/>
+<circle cx="170" cy="56" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="170" cy="62" r="1.6" fill="rgb(255,67,24)" opacity="0.05"/>
+<circle cx="176" cy="26" r="1.5" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="176" cy="32" r="1.6" fill="rgb(255,69,25)" opacity="0.07"/>
+<circle cx="176" cy="38" r="1.6" fill="rgb(255,71,26)" opacity="0.13"/>
+<circle cx="176" cy="44" r="1.6" fill="rgb(255,70,26)" opacity="0.07"/>
+<circle cx="176" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.08"/>
+</svg>
+</g>
+<g clip-path="url(#c1)">
+<svg width="15" height="15" viewBox="0 0 16 16" x="227.02" y="18" color="#ff9656">
+<path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>
+<text x="249.02" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#ff9656" xml:space="preserve">Monitor</text>
+<g clip-path="url(#c1)">
+<path d="M221.02 50h78.61v2h-78.61z" fill="#ff8b43"/>
+</g>
+</g>
+<g clip-path="url(#c1)">
+<svg width="15" height="15" viewBox="0 0 16 16" x="326.63" y="18" color="#92908e">
+<path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
+</svg>
+<text x="348.63" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#92908e" xml:space="preserve">Chat</text>
+</g>
+<g clip-path="url(#c1)">
+<path d="M664.33 11H794a6 6 0 0 1 6 6V34a6 6 0 0 1 -6 6H664.33a6 6 0 0 1 -6 -6V17a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M664.33 11.5H794a5.5 5.5 0 0 1 5.5 5.5V34a5.5 5.5 0 0 1 -5.5 5.5H664.33a5.5 5.5 0 0 1 -5.5 -5.5V17a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<path d="M672.33 22.5H672.33a3 3 0 0 1 3 3V25.5a3 3 0 0 1 -3 3H672.33a3 3 0 0 1 -3 -3V25.5a3 3 0 0 1 3 -3z" fill="#59c893" fill-opacity="0.21" filter="url(#sh2)"/>
+<path d="M672.33 22.5H672.33a3 3 0 0 1 3 3V25.5a3 3 0 0 1 -3 3H672.33a3 3 0 0 1 -3 -3V25.5a3 3 0 0 1 3 -3z" fill="#59c893"/>
+<text x="682.33" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d6d4d1" xml:space="preserve">qwen4-35b-a3b</text>
+<svg width="10" height="10" viewBox="0 0 16 16" x="779" y="20.5" color="#d6d4d1">
+<path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" fill="none"/>
+</svg>
+<path d="M814 11H837a6 6 0 0 1 6 6V34a6 6 0 0 1 -6 6H814a6 6 0 0 1 -6 -6V17a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M814 11.5H837a5.5 5.5 0 0 1 5.5 5.5V34a5.5 5.5 0 0 1 -5.5 5.5H814a5.5 5.5 0 0 1 -5.5 -5.5V17a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<svg width="13" height="13" viewBox="0 0 16 16" x="819" y="19" color="#d6d4d1">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<path d="M857 10.5H877a6 6 0 0 1 6 6V34.5a6 6 0 0 1 -6 6H857a6 6 0 0 1 -6 -6V16.5a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M857 11H877a5.5 5.5 0 0 1 5.5 5.5V34.5a5.5 5.5 0 0 1 -5.5 5.5H857a5.5 5.5 0 0 1 -5.5 -5.5V16.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="860" y="18.5" color="#d6d4d1">
+<g fill="currentColor">
+<circle cx="3" cy="8" r="1.2"/>
+<circle cx="8" cy="8" r="1.2"/>
+<circle cx="13" cy="8" r="1.2"/>
+</g>
+</svg>
+</g>
+</g>
+</svg>

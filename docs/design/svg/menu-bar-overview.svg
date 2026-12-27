@@ -1,0 +1,366 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="590" viewBox="0 0 1200 590">
+<defs><radialGradient id="g1" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(355.6 483.75) scale(467.53 619.07)"><stop offset="0" stop-color="#2c201f"/><stop offset="0.65" stop-color="#2c201f" stop-opacity="0"/></radialGradient><radialGradient id="g2" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(98.47 123.25) scale(415.58 619.07)"><stop offset="0" stop-color="#473027"/><stop offset="0.65" stop-color="#473027" stop-opacity="0"/></radialGradient><clipPath id="c3"><path d="M36 45H381.33a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H36a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z"/></clipPath><filter id="sh4" filterUnits="userSpaceOnUse" x="50.16" y="74" width="317" height="488"><feGaussianBlur stdDeviation="4"/></filter><filter id="sh5" filterUnits="userSpaceOnUse" x="6.16" y="41" width="405" height="576"><feGaussianBlur stdDeviation="15"/></filter><filter id="sh6" filterUnits="userSpaceOnUse" x="62.16" y="95.5" width="42" height="42"><feGaussianBlur stdDeviation="4.5"/></filter><clipPath id="c7"><path d="M82.16 381H335.16a2 2 0 0 1 2 2V383a2 2 0 0 1 -2 2H82.16a2 2 0 0 1 -2 -2V383a2 2 0 0 1 2 -2z"/></clipPath><linearGradient id="g8" gradientUnits="userSpaceOnUse" x1="80.16" y1="0" x2="311.45" y2="0"><stop offset="0" stop-color="#a43b22"/><stop offset="1" stop-color="#f98a3f"/></linearGradient><radialGradient id="g9" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(746.92 483.75) scale(467.53 619.07)"><stop offset="0" stop-color="#2c201f"/><stop offset="0.65" stop-color="#2c201f" stop-opacity="0"/></radialGradient><radialGradient id="g10" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(489.79 123.25) scale(415.58 619.07)"><stop offset="0" stop-color="#473027"/><stop offset="0.65" stop-color="#473027" stop-opacity="0"/></radialGradient><clipPath id="c11"><path d="M427.33 45H772.66a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H427.33a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z"/></clipPath><filter id="sh12" filterUnits="userSpaceOnUse" x="441.48" y="74" width="317" height="488"><feGaussianBlur stdDeviation="4"/></filter><filter id="sh13" filterUnits="userSpaceOnUse" x="397.48" y="41" width="405" height="576"><feGaussianBlur stdDeviation="15"/></filter><clipPath id="c14"><path d="M473.48 381H726.48a2 2 0 0 1 2 2V383a2 2 0 0 1 -2 2H473.48a2 2 0 0 1 -2 -2V383a2 2 0 0 1 2 -2z"/></clipPath><linearGradient id="g15" gradientUnits="userSpaceOnUse" x1="471.48" y1="0" x2="702.78" y2="0"><stop offset="0" stop-color="#a43b22"/><stop offset="1" stop-color="#f98a3f"/></linearGradient><radialGradient id="g16" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(1138.27 439.55) scale(467.55 556.56)"><stop offset="0" stop-color="#2c201f"/><stop offset="0.65" stop-color="#2c201f" stop-opacity="0"/></radialGradient><radialGradient id="g17" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(881.13 115.45) scale(415.6 556.56)"><stop offset="0" stop-color="#473027"/><stop offset="0.65" stop-color="#473027" stop-opacity="0"/></radialGradient><clipPath id="c18"><path d="M818.66 45H1164a12 12 0 0 1 12 12V498a12 12 0 0 1 -12 12H818.66a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z"/></clipPath><filter id="sh19" filterUnits="userSpaceOnUse" x="832.83" y="74" width="317" height="349.19"><feGaussianBlur stdDeviation="4"/></filter><filter id="sh20" filterUnits="userSpaceOnUse" x="788.83" y="41" width="405" height="437.19"><feGaussianBlur stdDeviation="15"/></filter></defs>
+<path d="M0 0h1200v590h-1200z" fill="#1b1a1a"/>
+<path d="M0 0h1200v590h-1200z" fill="#1b1a1a"/>
+<text x="24" y="33" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#6c6966" xml:space="preserve">Answering</text>
+<text x="415.33" y="33" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#6c6966" xml:space="preserve">Ready</text>
+<text x="806.66" y="33" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#6c6966" xml:space="preserve">Stopped</text>
+<path d="M36 45H381.33a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H36a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="#211b1a"/>
+<path d="M36 45H381.33a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H36a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g1)"/>
+<path d="M36 45H381.33a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H36a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g2)"/>
+<path d="M36 45.5H381.33a11.5 11.5 0 0 1 11.5 11.5V550a11.5 11.5 0 0 1 -11.5 11.5H36a11.5 11.5 0 0 1 -11.5 -11.5V57a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3a3230" stroke-width="1"/>
+<g clip-path="url(#c3)">
+<path d="M25 46h367.33v29h-367.33z" fill="#12100f" fill-opacity="0.54"/>
+<path d="M67.78 49H115.19a5 5 0 0 1 5 5V67a5 5 0 0 1 -5 5H67.78a5 5 0 0 1 -5 -5V54a5 5 0 0 1 5 -5z" fill="#ffffff" fill-opacity="0.13"/>
+<svg width="15" height="15" viewBox="0 0 16 16" x="69.78" y="53" color="#e8e4e1">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<text x="89.78" y="64.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#e8e4e1" xml:space="preserve">Busy</text>
+<svg width="15" height="15" viewBox="0 0 16 16" x="293.23" y="53" color="#e8e4e1">
+<path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="8" cy="13" r="1" fill="currentColor"/>
+</svg>
+<svg width="20" height="11" viewBox="0 0 22 11" fill="none" x="321.23" y="55" color="#e8e4e1">
+<rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/>
+<rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/>
+<path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/>
+</svg>
+<text x="354.23" y="65" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#e8e4e1" xml:space="preserve">15:12</text>
+<g clip-path="url(#c3)">
+<path d="M78.16 90H339.16a12 12 0 0 1 12 12V534a12 12 0 0 1 -12 12H78.16a12 12 0 0 1 -12 -12V102a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.33" filter="url(#sh4)"/>
+<path d="M78.16 101H339.16a12 12 0 0 1 12 12V545a12 12 0 0 1 -12 12H78.16a12 12 0 0 1 -12 -12V113a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.47" filter="url(#sh5)"/>
+<path d="M78.16 87H339.16a12 12 0 0 1 12 12V531a12 12 0 0 1 -12 12H78.16a12 12 0 0 1 -12 -12V99a12 12 0 0 1 12 -12z" fill="#101010" fill-opacity="0.97"/>
+<path d="M78.16 87.5H339.16a11.5 11.5 0 0 1 11.5 11.5V531a11.5 11.5 0 0 1 -11.5 11.5H78.16a11.5 11.5 0 0 1 -11.5 -11.5V99a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3b3836" stroke-width="1"/>
+<text x="80.16" y="172" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="29" font-weight="550" letter-spacing="-1.2" style="font-variant-numeric:tabular-nums" fill="#e8e6e3" xml:space="preserve">77.3</text>
+<text x="143.03" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#999590" xml:space="preserve">tok/s</text>
+<text x="277.81" y="172" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#777471" xml:space="preserve">Last decode</text>
+<text x="80.16" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#797572" xml:space="preserve">Last 24 requests</text>
+<text x="277.55" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#797572" xml:space="preserve">0–100 tok/s</text>
+<text x="80.16" y="304" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">First token</text>
+<text x="297.41" y="303" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">2.94 s</text>
+<text x="80.16" y="326" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Prefill</text>
+<text x="270.92" y="325" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">66.6 tok/s</text>
+<text x="80.16" y="348" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Drafts accepted</text>
+<text x="317.28" y="347" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">64%</text>
+<text x="80.16" y="370" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Metal memory</text>
+<text x="237.81" y="369" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">19.2 / 21.3 GiB</text>
+<path d="M82.16 381H335.16a2 2 0 0 1 2 2V383a2 2 0 0 1 -2 2H82.16a2 2 0 0 1 -2 -2V383a2 2 0 0 1 2 -2z" fill="#2a2826"/>
+<g clip-path="url(#c7)">
+<path d="M80.16 381h231.3v4h-231.3z" fill="url(#g8)"/>
+</g>
+<path d="M78.16 397h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="80.16" y="410" color="#96938f">
+<path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>
+<text x="103.16" y="421.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Monitor</text>
+<text x="321.81" y="421.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘1</text>
+<svg width="14" height="14" viewBox="0 0 16 16" x="80.16" y="438" color="#96938f">
+<path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
+</svg>
+<text x="103.16" y="449.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Chat</text>
+<text x="320.27" y="449.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘2</text>
+<path d="M78.16 464h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="80.16" y="477" color="#96938f">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<text x="103.16" y="488.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Copy API URL</text>
+<text x="308.17" y="488.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘⇧C</text>
+<path d="M78.16 503h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="80.16" y="516" color="#96938f">
+<path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
+<text x="103.16" y="527.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Quit malm</text>
+<text x="318.42" y="527.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘Q</text>
+<g clip-path="url(#c3)">
+<g transform="rotate(45 110.42 87.5)">
+<path d="M104.42 81.5h12v12h-12z" fill="#101010"/>
+<path d="M104.42 82L116.42 82" stroke="#3b3836" stroke-width="1"/>
+<path d="M104.92 81.5L104.92 93.5" stroke="#3b3836" stroke-width="1"/>
+</g>
+</g>
+<g clip-path="url(#c3)">
+<path d="M83.16 113.5H83.16a3 3 0 0 1 3 3V116.5a3 3 0 0 1 -3 3H83.16a3 3 0 0 1 -3 -3V116.5a3 3 0 0 1 3 -3z" fill="#ff8b43" fill-opacity="0.5" filter="url(#sh6)"/>
+<path d="M83.16 113.5H83.16a3 3 0 0 1 3 3V116.5a3 3 0 0 1 -3 3H83.16a3 3 0 0 1 -3 -3V116.5a3 3 0 0 1 3 -3z" fill="#ff8b43"/>
+<text x="95.16" y="113" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" fill="#e8e6e3" xml:space="preserve">Answering</text>
+<text x="95.16" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888582" xml:space="preserve">4.2 s elapsed</text>
+<path d="M251.44 104.5H332.16a5 5 0 0 1 5 5V123.5a5 5 0 0 1 -5 5H251.44a5 5 0 0 1 -5 -5V109.5a5 5 0 0 1 5 -5z" fill="#1b1b1b"/>
+<path d="M251.44 105H332.16a4.5 4.5 0 0 1 4.5 4.5V123.5a4.5 4.5 0 0 1 -4.5 4.5H251.44a4.5 4.5 0 0 1 -4.5 -4.5V109.5a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#30302f" stroke-width="1"/>
+<svg width="9" height="9" viewBox="0 0 16 16" x="255.44" y="112" color="#d7d4d0">
+<rect x="3.500" y="3.500" width="9" height="9" rx="1.3" fill="currentColor"/>
+</svg>
+<text x="270.44" y="120.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#d7d4d0" xml:space="preserve">Stop engine</text>
+</g>
+<g clip-path="url(#c3)">
+<svg viewBox="0 0 216 63" preserveAspectRatio="none" x="80.16" y="189" width="257" height="64" color="#e8e6e3">
+<defs>
+<linearGradient id="q0f" gradientUnits="userSpaceOnUse" x1="0" y1="63" x2="0" y2="13.86">
+<stop offset="0" stop-color="#70251b"/>
+<stop offset=".41" stop-color="#c24420"/>
+<stop offset=".82" stop-color="#f77a2f"/>
+<stop offset="1" stop-color="#ffb45e"/>
+</linearGradient>
+<pattern id="q0p" width="2.25" height="2.25" patternUnits="userSpaceOnUse">
+<rect width="1.7" height="1.7" rx=".5" fill="#fff"/>
+</pattern>
+<mask id="q0m" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="63">
+<rect width="1100" height="63" fill="url(#q0p)"/>
+</mask>
+</defs>
+<path d="M0 .5H216M0 15.75H216M0 31.5H216M0 47.25H216M0 62.5H216" stroke="#272523" stroke-width=".7"/>
+<g mask="url(#q0m)">
+<path d="M0 20.2h6.75V63h-6.75zM9 17.6h6.75V63h-6.75zM18 15.8h6.75V63h-6.75zM27 22.7h6.75V63h-6.75zM36 14.5h6.75V63h-6.75zM45 17.0h6.75V63h-6.75zM54 21.4h6.75V63h-6.75zM63 18.9h6.75V63h-6.75zM72 15.1h6.75V63h-6.75zM81 20.2h6.75V63h-6.75zM90 23.9h6.75V63h-6.75zM99 17.6h6.75V63h-6.75zM108 12.0h6.75V63h-6.75zM117 15.8h6.75V63h-6.75zM126 20.2h6.75V63h-6.75zM135 17.6h6.75V63h-6.75zM144 22.0h6.75V63h-6.75zM153 13.9h6.75V63h-6.75zM162 11.3h6.75V63h-6.75zM171 18.9h6.75V63h-6.75zM180 17.0h6.75V63h-6.75zM189 22.7h6.75V63h-6.75zM198 15.1h6.75V63h-6.75zM207 14.3h6.75V63h-6.75z" fill="url(#q0f)"/>
+</g>
+</svg>
+</g>
+</g>
+</g>
+<path d="M427.33 45H772.66a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H427.33a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="#211b1a"/>
+<path d="M427.33 45H772.66a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H427.33a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g9)"/>
+<path d="M427.33 45H772.66a12 12 0 0 1 12 12V550a12 12 0 0 1 -12 12H427.33a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g10)"/>
+<path d="M427.33 45.5H772.66a11.5 11.5 0 0 1 11.5 11.5V550a11.5 11.5 0 0 1 -11.5 11.5H427.33a11.5 11.5 0 0 1 -11.5 -11.5V57a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3a3230" stroke-width="1"/>
+<g clip-path="url(#c11)">
+<path d="M416.33 46h367.33v29h-367.33z" fill="#12100f" fill-opacity="0.54"/>
+<path d="M459.11 49H478.11a5 5 0 0 1 5 5V67a5 5 0 0 1 -5 5H459.11a5 5 0 0 1 -5 -5V54a5 5 0 0 1 5 -5z" fill="#ffffff" fill-opacity="0.13"/>
+<svg width="15" height="15" viewBox="0 0 16 16" x="461.11" y="53" color="#e8e4e1">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<svg width="15" height="15" viewBox="0 0 16 16" x="684.56" y="53" color="#e8e4e1">
+<path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="8" cy="13" r="1" fill="currentColor"/>
+</svg>
+<svg width="20" height="11" viewBox="0 0 22 11" fill="none" x="712.56" y="55" color="#e8e4e1">
+<rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/>
+<rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/>
+<path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/>
+</svg>
+<text x="745.56" y="65" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#e8e4e1" xml:space="preserve">15:12</text>
+<g clip-path="url(#c11)">
+<path d="M469.48 90H730.48a12 12 0 0 1 12 12V534a12 12 0 0 1 -12 12H469.48a12 12 0 0 1 -12 -12V102a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.33" filter="url(#sh12)"/>
+<path d="M469.48 101H730.48a12 12 0 0 1 12 12V545a12 12 0 0 1 -12 12H469.48a12 12 0 0 1 -12 -12V113a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.47" filter="url(#sh13)"/>
+<path d="M469.48 87H730.48a12 12 0 0 1 12 12V531a12 12 0 0 1 -12 12H469.48a12 12 0 0 1 -12 -12V99a12 12 0 0 1 12 -12z" fill="#101010" fill-opacity="0.97"/>
+<path d="M469.48 87.5H730.48a11.5 11.5 0 0 1 11.5 11.5V531a11.5 11.5 0 0 1 -11.5 11.5H469.48a11.5 11.5 0 0 1 -11.5 -11.5V99a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3b3836" stroke-width="1"/>
+<text x="471.48" y="172" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="29" font-weight="550" letter-spacing="-1.2" style="font-variant-numeric:tabular-nums" fill="#e8e6e3" xml:space="preserve">77.3</text>
+<text x="534.36" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#999590" xml:space="preserve">tok/s</text>
+<text x="669.14" y="172" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#777471" xml:space="preserve">Last decode</text>
+<text x="471.48" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#797572" xml:space="preserve">Last 24 requests</text>
+<text x="668.88" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#797572" xml:space="preserve">0–100 tok/s</text>
+<text x="471.48" y="304" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">First token</text>
+<text x="688.73" y="303" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">2.94 s</text>
+<text x="471.48" y="326" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Prefill</text>
+<text x="662.25" y="325" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">66.6 tok/s</text>
+<text x="471.48" y="348" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Drafts accepted</text>
+<text x="708.61" y="347" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">64%</text>
+<text x="471.48" y="370" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Metal memory</text>
+<text x="629.14" y="369" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">19.2 / 21.3 GiB</text>
+<path d="M473.48 381H726.48a2 2 0 0 1 2 2V383a2 2 0 0 1 -2 2H473.48a2 2 0 0 1 -2 -2V383a2 2 0 0 1 2 -2z" fill="#2a2826"/>
+<g clip-path="url(#c14)">
+<path d="M471.48 381h231.3v4h-231.3z" fill="url(#g15)"/>
+</g>
+<path d="M469.48 397h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="471.48" y="410" color="#96938f">
+<path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>
+<text x="494.48" y="421.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Monitor</text>
+<text x="713.14" y="421.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘1</text>
+<svg width="14" height="14" viewBox="0 0 16 16" x="471.48" y="438" color="#96938f">
+<path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
+</svg>
+<text x="494.48" y="449.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Chat</text>
+<text x="711.59" y="449.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘2</text>
+<path d="M469.48 464h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="471.48" y="477" color="#96938f">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<text x="494.48" y="488.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Copy API URL</text>
+<text x="699.5" y="488.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘⇧C</text>
+<path d="M469.48 503h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="471.48" y="516" color="#96938f">
+<path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
+<text x="494.48" y="527.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Quit malm</text>
+<text x="709.75" y="527.5" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘Q</text>
+<g clip-path="url(#c11)">
+<g transform="rotate(45 501.75 87.5)">
+<path d="M495.75 81.5h12v12h-12z" fill="#101010"/>
+<path d="M495.75 82L507.75 82" stroke="#3b3836" stroke-width="1"/>
+<path d="M496.25 81.5L496.25 93.5" stroke="#3b3836" stroke-width="1"/>
+</g>
+</g>
+<g clip-path="url(#c11)">
+<path d="M474.48 113.5H474.48a3 3 0 0 1 3 3V116.5a3 3 0 0 1 -3 3H474.48a3 3 0 0 1 -3 -3V116.5a3 3 0 0 1 3 -3z" fill="#59c893"/>
+<text x="486.48" y="113" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" fill="#e8e6e3" xml:space="preserve">Ready</text>
+<text x="486.48" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888582" xml:space="preserve">qwen4-35b-a3b</text>
+<path d="M642.77 104.5H723.48a5 5 0 0 1 5 5V123.5a5 5 0 0 1 -5 5H642.77a5 5 0 0 1 -5 -5V109.5a5 5 0 0 1 5 -5z" fill="#1b1b1b"/>
+<path d="M642.77 105H723.48a4.5 4.5 0 0 1 4.5 4.5V123.5a4.5 4.5 0 0 1 -4.5 4.5H642.77a4.5 4.5 0 0 1 -4.5 -4.5V109.5a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#30302f" stroke-width="1"/>
+<svg width="9" height="9" viewBox="0 0 16 16" x="646.77" y="112" color="#d7d4d0">
+<rect x="3.500" y="3.500" width="9" height="9" rx="1.3" fill="currentColor"/>
+</svg>
+<text x="661.77" y="120.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" fill="#d7d4d0" xml:space="preserve">Stop engine</text>
+</g>
+<g clip-path="url(#c11)">
+<svg viewBox="0 0 216 63" preserveAspectRatio="none" x="471.48" y="189" width="257" height="64" color="#e8e6e3">
+<defs>
+<linearGradient id="q1f" gradientUnits="userSpaceOnUse" x1="0" y1="63" x2="0" y2="13.86">
+<stop offset="0" stop-color="#70251b"/>
+<stop offset=".41" stop-color="#c24420"/>
+<stop offset=".82" stop-color="#f77a2f"/>
+<stop offset="1" stop-color="#ffb45e"/>
+</linearGradient>
+<pattern id="q1p" width="2.25" height="2.25" patternUnits="userSpaceOnUse">
+<rect width="1.7" height="1.7" rx=".5" fill="#fff"/>
+</pattern>
+<mask id="q1m" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="63">
+<rect width="1100" height="63" fill="url(#q1p)"/>
+</mask>
+</defs>
+<path d="M0 .5H216M0 15.75H216M0 31.5H216M0 47.25H216M0 62.5H216" stroke="#272523" stroke-width=".7"/>
+<g mask="url(#q1m)">
+<path d="M0 20.2h6.75V63h-6.75zM9 17.6h6.75V63h-6.75zM18 15.8h6.75V63h-6.75zM27 22.7h6.75V63h-6.75zM36 14.5h6.75V63h-6.75zM45 17.0h6.75V63h-6.75zM54 21.4h6.75V63h-6.75zM63 18.9h6.75V63h-6.75zM72 15.1h6.75V63h-6.75zM81 20.2h6.75V63h-6.75zM90 23.9h6.75V63h-6.75zM99 17.6h6.75V63h-6.75zM108 12.0h6.75V63h-6.75zM117 15.8h6.75V63h-6.75zM126 20.2h6.75V63h-6.75zM135 17.6h6.75V63h-6.75zM144 22.0h6.75V63h-6.75zM153 13.9h6.75V63h-6.75zM162 11.3h6.75V63h-6.75zM171 18.9h6.75V63h-6.75zM180 17.0h6.75V63h-6.75zM189 22.7h6.75V63h-6.75zM198 15.1h6.75V63h-6.75zM207 14.3h6.75V63h-6.75z" fill="url(#q1f)"/>
+</g>
+</svg>
+</g>
+</g>
+</g>
+<path d="M818.66 45H1164a12 12 0 0 1 12 12V498a12 12 0 0 1 -12 12H818.66a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="#211b1a"/>
+<path d="M818.66 45H1164a12 12 0 0 1 12 12V498a12 12 0 0 1 -12 12H818.66a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g16)"/>
+<path d="M818.66 45H1164a12 12 0 0 1 12 12V498a12 12 0 0 1 -12 12H818.66a12 12 0 0 1 -12 -12V57a12 12 0 0 1 12 -12z" fill="url(#g17)"/>
+<path d="M818.66 45.5H1164a11.5 11.5 0 0 1 11.5 11.5V498a11.5 11.5 0 0 1 -11.5 11.5H818.66a11.5 11.5 0 0 1 -11.5 -11.5V57a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3a3230" stroke-width="1"/>
+<g clip-path="url(#c18)">
+<path d="M807.66 46h367.34v29h-367.34z" fill="#12100f" fill-opacity="0.54"/>
+<path d="M850.44 49H869.44a5 5 0 0 1 5 5V67a5 5 0 0 1 -5 5H850.44a5 5 0 0 1 -5 -5V54a5 5 0 0 1 5 -5z" fill="#ffffff" fill-opacity="0.13"/>
+<svg width="15" height="15" viewBox="0 0 16 16" x="852.44" y="53" color="#9b9895">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<svg width="15" height="15" viewBox="0 0 16 16" x="1075.91" y="53" color="#e8e4e1">
+<path d="M1 5Q8-1 15 5M3.5 8Q8 4 12.5 8M6 11Q8 9 10 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="8" cy="13" r="1" fill="currentColor"/>
+</svg>
+<svg width="20" height="11" viewBox="0 0 22 11" fill="none" x="1103.91" y="55" color="#e8e4e1">
+<rect x=".5" y=".5" width="18" height="10" rx="2.5" stroke="#ddd" opacity=".7"/>
+<rect x="2" y="2" width="13" height="7" rx="1.5" fill="#ddd"/>
+<path d="M20 3.5v4" stroke="#ddd" stroke-width="1.6"/>
+</svg>
+<text x="1136.91" y="65" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" font-weight="500" fill="#e8e4e1" xml:space="preserve">15:12</text>
+<g clip-path="url(#c18)">
+<path d="M860.83 90H1121.83a12 12 0 0 1 12 12V395.19a12 12 0 0 1 -12 12H860.83a12 12 0 0 1 -12 -12V102a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.33" filter="url(#sh19)"/>
+<path d="M860.83 101H1121.83a12 12 0 0 1 12 12V406.19a12 12 0 0 1 -12 12H860.83a12 12 0 0 1 -12 -12V113a12 12 0 0 1 12 -12z" fill="#000000" fill-opacity="0.47" filter="url(#sh20)"/>
+<path d="M860.83 87H1121.83a12 12 0 0 1 12 12V392.19a12 12 0 0 1 -12 12H860.83a12 12 0 0 1 -12 -12V99a12 12 0 0 1 12 -12z" fill="#101010" fill-opacity="0.97"/>
+<path d="M860.83 87.5H1121.83a11.5 11.5 0 0 1 11.5 11.5V392.19a11.5 11.5 0 0 1 -11.5 11.5H860.83a11.5 11.5 0 0 1 -11.5 -11.5V99a11.5 11.5 0 0 1 11.5 -11.5z" fill="none" stroke="#3b3836" stroke-width="1"/>
+<path d="M868.83 148H1113.83a6 6 0 0 1 6 6V196a6 6 0 0 1 -6 6H868.83a6 6 0 0 1 -6 -6V154a6 6 0 0 1 6 -6z" fill="#151414"/>
+<path d="M868.83 148.5H1113.83a5.5 5.5 0 0 1 5.5 5.5V196a5.5 5.5 0 0 1 -5.5 5.5H868.83a5.5 5.5 0 0 1 -5.5 -5.5V154a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#302e2c" stroke-width="1"/>
+<svg width="15" height="15" viewBox="0 0 16 16" x="873.83" y="159" color="#e8e6e3">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<text x="896.83" y="171" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#e2dfdb" xml:space="preserve">qwen4-35b-a3b</text>
+<text x="873.83" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888582" xml:space="preserve">19.2 GiB · Metal</text>
+<text x="862.83" y="222" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">Starting loads the model into memory. Last cold</text>
+<text x="862.83" y="239.59" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">start took 6.7 seconds.</text>
+<path d="M860.83 258.19h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="862.83" y="271.19" color="#96938f">
+<path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>
+<text x="885.83" y="282.69" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Monitor</text>
+<text x="1104.48" y="282.69" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘1</text>
+<svg width="14" height="14" viewBox="0 0 16 16" x="862.83" y="299.19" color="#96938f">
+<path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
+</svg>
+<text x="885.83" y="310.69" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Open Chat</text>
+<text x="1102.94" y="310.69" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘2</text>
+<path d="M860.83 325.19h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="862.83" y="338.19" color="#96938f">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<text x="885.83" y="349.69" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Copy API URL</text>
+<text x="1090.84" y="349.69" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘⇧C</text>
+<path d="M860.83 364.19h261v1h-261z" fill="#292827"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="862.83" y="377.19" color="#96938f">
+<path d="M8 1v7M4 3a6 6 0 108 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
+<text x="885.83" y="388.69" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d9d6d2" xml:space="preserve">Quit malm</text>
+<text x="1101.09" y="388.69" font-family="-apple-system, 'system-ui', 'Segoe UI', sans-serif" font-size="11" fill="#777471" xml:space="preserve">⌘Q</text>
+<g clip-path="url(#c18)">
+<g transform="rotate(45 893.09 87.5)">
+<path d="M887.09 81.5h12v12h-12z" fill="#101010"/>
+<path d="M887.09 82L899.09 82" stroke="#3b3836" stroke-width="1"/>
+<path d="M887.59 81.5L887.59 93.5" stroke="#3b3836" stroke-width="1"/>
+</g>
+</g>
+<g clip-path="url(#c18)">
+<path d="M865.83 113.5H865.83a3 3 0 0 1 3 3V116.5a3 3 0 0 1 -3 3H865.83a3 3 0 0 1 -3 -3V116.5a3 3 0 0 1 3 -3z" fill="#6e6c69"/>
+<text x="877.83" y="113" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" fill="#e8e6e3" xml:space="preserve">Stopped</text>
+<text x="877.83" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888582" xml:space="preserve">Model unloaded</text>
+<path d="M1030.02 104.5H1114.83a5 5 0 0 1 5 5V123.5a5 5 0 0 1 -5 5H1030.02a5 5 0 0 1 -5 -5V109.5a5 5 0 0 1 5 -5z" fill="#ff8b43"/>
+<path d="M1030.02 105H1114.83a4.5 4.5 0 0 1 4.5 4.5V123.5a4.5 4.5 0 0 1 -4.5 4.5H1030.02a4.5 4.5 0 0 1 -4.5 -4.5V109.5a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#ff974f" stroke-width="1"/>
+<svg width="9" height="9" viewBox="0 0 16 16" x="1034.02" y="112" color="#241005">
+<path d="M4.500 2.800v10.400l8.500-5.200z" fill="currentColor"/>
+</svg>
+<text x="1049.02" y="120.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="600" fill="#241005" xml:space="preserve">Start engine</text>
+</g>
+</g>
+</g>
+</svg>

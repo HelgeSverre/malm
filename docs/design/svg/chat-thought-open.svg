@@ -1,0 +1,525 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="860" viewBox="0 0 1200 860">
+<defs><clipPath id="c1"><path d="M23 100h909v479h-909z"/></clipPath><clipPath id="c2"><path d="M110.5 645h734v104h-734z"/></clipPath><clipPath id="c3"><path d="M955 52h245v779h-245z"/></clipPath><clipPath id="c4"><path d="M976 358.66H1180a2 2 0 0 1 2 2V361.66a2 2 0 0 1 -2 2H976a2 2 0 0 1 -2 -2V360.66a2 2 0 0 1 2 -2z"/></clipPath><linearGradient id="g5" gradientUnits="userSpaceOnUse" x1="974" y1="0" x2="980.64" y2="0"><stop offset="0" stop-color="#a43b22"/><stop offset="1" stop-color="#f98a3f"/></linearGradient><clipPath id="c6"><path d="M979 661.45H1177a5 5 0 0 1 5 5V760.45a5 5 0 0 1 -5 5H979a5 5 0 0 1 -5 -5V666.45a5 5 0 0 1 5 -5z"/></clipPath></defs>
+<path d="M0 0h1200v860h-1200z" fill="#1b1a1a"/>
+<path d="M0 0h1200v860h-1200z" fill="#090909"/>
+<g clip-path="url(#c1)">
+<path d="M669.98 16.7H847.5a10 10 0 0 1 10 10V54.75a3 3 0 0 1 -3 3H669.98a10 10 0 0 1 -10 -10V26.7a10 10 0 0 1 10 -10z" fill="#241b15"/>
+<path d="M669.98 17.2H847.5a9.5 9.5 0 0 1 9.5 9.5V54.75a2.5 2.5 0 0 1 -2.5 2.5H669.98a9.5 9.5 0 0 1 -9.5 -9.5V26.7a9.5 9.5 0 0 1 9.5 -9.5z" fill="none" stroke="#3b2b20" stroke-width="1"/>
+<text x="674.98" y="41.7" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#f0dfd1" xml:space="preserve">How is a GGUF file laid out?</text>
+<svg width="15" height="15" viewBox="0 0 16 16" x="97.5" y="79.97" color="#ff8b43">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<text x="119.5" y="91.75" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#efedea" xml:space="preserve">malm</text>
+<text x="97.5" y="118.19" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">A GGUF file has four parts, in this order.</text>
+<text x="98.63" y="147.23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#938e88">1.</text>
+<text x="121.5" y="147.23" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" font-weight="550" fill="#ebe8e4" xml:space="preserve">Header</text>
+<text x="167.16" y="147.23" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">: magic bytes, version, tensor count and metadata count.</text>
+<text x="98.63" y="170.28" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#938e88">2.</text>
+<text x="121.5" y="170.28" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" font-weight="550" fill="#ebe8e4" xml:space="preserve">Metadata</text>
+<text x="180.67" y="170.28" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">: key-value pairs describing the architecture, context length and tokenizer.</text>
+<text x="98.63" y="193.33" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#938e88">3.</text>
+<text x="121.5" y="193.33" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" font-weight="550" fill="#ebe8e4" xml:space="preserve">Tensor info</text>
+<text x="191.05" y="193.33" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">: names, shapes, data types and offsets.</text>
+<text x="98.63" y="216.38" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#938e88">4.</text>
+<text x="121.5" y="216.38" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" font-weight="550" fill="#ebe8e4" xml:space="preserve">Tensor data</text>
+<text x="195.2" y="216.38" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">: the weights, starting at an aligned position. The default alignment is 32 bytes unless</text>
+<path d="M718.58 202.38H838.28a4 4 0 0 1 4 4V218.38a4 4 0 0 1 -4 4H718.58a4 4 0 0 1 -4 -4V206.38a4 4 0 0 1 4 -4z" fill="#191817"/>
+<path d="M718.58 202.88H838.28a3.5 3.5 0 0 1 3.5 3.5V218.38a3.5 3.5 0 0 1 -3.5 3.5H718.58a3.5 3.5 0 0 1 -3.5 -3.5V206.38a3.5 3.5 0 0 1 3.5 -3.5z" fill="none" stroke="#272523" stroke-width="1"/>
+<text x="719.58" y="216.38" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#e5b18d" xml:space="preserve">general.alignment</text>
+<text x="121.5" y="237.42" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">says otherwise.</text>
+<text x="97.5" y="265.97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#c48c67" xml:space="preserve">71.4 tok/s</text>
+<text x="169.72" y="265.97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">0.30 s first token</text>
+<text x="290.09" y="265.97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">118 output</text>
+<text x="362.31" y="265.97" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">22 prompt</text>
+<svg width="12" height="12" viewBox="0 0 16 16" x="430.5" y="256.47" color="#777777">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<path d="M641.06 293.47H847.5a10 10 0 0 1 10 10V331.52a3 3 0 0 1 -3 3H641.06a10 10 0 0 1 -10 -10V303.47a10 10 0 0 1 10 -10z" fill="#241b15"/>
+<path d="M641.06 293.97H847.5a9.5 9.5 0 0 1 9.5 9.5V331.52a2.5 2.5 0 0 1 -2.5 2.5H641.06a9.5 9.5 0 0 1 -9.5 -9.5V303.47a9.5 9.5 0 0 1 9.5 -9.5z" fill="none" stroke="#3b2b20" stroke-width="1"/>
+<text x="646.06" y="318.47" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#f0dfd1" xml:space="preserve">Why does the alignment matter?</text>
+<svg width="15" height="15" viewBox="0 0 16 16" x="97.5" y="356.73" color="#ff8b43">
+<g fill="currentColor">
+<circle cx="2" cy="12" r="1.1"/>
+<circle cx="2" cy="9" r="1.1"/>
+<circle cx="6" cy="12" r="1.1"/>
+<circle cx="6" cy="9" r="1.1"/>
+<circle cx="6" cy="6" r="1.1"/>
+<circle cx="6" cy="3" r="1.1"/>
+<circle cx="10" cy="12" r="1.1"/>
+<circle cx="10" cy="9" r="1.1"/>
+<circle cx="10" cy="6" r="1.1"/>
+<circle cx="14" cy="12" r="1.1"/>
+<circle cx="14" cy="9" r="1.1"/>
+<circle cx="14" cy="6" r="1.1"/>
+<circle cx="14" cy="3" r="1.1"/>
+</g>
+</svg>
+<text x="119.5" y="368.52" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#efedea" xml:space="preserve">malm</text>
+<path d="M97.5 386.86h7.5l-3.75 6.500z" fill="#888581"/>
+<text x="109.14" y="393.95" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#888581" xml:space="preserve">Thought for 0.45 s · 31 tokens</text>
+<text x="107.5" y="417.77" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#888581" xml:space="preserve">The question is about why alignment matters. Two points: loading without parsing, and what the offsets are relative to. Keep it short.</text>
+<text x="97.5" y="451.81" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">Because each tensor starts at a known, aligned offset, a loader can map the file into memory or copy it in large blocks. It does</text>
+<text x="97.5" y="472.86" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">not have to parse the weights.</text>
+<text x="97.5" y="514.95" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="13" fill="#d4d1cd" xml:space="preserve">Offsets are relative to the start of the tensor data, not the start of the file. Add the two to find a tensor.</text>
+<text x="97.5" y="543.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#c48c67" xml:space="preserve">68.2 tok/s</text>
+<text x="169.72" y="543.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">2.23 s first token</text>
+<text x="290.09" y="543.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">100 output</text>
+<text x="362.31" y="543.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#777370" xml:space="preserve">162 prompt</text>
+<svg width="12" height="12" viewBox="0 0 16 16" x="436.53" y="534" color="#777777">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+</g>
+<path d="M107.5 583H847.5a10 10 0 0 1 10 10V789a10 10 0 0 1 -10 10H107.5a10 10 0 0 1 -10 -10V593a10 10 0 0 1 10 -10z" fill="#121212"/>
+<path d="M107.5 583.5H847.5a9.5 9.5 0 0 1 9.5 9.5V789a9.5 9.5 0 0 1 -9.5 9.5H107.5a9.5 9.5 0 0 1 -9.5 -9.5V593a9.5 9.5 0 0 1 9.5 -9.5z" fill="none" stroke="#34312e" stroke-width="1"/>
+<path d="M116.5 596H235.11a6 6 0 0 1 6 6V632a6 6 0 0 1 -6 6H116.5a6 6 0 0 1 -6 -6V602a6 6 0 0 1 6 -6z" fill="#1b1917"/>
+<path d="M116.5 596.5H235.11a5.5 5.5 0 0 1 5.5 5.5V632a5.5 5.5 0 0 1 -5.5 5.5H116.5a5.5 5.5 0 0 1 -5.5 -5.5V602a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#342c26" stroke-width="1"/>
+<svg width="17" height="17" viewBox="0 0 16 16" x="120.5" y="608.5" color="#ff8b43">
+<path d="M3 1.5h6L13 6v8.5H3zM9 1.5V6h4M5.5 9h5M5.5 11.5h4" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>
+</svg>
+<text x="146.5" y="615" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#dad4ce" xml:space="preserve">engram.h</text>
+<text x="146.5" y="628" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9" fill="#867c74" xml:space="preserve">~383 tokens</text>
+<svg width="12" height="12" viewBox="0 0 16 16" x="217.11" y="611" color="#8a827b">
+<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>
+<g clip-path="url(#c2)">
+<text x="112.5" y="661" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12.5" fill="#dedbd8" xml:space="preserve">What does this header do, and in what order do I call it?</text>
+<text x="112.5" y="701" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12.5" fill="#dedbd8" xml:space="preserve">Keep it short:</text>
+<text x="112.5" y="721" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12.5" fill="#dedbd8" xml:space="preserve">- One line on the purpose</text>
+<text x="112.5" y="741" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12.5" fill="#dedbd8" xml:space="preserve">- Then the call order</text>
+</g>
+<text x="535.72" y="776" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#898784" xml:space="preserve">Thinking</text>
+<path d="M594.64 757.5H755.42a6 6 0 0 1 6 6V779.5a6 6 0 0 1 -6 6H594.64a6 6 0 0 1 -6 -6V763.5a6 6 0 0 1 6 -6z" fill="#0e0e0e"/>
+<path d="M594.64 758H755.42a5.5 5.5 0 0 1 5.5 5.5V779.5a5.5 5.5 0 0 1 -5.5 5.5H594.64a5.5 5.5 0 0 1 -5.5 -5.5V763.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2b2928" stroke-width="1"/>
+<text x="601.64" y="775.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#898581" xml:space="preserve">Off</text>
+<text x="639.63" y="775.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#898581" xml:space="preserve">Low</text>
+<path d="M675.75 760.5H711.66a4 4 0 0 1 4 4V778.5a4 4 0 0 1 -4 4H675.75a4 4 0 0 1 -4 -4V764.5a4 4 0 0 1 4 -4z" fill="#42291a"/>
+<text x="681.75" y="775.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" font-weight="500" fill="#ffac75" xml:space="preserve">High</text>
+<text x="727.66" y="775.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#898581" xml:space="preserve">Max</text>
+<path d="M775.42 757H838.5a6 6 0 0 1 6 6V780a6 6 0 0 1 -6 6H775.42a6 6 0 0 1 -6 -6V763a6 6 0 0 1 6 -6z" fill="#ff8b43"/>
+<text x="783.42" y="776" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#210e02" xml:space="preserve">Send</text>
+<svg width="11" height="11" viewBox="0 0 16 16" x="819.5" y="766" color="#210e02">
+<path d="M8 14V2M3 7l5-5 5 5" stroke="currentColor" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+<text x="98.5" y="817" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#797570" xml:space="preserve">~665 tokens ·</text>
+<text x="171.27" y="817" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#c48c67" xml:space="preserve">9.7 s to first token</text>
+<text x="739.23" y="817" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#797570" xml:space="preserve">⇧ Return for a new line</text>
+<path d="M955 52h245v779h-245z" fill="#0e0e0e"/>
+<path d="M955.5 52L955.5 831" stroke="#262524" stroke-width="1"/>
+<g clip-path="url(#c3)">
+<path d="M974 291.16L1182 291.16" stroke="#262524" stroke-width="1"/>
+<text x="974" y="80" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">LAST REPLY</text>
+<text x="974" y="121" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="27" font-weight="550" letter-spacing="-1" style="font-variant-numeric:tabular-nums" fill="#e8e6e3" xml:space="preserve">68.2</text>
+<text x="1033.06" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8b8783" xml:space="preserve">tok/s</text>
+<svg viewBox="0 0 216 36" x="974" y="139" width="208" height="34.66" color="#e8e6e3">
+<defs>
+<linearGradient id="sf" gradientUnits="userSpaceOnUse" x1="0" y1="36" x2="0" y2="7.92">
+<stop offset="0" stop-color="#70251b"/>
+<stop offset=".41" stop-color="#c24420"/>
+<stop offset=".82" stop-color="#f77a2f"/>
+<stop offset="1" stop-color="#ffb45e"/>
+</linearGradient>
+<pattern id="sp" width="2.25" height="2.25" patternUnits="userSpaceOnUse">
+<rect width="1.7" height="1.7" rx=".5" fill="#fff"/>
+</pattern>
+<mask id="sm" maskUnits="userSpaceOnUse" x="0" y="0" width="1100" height="36">
+<rect width="1100" height="36" fill="url(#sp)"/>
+</mask>
+</defs>
+<path d="M0 .5H216M0 18H216M0 35.5H216" stroke="#272523" stroke-width=".7"/>
+<g mask="url(#sm)">
+<path d="M0 9.0h6.75V36h-6.75zM9 13.0h6.75V36h-6.75zM18 8.3h6.75V36h-6.75zM27 9.7h6.75V36h-6.75zM36 12.2h6.75V36h-6.75zM45 10.8h6.75V36h-6.75zM54 8.6h6.75V36h-6.75zM63 11.5h6.75V36h-6.75zM72 13.7h6.75V36h-6.75zM81 10.1h6.75V36h-6.75zM90 6.8h6.75V36h-6.75zM99 9.0h6.75V36h-6.75zM108 11.5h6.75V36h-6.75zM117 10.1h6.75V36h-6.75zM126 12.6h6.75V36h-6.75zM135 7.9h6.75V36h-6.75zM144 6.5h6.75V36h-6.75zM153 10.8h6.75V36h-6.75zM162 9.7h6.75V36h-6.75zM171 13.0h6.75V36h-6.75zM180 8.6h6.75V36h-6.75zM189 8.2h6.75V36h-6.75zM198 10.3h6.75V36h-6.75zM207 11.4h6.75V36h-6.75z" fill="url(#sf)"/>
+</g>
+</svg>
+<text x="974" y="198.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">First token</text>
+<text x="1142.25" y="197.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">2.23 s</text>
+<text x="974" y="222.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Thinking tokens</text>
+<text x="1168.75" y="221.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">31</text>
+<text x="974" y="246.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Reply tokens</text>
+<text x="1168.75" y="245.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">69</text>
+<text x="974" y="270.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Drafts accepted</text>
+<text x="1162.13" y="269.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">49%</text>
+<path d="M974 407.42L1182 407.42" stroke="#262524" stroke-width="1"/>
+<text x="974" y="319.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">CONTEXT</text>
+<text x="1157.91" y="319.16" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" font-weight="550" style="font-variant-numeric:tabular-nums" fill="#817e7b" xml:space="preserve">3.2%</text>
+<text x="974" y="345.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Tokens used</text>
+<text x="1109.14" y="344.66" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#dedbd7" xml:space="preserve">262 / 8,192</text>
+<path d="M976 358.66H1180a2 2 0 0 1 2 2V361.66a2 2 0 0 1 -2 2H976a2 2 0 0 1 -2 -2V360.66a2 2 0 0 1 2 -2z" fill="#2a2826"/>
+<g clip-path="url(#c4)">
+<path d="M974 358.66h6.64v5h-6.64z" fill="url(#g5)"/>
+</g>
+<text x="974" y="384.66" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#7c7976" xml:space="preserve">7,930 tokens remaining</text>
+<path d="M974 617.95L1182 617.95" stroke="#262524" stroke-width="1"/>
+<text x="974" y="435.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">GENERATION</text>
+<text x="974" y="468.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Reply limit</text>
+<path d="M1079 450.92H1177a5 5 0 0 1 5 5V472.92a5 5 0 0 1 -5 5H1079a5 5 0 0 1 -5 -5V455.92a5 5 0 0 1 5 -5z" fill="#171717"/>
+<path d="M1079 451.42H1177a4.5 4.5 0 0 1 4.5 4.5V472.92a4.5 4.5 0 0 1 -4.5 4.5H1079a4.5 4.5 0 0 1 -4.5 -4.5V455.92a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#302e2d" stroke-width="1"/>
+<path transform="translate(1163 461.42)" d="M1 1l3.5 3.5L8 1" fill="none" stroke="#938f8b" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1084" y="468.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">512 tokens</text>
+<text x="974" y="506.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Temperature</text>
+<path d="M1079 488.92H1177a5 5 0 0 1 5 5V510.92a5 5 0 0 1 -5 5H1079a5 5 0 0 1 -5 -5V493.92a5 5 0 0 1 5 -5z" fill="#171717"/>
+<path d="M1079 489.42H1177a4.5 4.5 0 0 1 4.5 4.5V510.92a4.5 4.5 0 0 1 -4.5 4.5H1079a4.5 4.5 0 0 1 -4.5 -4.5V493.92a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#302e2d" stroke-width="1"/>
+<path transform="translate(1163 499.42)" d="M1 1l3.5 3.5L8 1" fill="none" stroke="#938f8b" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1084" y="506.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">0.0</text>
+<text x="974" y="544.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#96928e" xml:space="preserve">Top P</text>
+<path d="M1079 526.92H1177a5 5 0 0 1 5 5V548.92a5 5 0 0 1 -5 5H1079a5 5 0 0 1 -5 -5V531.92a5 5 0 0 1 5 -5z" fill="#171717"/>
+<path d="M1079 527.42H1177a4.5 4.5 0 0 1 4.5 4.5V548.92a4.5 4.5 0 0 1 -4.5 4.5H1079a4.5 4.5 0 0 1 -4.5 -4.5V531.92a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#302e2d" stroke-width="1"/>
+<path transform="translate(1163 537.42)" d="M1 1l3.5 3.5L8 1" fill="none" stroke="#938f8b" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1084" y="544.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#96928e" xml:space="preserve">0.95</text>
+<text x="974" y="578.92" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#7c7976" xml:space="preserve">Thinking uses the reply budget.</text>
+<text x="974" y="595.19" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#d28f62" xml:space="preserve">Raise to 2,048</text>
+<text x="974" y="646.45" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10" font-weight="550" letter-spacing="1" fill="#817e7b" xml:space="preserve">SYSTEM PROMPT</text>
+<path d="M979 661.45H1177a5 5 0 0 1 5 5V760.45a5 5 0 0 1 -5 5H979a5 5 0 0 1 -5 -5V666.45a5 5 0 0 1 5 -5z" fill="#171717"/>
+<path d="M979 661.95H1177a4.5 4.5 0 0 1 4.5 4.5V760.45a4.5 4.5 0 0 1 -4.5 4.5H979a4.5 4.5 0 0 1 -4.5 -4.5V666.45a4.5 4.5 0 0 1 4.5 -4.5z" fill="none" stroke="#302e2d" stroke-width="1"/>
+<path d="M1173 762.45l6-6m-3 6l3-3" stroke="#8a8783" stroke-width=".8"/>
+<g clip-path="url(#c6)">
+<text x="984" y="684.45" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#6d6966" xml:space="preserve">Optional instructions for the</text>
+<text x="984" y="701.5" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#6d6966" xml:space="preserve">model…</text>
+</g>
+<text x="974" y="787.45" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="10.5" fill="#7c7976" xml:space="preserve">Sent before every message.</text>
+</g>
+<path d="M0 831h1200v29h-1200z" fill="#101010"/>
+<path d="M0 831.5L1200 831.5" stroke="#262524" stroke-width="1"/>
+<path d="M20 843H20a3 3 0 0 1 3 3V846a3 3 0 0 1 -3 3H20a3 3 0 0 1 -3 -3V846a3 3 0 0 1 3 -3z" fill="#59c893"/>
+<text x="29" y="849.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#817e7b" xml:space="preserve">Ready</text>
+<text x="77.11" y="849.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#888888" xml:space="preserve">127.0.0.1:7420</text>
+<text x="179.41" y="849.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#817e7b" xml:space="preserve">Metal · Apple M2 Max</text>
+<text x="1066.64" y="849.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#817e7b" xml:space="preserve">Sample data</text>
+<text x="1146.88" y="849.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#817e7b" xml:space="preserve">v0.1.0</text>
+<path d="M116.5 758H177.67a6 6 0 0 1 6 6V779a6 6 0 0 1 -6 6H116.5a6 6 0 0 1 -6 -6V764a6 6 0 0 1 6 -6z" fill="#1b1b1b"/>
+<path d="M116.5 758.5H177.67a5.5 5.5 0 0 1 5.5 5.5V779a5.5 5.5 0 0 1 -5.5 5.5H116.5a5.5 5.5 0 0 1 -5.5 -5.5V764a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#30302f" stroke-width="1"/>
+<svg width="13" height="13" viewBox="0 0 16 16" x="120.5" y="765" color="#d7d4d0">
+<path d="M6 9.5 11 4.5a2 2 0 1 1 3 3L8 13.5a3.5 3.5 0 0 1-5-5l6.5-6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>
+<text x="139.5" y="776" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#d7d4d0" xml:space="preserve">Attach</text>
+<path d="M0 0h1200v52h-1200z" fill="#101010"/>
+<path d="M0 51.5L1200 51.5" stroke="#262524" stroke-width="1"/>
+<path d="M22.5 20H22.5a5.5 5.5 0 0 1 5.5 5.5V25.5a5.5 5.5 0 0 1 -5.5 5.5H22.5a5.5 5.5 0 0 1 -5.5 -5.5V25.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="#ff605b"/>
+<path d="M40.5 20H40.5a5.5 5.5 0 0 1 5.5 5.5V25.5a5.5 5.5 0 0 1 -5.5 5.5H40.5a5.5 5.5 0 0 1 -5.5 -5.5V25.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="#ffbd44"/>
+<path d="M58.5 20H58.5a5.5 5.5 0 0 1 5.5 5.5V25.5a5.5 5.5 0 0 1 -5.5 5.5H58.5a5.5 5.5 0 0 1 -5.5 -5.5V25.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="#29c840"/>
+<text x="86" y="34" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="23" font-weight="750" letter-spacing="-1.5" fill="#f5f3f0" xml:space="preserve">malm</text>
+<svg width="66" height="30" viewBox="0 0 180 80" preserveAspectRatio="none" x="150.02" y="10.5" color="#f5f3f0">
+<circle cx="8" cy="44" r="1.6" fill="rgb(255,69,25)" opacity="0.08"/>
+<circle cx="8" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.09"/>
+<circle cx="8" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.07"/>
+<circle cx="8" cy="62" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="14" cy="32" r="1.6" fill="rgb(255,67,24)" opacity="0.04"/>
+<circle cx="14" cy="38" r="1.6" fill="rgb(255,72,26)" opacity="0.11"/>
+<circle cx="14" cy="44" r="1.6" fill="rgb(255,78,28)" opacity="0.10"/>
+<circle cx="14" cy="50" r="1.7" fill="rgb(255,81,29)" opacity="0.23"/>
+<circle cx="14" cy="56" r="1.7" fill="rgb(255,80,29)" opacity="0.21"/>
+<circle cx="14" cy="62" r="1.6" fill="rgb(255,75,27)" opacity="0.12"/>
+<circle cx="14" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.09"/>
+<circle cx="14" cy="74" r="1.5" fill="rgb(255,64,24)" opacity="0.05"/>
+<circle cx="20" cy="32" r="1.6" fill="rgb(255,72,26)" opacity="0.11"/>
+<circle cx="20" cy="38" r="1.7" fill="rgb(255,81,29)" opacity="0.21"/>
+<circle cx="20" cy="44" r="1.7" fill="rgb(255,89,32)" opacity="0.25"/>
+<circle cx="20" cy="50" r="1.7" fill="rgb(255,92,33)" opacity="0.19"/>
+<circle cx="20" cy="56" r="1.7" fill="rgb(255,88,32)" opacity="0.18"/>
+<circle cx="20" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.21"/>
+<circle cx="20" cy="68" r="1.6" fill="rgb(255,72,26)" opacity="0.13"/>
+<circle cx="20" cy="74" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="26" cy="20" r="1.5" fill="rgb(255,64,23)" opacity="0.04"/>
+<circle cx="26" cy="26" r="1.6" fill="rgb(255,70,25)" opacity="0.09"/>
+<circle cx="26" cy="32" r="1.7" fill="rgb(255,80,29)" opacity="0.18"/>
+<circle cx="26" cy="38" r="1.7" fill="rgb(255,92,33)" opacity="0.27"/>
+<circle cx="26" cy="44" r="1.8" fill="rgb(255,100,36)" opacity="0.42"/>
+<circle cx="26" cy="50" r="1.8" fill="rgb(255,101,36)" opacity="0.28"/>
+<circle cx="26" cy="56" r="1.8" fill="rgb(255,94,33)" opacity="0.22"/>
+<circle cx="26" cy="62" r="1.7" fill="rgb(255,82,29)" opacity="0.20"/>
+<circle cx="26" cy="68" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="26" cy="74" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="32" cy="20" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="32" cy="26" r="1.6" fill="rgb(255,78,28)" opacity="0.17"/>
+<circle cx="32" cy="32" r="1.7" fill="rgb(255,92,33)" opacity="0.23"/>
+<circle cx="32" cy="38" r="1.9" fill="rgb(255,105,37)" opacity="0.26"/>
+<circle cx="32" cy="44" r="1.9" fill="rgb(255,111,39)" opacity="0.30"/>
+<circle cx="32" cy="50" r="1.9" fill="rgb(255,107,38)" opacity="0.52"/>
+<circle cx="32" cy="56" r="1.8" fill="rgb(255,94,34)" opacity="0.39"/>
+<circle cx="32" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="32" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="38" cy="20" r="1.6" fill="rgb(255,75,27)" opacity="0.10"/>
+<circle cx="38" cy="26" r="1.7" fill="rgb(255,90,32)" opacity="0.32"/>
+<circle cx="38" cy="32" r="1.9" fill="rgb(255,107,38)" opacity="0.41"/>
+<circle cx="38" cy="38" r="2.0" fill="rgb(255,119,42)" opacity="0.42"/>
+<circle cx="38" cy="44" r="2.0" fill="rgb(255,119,42)" opacity="0.61"/>
+<circle cx="38" cy="50" r="1.9" fill="rgb(255,107,38)" opacity="0.26"/>
+<circle cx="38" cy="56" r="1.7" fill="rgb(255,90,32)" opacity="0.25"/>
+<circle cx="38" cy="62" r="1.6" fill="rgb(255,76,27)" opacity="0.09"/>
+<circle cx="44" cy="14" r="1.6" fill="rgb(255,73,26)" opacity="0.07"/>
+<circle cx="44" cy="20" r="1.7" fill="rgb(255,88,31)" opacity="0.17"/>
+<circle cx="44" cy="26" r="1.9" fill="rgb(255,107,38)" opacity="0.54"/>
+<circle cx="44" cy="32" r="2.0" fill="rgb(255,123,44)" opacity="0.64"/>
+<circle cx="44" cy="38" r="2.0" fill="rgb(255,129,45)" opacity="0.75"/>
+<circle cx="44" cy="44" r="2.0" fill="rgb(255,120,42)" opacity="0.32"/>
+<circle cx="44" cy="50" r="1.8" fill="rgb(255,102,36)" opacity="0.42"/>
+<circle cx="44" cy="56" r="1.7" fill="rgb(255,83,30)" opacity="0.22"/>
+<circle cx="44" cy="62" r="1.6" fill="rgb(255,70,26)" opacity="0.12"/>
+<circle cx="50" cy="8" r="1.6" fill="rgb(255,71,26)" opacity="0.12"/>
+<circle cx="50" cy="14" r="1.7" fill="rgb(255,84,30)" opacity="0.29"/>
+<circle cx="50" cy="20" r="1.8" fill="rgb(255,104,37)" opacity="0.50"/>
+<circle cx="50" cy="26" r="2.0" fill="rgb(255,125,44)" opacity="0.53"/>
+<circle cx="50" cy="32" r="2.1" fill="rgb(255,136,48)" opacity="0.53"/>
+<circle cx="50" cy="38" r="2.1" fill="rgb(255,132,46)" opacity="0.44"/>
+<circle cx="50" cy="44" r="1.9" fill="rgb(255,114,40)" opacity="0.62"/>
+<circle cx="50" cy="50" r="1.8" fill="rgb(255,92,33)" opacity="0.37"/>
+<circle cx="50" cy="56" r="1.6" fill="rgb(255,76,27)" opacity="0.09"/>
+<circle cx="50" cy="62" r="1.5" fill="rgb(255,66,24)" opacity="0.04"/>
+<circle cx="56" cy="2" r="1.6" fill="rgb(255,68,25)" opacity="0.07"/>
+<circle cx="56" cy="8" r="1.7" fill="rgb(255,80,29)" opacity="0.11"/>
+<circle cx="56" cy="14" r="1.8" fill="rgb(255,99,35)" opacity="0.30"/>
+<circle cx="56" cy="20" r="2.0" fill="rgb(255,123,43)" opacity="0.71"/>
+<circle cx="56" cy="26" r="2.1" fill="rgb(255,140,49)" opacity="0.73"/>
+<circle cx="56" cy="32" r="2.1" fill="rgb(255,142,50)" opacity="0.68"/>
+<circle cx="56" cy="38" r="2.0" fill="rgb(255,127,45)" opacity="0.68"/>
+<circle cx="56" cy="44" r="1.8" fill="rgb(255,104,37)" opacity="0.44"/>
+<circle cx="56" cy="50" r="1.7" fill="rgb(255,83,30)" opacity="0.15"/>
+<circle cx="56" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.08"/>
+<circle cx="62" cy="2" r="1.6" fill="rgb(255,75,27)" opacity="0.10"/>
+<circle cx="62" cy="8" r="1.7" fill="rgb(255,92,33)" opacity="0.29"/>
+<circle cx="62" cy="14" r="1.9" fill="rgb(255,116,41)" opacity="0.46"/>
+<circle cx="62" cy="20" r="2.1" fill="rgb(255,139,49)" opacity="0.75"/>
+<circle cx="62" cy="26" r="2.2" fill="rgb(255,149,52)" opacity="0.53"/>
+<circle cx="62" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.73"/>
+<circle cx="62" cy="38" r="2.0" fill="rgb(255,118,42)" opacity="0.52"/>
+<circle cx="62" cy="44" r="1.8" fill="rgb(255,94,33)" opacity="0.25"/>
+<circle cx="62" cy="50" r="1.6" fill="rgb(255,76,27)" opacity="0.19"/>
+<circle cx="68" cy="2" r="1.7" fill="rgb(255,83,30)" opacity="0.19"/>
+<circle cx="68" cy="8" r="1.9" fill="rgb(255,105,37)" opacity="0.47"/>
+<circle cx="68" cy="14" r="2.1" fill="rgb(255,132,46)" opacity="0.72"/>
+<circle cx="68" cy="20" r="2.2" fill="rgb(255,151,53)" opacity="1.00"/>
+<circle cx="68" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.86"/>
+<circle cx="68" cy="32" r="2.1" fill="rgb(255,135,47)" opacity="0.83"/>
+<circle cx="68" cy="38" r="1.9" fill="rgb(255,108,38)" opacity="0.32"/>
+<circle cx="68" cy="44" r="1.7" fill="rgb(255,85,31)" opacity="0.28"/>
+<circle cx="68" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.09"/>
+<circle cx="74" cy="2" r="1.7" fill="rgb(255,91,33)" opacity="0.30"/>
+<circle cx="74" cy="8" r="1.9" fill="rgb(255,117,41)" opacity="0.33"/>
+<circle cx="74" cy="14" r="2.1" fill="rgb(255,143,50)" opacity="0.67"/>
+<circle cx="74" cy="20" r="2.3" fill="rgb(255,158,55)" opacity="0.63"/>
+<circle cx="74" cy="26" r="2.2" fill="rgb(255,151,53)" opacity="0.54"/>
+<circle cx="74" cy="32" r="2.0" fill="rgb(255,128,45)" opacity="0.50"/>
+<circle cx="74" cy="38" r="1.8" fill="rgb(255,101,36)" opacity="0.34"/>
+<circle cx="74" cy="44" r="1.7" fill="rgb(255,80,29)" opacity="0.14"/>
+<circle cx="74" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="80" cy="2" r="1.8" fill="rgb(255,98,35)" opacity="0.32"/>
+<circle cx="80" cy="8" r="2.0" fill="rgb(255,125,44)" opacity="0.66"/>
+<circle cx="80" cy="14" r="2.2" fill="rgb(255,151,53)" opacity="0.97"/>
+<circle cx="80" cy="20" r="2.3" fill="rgb(255,161,56)" opacity="0.55"/>
+<circle cx="80" cy="26" r="2.2" fill="rgb(255,150,53)" opacity="1.00"/>
+<circle cx="80" cy="32" r="2.0" fill="rgb(255,124,44)" opacity="0.68"/>
+<circle cx="80" cy="38" r="1.8" fill="rgb(255,97,34)" opacity="0.44"/>
+<circle cx="80" cy="44" r="1.6" fill="rgb(255,77,28)" opacity="0.15"/>
+<circle cx="80" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.07"/>
+<circle cx="86" cy="2" r="1.8" fill="rgb(255,100,36)" opacity="0.43"/>
+<circle cx="86" cy="8" r="2.0" fill="rgb(255,128,45)" opacity="0.45"/>
+<circle cx="86" cy="14" r="2.2" fill="rgb(255,153,54)" opacity="1.00"/>
+<circle cx="86" cy="20" r="2.3" fill="rgb(255,162,57)" opacity="0.57"/>
+<circle cx="86" cy="26" r="2.2" fill="rgb(255,150,52)" opacity="0.74"/>
+<circle cx="86" cy="32" r="2.0" fill="rgb(255,123,43)" opacity="0.75"/>
+<circle cx="86" cy="38" r="1.8" fill="rgb(255,95,34)" opacity="0.24"/>
+<circle cx="86" cy="44" r="1.6" fill="rgb(255,76,27)" opacity="0.18"/>
+<circle cx="86" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.07"/>
+<circle cx="92" cy="2" r="1.8" fill="rgb(255,98,35)" opacity="0.36"/>
+<circle cx="92" cy="8" r="2.0" fill="rgb(255,126,45)" opacity="0.75"/>
+<circle cx="92" cy="14" r="2.2" fill="rgb(255,152,53)" opacity="0.82"/>
+<circle cx="92" cy="20" r="2.3" fill="rgb(255,163,57)" opacity="0.60"/>
+<circle cx="92" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.71"/>
+<circle cx="92" cy="32" r="2.0" fill="rgb(255,126,44)" opacity="0.54"/>
+<circle cx="92" cy="38" r="1.8" fill="rgb(255,98,35)" opacity="0.30"/>
+<circle cx="92" cy="44" r="1.6" fill="rgb(255,77,28)" opacity="0.17"/>
+<circle cx="92" cy="50" r="1.5" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="98" cy="2" r="1.8" fill="rgb(255,93,33)" opacity="0.27"/>
+<circle cx="98" cy="8" r="2.0" fill="rgb(255,120,42)" opacity="0.41"/>
+<circle cx="98" cy="14" r="2.2" fill="rgb(255,147,52)" opacity="0.47"/>
+<circle cx="98" cy="20" r="2.3" fill="rgb(255,162,57)" opacity="0.78"/>
+<circle cx="98" cy="26" r="2.2" fill="rgb(255,155,54)" opacity="0.74"/>
+<circle cx="98" cy="32" r="2.1" fill="rgb(255,132,46)" opacity="0.53"/>
+<circle cx="98" cy="38" r="1.8" fill="rgb(255,103,37)" opacity="0.26"/>
+<circle cx="98" cy="44" r="1.7" fill="rgb(255,81,29)" opacity="0.21"/>
+<circle cx="98" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="104" cy="2" r="1.7" fill="rgb(255,85,30)" opacity="0.18"/>
+<circle cx="104" cy="8" r="1.9" fill="rgb(255,109,39)" opacity="0.44"/>
+<circle cx="104" cy="14" r="2.1" fill="rgb(255,137,48)" opacity="0.48"/>
+<circle cx="104" cy="20" r="2.3" fill="rgb(255,157,55)" opacity="1.00"/>
+<circle cx="104" cy="26" r="2.3" fill="rgb(255,158,55)" opacity="1.00"/>
+<circle cx="104" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.88"/>
+<circle cx="104" cy="38" r="1.9" fill="rgb(255,112,40)" opacity="0.58"/>
+<circle cx="104" cy="44" r="1.7" fill="rgb(255,87,31)" opacity="0.25"/>
+<circle cx="104" cy="50" r="1.6" fill="rgb(255,71,26)" opacity="0.13"/>
+<circle cx="104" cy="56" r="1.5" fill="rgb(255,64,23)" opacity="0.04"/>
+<circle cx="110" cy="2" r="1.6" fill="rgb(255,77,28)" opacity="0.09"/>
+<circle cx="110" cy="8" r="1.8" fill="rgb(255,96,34)" opacity="0.37"/>
+<circle cx="110" cy="14" r="2.0" fill="rgb(255,123,43)" opacity="0.57"/>
+<circle cx="110" cy="20" r="2.2" fill="rgb(255,148,52)" opacity="0.59"/>
+<circle cx="110" cy="26" r="2.3" fill="rgb(255,158,55)" opacity="0.59"/>
+<circle cx="110" cy="32" r="2.2" fill="rgb(255,147,52)" opacity="0.80"/>
+<circle cx="110" cy="38" r="2.0" fill="rgb(255,122,43)" opacity="0.45"/>
+<circle cx="110" cy="44" r="1.8" fill="rgb(255,96,34)" opacity="0.38"/>
+<circle cx="110" cy="50" r="1.6" fill="rgb(255,76,28)" opacity="0.11"/>
+<circle cx="110" cy="56" r="1.5" fill="rgb(255,66,24)" opacity="0.06"/>
+<circle cx="116" cy="2" r="1.6" fill="rgb(255,70,25)" opacity="0.08"/>
+<circle cx="116" cy="8" r="1.7" fill="rgb(255,84,30)" opacity="0.20"/>
+<circle cx="116" cy="14" r="1.9" fill="rgb(255,107,38)" opacity="0.52"/>
+<circle cx="116" cy="20" r="2.1" fill="rgb(255,133,47)" opacity="0.43"/>
+<circle cx="116" cy="26" r="2.2" fill="rgb(255,152,53)" opacity="0.86"/>
+<circle cx="116" cy="32" r="2.2" fill="rgb(255,151,53)" opacity="0.68"/>
+<circle cx="116" cy="38" r="2.1" fill="rgb(255,133,47)" opacity="0.85"/>
+<circle cx="116" cy="44" r="1.9" fill="rgb(255,107,38)" opacity="0.36"/>
+<circle cx="116" cy="50" r="1.7" fill="rgb(255,84,30)" opacity="0.28"/>
+<circle cx="116" cy="56" r="1.6" fill="rgb(255,70,25)" opacity="0.10"/>
+<circle cx="122" cy="2" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="122" cy="8" r="1.6" fill="rgb(255,75,27)" opacity="0.14"/>
+<circle cx="122" cy="14" r="1.7" fill="rgb(255,92,33)" opacity="0.24"/>
+<circle cx="122" cy="20" r="1.9" fill="rgb(255,116,41)" opacity="0.34"/>
+<circle cx="122" cy="26" r="2.1" fill="rgb(255,139,49)" opacity="0.62"/>
+<circle cx="122" cy="32" r="2.2" fill="rgb(255,149,52)" opacity="0.95"/>
+<circle cx="122" cy="38" r="2.1" fill="rgb(255,141,49)" opacity="0.70"/>
+<circle cx="122" cy="44" r="2.0" fill="rgb(255,118,42)" opacity="0.69"/>
+<circle cx="122" cy="50" r="1.8" fill="rgb(255,94,33)" opacity="0.38"/>
+<circle cx="122" cy="56" r="1.6" fill="rgb(255,76,27)" opacity="0.14"/>
+<circle cx="122" cy="62" r="1.5" fill="rgb(255,66,24)" opacity="0.04"/>
+<circle cx="128" cy="8" r="1.6" fill="rgb(255,68,25)" opacity="0.05"/>
+<circle cx="128" cy="14" r="1.7" fill="rgb(255,80,29)" opacity="0.20"/>
+<circle cx="128" cy="20" r="1.8" fill="rgb(255,100,35)" opacity="0.40"/>
+<circle cx="128" cy="26" r="2.0" fill="rgb(255,123,43)" opacity="0.49"/>
+<circle cx="128" cy="32" r="2.1" fill="rgb(255,140,49)" opacity="0.70"/>
+<circle cx="128" cy="38" r="2.1" fill="rgb(255,142,50)" opacity="0.58"/>
+<circle cx="128" cy="44" r="2.0" fill="rgb(255,127,45)" opacity="0.57"/>
+<circle cx="128" cy="50" r="1.8" fill="rgb(255,104,37)" opacity="0.38"/>
+<circle cx="128" cy="56" r="1.7" fill="rgb(255,83,30)" opacity="0.21"/>
+<circle cx="128" cy="62" r="1.6" fill="rgb(255,70,25)" opacity="0.09"/>
+<circle cx="134" cy="14" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="134" cy="20" r="1.7" fill="rgb(255,87,31)" opacity="0.23"/>
+<circle cx="134" cy="26" r="1.9" fill="rgb(255,107,38)" opacity="0.57"/>
+<circle cx="134" cy="32" r="2.0" fill="rgb(255,127,45)" opacity="0.73"/>
+<circle cx="134" cy="38" r="2.1" fill="rgb(255,136,48)" opacity="0.48"/>
+<circle cx="134" cy="44" r="2.0" fill="rgb(255,130,46)" opacity="0.84"/>
+<circle cx="134" cy="50" r="1.9" fill="rgb(255,111,39)" opacity="0.37"/>
+<circle cx="134" cy="56" r="1.7" fill="rgb(255,90,32)" opacity="0.19"/>
+<circle cx="134" cy="62" r="1.6" fill="rgb(255,74,27)" opacity="0.13"/>
+<circle cx="140" cy="14" r="1.6" fill="rgb(255,67,24)" opacity="0.05"/>
+<circle cx="140" cy="20" r="1.6" fill="rgb(255,77,28)" opacity="0.11"/>
+<circle cx="140" cy="26" r="1.8" fill="rgb(255,94,34)" opacity="0.36"/>
+<circle cx="140" cy="32" r="1.9" fill="rgb(255,113,40)" opacity="0.38"/>
+<circle cx="140" cy="38" r="2.0" fill="rgb(255,127,45)" opacity="0.80"/>
+<circle cx="140" cy="44" r="2.0" fill="rgb(255,127,45)" opacity="0.51"/>
+<circle cx="140" cy="50" r="1.9" fill="rgb(255,114,40)" opacity="0.52"/>
+<circle cx="140" cy="56" r="1.8" fill="rgb(255,95,34)" opacity="0.21"/>
+<circle cx="140" cy="62" r="1.6" fill="rgb(255,78,28)" opacity="0.19"/>
+<circle cx="140" cy="68" r="1.6" fill="rgb(255,67,25)" opacity="0.08"/>
+<circle cx="146" cy="20" r="1.6" fill="rgb(255,72,26)" opacity="0.13"/>
+<circle cx="146" cy="26" r="1.7" fill="rgb(255,85,30)" opacity="0.17"/>
+<circle cx="146" cy="32" r="1.8" fill="rgb(255,102,36)" opacity="0.50"/>
+<circle cx="146" cy="38" r="1.9" fill="rgb(255,116,41)" opacity="0.45"/>
+<circle cx="146" cy="44" r="2.0" fill="rgb(255,120,43)" opacity="0.62"/>
+<circle cx="146" cy="50" r="1.9" fill="rgb(255,112,40)" opacity="0.50"/>
+<circle cx="146" cy="56" r="1.8" fill="rgb(255,96,34)" opacity="0.43"/>
+<circle cx="146" cy="62" r="1.7" fill="rgb(255,80,29)" opacity="0.12"/>
+<circle cx="146" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.08"/>
+<circle cx="152" cy="20" r="1.6" fill="rgb(255,68,25)" opacity="0.09"/>
+<circle cx="152" cy="26" r="1.6" fill="rgb(255,78,28)" opacity="0.19"/>
+<circle cx="152" cy="32" r="1.8" fill="rgb(255,92,33)" opacity="0.18"/>
+<circle cx="152" cy="38" r="1.9" fill="rgb(255,106,38)" opacity="0.51"/>
+<circle cx="152" cy="44" r="1.9" fill="rgb(255,111,39)" opacity="0.33"/>
+<circle cx="152" cy="50" r="1.9" fill="rgb(255,106,38)" opacity="0.48"/>
+<circle cx="152" cy="56" r="1.8" fill="rgb(255,94,33)" opacity="0.25"/>
+<circle cx="152" cy="62" r="1.7" fill="rgb(255,79,29)" opacity="0.20"/>
+<circle cx="152" cy="68" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="158" cy="20" r="1.6" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="158" cy="26" r="1.6" fill="rgb(255,74,27)" opacity="0.10"/>
+<circle cx="158" cy="32" r="1.7" fill="rgb(255,86,31)" opacity="0.18"/>
+<circle cx="158" cy="38" r="1.8" fill="rgb(255,97,34)" opacity="0.20"/>
+<circle cx="158" cy="44" r="1.8" fill="rgb(255,102,36)" opacity="0.48"/>
+<circle cx="158" cy="50" r="1.8" fill="rgb(255,98,35)" opacity="0.41"/>
+<circle cx="158" cy="56" r="1.7" fill="rgb(255,88,32)" opacity="0.26"/>
+<circle cx="158" cy="62" r="1.6" fill="rgb(255,76,28)" opacity="0.16"/>
+<circle cx="158" cy="68" r="1.6" fill="rgb(255,68,25)" opacity="0.06"/>
+<circle cx="164" cy="20" r="1.5" fill="rgb(255,65,24)" opacity="0.05"/>
+<circle cx="164" cy="26" r="1.6" fill="rgb(255,72,26)" opacity="0.10"/>
+<circle cx="164" cy="32" r="1.7" fill="rgb(255,80,29)" opacity="0.14"/>
+<circle cx="164" cy="38" r="1.7" fill="rgb(255,88,32)" opacity="0.34"/>
+<circle cx="164" cy="44" r="1.7" fill="rgb(255,92,33)" opacity="0.30"/>
+<circle cx="164" cy="50" r="1.7" fill="rgb(255,89,32)" opacity="0.22"/>
+<circle cx="164" cy="56" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="164" cy="62" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="164" cy="68" r="1.5" fill="rgb(255,65,24)" opacity="0.06"/>
+<circle cx="170" cy="20" r="1.5" fill="rgb(255,64,24)" opacity="0.05"/>
+<circle cx="170" cy="26" r="1.6" fill="rgb(255,69,25)" opacity="0.05"/>
+<circle cx="170" cy="32" r="1.6" fill="rgb(255,75,27)" opacity="0.11"/>
+<circle cx="170" cy="38" r="1.7" fill="rgb(255,80,29)" opacity="0.19"/>
+<circle cx="170" cy="44" r="1.7" fill="rgb(255,81,29)" opacity="0.23"/>
+<circle cx="170" cy="50" r="1.6" fill="rgb(255,78,28)" opacity="0.17"/>
+<circle cx="170" cy="56" r="1.6" fill="rgb(255,72,26)" opacity="0.07"/>
+<circle cx="170" cy="62" r="1.6" fill="rgb(255,67,24)" opacity="0.05"/>
+<circle cx="176" cy="26" r="1.5" fill="rgb(255,66,24)" opacity="0.05"/>
+<circle cx="176" cy="32" r="1.6" fill="rgb(255,69,25)" opacity="0.07"/>
+<circle cx="176" cy="38" r="1.6" fill="rgb(255,71,26)" opacity="0.13"/>
+<circle cx="176" cy="44" r="1.6" fill="rgb(255,70,26)" opacity="0.07"/>
+<circle cx="176" cy="50" r="1.6" fill="rgb(255,68,25)" opacity="0.08"/>
+</svg>
+<svg width="15" height="15" viewBox="0 0 16 16" x="252.02" y="18" color="#92908e">
+<path d="M2 13V8M6 13V3M10 13V6M14 13V2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+</svg>
+<text x="274.02" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#92908e" xml:space="preserve">Monitor</text>
+<svg width="15" height="15" viewBox="0 0 16 16" x="351.63" y="18" color="#ff9656">
+<path d="M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
+</svg>
+<text x="373.63" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="500" fill="#ff9656" xml:space="preserve">Chat</text>
+<path d="M345.63 50h61.25v2h-61.25z" fill="#ff8b43"/>
+<path d="M881.73 11H1011.41a6 6 0 0 1 6 6V34a6 6 0 0 1 -6 6H881.73a6 6 0 0 1 -6 -6V17a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M881.73 11.5H1011.41a5.5 5.5 0 0 1 5.5 5.5V34a5.5 5.5 0 0 1 -5.5 5.5H881.73a5.5 5.5 0 0 1 -5.5 -5.5V17a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<path d="M889.73 22.5H889.73a3 3 0 0 1 3 3V25.5a3 3 0 0 1 -3 3H889.73a3 3 0 0 1 -3 -3V25.5a3 3 0 0 1 3 -3z" fill="#59c893"/>
+<text x="899.73" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d6d4d1" xml:space="preserve">qwen4-35b-a3b</text>
+<svg width="10" height="10" viewBox="0 0 16 16" x="996.41" y="20.5" color="#898784">
+<path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" fill="none"/>
+</svg>
+<path d="M1031.41 11H1137a6 6 0 0 1 6 6V34a6 6 0 0 1 -6 6H1031.41a6 6 0 0 1 -6 -6V17a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M1031.41 11.5H1137a5.5 5.5 0 0 1 5.5 5.5V34a5.5 5.5 0 0 1 -5.5 5.5H1031.41a5.5 5.5 0 0 1 -5.5 -5.5V17a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<svg width="13" height="13" viewBox="0 0 16 16" x="1036.41" y="19" color="#d6d4d1">
+<g fill="none" stroke="currentColor" stroke-width="1.2">
+<rect x="5" y="5" width="9" height="9" rx="1.5"/>
+<path d="M11 3V2H2v9h1"/>
+</g>
+</svg>
+<text x="1056.41" y="30" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11.5" fill="#d6d4d1" xml:space="preserve">Copy API URL</text>
+<path d="M1157 10.5H1177a6 6 0 0 1 6 6V34.5a6 6 0 0 1 -6 6H1157a6 6 0 0 1 -6 -6V16.5a6 6 0 0 1 6 -6z" fill="#171717"/>
+<path d="M1157 11H1177a5.5 5.5 0 0 1 5.5 5.5V34.5a5.5 5.5 0 0 1 -5.5 5.5H1157a5.5 5.5 0 0 1 -5.5 -5.5V16.5a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#2c2b2b" stroke-width="1"/>
+<svg width="14" height="14" viewBox="0 0 16 16" x="1160" y="18.5" color="#d6d4d1">
+<g fill="currentColor">
+<circle cx="3" cy="8" r="1.2"/>
+<circle cx="8" cy="8" r="1.2"/>
+<circle cx="13" cy="8" r="1.2"/>
+</g>
+</svg>
+<path d="M23 99.5L932 99.5" stroke="#1e1e1e" stroke-width="1"/>
+<svg width="15" height="15" viewBox="0 0 16 16" x="27" y="68" color="#898582">
+<path d="M2 2v4h4M2.200 6a6 6 0 1 1 .6 5M8 4.5V8l2.500 1.500" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>
+<text x="54" y="80" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="12" font-weight="550" letter-spacing="-0.1" fill="#e8e6e3" xml:space="preserve">GGUF file structure</text>
+<path d="M851.72 62H926a6 6 0 0 1 6 6V83a6 6 0 0 1 -6 6H851.72a6 6 0 0 1 -6 -6V68a6 6 0 0 1 6 -6z" fill="#141414"/>
+<path d="M851.72 62.5H926a5.5 5.5 0 0 1 5.5 5.5V83a5.5 5.5 0 0 1 -5.5 5.5H851.72a5.5 5.5 0 0 1 -5.5 -5.5V68a5.5 5.5 0 0 1 5.5 -5.5z" fill="none" stroke="#30302f" stroke-width="1"/>
+<svg width="11" height="11" viewBox="0 0 16 16" x="855.72" y="70" color="#d7d4d0">
+<path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>
+<text x="872.72" y="80" font-family="-apple-system, 'system-ui', Inter, 'Segoe UI', sans-serif" font-size="11" fill="#d7d4d0" xml:space="preserve">New chat</text>
+</svg>
