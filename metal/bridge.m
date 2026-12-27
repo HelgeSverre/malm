@@ -213,6 +213,7 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                 [rset addAllocation:b];
             }
             [rset commit];
+            [rset requestResidency];
             [ctx->queue addResidencySet:rset];
             return (uint64_t)(uintptr_t)(__bridge_retained void *)rset;
         }
