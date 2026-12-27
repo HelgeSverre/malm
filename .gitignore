@@ -22,6 +22,7 @@ app/.build/
 
 # Probes, temporary scripts, and scratch experiments
 /probes/
+/tmp/
 
 # Local model weights, quantized tables, and profiles
 /models/
