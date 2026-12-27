@@ -1,0 +1,38 @@
+# Blood build outputs
+.blood/
+/malm
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.a
+*.dylib
+
+# Metal & Swift build outputs
+*.air
+*.metallib
+target/
+dist/
+.build/
+app/.build/
+*.dSYM/
+
+# Probes, temporary scripts, and scratch experiments
+/probes/
+
+# Local model weights, quantized tables, and profiles
+/models/
+*.gguf
+*.safetensors
+*.engram
+*.bin
+*.profraw
+*.profdata
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
