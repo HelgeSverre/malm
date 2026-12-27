@@ -1,0 +1,9 @@
+# Malm Research Notes
+
+Primary-source engineering research informing Malm's M2 Max (`38-core GPU, 32 GB @ 400 GB/s`) + `Qwen4-35B-A3B` (`qwen4exp`) implementation.
+
+## Reports
+
+1. **[01-apple-silicon-metal-llm-runners.md](01-apple-silicon-metal-llm-runners.md)** — Audits `ml-explore/mlx`, `ml-explore/mlx-lm`, `ggml-org/llama.cpp` (`ggml-metal`), `Anemll/flash-moe`, `metal-flash-attention`, `candle`, `mistral.rs`, and `tinygrad`. Covers the `llama.cpp` 50%-idle-SIMD-lane `Q4_K` `K=512` bug, fused `IQ4_XS` `gate+up+SwiGLU`, MLX's dual-path Gated DeltaNet kernels, M2 (`Apple8`) software-BF16 trap, `simdgroup_float8x8` MTP batch verification, and `MTLResidencySet` slab hygiene.
+2. **[02-qwen4-architecture-and-reference-impl.md](02-qwen4-architecture-and-reference-impl.md)** — Implementation-ready mathematical specification of `Qwen4-35B-A3B` (`qwen4exp`) cross-verified 100% against `ggml-org/llama.cpp` (`src/models/qwen4exp.cpp`) and `huggingface/transformers` (`modeling_qwen4_moe.py`): 4-stream Hyper-Connections, Gated DeltaNet (tiled V-head reorder + `sigmoid` output gate), QSA + Lightning Indexer + IMRoPE, Layer-1 Engram (`ple`, dilated `K=4, d=3` conv1d, reset on `248044`), MoE routing, embedded `blk.40` MTP (`nextn.*`), and `qwen4` tokenizer (`ignore_merges=true`).
+3. **[03-ssd-streaming-engram-and-memory-constrained-moe.md](03-ssd-streaming-engram-and-memory-constrained-moe.md)** — Audits XNU kernel (`vfs_cluster.c`, `vm_map.c`, `kern_aio.c`), `libdispatch`, Apple *LLM in a Flash*, DeepSeek Engram, and `llama.cpp` `--lazy-mode`. Explains the exact root cause of `llama.cpp`'s 25.89 tok/s stall, the XNU 4 KB `F_NOCACHE` direct-read alignment rule (eliminating Shard 2 repacking), why `dispatch_io`/`aio_read` must be avoided on macOS, and the 512 MiB W-TinyLFU + 8-thread `pread` + `MTLSharedEvent` design to hide Engram I/O 100% behind Layer 0.

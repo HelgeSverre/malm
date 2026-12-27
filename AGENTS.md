@@ -14,6 +14,8 @@ Local LLM inference engine in Blood + raw Metal 3, built specifically for **Qwen
 ## References (load when relevant)
 
 - Architecture, 32 GB memory budget, and milestones → `docs/architecture.md`
+- Ground-truth `Qwen4-35B-A3B` tensor/KV layout → `docs/qwen4-spec.md`
+- Primary-source research (Metal kernels, exact `qwen4exp` math, XNU NVMe paging) → `docs/research/README.md`
 - Architectural trade-offs and non-obvious constraints → `docs/adr/` (add an ADR only when a decision is hard to reverse, surprising without context, and a real trade-off)
 - Standardized benchmark format and measurement protocol → `docs/benchmarks/README.md`
 - Signing & notarization (when packaging `app/`): `Developer ID Application: Liseth Solutions AS (9Z2L5FBZS3)`, bundle ID `no.helgesverre.malm`, notary profile from `~/.config/terminal/release.json` (`$APPLE_NOTARY_PROFILE` override).
