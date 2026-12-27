@@ -11,7 +11,6 @@ enum MalmIconKind {
     case down
     case file
     case attach
-    case more
     case search
     case history
     case up
@@ -59,7 +58,6 @@ struct MalmIcon: View {
             case .chat:
                 var p = Path()
                 let r = 1.5 * scale
-                // M3 2.5h10a1.5 1.5 0 011.5 1.5v6a1.5 1.5 0 01-1.5 1.5H7L3 14v-2.5A1.5 1.5 0 011.5 10V4A1.5 1.5 0 013 2.5Z
                 p.move(to: CGPoint(x: 3 * sx, y: 2.5 * sy))
                 p.addLine(to: CGPoint(x: 13 * sx, y: 2.5 * sy))
                 p.addArc(center: CGPoint(x: 13 * sx, y: 4 * sy), radius: r, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
@@ -92,7 +90,6 @@ struct MalmIcon: View {
                 p.addLine(to: CGPoint(x: 8 * sx, y: 8 * sy))
                 ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.3 * scale, lineCap: .round))
                 var arc = Path()
-                // Circle centered around (8, 8.2) radius 5.8 from ~310° clockwise to ~230°
                 arc.addArc(center: CGPoint(x: 8 * sx, y: 8.5 * sy), radius: 5.7 * scale, startAngle: .degrees(-50), endAngle: .degrees(230), clockwise: false)
                 ctx.stroke(arc, with: .foreground, style: StrokeStyle(lineWidth: 1.3 * scale, lineCap: .round))
 
@@ -104,7 +101,6 @@ struct MalmIcon: View {
                 ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.6 * scale, lineCap: .round, lineJoin: .round))
 
             case .chevronDown:
-                // 9x6 viewBox drawn inside frame
                 let csx = w / 9.0
                 let csy = h / 6.0
                 var p = Path()
@@ -131,7 +127,6 @@ struct MalmIcon: View {
                 ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.1 * scale, lineCap: .round, lineJoin: .round))
 
             case .attach:
-                // M6 9.5 11 4.5a2 2 0 1 1 3 3L8 13.5a3.5 3.5 0 0 1-5-5l6.5-6.5
                 var p = Path()
                 p.move(to: CGPoint(x: 6 * sx, y: 9.5 * sy))
                 p.addLine(to: CGPoint(x: 11 * sx, y: 4.5 * sy))
@@ -144,13 +139,6 @@ struct MalmIcon: View {
                 )
                 p.addLine(to: CGPoint(x: 9.5 * sx, y: 2 * sy))
                 ctx.stroke(p, with: .foreground, style: StrokeStyle(lineWidth: 1.4 * scale, lineCap: .round, lineJoin: .round))
-
-            case .more:
-                for cx in [3.0, 8.0, 13.0] as [CGFloat] {
-                    let r = 1.2 * scale
-                    let rect = CGRect(x: cx * sx - r, y: 8 * sy - r, width: r * 2, height: r * 2)
-                    ctx.fill(Path(ellipseIn: rect), with: .foreground)
-                }
 
             case .search:
                 let r = 4.8 * scale
@@ -242,7 +230,7 @@ enum MenuBarMarkImage {
     }
 }
 
-/// Status dot with optional gentle pulse (held still under Reduce Motion).
+/// Status dot with snappy pulse (held still under Reduce Motion).
 enum StatusDotKind {
     case ready
     case busy
@@ -276,24 +264,18 @@ struct StatusDot: View {
                 radius: kind == .busy ? (pulsing ? 2 : 5) : 4
             )
             .opacity(kind == .busy && pulsing ? 0.7 : 1.0)
-            .onAppear {
-                updatePulse()
-            }
-            .onChange(of: kind) { _, _ in
-                updatePulse()
-            }
-            .onChange(of: reduceMotion) { _, _ in
-                updatePulse()
-            }
+            .onAppear { updatePulse() }
+            .onChange(of: kind) { _, _ in updatePulse() }
+            .onChange(of: reduceMotion) { _, _ in updatePulse() }
     }
 
     private func updatePulse() {
         if kind == .busy && !reduceMotion {
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
                 pulsing = true
             }
         } else {
-            withAnimation(.default) {
+            withAnimation(MalmTheme.animFast) {
                 pulsing = false
             }
         }
@@ -301,7 +283,7 @@ struct StatusDot: View {
 }
 
 /// Custom dark dropdown matching `docs/design/README.md`:
-/// "Draw the dropdown chevron so its right inset matches the text inset and it is vertically centered. Do not ship the native arrow."
+/// Uniform fixed width, custom vertically-centered chevron with matching right inset.
 struct MalmDropdown<Value: Hashable>: View {
     struct Option: Identifiable {
         let value: Value
@@ -311,7 +293,7 @@ struct MalmDropdown<Value: Hashable>: View {
 
     @Binding var selection: Value
     let options: [Option]
-    var minWidth: CGFloat = 108
+    var width: CGFloat = 114
 
     @State private var isOpen = false
     @State private var hovering = false
@@ -329,12 +311,12 @@ struct MalmDropdown<Value: Hashable>: View {
                     .font(MalmTheme.sans(11))
                     .foregroundStyle(MalmTheme.text)
                     .lineLimit(1)
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
                 MalmIcon(kind: .chevronDown)
-                    .foregroundStyle(Color(hex: 0x938F8B))
+                    .foregroundStyle(MalmTheme.textNav)
             }
             .padding(.horizontal, 9)
-            .frame(minWidth: minWidth, minHeight: 27, maxHeight: 27)
+            .frame(width: width, height: 27)
             .background(
                 RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous)
                     .fill(hovering ? MalmTheme.controlHover : MalmTheme.control)
@@ -361,7 +343,7 @@ struct MalmDropdown<Value: Hashable>: View {
                 }
             }
             .padding(5)
-            .frame(minWidth: max(minWidth, 124))
+            .frame(width: max(width + 10, 126))
             .background(MalmTheme.menu)
             .preferredColorScheme(.dark)
         }
@@ -396,7 +378,7 @@ private struct DropdownMenuOptionRow: View {
     }
 }
 
-/// Progress bar with 2pt corner radius matching prototype `.bar`.
+/// Progress bar with 2 pt corner radius.
 struct MeterBar: View {
     let fraction: Double
     var height: CGFloat = 5

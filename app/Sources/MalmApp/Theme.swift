@@ -3,6 +3,10 @@ import SwiftUI
 
 /// Dark-only design tokens matching `docs/design/README.md` and `docs/design/prototype/*.html`.
 enum MalmTheme {
+    // MARK: - Animation Timings (crisp & snappy)
+    static let animFast: Animation = .easeOut(duration: 0.08)
+    static let animQuick: Animation = .easeOut(duration: 0.10)
+
     // MARK: - Core Surfaces
     static let background = Color(hex: 0x090909)
     static let chrome = Color(hex: 0x101010)
@@ -10,6 +14,7 @@ enum MalmTheme {
     static let control = Color(hex: 0x171717)
     static let controlHover = Color(hex: 0x252525)
     static let controlSubtle = Color(hex: 0x141414)
+    static let controlDisabled = Color(hex: 0x1C1B1A)
     static let popoverControl = Color(hex: 0x1B1B1B)
     static let popoverControlHover = Color(hex: 0x292827)
     static let popoverChip = Color(hex: 0x151414)
@@ -23,6 +28,7 @@ enum MalmTheme {
     static let tooltipBg = Color(hex: 0x201D1A)
     static let toastBg = Color(hex: 0x262320)
     static let codeBg = Color(hex: 0x191817)
+    static let thinkingCardBg = Color(hex: 0x11100F)
 
     // MARK: - Lines & Borders
     static let line = Color(hex: 0x262524)
@@ -33,6 +39,7 @@ enum MalmTheme {
     static let chartGrid = Color(hex: 0x232221)
     static let miniChartGrid = Color(hex: 0x272523)
     static let controlBorder = Color(hex: 0x2C2B2B)
+    static let controlDisabledBorder = Color(hex: 0x2B2A29)
     static let dropdownBorder = Color(hex: 0x302E2D)
     static let popoverControlBorder = Color(hex: 0x30302F)
     static let popoverChipBorder = Color(hex: 0x302E2C)
@@ -47,8 +54,9 @@ enum MalmTheme {
     static let toastBorder = Color(hex: 0x4C4035)
     static let searchBorder = Color(hex: 0x282828)
     static let codeBorder = Color(hex: 0x272523)
+    static let segmentBorder = Color(hex: 0x2B2928)
 
-    // MARK: - Text
+    // MARK: - Text (unified hierarchy)
     static let text = Color(hex: 0xE8E6E3)
     static let textBright = Color(hex: 0xF1EFEB)
     static let textBrand = Color(hex: 0xF8F7F5)
@@ -57,6 +65,7 @@ enum MalmTheme {
     static let textTable = Color(hex: 0xC8C5C0)
     static let textPairValue = Color(hex: 0xDAD7D1)
     static let textPopoverValue = Color(hex: 0xDEDBD7)
+    static let textThinking = Color(hex: 0xA8A4A0)
     static let textMuted = Color(hex: 0x898784)
     static let textNav = Color(hex: 0x92908E)
     static let textLabel = Color(hex: 0x969390)
@@ -64,7 +73,7 @@ enum MalmTheme {
     static let textKicker = Color(hex: 0x817E7B)
     static let textFaint = Color(hex: 0x777572)
     static let textPlaceholder = Color(hex: 0x6D6966)
-    static let textAxis = Color(hex: 0x736F6B)
+    static let textAxis = Color(hex: 0x767370)
     static let textFooter = Color(hex: 0x817E7B)
     static let textToast = Color(hex: 0xE4D8CF)
     static let codeText = Color(hex: 0xE5B18D)
@@ -174,18 +183,19 @@ enum MalmTheme {
     }
 
     // MARK: - Formatters
-    static func formatInt(_ value: Int) -> String {
+    private static let decimalFormatter: NumberFormatter = {
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal
         fmt.locale = Locale(identifier: "en_US")
-        return fmt.string(from: NSNumber(value: value)) ?? "\(value)"
+        return fmt
+    }()
+
+    static func formatInt(_ value: Int) -> String {
+        decimalFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     static func formatUInt64(_ value: UInt64) -> String {
-        let fmt = NumberFormatter()
-        fmt.numberStyle = .decimal
-        fmt.locale = Locale(identifier: "en_US")
-        return fmt.string(from: NSNumber(value: value)) ?? "\(value)"
+        decimalFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     static func formatGiB(mib: UInt64) -> String {

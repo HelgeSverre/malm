@@ -31,21 +31,6 @@ struct MainWindowView: View {
                 }
                 .background(MalmTheme.background)
 
-                // Click-away veil + Engine Menu dropdown
-                if showEngineMenu {
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            showEngineMenu = false
-                        }
-
-                    EngineMenuPopup(store: store, isPresented: $showEngineMenu)
-                        .padding(.top, MalmTheme.headerHeight - 6)
-                        .padding(.trailing, 17)
-                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topTrailing)))
-                        .zIndex(20)
-                }
-
                 // Floating toast above footer
                 if let toast = store.toastMessage {
                     VStack {
@@ -64,7 +49,7 @@ struct MainWindowView: View {
                                     .strokeBorder(MalmTheme.toastBorder, lineWidth: 1)
                             )
                             .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
-                            .padding(.bottom, MalmTheme.footerHeight + 14)
+                            .padding(.bottom, MalmTheme.footerHeight + 12)
                     }
                     .frame(maxWidth: .infinity)
                     .allowsHitTesting(false)
@@ -72,9 +57,9 @@ struct MainWindowView: View {
                     .zIndex(30)
                 }
             }
-            .animation(.easeOut(duration: 0.14), value: showEngineMenu)
-            .animation(.easeOut(duration: 0.16), value: store.toastMessage)
+            .animation(MalmTheme.animFast, value: store.toastMessage)
         }
+        .background(WindowTrafficLightAligner(headerHeight: MalmTheme.headerHeight))
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 900, minHeight: 700)
         .preferredColorScheme(.dark)
@@ -87,6 +72,102 @@ struct MainWindowView: View {
     }
 }
 
+// MARK: - Traffic Light Vertical Alignment (centered inside 52 pt header)
+
+private struct WindowTrafficLightAligner: NSViewRepresentable {
+    let headerHeight: CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(headerHeight: headerHeight)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            if let win = v.window {
+                context.coordinator.attach(to: win)
+            }
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.headerHeight = headerHeight
+        if let win = nsView.window {
+            context.coordinator.attach(to: win)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var headerHeight: CGFloat
+        private weak var observedWindow: NSWindow?
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+        init(headerHeight: CGFloat) {
+            self.headerHeight = headerHeight
+        }
+
+        deinit {
+            for obs in observers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        func attach(to window: NSWindow) {
+            if observedWindow !== window {
+                for obs in observers {
+                    NotificationCenter.default.removeObserver(obs)
+                }
+                observers.removeAll()
+                observedWindow = window
+
+                let nc = NotificationCenter.default
+                let names: [Notification.Name] = [
+                    NSWindow.didResizeNotification,
+                    NSWindow.didBecomeKeyNotification,
+                    NSWindow.didEndLiveResizeNotification,
+                    NSWindow.didExitFullScreenNotification,
+                ]
+                for name in names {
+                    let token = nc.addObserver(forName: name, object: window, queue: .main) { [weak self, weak window] _ in
+                        Task { @MainActor [weak self, weak window] in
+                            if let window { self?.align(window) }
+                        }
+                    }
+                    observers.append(token)
+                }
+            }
+            align(window)
+        }
+
+        func align(_ window: NSWindow) {
+            guard !window.styleMask.contains(.fullScreen) else { return }
+            let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            let buttons = types.compactMap { window.standardWindowButton($0) }
+            guard let first = buttons.first, let titlebarView = first.superview else { return }
+
+            let btnH = first.frame.height
+            let btnW = first.frame.width
+            // Distance from top of window to button top = (headerHeight - btnH) / 2
+            let topOffset = floor((headerHeight - btnH) / 2.0)
+            let y: CGFloat = titlebarView.isFlipped
+                ? topOffset
+                : (titlebarView.bounds.height - topOffset - btnH)
+
+            var x: CGFloat = 16
+            let gap: CGFloat = 8
+            for btn in buttons {
+                var f = btn.frame
+                f.origin.x = x
+                f.origin.y = y
+                btn.setFrameOrigin(f.origin)
+                x += btnW + gap
+            }
+        }
+    }
+}
+
 // MARK: - Header (52 pt high, integrates macOS traffic lights)
 
 private struct HeaderChrome: View {
@@ -95,20 +176,20 @@ private struct HeaderChrome: View {
     @Binding var showEngineMenu: Bool
 
     var body: some View {
-        HStack(spacing: isNarrow ? 13 : 22) {
-            // Brand: malm + ember cloud (sits right beside macOS traffic lights)
+        HStack(spacing: isNarrow ? 13 : 20) {
+            // Brand: malm + ember cloud (sits right beside vertically-centered traffic lights)
             HStack(spacing: 10) {
                 Text("malm")
-                    .font(.system(size: 23, weight: .bold))
-                    .tracking(-1.5)
+                    .font(.system(size: 22, weight: .bold))
+                    .tracking(-1.4)
                     .foregroundStyle(MalmTheme.textBrand)
 
-                LogoEmbersView(width: isNarrow ? 45 : 66, height: 30)
+                LogoEmbersView(width: isNarrow ? 45 : 64, height: 28)
             }
-            .padding(.leading, 66) // Clear native macOS traffic lights
+            .padding(.leading, 62)
 
             // Navigation tabs
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 HeaderTabButton(
                     title: "Monitor",
                     icon: .monitor,
@@ -130,7 +211,7 @@ private struct HeaderChrome: View {
 
             Spacer(minLength: 8)
 
-            // Right tools: model/status dropdown, Copy API URL, ···
+            // Right tools: model/status popover button + Copy API URL
             HStack(spacing: 8) {
                 HeaderControlButton {
                     showEngineMenu.toggle()
@@ -146,7 +227,11 @@ private struct HeaderChrome: View {
                             .foregroundStyle(MalmTheme.textMuted)
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 6.5)
+                }
+                .popover(isPresented: $showEngineMenu, arrowEdge: .bottom) {
+                    EngineMenuPopup(store: store, isPresented: $showEngineMenu)
+                        .preferredColorScheme(.dark)
                 }
 
                 HeaderControlButton {
@@ -162,17 +247,19 @@ private struct HeaderChrome: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, 6.5)
                 }
                 .help("Copy API URL (⌘⇧C)")
             }
         }
         .padding(.horizontal, 17)
         .frame(height: MalmTheme.headerHeight)
-        .background(MalmTheme.chrome)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MalmTheme.line).frame(height: 1)
-        }
+        .background(
+            MalmTheme.chrome
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(MalmTheme.line).frame(height: 1)
+                }
+        )
     }
 }
 
@@ -234,7 +321,7 @@ private struct HeaderControlButton<Label: View>: View {
     }
 }
 
-// MARK: - Engine Menu Popup (250 pt wide)
+// MARK: - Focused Engine Status Popover (anchored directly to model pill)
 
 private struct EngineMenuPopup: View {
     @Bindable var store: MalmStore
@@ -242,7 +329,6 @@ private struct EngineMenuPopup: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Engine status metadata
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(store.menuStatusTitle)
@@ -257,12 +343,12 @@ private struct EngineMenuPopup: View {
                     .foregroundStyle(MalmTheme.textMuted)
 
                 Text("\(store.gpuName) · Metal")
-                    .font(MalmTheme.sans(10.5))
+                    .font(MalmTheme.sans(11))
                     .foregroundStyle(MalmTheme.textFaint)
 
                 if let err = store.failedErrorMessage {
                     Text(err)
-                        .font(MalmTheme.sans(10.5))
+                        .font(MalmTheme.sans(11))
                         .foregroundStyle(MalmTheme.failedText)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 3)
@@ -274,28 +360,7 @@ private struct EngineMenuPopup: View {
                 .fill(MalmTheme.menuDivider)
                 .frame(height: 1)
                 .padding(.horizontal, 5)
-                .padding(.vertical, 5)
-
-            EngineMenuRow(title: "Open Monitor", shortcut: "⌘1") {
-                store.selectedTab = .monitor
-                isPresented = false
-            }
-
-            EngineMenuRow(title: "Open Chat", shortcut: "⌘2") {
-                store.selectedTab = .chat
-                isPresented = false
-            }
-
-            EngineMenuRow(title: "Copy API URL", shortcut: "⌘⇧C") {
-                store.copyAPIURL()
-                isPresented = false
-            }
-
-            Rectangle()
-                .fill(MalmTheme.menuDivider)
-                .frame(height: 1)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 5)
+                .padding(.vertical, 4)
 
             if store.engineMode.isUp {
                 let isExternal = !store.isManagingDaemon
@@ -310,7 +375,7 @@ private struct EngineMenuPopup: View {
                 }
             } else {
                 EngineMenuRow(
-                    title: store.engineMode.isLoading ? "Starting" : "Start engine",
+                    title: store.engineMode.isLoading ? "Starting…" : "Start engine",
                     icon: .play,
                     tint: MalmTheme.accentMenuPower,
                     disabled: store.engineMode.isLoading
@@ -321,22 +386,13 @@ private struct EngineMenuPopup: View {
             }
         }
         .padding(6)
-        .frame(width: 250)
-        .background(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusMenu, style: .continuous)
-                .fill(MalmTheme.menu)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusMenu, style: .continuous)
-                .strokeBorder(MalmTheme.menuBorder, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.65), radius: 24, y: 12)
+        .frame(width: 236)
+        .background(MalmTheme.menu)
     }
 }
 
 private struct EngineMenuRow: View {
     let title: String
-    var shortcut: String? = nil
     var icon: MalmIconKind? = nil
     var tint: Color = MalmTheme.text
     var disabled: Bool = false
@@ -346,25 +402,21 @@ private struct EngineMenuRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 if let icon {
                     MalmIcon(kind: icon, size: 11)
                         .foregroundStyle(tint)
                 }
                 Text(title)
-                    .font(MalmTheme.sans(12))
+                    .font(MalmTheme.sans(12, .medium))
                     .foregroundStyle(tint)
                 Spacer(minLength: 8)
-                if let shortcut {
-                    Text(shortcut)
-                        .font(MalmTheme.sans(11))
-                        .foregroundStyle(MalmTheme.textMuted)
-                }
             }
-            .padding(9)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(hovering && !disabled ? Color.white.opacity(0.05) : Color.clear)
+                    .fill(hovering && !disabled ? Color.white.opacity(0.06) : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -376,7 +428,7 @@ private struct EngineMenuRow: View {
     }
 }
 
-// MARK: - Footer Status Line (29 pt high)
+// MARK: - Footer Status Line (29 pt high, minimal & crisp)
 
 private struct FooterStatusLine: View {
     @Bindable var store: MalmStore
@@ -405,13 +457,11 @@ private struct FooterStatusLine: View {
             .focusEffectDisabled()
             .onHover { hoveringAddr = $0 }
 
-            Text("Metal · \(store.gpuName)")
-
             Spacer()
 
             Text("v\(store.engineVersion)")
         }
-        .font(MalmTheme.mono(10))
+        .font(MalmTheme.mono(10.5))
         .foregroundStyle(MalmTheme.textFooter)
         .padding(.horizontal, 17)
         .frame(height: MalmTheme.footerHeight)

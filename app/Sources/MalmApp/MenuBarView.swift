@@ -30,12 +30,6 @@ struct MenuBarView: View {
                 PopoverCommandRow(title: "Open Chat", icon: .chat, shortcut: "⌘2") {
                     openMainWindow(tab: .chat)
                 }
-            }
-            .padding(5)
-
-            popoverSeparator
-
-            VStack(spacing: 1) {
                 PopoverCommandRow(
                     title: copiedURL ? "API URL copied" : "Copy API URL",
                     icon: .copy,
@@ -44,7 +38,7 @@ struct MenuBarView: View {
                     store.copyAPIURL()
                     copiedURL = true
                     Task {
-                        try? await Task.sleep(for: .seconds(1.5))
+                        try? await Task.sleep(for: .seconds(1.2))
                         copiedURL = false
                     }
                 }
@@ -103,15 +97,15 @@ struct MenuBarView: View {
         return HStack(spacing: 8) {
             HStack(spacing: 9) {
                 StatusDot(kind: store.footerDotKind, size: 7)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(MalmTheme.sans(12, .semibold))
                         .foregroundStyle(MalmTheme.text)
                         .lineLimit(1)
                     Text(subtitle)
-                        .font(MalmTheme.mono(10))
+                        .font(MalmTheme.mono(10.5))
                         .monospacedDigit()
-                        .foregroundStyle(Color(hex: 0x888582))
+                        .foregroundStyle(MalmTheme.textMuted)
                         .lineLimit(1)
                 }
             }
@@ -197,12 +191,12 @@ struct MenuBarView: View {
                         .foregroundStyle(MalmTheme.text)
                     Text("tok/s")
                         .font(MalmTheme.mono(11))
-                        .foregroundStyle(Color(hex: 0x999590))
+                        .foregroundStyle(MalmTheme.textMuted)
                 }
                 Spacer()
                 Text("Last decode")
-                    .font(MalmTheme.sans(10))
-                    .foregroundStyle(Color(hex: 0x777471))
+                    .font(MalmTheme.sans(10.5))
+                    .foregroundStyle(MalmTheme.textFaint)
             }
 
             SmallDotBarChart(
@@ -220,8 +214,8 @@ struct MenuBarView: View {
                 Spacer()
                 Text("0–\(Int(scaleMax)) tok/s")
             }
-            .font(MalmTheme.mono(9))
-            .foregroundStyle(Color(hex: 0x797572))
+            .font(MalmTheme.mono(10))
+            .foregroundStyle(MalmTheme.textAxis)
 
             VStack(spacing: 9) {
                 PopoverPairRow(
@@ -235,7 +229,7 @@ struct MenuBarView: View {
                 PopoverPairRow(label: "Drafts accepted", value: acceptStr)
                 PopoverPairRow(label: "Metal memory", value: memText)
             }
-            .padding(.top, 15)
+            .padding(.top, 14)
 
             MeterBar(fraction: memFrac, height: 4, gradient: true, popGradient: true)
                 .padding(.top, 9)
@@ -254,38 +248,41 @@ struct MenuBarView: View {
             return "Metal"
         }()
 
-        let coldStartSuffix: String = {
-            guard let sec = store.lastColdStartSeconds else { return "" }
-            return String(format: " Last cold start took %.1f seconds.", sec)
+        let noteText: String? = {
+            switch store.engineMode {
+            case .failed(let msg):
+                return msg
+            case .loading:
+                if let sec = store.lastColdStartSeconds {
+                    return String(format: "Last cold start took %.1f s.", sec)
+                }
+                return "Loading weights into unified memory…"
+            default:
+                if let sec = store.lastColdStartSeconds {
+                    return String(format: "Last cold start took %.1f s.", sec)
+                }
+                return nil
+            }
         }()
 
-        let noteText: String
-        let noteColor: Color
-        switch store.engineMode {
-        case .failed(let msg):
-            noteText = msg
-            noteColor = MalmTheme.failedText
-        case .loading:
-            noteText = "Loading the model into memory.\(coldStartSuffix)"
-            noteColor = Color(hex: 0x96928E)
-        default:
-            noteText = "Starting loads the model into memory.\(coldStartSuffix)"
-            noteColor = Color(hex: 0x96928E)
-        }
+        let noteColor: Color = {
+            if case .failed = store.engineMode { return MalmTheme.failedText }
+            return MalmTheme.textPairLabel
+        }()
 
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     MalmIcon(kind: .mark, size: 15)
                         .foregroundStyle(MalmTheme.text)
                     Text(store.modelName)
                         .font(MalmTheme.sans(12, .medium))
-                        .foregroundStyle(Color(hex: 0xE2DFDB))
+                        .foregroundStyle(MalmTheme.text)
                         .lineLimit(1)
                 }
                 Text(modelSubline)
-                    .font(MalmTheme.mono(10))
-                    .foregroundStyle(Color(hex: 0x888582))
+                    .font(MalmTheme.mono(10.5))
+                    .foregroundStyle(MalmTheme.textMuted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
@@ -298,16 +295,18 @@ struct MenuBarView: View {
                     .strokeBorder(MalmTheme.popoverChipBorder, lineWidth: 1)
             )
 
-            Text(noteText)
-                .font(MalmTheme.sans(11))
-                .lineSpacing(3.5)
-                .foregroundStyle(noteColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 8)
+            if let noteText {
+                Text(noteText)
+                    .font(MalmTheme.sans(11))
+                    .lineSpacing(3)
+                    .foregroundStyle(noteColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+            }
         }
         .padding(.horizontal, 13)
         .padding(.top, 4)
-        .padding(.bottom, 14)
+        .padding(.bottom, 13)
     }
 
     private var popoverSeparator: some View {
@@ -344,7 +343,7 @@ private struct PopoverPairRow: View {
         HStack(spacing: 6) {
             Text(label)
                 .font(MalmTheme.sans(11))
-                .foregroundStyle(Color(hex: 0x96928E))
+                .foregroundStyle(MalmTheme.textPairLabel)
             Spacer(minLength: 6)
             Text(value)
                 .font(MalmTheme.mono(11))
@@ -365,13 +364,13 @@ private struct PopoverPowerButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                MalmIcon(kind: icon, size: 9)
+                MalmIcon(kind: icon, size: 9.5)
                 Text(title)
-                    .font(MalmTheme.sans(10, primary ? .semibold : .regular))
+                    .font(MalmTheme.sans(11, primary ? .semibold : .medium))
             }
-            .foregroundStyle(primary ? Color(hex: 0x241005) : Color(hex: 0xD7D4D0))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .foregroundStyle(primary ? MalmTheme.accentInk : MalmTheme.textControl)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(
@@ -383,7 +382,7 @@ private struct PopoverPowerButton: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .strokeBorder(
-                        primary ? Color(hex: 0xFF974F) : MalmTheme.popoverControlBorder,
+                        primary ? MalmTheme.accentHover : MalmTheme.popoverControlBorder,
                         lineWidth: 1
                     )
             )
@@ -409,14 +408,14 @@ private struct PopoverCommandRow: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 MalmIcon(kind: icon, size: 14)
-                    .foregroundStyle(hovering ? Color.white : Color(hex: 0x96938F))
+                    .foregroundStyle(hovering ? Color.white : MalmTheme.textLabel)
                 Text(title)
                     .font(MalmTheme.sans(11.5))
-                    .foregroundStyle(hovering ? Color.white : Color(hex: 0xD9D6D2))
+                    .foregroundStyle(hovering ? Color.white : MalmTheme.textControl)
                 Spacer(minLength: 8)
                 Text(shortcut)
                     .font(MalmTheme.sans(11))
-                    .foregroundStyle(hovering ? Color.white : Color(hex: 0x777471))
+                    .foregroundStyle(hovering ? Color.white : MalmTheme.textFaint)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 7)

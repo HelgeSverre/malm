@@ -1059,6 +1059,17 @@ final class MalmStore {
         turns = session.turns
     }
 
+    func clearAllSavedChats() {
+        if isGenerating {
+            cancelGeneration()
+        }
+        savedChats.removeAll()
+        activeChatID = UUID()
+        turns = []
+        chatTitle = "New chat"
+        try? FileManager.default.removeItem(at: Self.chatsFileURL)
+    }
+
     // MARK: - Chat Streaming
 
     func estimateDraftTokens(draft: String, files: [AttachedTextFile]) -> Int {

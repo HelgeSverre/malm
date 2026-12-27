@@ -453,9 +453,15 @@ enum MarkdownParser {
 struct MarkdownMessageView: View {
     let text: String
     var streaming = false
+    var baseFontSize: CGFloat = 13
+    var muted = false
 
     private var blocks: [MarkdownBlock] {
         MarkdownParser.parse(text)
+    }
+
+    private var primaryInk: Color {
+        muted ? MalmTheme.textThinking : MalmTheme.textBody
     }
 
     private static var streamingCaret: AttributedString {
@@ -465,7 +471,7 @@ struct MarkdownMessageView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: muted ? 7 : 9) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
                 blockView(block, showCaret: streaming && idx == blocks.count - 1)
             }
@@ -477,17 +483,17 @@ struct MarkdownMessageView: View {
     private func blockView(_ block: MarkdownBlock, showCaret: Bool) -> some View {
         switch block {
         case .heading(let level, let text):
-            let size: CGFloat = level == 1 ? 17.5 : (level == 2 ? 15.5 : 14)
+            let size: CGFloat = level == 1 ? (baseFontSize + 4) : (level == 2 ? (baseFontSize + 2) : (baseFontSize + 1))
             Text(MarkdownParser.inlineAttributed(text, size: size))
                 .font(MalmTheme.sans(size, .semibold))
-                .foregroundStyle(level >= 3 ? MalmTheme.text2 : MalmTheme.text)
-                .padding(.top, 3)
+                .foregroundStyle(muted ? MalmTheme.textBody : (level >= 3 ? MalmTheme.textBody : MalmTheme.text))
+                .padding(.top, 2)
 
         case .paragraph(let text):
-            let attr = MarkdownParser.inlineAttributed(text, size: 13)
+            let attr = MarkdownParser.inlineAttributed(text, size: baseFontSize)
             Text(showCaret ? attr + Self.streamingCaret : attr)
-                .foregroundStyle(MalmTheme.textBody)
-                .lineSpacing(5)
+                .foregroundStyle(primaryInk)
+                .lineSpacing(muted ? 3.5 : 5)
                 .fixedSize(horizontal: false, vertical: true)
 
         case .code(let language, let code):
@@ -503,13 +509,13 @@ struct MarkdownMessageView: View {
                                 .foregroundStyle(checked ? MalmTheme.accent : MalmTheme.muted)
                         } else {
                             Text(ordered ? "\(start + i)." : "•")
-                                .font(MalmTheme.mono(11))
-                                .foregroundStyle(Color(hex: 0x938E88))
+                                .font(MalmTheme.mono(max(10.5, baseFontSize - 2)))
+                                .foregroundStyle(MalmTheme.textMuted)
                                 .frame(minWidth: ordered ? 18 : 8, alignment: .trailing)
                         }
-                        Text(MarkdownParser.inlineAttributed(item.text, size: 13))
-                            .foregroundStyle(MalmTheme.textBody)
-                            .lineSpacing(4.5)
+                        Text(MarkdownParser.inlineAttributed(item.text, size: baseFontSize))
+                            .foregroundStyle(primaryInk)
+                            .lineSpacing(muted ? 3.5 : 4.5)
                             .opacity(item.checked == true ? 0.65 : 1)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -522,8 +528,8 @@ struct MarkdownMessageView: View {
                     Label(alert.title, systemImage: alert.symbol)
                         .font(MalmTheme.sans(12, .semibold))
                         .foregroundStyle(alert.tint)
-                    Text(MarkdownParser.inlineAttributed(text, size: 13))
-                        .foregroundStyle(MalmTheme.textBody)
+                    Text(MarkdownParser.inlineAttributed(text, size: baseFontSize))
+                        .foregroundStyle(primaryInk)
                         .lineSpacing(4)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -533,8 +539,8 @@ struct MarkdownMessageView: View {
                 .background(RoundedRectangle(cornerRadius: MalmTheme.radiusRow).fill(alert.tint.opacity(0.08)))
                 .overlay(RoundedRectangle(cornerRadius: MalmTheme.radiusRow).strokeBorder(alert.tint.opacity(0.35), lineWidth: 1))
             } else {
-                Text(MarkdownParser.inlineAttributed(text, size: 13))
-                    .foregroundStyle(MalmTheme.textBody)
+                Text(MarkdownParser.inlineAttributed(text, size: baseFontSize))
+                    .foregroundStyle(primaryInk)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 12)

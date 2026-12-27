@@ -12,7 +12,7 @@ struct ChatView: View {
     @State private var showHistoryMenu: Bool = false
     @State private var isDragOver: Bool = false
     @State private var isComposerFocused: Bool = false
-    @State private var composerHeight: CGFloat = 87
+    @State private var composerHeight: CGFloat = 46
 
     private var draftTotalEstimate: Int {
         store.conversationBaseTokens + store.estimateDraftTokens(draft: draft, files: attachedFiles)
@@ -45,46 +45,31 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let sidePad: CGFloat = isNarrow ? 15 : 23
+
         HStack(spacing: 0) {
             // Left main chat column
-            ZStack(alignment: .topLeading) {
-                VStack(spacing: 0) {
-                    chatSubheader
-                        .padding(.horizontal, isNarrow ? 15 : 23)
+            VStack(spacing: 0) {
+                chatSubheader
+                    .padding(.horizontal, sidePad)
 
-                    messageLog
-                        .padding(.horizontal, isNarrow ? 15 : 23)
+                // ScrollView spans full width so scrollbar hugs the right column divider cleanly
+                messageLog(sidePad: sidePad)
 
-                    composerBox
-                        .padding(.horizontal, isNarrow ? 15 : 23)
+                composerBox
+                    .padding(.horizontal, sidePad)
 
-                    composerHintBar
-                        .padding(.horizontal, isNarrow ? 15 : 23)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(MalmTheme.background)
-
-                if showHistoryMenu {
-                    Color.black.opacity(0.001)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            showHistoryMenu = false
-                        }
-
-                    ChatHistoryDropdown(store: store, isPresented: $showHistoryMenu)
-                        .padding(.top, 44)
-                        .padding(.leading, isNarrow ? 15 : 23)
-                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
-                        .zIndex(10)
-                }
+                composerHintBar
+                    .padding(.horizontal, sidePad)
             }
-            .animation(.easeOut(duration: 0.14), value: showHistoryMenu)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(MalmTheme.background)
 
             Rectangle()
                 .fill(MalmTheme.line)
                 .frame(width: 1)
 
-            // Right inspector column (independently scrollable)
+            // Right inspector column
             ChatRightColumn(store: store, isNarrow: isNarrow)
         }
     }
@@ -97,13 +82,17 @@ struct ChatView: View {
                 showHistoryMenu.toggle()
             } label: {
                 MalmIcon(kind: .history, size: 15)
-                    .foregroundStyle(Color(hex: 0x898582))
+                    .foregroundStyle(MalmTheme.textMuted)
                     .padding(4)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .help("Chat history")
+            .popover(isPresented: $showHistoryMenu, arrowEdge: .bottom) {
+                ChatHistoryDropdown(store: store, isPresented: $showHistoryMenu)
+                    .preferredColorScheme(.dark)
+            }
 
             Text(store.chatTitle)
                 .font(MalmTheme.sans(12, .semibold))
@@ -119,6 +108,7 @@ struct ChatView: View {
                 draft = ""
                 attachedFiles = []
                 attachmentWarning = ""
+                composerHeight = 46
             }
         }
         .frame(height: 48)
@@ -129,7 +119,7 @@ struct ChatView: View {
 
     // MARK: - Scrollable Message Log
 
-    private var messageLog: some View {
+    private func messageLog(sidePad: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
@@ -155,7 +145,8 @@ struct ChatView: View {
                     Color.clear.frame(height: 8).id("chat-bottom")
                 }
                 .frame(maxWidth: MalmTheme.chatMaxWidth, alignment: .leading)
-                .padding(.top, 23)
+                .padding(.horizontal, sidePad)
+                .padding(.top, 20)
                 .padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
             }
@@ -198,7 +189,7 @@ struct ChatView: View {
                 measuredHeight: $composerHeight,
                 onSubmit: { submit() }
             )
-            .frame(height: min(max(composerHeight, 84), 260))
+            .frame(height: min(max(composerHeight, 46), 260))
             .padding(.bottom, 6)
 
             HStack(spacing: 8) {
@@ -225,7 +216,7 @@ struct ChatView: View {
                         }
                         .foregroundStyle(MalmTheme.accentInk)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6.5)
                         .background(
                             RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
                                 .fill(MalmTheme.accent)
@@ -240,7 +231,9 @@ struct ChatView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
         .frame(maxWidth: MalmTheme.chatMaxWidth)
         .background(
             RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
@@ -250,6 +243,8 @@ struct ChatView: View {
             RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
         )
+        .animation(MalmTheme.animFast, value: isComposerFocused)
+        .animation(MalmTheme.animFast, value: isDragOver)
         .onDrop(of: [.fileURL, .image], isTargeted: $isDragOver) { providers in
             handleDrop(providers: providers)
         }
@@ -268,9 +263,9 @@ struct ChatView: View {
             } else if hasDraftContent {
                 HStack(spacing: 0) {
                     Text("~\(MalmTheme.formatInt(draftTotalEstimate)) tokens · ")
-                        .foregroundStyle(Color(hex: 0x797570))
+                        .foregroundStyle(MalmTheme.textFaint)
                     if isOverContext {
-                        Text("over the 8,192 context. Remove a file or start a new chat.")
+                        Text("over 8,192 context. Remove a file or start a new chat.")
                             .foregroundStyle(MalmTheme.failedText)
                     } else if store.hasMeasuredPrefillSpeed {
                         let waitSec = Double(draftTotalEstimate) / store.lastPrefillTokS
@@ -287,12 +282,12 @@ struct ChatView: View {
             Spacer(minLength: 8)
 
             Text("⇧ Return for a new line")
-                .foregroundStyle(Color(hex: 0x797570))
+                .foregroundStyle(MalmTheme.textFaint)
         }
         .font(MalmTheme.sans(10.5))
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .padding(.horizontal, 1)
+        .padding(.top, 7)
+        .padding(.bottom, 10)
+        .padding(.horizontal, 2)
         .frame(maxWidth: MalmTheme.chatMaxWidth)
         .frame(maxWidth: .infinity)
     }
@@ -306,6 +301,7 @@ struct ChatView: View {
         draft = ""
         attachedFiles = []
         attachmentWarning = ""
+        composerHeight = 46
         store.send(prompt: q, files: files)
     }
 
@@ -371,7 +367,8 @@ private struct ChatTurnView: View {
     let liveElapsedSeconds: Double
     let onCopy: () -> Void
 
-    @State private var thoughtExpanded = false
+    // Thinking messages are shown by default and parsed as full Markdown
+    @State private var thoughtExpanded = true
 
     private var hasAnyTokens: Bool {
         turn.totalOutputTokens > 0
@@ -421,67 +418,74 @@ private struct ChatTurnView: View {
                     .strokeBorder(MalmTheme.userBubbleBorder, lineWidth: 1)
                 )
             }
-            .padding(.bottom, 20)
+            .padding(.bottom, 18)
 
             // Assistant reply
             VStack(alignment: .leading, spacing: 0) {
-                // Author header: orange mark + "malm"
                 HStack(spacing: 7) {
                     MalmIcon(kind: .mark, size: 15)
                         .foregroundStyle(MalmTheme.accent)
                     Text("malm")
                         .font(MalmTheme.sans(12, .semibold))
-                        .foregroundStyle(Color(hex: 0xEFEDEA))
+                        .foregroundStyle(MalmTheme.textBright)
                 }
-                .padding(.bottom, 6)
+                .padding(.bottom, 8)
 
-                // Thinking block (live or collapsed disclosure)
-                if isLive && streamingPhase == .thinking && !turn.reasoning.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Thinking · \(MalmTheme.formatInt(turn.thinkingTokens)) tokens")
-                            .font(MalmTheme.sans(11))
-                            .monospacedDigit()
-                            .foregroundStyle(MalmTheme.accent)
-                        Text(turn.reasoning)
-                            .font(MalmTheme.sans(11.5))
-                            .lineSpacing(4)
-                            .foregroundStyle(Color(hex: 0x888581))
-                            .textSelection(.enabled)
-                    }
-                    .padding(.vertical, 7)
-                } else if !turn.reasoning.isEmpty {
+                // Thinking block: always parsed as Markdown, shown by default, collapsible
+                if !turn.reasoning.isEmpty {
+                    let isStreamingThought = isLive && streamingPhase == .thinking
                     let thinkSec = turn.thinkingSeconds ?? (turn.decodeTokS.map { Double(turn.thinkingTokens) / max($0, 1) } ?? 0)
-                    VStack(alignment: .leading, spacing: 6) {
+                    let headerLabel = isStreamingThought
+                        ? "Thinking · \(MalmTheme.formatInt(turn.thinkingTokens)) tokens"
+                        : String(format: "Thought for %.2f s · %@ tokens", thinkSec, MalmTheme.formatInt(turn.thinkingTokens))
+
+                    VStack(alignment: .leading, spacing: 0) {
                         Button {
-                            withAnimation(.easeOut(duration: 0.14)) {
+                            withAnimation(MalmTheme.animFast) {
                                 thoughtExpanded.toggle()
                             }
                         } label: {
                             HStack(spacing: 6) {
                                 Text(thoughtExpanded ? "▾" : "▸")
                                     .font(MalmTheme.sans(10))
-                                Text(String(format: "Thought for %.2f s · %@ tokens", thinkSec, MalmTheme.formatInt(turn.thinkingTokens)))
-                                    .font(MalmTheme.sans(11))
+                                    .frame(width: 10, alignment: .leading)
+                                Text(headerLabel)
+                                    .font(MalmTheme.sans(11.5, isStreamingThought ? .medium : .regular))
                                     .monospacedDigit()
+                                Spacer(minLength: 0)
                             }
-                            .foregroundStyle(Color(hex: 0x888581))
+                            .foregroundStyle(isStreamingThought ? MalmTheme.accent : MalmTheme.textMuted)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
 
                         if thoughtExpanded {
-                            Text(turn.reasoning)
-                                .font(MalmTheme.sans(11.5))
-                                .lineSpacing(4)
-                                .foregroundStyle(Color(hex: 0x888581))
-                                .padding(.leading, 10)
-                                .padding(.vertical, 4)
-                                .textSelection(.enabled)
+                            Rectangle()
+                                .fill(MalmTheme.line)
+                                .frame(height: 1)
+
+                            MarkdownMessageView(
+                                text: turn.reasoning,
+                                streaming: isStreamingThought,
+                                baseFontSize: 12,
+                                muted: true
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
                         }
                     }
-                    .padding(.top, 5)
-                    .padding(.bottom, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(MalmTheme.thinkingCardBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(MalmTheme.line, lineWidth: 1)
+                    )
+                    .padding(.bottom, turn.content.isEmpty ? 0 : 12)
                 }
 
                 // Reply text (rich markdown)
@@ -489,7 +493,7 @@ private struct ChatTurnView: View {
                     MarkdownMessageView(text: turn.content, streaming: isLive && streamingPhase == .writingReply)
                 }
 
-                // Footer stats line
+                // Footer stats line (10.5 pt mono)
                 HStack(spacing: 12) {
                     if isLive {
                         if hasAnyTokens {
@@ -498,7 +502,7 @@ private struct ChatTurnView: View {
                                     .foregroundStyle(MalmTheme.accentSoft)
                             }
                             Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) tokens so far")
-                                .foregroundStyle(Color(hex: 0x777370))
+                                .foregroundStyle(MalmTheme.textFaint)
                         } else {
                             Text(String(format: "Reading %@ tokens · %.1f s", MalmTheme.formatInt(turn.promptTokens), liveElapsedSeconds))
                                 .foregroundStyle(MalmTheme.accentSoft)
@@ -521,15 +525,15 @@ private struct ChatTurnView: View {
                         }
                         if let ttft = turn.ttftSeconds {
                             Text(String(format: "%.2f s first token", ttft))
-                                .foregroundStyle(Color(hex: 0x777370))
+                                .foregroundStyle(MalmTheme.textFaint)
                         }
                         if turn.totalOutputTokens > 0 {
                             Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) output")
-                                .foregroundStyle(Color(hex: 0x777370))
+                                .foregroundStyle(MalmTheme.textFaint)
                         }
                         if turn.promptTokens > 0 {
                             Text("\(MalmTheme.formatInt(turn.promptTokens)) prompt")
-                                .foregroundStyle(Color(hex: 0x777370))
+                                .foregroundStyle(MalmTheme.textFaint)
                         }
 
                         if !turn.content.isEmpty {
@@ -537,11 +541,11 @@ private struct ChatTurnView: View {
                         }
                     }
                 }
-                .font(MalmTheme.mono(10))
+                .font(MalmTheme.mono(10.5))
                 .monospacedDigit()
-                .padding(.top, 11)
+                .padding(.top, 10)
             }
-            .padding(.bottom, 23)
+            .padding(.bottom, 22)
         }
     }
 }
@@ -553,7 +557,7 @@ private struct CopyIconButton: View {
     var body: some View {
         Button(action: action) {
             MalmIcon(kind: .copy, size: 12)
-                .foregroundStyle(hovering ? MalmTheme.text : Color(hex: 0x777777))
+                .foregroundStyle(hovering ? MalmTheme.text : MalmTheme.textFaint)
                 .padding(2)
                 .contentShape(Rectangle())
         }
@@ -656,7 +660,7 @@ private struct ChatRightColumn: View {
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
                 .foregroundStyle(MalmTheme.textKicker)
-                .padding(.bottom, 13)
+                .padding(.bottom, 12)
 
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(speedStr)
@@ -666,7 +670,7 @@ private struct ChatRightColumn: View {
                     .foregroundStyle(MalmTheme.text)
                 Text("tok/s")
                     .font(MalmTheme.mono(11))
-                    .foregroundStyle(Color(hex: 0x8B8783))
+                    .foregroundStyle(MalmTheme.textMuted)
             }
 
             SmallDotBarChart(
@@ -676,17 +680,17 @@ private struct ChatRightColumn: View {
                 gridLineCount: 3
             )
             .frame(height: 36)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
+            .padding(.top, 11)
+            .padding(.bottom, 13)
 
-            VStack(spacing: 11) {
+            VStack(spacing: 10) {
                 RightPairRow(label: "First token", value: firstTokStr)
                 RightPairRow(label: "Thinking tokens", value: thinkTokStr)
                 RightPairRow(label: "Reply tokens", value: replyTokStr)
                 RightPairRow(label: "Drafts accepted", value: draftsStr)
             }
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var contextBlock: some View {
@@ -705,7 +709,7 @@ private struct ChatRightColumn: View {
                     .font(MalmTheme.mono(10))
                     .foregroundStyle(MalmTheme.textKicker)
             }
-            .padding(.bottom, 13)
+            .padding(.bottom, 12)
 
             RightPairRow(
                 label: "Tokens used",
@@ -713,36 +717,28 @@ private struct ChatRightColumn: View {
             )
 
             MeterBar(fraction: Double(used) / Double(store.contextLimit), height: 5)
-                .padding(.vertical, 10)
+                .padding(.vertical, 9)
 
-            Text("\(MalmTheme.formatInt(remaining)) tokens remaining")
+            Text("\(MalmTheme.formatInt(remaining)) remaining")
                 .font(MalmTheme.sans(10.5))
-                .foregroundStyle(Color(hex: 0x7C7976))
+                .foregroundStyle(MalmTheme.textFaint)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var generationBlock: some View {
         let showRaise = (store.reasoningEffort == .high || store.reasoningEffort == .xhigh) && store.replyLimit < 2048
-        let limNote: String = {
-            if store.reasoningEffort == .off {
-                return "Thinking is disabled."
-            }
-            if showRaise {
-                return "Thinking uses the reply budget."
-            }
-            return "Thinking is included in the reply budget."
-        }()
         let isSampled = store.temperature > 0.0
+        let dropWidth: CGFloat = isNarrow ? 102 : 114
 
         return VStack(alignment: .leading, spacing: 0) {
             Text("GENERATION")
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
                 .foregroundStyle(MalmTheme.textKicker)
-                .padding(.bottom, 13)
+                .padding(.bottom, 12)
 
-            VStack(spacing: 11) {
+            VStack(spacing: 10) {
                 HStack {
                     Text("Reply limit")
                         .font(MalmTheme.sans(11.5))
@@ -757,7 +753,7 @@ private struct ChatRightColumn: View {
                             .init(value: 2048, label: "2,048 tokens"),
                             .init(value: 4096, label: "4,096 tokens"),
                         ],
-                        minWidth: isNarrow ? 94 : 108
+                        width: dropWidth
                     )
                 }
 
@@ -774,7 +770,7 @@ private struct ChatRightColumn: View {
                             .init(value: 0.7, label: "0.7"),
                             .init(value: 1.0, label: "1.0"),
                         ],
-                        minWidth: isNarrow ? 94 : 108
+                        width: dropWidth
                     )
                 }
 
@@ -790,35 +786,33 @@ private struct ChatRightColumn: View {
                             .init(value: 0.95, label: "0.95"),
                             .init(value: 1.0, label: "1.0"),
                         ],
-                        minWidth: isNarrow ? 94 : 108
+                        width: dropWidth
                     )
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(limNote)
-                    .foregroundStyle(Color(hex: 0x7C7976))
-
-                if showRaise {
-                    Button("Raise to 2,048") {
-                        store.replyLimit = 2048
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .foregroundStyle(MalmTheme.accentAction)
-                }
-
-                if isSampled {
-                    Text("Drafting is off above temperature 0, so decode is slower.")
+            if showRaise || isSampled {
+                VStack(alignment: .leading, spacing: 5) {
+                    if showRaise {
+                        Button("Thinking uses reply budget · Raise to 2,048") {
+                            store.replyLimit = 2048
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .foregroundStyle(MalmTheme.accentAction)
-                        .padding(.top, 2)
+                    }
+
+                    if isSampled {
+                        Text("Drafting off above temp 0")
+                            .foregroundStyle(MalmTheme.accentAction)
+                    }
                 }
+                .font(MalmTheme.sans(10.5))
+                .lineSpacing(2.5)
+                .padding(.top, 11)
             }
-            .font(MalmTheme.sans(10.5))
-            .lineSpacing(3)
-            .padding(.top, 13)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var systemPromptBlock: some View {
@@ -827,23 +821,23 @@ private struct ChatRightColumn: View {
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
                 .foregroundStyle(MalmTheme.textKicker)
-                .padding(.bottom, 13)
+                .padding(.bottom, 11)
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $store.systemPrompt)
-                    .font(MalmTheme.sans(11))
+                    .font(MalmTheme.sans(11.5))
                     .foregroundStyle(MalmTheme.text)
                     .lineSpacing(3)
                     .scrollContentBackground(.hidden)
                     .padding(6)
-                    .frame(minHeight: 104, maxHeight: 160)
+                    .frame(minHeight: 76, maxHeight: 140)
 
                 if store.systemPrompt.isEmpty {
-                    Text("Optional instructions for the model…")
-                        .font(MalmTheme.sans(11))
+                    Text("Optional instructions…")
+                        .font(MalmTheme.sans(11.5))
                         .foregroundStyle(MalmTheme.textPlaceholder)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 11) // Matches TextEditor 6 pt + internal 5 pt textContainer inset
+                        .padding(.vertical, 6)
                         .allowsHitTesting(false)
                 }
             }
@@ -855,13 +849,8 @@ private struct ChatRightColumn: View {
                 RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous)
                     .strokeBorder(MalmTheme.dropdownBorder, lineWidth: 1)
             )
-
-            Text("Sent before every message.")
-                .font(MalmTheme.sans(10.5))
-                .foregroundStyle(Color(hex: 0x7C7976))
-                .padding(.top, 7)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 }
 
@@ -877,7 +866,9 @@ private struct ChatHistoryDropdown: View {
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
                 .foregroundStyle(MalmTheme.textKicker)
-                .padding(8)
+                .padding(.horizontal, 9)
+                .padding(.top, 7)
+                .padding(.bottom, 4)
 
             if store.savedChats.isEmpty {
                 Text("No saved chats yet")
@@ -902,6 +893,12 @@ private struct ChatHistoryDropdown: View {
                 .frame(maxHeight: 240)
             }
 
+            Rectangle()
+                .fill(MalmTheme.menuDivider)
+                .frame(height: 1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 4)
+
             HistoryRowButton(title: "Start a new chat", icon: .plus, isActive: false) {
                 store.startNewChat()
                 isPresented = false
@@ -909,15 +906,7 @@ private struct ChatHistoryDropdown: View {
         }
         .padding(6)
         .frame(width: 230)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(MalmTheme.historyMenu)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(MalmTheme.historyBorder, lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.6), radius: 18, y: 10)
+        .background(MalmTheme.historyMenu)
     }
 }
 
@@ -941,7 +930,8 @@ private struct HistoryRowButton: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(9)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(hovering ? Color.white.opacity(0.05) : Color.clear)
@@ -965,7 +955,7 @@ private struct NewChatButton: View {
                 Text("New chat")
                     .font(MalmTheme.sans(11))
             }
-            .foregroundStyle(hovering ? Color.white : Color(hex: 0xD7D4D0))
+            .foregroundStyle(hovering ? Color.white : MalmTheme.textControl)
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
@@ -974,7 +964,7 @@ private struct NewChatButton: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
-                    .strokeBorder(Color(hex: 0x30302F), lineWidth: 1)
+                    .strokeBorder(MalmTheme.popoverControlBorder, lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -991,22 +981,22 @@ private struct AttachmentChip: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            MalmIcon(kind: .file, size: 17)
+            MalmIcon(kind: .file, size: 16)
                 .foregroundStyle(MalmTheme.accent)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.filename)
                     .font(MalmTheme.sans(11))
-                    .foregroundStyle(Color(hex: 0xDAD4CE))
+                    .foregroundStyle(MalmTheme.textControl)
                     .lineLimit(1)
                 Text("~\(MalmTheme.formatInt(file.estimatedTokens)) tokens")
-                    .font(MalmTheme.mono(9))
-                    .foregroundStyle(Color(hex: 0x867C74))
+                    .font(MalmTheme.mono(10))
+                    .foregroundStyle(MalmTheme.textMuted)
             }
 
             Button(action: onRemove) {
                 MalmIcon(kind: .x, size: 12)
-                    .foregroundStyle(hoveringRemove ? MalmTheme.text : Color(hex: 0x8A827B))
+                    .foregroundStyle(hoveringRemove ? MalmTheme.text : MalmTheme.textMuted)
                     .padding(2)
             }
             .buttonStyle(.plain)
@@ -1015,7 +1005,7 @@ private struct AttachmentChip: View {
             .help("Remove \(file.filename)")
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(MalmTheme.attachmentBg)
@@ -1040,7 +1030,7 @@ private struct ComposerControlButton: View {
                 Text(title)
                     .font(MalmTheme.sans(11))
             }
-            .foregroundStyle(hovering ? Color.white : Color(hex: 0xD7D4D0))
+            .foregroundStyle(hovering ? Color.white : MalmTheme.textControl)
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
@@ -1067,11 +1057,13 @@ private struct ThinkingEffortSegment: View {
             ForEach(ReasoningEffort.allCases) { effort in
                 let active = selection == effort
                 Button {
-                    selection = effort
+                    withAnimation(MalmTheme.animFast) {
+                        selection = effort
+                    }
                 } label: {
                     Text(effort.label)
                         .font(MalmTheme.sans(10.5, active ? .medium : .regular))
-                        .foregroundStyle(active ? MalmTheme.thinkingSelectedText : Color(hex: 0x898581))
+                        .foregroundStyle(active ? MalmTheme.thinkingSelectedText : MalmTheme.textMuted)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
@@ -1091,7 +1083,7 @@ private struct ThinkingEffortSegment: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color(hex: 0x2B2928), lineWidth: 1)
+                .strokeBorder(MalmTheme.segmentBorder, lineWidth: 1)
         )
     }
 }
@@ -1108,18 +1100,25 @@ private struct SendActionButton: View {
                     .font(MalmTheme.sans(12, .semibold))
                 MalmIcon(kind: .up, size: 11)
             }
-            .foregroundStyle(MalmTheme.accentInk)
+            .foregroundStyle(enabled ? MalmTheme.accentInk : MalmTheme.stopped)
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6.5)
             .background(
                 RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
-                    .fill(hovering && enabled ? MalmTheme.accentHover : MalmTheme.accent)
+                    .fill(
+                        enabled
+                            ? (hovering ? MalmTheme.accentHover : MalmTheme.accent)
+                            : MalmTheme.controlDisabled
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .strokeBorder(enabled ? Color.clear : MalmTheme.controlDisabledBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .disabled(!enabled)
-        .opacity(enabled ? 1.0 : 0.4)
         .onHover { hovering = $0 }
     }
 }
@@ -1216,7 +1215,7 @@ private struct ComposerTextView: NSViewRepresentable {
             guard let lm = tv.layoutManager, let tc = tv.textContainer else { return }
             lm.ensureLayout(for: tc)
             let used = lm.usedRect(for: tc).height + tv.textContainerInset.height * 2 + 8
-            let clamped = min(max(used, 84), 260)
+            let clamped = min(max(used, 46), 260)
             if abs(parent.measuredHeight - clamped) > 1 {
                 Task { @MainActor [weak self] in
                     self?.parent.measuredHeight = clamped
@@ -1268,7 +1267,7 @@ private final class SubmittingNSTextView: NSTextView {
     }
 }
 
-// MARK: - Simple Wrapping FlowLayout for Attachment Chips
+// MARK: - Wrapping FlowLayout for Attachment Chips
 
 private struct FlowLayout: Layout {
     var spacing: CGFloat = 7

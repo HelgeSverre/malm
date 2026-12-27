@@ -112,7 +112,6 @@ struct MonitorView: View {
         let base = selectedMetric.defaultMax
         let peak = visibleChartRequests.compactMap { selectedMetric.value(for: $0) }.max() ?? 0
         guard peak > base else { return base }
-        // Raise cleanly to a nice multiple of 4 steps
         let step: Double = switch selectedMetric {
         case .firstToken: 2.0
         case .cacheHits: 20.0
@@ -138,36 +137,39 @@ struct MonitorView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Left primary column
-            VStack(spacing: 0) {
-                metricsRow
-                    .padding(.horizontal, isNarrow ? 15 : 22)
+        GeometryReader { geo in
+            let chartHeight = min(max(geo.size.height * 0.28, 170), 280)
 
-                chartSection
-                    .padding(.horizontal, isNarrow ? 15 : 22)
+            HStack(spacing: 0) {
+                // Left primary column
+                VStack(spacing: 0) {
+                    metricsRow
+                        .padding(.horizontal, isNarrow ? 15 : 22)
 
-                requestsSection
-                    .padding(.horizontal, isNarrow ? 15 : 22)
-                    .frame(maxHeight: .infinity)
+                    chartSection(chartHeight: chartHeight)
+                        .padding(.horizontal, isNarrow ? 15 : 22)
+
+                    requestsSection
+                        .padding(.horizontal, isNarrow ? 15 : 22)
+                        .frame(maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MalmTheme.background)
+
+                Rectangle()
+                    .fill(MalmTheme.line)
+                    .frame(width: 1)
+
+                // Right inspector column
+                MonitorRightColumn(
+                    store: store,
+                    activeRequest: activeRequest,
+                    isLatestSelected: isLatestSelected,
+                    isNarrow: isNarrow
+                )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(MalmTheme.background)
-
-            Rectangle()
-                .fill(MalmTheme.line)
-                .frame(width: 1)
-
-            // Right inspector column (independently scrollable)
-            MonitorRightColumn(
-                store: store,
-                activeRequest: activeRequest,
-                isLatestSelected: isLatestSelected,
-                isNarrow: isNarrow
-            )
         }
         .onChange(of: store.requests.last?.id) { oldID, newID in
-            // Follow latest automatically if user had latest selected (or nothing selected)
             if selectedRequestID == nil || selectedRequestID == oldID {
                 selectedRequestID = newID
             }
@@ -190,14 +192,15 @@ struct MonitorView: View {
                     return "–"
                 }()
 
-                let subText: String = {
+                // Eliminate 4× repetitive "Last request": only show informative sub-labels
+                let subText: String? = {
                     if metric == .cacheHits {
                         return "Since start"
                     }
                     guard let req = activeRequest else {
-                        return "No requests yet"
+                        return "No requests"
                     }
-                    return isLatestSelected ? "Last request" : "Request #\(req.id)"
+                    return isLatestSelected ? nil : "Request #\(req.id)"
                 }()
 
                 MetricCardButton(
@@ -213,8 +216,8 @@ struct MonitorView: View {
                 }
             }
         }
-        .padding(.top, 18)
-        .padding(.bottom, 15)
+        .padding(.top, 16)
+        .padding(.bottom, 14)
         .overlay(alignment: .bottom) {
             Rectangle().fill(MalmTheme.line).frame(height: 1)
         }
@@ -222,9 +225,13 @@ struct MonitorView: View {
 
     // MARK: - Dotted Molten Bar Chart Section
 
-    private var chartSection: some View {
+    private func chartSection(chartHeight: CGFloat) -> some View {
         let maxV = chartScaleMax
-        let entries: [MainDotBarChart.Entry] = visibleChartRequests.map { req in
+        let visible = visibleChartRequests
+        let displayCount = min(visible.count, rangeLimit)
+        let startSlot = max(0, rangeLimit - displayCount)
+
+        let entries: [MainDotBarChart.Entry] = visible.map { req in
             let v = selectedMetric.value(for: req) ?? 0
             let formattedVal = selectedMetric.formatValue(selectedMetric.value(for: req))
             return MainDotBarChart.Entry(
@@ -233,6 +240,14 @@ struct MonitorView: View {
                 formattedTooltip: "#\(req.id)  ·  \(formattedVal) \(selectedMetric.unit)"
             )
         }
+
+        // Compute selected slot index for X-axis collision suppression
+        let selectedSlot: Int? = {
+            guard let selID = activeRequest?.id,
+                  let idx = visible.firstIndex(where: { $0.id == selID })
+            else { return nil }
+            return startSlot + idx
+        }()
 
         return VStack(alignment: .leading, spacing: 0) {
             // Chart header
@@ -244,13 +259,12 @@ struct MonitorView: View {
 
                 Spacer()
 
-                // Average legend
                 HStack(spacing: 6) {
                     DashedLegendLine()
                         .frame(width: 15, height: 1)
                     Text(chartAverage.map { "avg \(selectedMetric.formatValue($0)) \(selectedMetric.unit)" } ?? "no data")
-                        .font(MalmTheme.mono(10))
-                        .foregroundStyle(Color(hex: 0x8B8985))
+                        .font(MalmTheme.mono(10.5))
+                        .foregroundStyle(MalmTheme.textMuted)
                 }
 
                 // 24 / 48 / 96 segmented range control
@@ -262,9 +276,9 @@ struct MonitorView: View {
                             hoveredRequestID = nil
                         } label: {
                             Text("\(count)")
-                                .font(MalmTheme.sans(10))
+                                .font(MalmTheme.sans(10.5, active ? .medium : .regular))
                                 .monospacedDigit()
-                                .foregroundStyle(active ? Color(hex: 0xEFEDEA) : Color(hex: 0x858585))
+                                .foregroundStyle(active ? MalmTheme.textBright : MalmTheme.textMuted)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
                                 .background(
@@ -284,27 +298,22 @@ struct MonitorView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(Color(hex: 0x242424), lineWidth: 1)
+                        .strokeBorder(MalmTheme.line, lineWidth: 1)
                 )
             }
 
-            // Plot area: Y axis + Canvas
+            // Plot area: Y axis ticks centered on gridlines + Canvas
             HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text(selectedMetric.formatAxisTick(maxV))
-                    Spacer(minLength: 0)
-                    Text(selectedMetric.formatAxisTick(maxV * 0.75))
-                    Spacer(minLength: 0)
-                    Text(selectedMetric.formatAxisTick(maxV * 0.5))
-                    Spacer(minLength: 0)
-                    Text(selectedMetric.formatAxisTick(maxV * 0.25))
-                    Spacer(minLength: 0)
-                    Text("0")
-                }
-                .font(MalmTheme.mono(10))
-                .foregroundStyle(MalmTheme.textAxis)
-                .lineLimit(1)
-                .frame(width: 28, height: 196, alignment: .trailing)
+                YAxisColumn(
+                    ticks: [
+                        selectedMetric.formatAxisTick(maxV),
+                        selectedMetric.formatAxisTick(maxV * 0.75),
+                        selectedMetric.formatAxisTick(maxV * 0.5),
+                        selectedMetric.formatAxisTick(maxV * 0.25),
+                        "0",
+                    ],
+                    height: chartHeight
+                )
 
                 MainDotBarChart(
                     entries: entries,
@@ -316,21 +325,26 @@ struct MonitorView: View {
                 ) { pickedID in
                     selectedRequestID = pickedID
                 }
-                .frame(height: 196)
+                .frame(height: chartHeight)
             }
             .padding(.top, 16)
 
-            // X-axis ticks
+            // Right-aligned X-axis ticks with ±2-slot collision suppression around selected tick
             HStack(spacing: 0) {
                 let tickStep = max(1, rangeLimit / 8)
-                ForEach(0..<rangeLimit, id: \.self) { i in
-                    if i < visibleChartRequests.count {
-                        let req = visibleChartRequests[i]
-                        let showTick = (req.id % UInt64(tickStep) == 0) || i == 0 || req.id == activeRequest?.id
+                let minSep = rangeLimit >= 96 ? 3 : 2
+                ForEach(0..<rangeLimit, id: \.self) { slot in
+                    if slot >= startSlot, (slot - startSlot) < displayCount {
+                        let idx = slot - startSlot
+                        let req = visible[idx]
                         let isSel = req.id == activeRequest?.id
+                        let isStep = (req.id % UInt64(tickStep) == 0) || idx == 0
+                        let nearSelected = selectedSlot.map { !isSel && abs(slot - $0) <= minSep } ?? false
+                        let showTick = isSel || (isStep && !nearSelected)
+
                         Text(showTick ? "\(req.id)" : "")
                             .font(MalmTheme.mono(10))
-                            .foregroundStyle(isSel ? MalmTheme.selectedTickText : Color(hex: 0x77736F))
+                            .foregroundStyle(isSel ? MalmTheme.selectedTickText : MalmTheme.textAxis)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .frame(maxWidth: .infinity)
@@ -339,11 +353,11 @@ struct MonitorView: View {
                     }
                 }
             }
-            .padding(.leading, 36)
+            .padding(.leading, 38)
             .padding(.top, 9)
-            .frame(height: 20)
+            .frame(height: 18)
         }
-        .padding(.top, 18)
+        .padding(.top, 16)
         .padding(.bottom, 12)
         .overlay(alignment: .bottom) {
             Rectangle().fill(MalmTheme.line).frame(height: 1)
@@ -355,27 +369,26 @@ struct MonitorView: View {
     private var requestsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("Requests")
                         .font(MalmTheme.sans(12, .semibold))
                         .tracking(-0.1)
                         .foregroundStyle(MalmTheme.text)
                     Text("\(store.requests.count)")
-                        .font(MalmTheme.mono(10))
-                        .foregroundStyle(Color(hex: 0x777777))
+                        .font(MalmTheme.mono(10.5))
+                        .foregroundStyle(MalmTheme.textFaint)
                 }
 
                 Spacer()
 
-                // Filter input
                 HStack(spacing: 6) {
                     MalmIcon(kind: .search, size: 12)
-                        .foregroundStyle(Color(hex: 0x727272))
+                        .foregroundStyle(MalmTheme.textFaint)
                     TextField("Filter requests", text: $filterText)
                         .textFieldStyle(.plain)
                         .font(MalmTheme.sans(11))
-                        .foregroundStyle(Color(hex: 0xDDDDDD))
-                        .frame(width: 108)
+                        .foregroundStyle(MalmTheme.textControl)
+                        .frame(width: 112)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -388,13 +401,11 @@ struct MonitorView: View {
                         .strokeBorder(MalmTheme.searchBorder, lineWidth: 1)
                 )
             }
-            .padding(.top, 16)
+            .padding(.top, 14)
             .padding(.bottom, 10)
 
-            // Table header
             RequestTableHeaderRow(isNarrow: isNarrow)
 
-            // Scrollable table body (all requests)
             if filteredRequests.isEmpty {
                 VStack {
                     Text(store.requests.isEmpty
@@ -427,13 +438,36 @@ struct MonitorView: View {
     }
 }
 
+// MARK: - Y-Axis Aligned Directly on Gridlines
+
+private struct YAxisColumn: View {
+    let ticks: [String] // 5 ticks from top (0%) to bottom (100%)
+    let height: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.clear
+            ForEach(Array(ticks.enumerated()), id: \.offset) { idx, label in
+                let frac = CGFloat(idx) / CGFloat(max(ticks.count - 1, 1))
+                Text(label)
+                    .font(MalmTheme.mono(10))
+                    .foregroundStyle(MalmTheme.textAxis)
+                    .lineLimit(1)
+                    .frame(width: 30, alignment: .trailing)
+                    .position(x: 15, y: frac * height)
+            }
+        }
+        .frame(width: 30, height: height)
+    }
+}
+
 // MARK: - Monitor Subcomponents
 
 private struct MetricCardButton: View {
     let label: String
     let value: String
     let unit: String
-    let sublabel: String
+    let sublabel: String?
     let isActive: Bool
     let isFirst: Bool
     let isNarrow: Bool
@@ -451,7 +485,7 @@ private struct MetricCardButton: View {
                             .frame(width: 5, height: 5)
                     }
                     Text(label)
-                        .font(MalmTheme.sans(isNarrow ? 10 : 11))
+                        .font(MalmTheme.sans(isNarrow ? 10.5 : 11))
                         .foregroundStyle(isActive ? MalmTheme.accent : (hovering ? Color.white : MalmTheme.textLabel))
                         .lineLimit(1)
                 }
@@ -464,22 +498,26 @@ private struct MetricCardButton: View {
                         .foregroundStyle(MalmTheme.textBright)
                         .lineLimit(1)
                     Text(unit)
-                        .font(MalmTheme.mono(isNarrow ? 9 : 11))
-                        .foregroundStyle(Color(hex: 0x888582))
+                        .font(MalmTheme.mono(isNarrow ? 10 : 11))
+                        .foregroundStyle(MalmTheme.textMuted)
                 }
-                .padding(.top, 6)
+                .padding(.top, 5)
 
-                Text(sublabel)
-                    .font(MalmTheme.mono(isNarrow ? 9 : 10))
-                    .foregroundStyle(MalmTheme.textFaint)
+                Text(sublabel ?? " ")
+                    .font(MalmTheme.mono(10))
+                    .foregroundStyle(sublabel != nil ? MalmTheme.textFaint : .clear)
                     .lineLimit(1)
-                    .padding(.top, 5)
+                    .padding(.top, 4)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, isFirst ? 0 : (isNarrow ? 9 : 15))
-            .padding(.trailing, isNarrow ? 3 : 12)
-            .padding(.vertical, 2)
-            .background(hovering ? Color.white.opacity(0.03) : Color.clear)
+            .padding(.leading, isFirst ? 0 : (isNarrow ? 10 : 15))
+            .padding(.trailing, isNarrow ? 4 : 10)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hovering ? Color.white.opacity(0.03) : Color.clear)
+                    .padding(.leading, isFirst ? -4 : 4)
+            )
             .overlay(alignment: .leading) {
                 if !isFirst {
                     Rectangle().fill(MalmTheme.metricDivider).frame(width: 1)
@@ -499,7 +537,7 @@ private struct DashedLegendLine: View {
             var p = Path()
             p.move(to: CGPoint(x: 0, y: size.height / 2))
             p.addLine(to: CGPoint(x: size.width, y: size.height / 2))
-            ctx.stroke(p, with: .color(Color(hex: 0xB3ABA1)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            ctx.stroke(p, with: .color(MalmTheme.chartAvgLine), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
         }
     }
 }
@@ -510,17 +548,17 @@ private struct RequestTableHeaderRow: View {
     var body: some View {
         let hp: CGFloat = isNarrow ? 4 : 8
         HStack(spacing: 0) {
-            Text("ID").frame(width: isNarrow ? 48 : 62, alignment: .leading)
-            Text("Time").frame(width: isNarrow ? 74 : 92, alignment: .leading)
+            Text("ID").frame(width: isNarrow ? 48 : 58, alignment: .leading)
+            Text("Time").frame(maxWidth: .infinity, alignment: .leading)
             Text("Prompt").frame(maxWidth: .infinity, alignment: .trailing)
             Text("Output").frame(maxWidth: .infinity, alignment: .trailing)
             Text("First token").frame(maxWidth: .infinity, alignment: .trailing)
             Text("Prefill").frame(maxWidth: .infinity, alignment: .trailing)
             Text("Decode").frame(maxWidth: .infinity, alignment: .trailing)
-            Text("Accepted").frame(width: isNarrow ? 58 : 74, alignment: .trailing)
+            Text("Accepted").frame(width: isNarrow ? 58 : 72, alignment: .trailing)
         }
         .font(MalmTheme.sans(10.5))
-        .foregroundStyle(Color(hex: 0x84817E))
+        .foregroundStyle(MalmTheme.textKicker)
         .padding(.horizontal, hp)
         .padding(.vertical, 8)
         .overlay(alignment: .bottom) {
@@ -540,7 +578,7 @@ private struct RequestTableRow: View {
     var body: some View {
         let hp: CGFloat = isNarrow ? 4 : 8
         let baseColor = isSelected ? MalmTheme.selectedRowText : MalmTheme.textTable
-        let idColor = isSelected ? MalmTheme.accent : Color(hex: 0x85817E)
+        let idColor = isSelected ? MalmTheme.accent : MalmTheme.textKicker
         let decodeColor = isSelected ? MalmTheme.selectedRowDecode : baseColor
         let acceptStr = request.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "Off"
 
@@ -548,11 +586,11 @@ private struct RequestTableRow: View {
             HStack(spacing: 0) {
                 Text("#\(request.id)")
                     .foregroundStyle(idColor)
-                    .frame(width: isNarrow ? 48 : 62, alignment: .leading)
+                    .frame(width: isNarrow ? 48 : 58, alignment: .leading)
 
                 Text(request.timeString)
                     .foregroundStyle(baseColor)
-                    .frame(width: isNarrow ? 74 : 92, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("\(request.promptTokens)")
                     .foregroundStyle(baseColor)
@@ -576,7 +614,7 @@ private struct RequestTableRow: View {
 
                 Text(acceptStr)
                     .foregroundStyle(baseColor)
-                    .frame(width: isNarrow ? 58 : 74, alignment: .trailing)
+                    .frame(width: isNarrow ? 58 : 72, alignment: .trailing)
             }
             .font(MalmTheme.mono(11))
             .monospacedDigit()
@@ -646,7 +684,7 @@ private struct MonitorRightColumn: View {
                     .tracking(1)
                     .foregroundStyle(MalmTheme.accent)
             }
-            .padding(.bottom, 13)
+            .padding(.bottom, 12)
 
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(req.map { String(format: "%.2f", $0.totalSeconds) } ?? "–")
@@ -694,7 +732,7 @@ private struct MonitorRightColumn: View {
                 }
             }
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var resourcesBlock: some View {
@@ -736,7 +774,7 @@ private struct MonitorRightColumn: View {
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
                 .foregroundStyle(MalmTheme.textKicker)
-                .padding(.bottom, 13)
+                .padding(.bottom, 12)
 
             RightPairRow(
                 label: "Context",
@@ -744,24 +782,24 @@ private struct MonitorRightColumn: View {
             )
 
             MeterBar(fraction: ctxFrac, height: 5)
-                .padding(.top, 11)
+                .padding(.top, 10)
 
             RightPairRow(label: "Metal memory", value: memLabel)
-                .padding(.top, 19)
+                .padding(.top, 16)
 
             MeterBar(fraction: memFrac, height: 5, gradient: true)
-                .padding(.top, 11)
-                .padding(.bottom, 9)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
             Text(memNote)
                 .font(MalmTheme.sans(10.5))
-                .foregroundStyle(Color(hex: 0x797775))
+                .foregroundStyle(MalmTheme.textFaint)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var engineBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 9) {
             Text("ENGINE")
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
@@ -777,11 +815,11 @@ private struct MonitorRightColumn: View {
             RightPairRow(
                 label: "Vision",
                 value: store.stats?.visionReady == true ? "Ready" : "Unavailable",
-                valueColor: store.stats?.visionReady == true ? MalmTheme.ready : Color(hex: 0x777777)
+                valueColor: store.stats?.visionReady == true ? MalmTheme.ready : MalmTheme.textFaint
             )
             RightPairRow(label: "Version", value: store.engineVersion)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 
     private var sessionBlock: some View {
@@ -790,7 +828,7 @@ private struct MonitorRightColumn: View {
         let tokWritten = isUp ? store.stats.map { MalmTheme.formatUInt64($0.totalTokens) } ?? "0" : "–"
         let uptimeStr = store.uptimeSeconds.map { MalmTheme.formatUptime($0) } ?? "–"
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
             Text("SESSION")
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
@@ -801,7 +839,7 @@ private struct MonitorRightColumn: View {
             RightPairRow(label: "Tokens written", value: tokWritten)
             RightPairRow(label: "Uptime", value: uptimeStr)
         }
-        .padding(.vertical, 18)
+        .padding(.vertical, 16)
     }
 }
 

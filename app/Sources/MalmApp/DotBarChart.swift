@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Single-pass SwiftUI `Canvas` bar chart with the shared molten-ember vertical gradient
 /// (0% to 78% of chart height) and fine dotted square mask per `docs/design/README.md`.
+/// Bars are right-aligned so the newest request always anchors on the right edge.
 struct MainDotBarChart: View {
     struct Entry: Identifiable {
         let id: UInt64
@@ -23,9 +24,6 @@ struct MainDotBarChart: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let height = max(geo.size.height, 1)
-            let scaleX = width / viewBoxW
-            let scaleY = height / viewBoxH
             let slotW = viewBoxW / CGFloat(max(slotCount, 1))
             let barW: CGFloat = switch slotCount {
             case 24: 31.5
@@ -34,9 +32,8 @@ struct MainDotBarChart: View {
             }
             let rawOff = (slotW - barW) / 2.0
             let alignedOff = (rawOff / 3.5).rounded() * 3.5
-            // Align bars right-to-left if fewer than slotCount exist, or left-to-right starting at 0
-            // Match prototype: data.slice(-lim) maps index i directly into slot i
-            let displayCount = entries.count
+            let displayCount = min(entries.count, slotCount)
+            let startSlot = max(0, slotCount - displayCount)
 
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, size in
@@ -54,8 +51,10 @@ struct MainDotBarChart: View {
                     ctx.stroke(gridPath, with: .color(MalmTheme.chartGrid), lineWidth: 1)
 
                     // 2. Column highlight backgrounds for selected and hovered bars
-                    for (i, entry) in entries.enumerated() {
-                        let colX = CGFloat(i) * slotW * sx
+                    for i in 0..<displayCount {
+                        let entry = entries[i]
+                        let slot = startSlot + i
+                        let colX = CGFloat(slot) * slotW * sx
                         let colW = slotW * sx
                         if entry.id == hoveredID {
                             ctx.fill(
@@ -79,23 +78,23 @@ struct MainDotBarChart: View {
                             .init(color: MalmTheme.chartStop100, location: 1.0),
                         ])
                         let gradStart = CGPoint(x: 0, y: size.height)
-                        let gradEnd = CGPoint(x: 0, y: size.height * 0.22) // 78% up from bottom
+                        let gradEnd = CGPoint(x: 0, y: size.height * 0.22)
 
                         var dotMaskPath = Path()
                         let gridStep: CGFloat = 3.5
                         let dotSize: CGFloat = 2.6
                         let dotCorner: CGFloat = 0.5
-
                         var selectedCapRect: CGRect?
 
-                        for (i, entry) in entries.enumerated() {
+                        for i in 0..<displayCount {
+                            let entry = entries[i]
+                            let slot = startSlot + i
                             let clamped = min(max(entry.value / maxValue, 0), 1)
                             let barH = CGFloat(clamped) * viewBoxH
                             guard barH > 0.5 else { continue }
-                            let bx = CGFloat(i) * slotW + alignedOff
+                            let bx = CGFloat(slot) * slotW + alignedOff
                             let by = viewBoxH - barH
 
-                            // Generate clipped dots inside [bx, bx + barW] × [by, viewBoxH]
                             let startCol = Int(floor(bx / gridStep))
                             let endCol = Int(ceil((bx + barW) / gridStep))
                             let startRow = Int(floor(by / gridStep))
@@ -160,11 +159,11 @@ struct MainDotBarChart: View {
                 }
                 .allowsHitTesting(false)
 
-                // Interactive hit columns overlay
+                // Interactive hit columns overlay (right-aligned)
                 HStack(spacing: 0) {
-                    ForEach(0..<slotCount, id: \.self) { idx in
-                        if idx < displayCount {
-                            let entry = entries[idx]
+                    ForEach(0..<slotCount, id: \.self) { slot in
+                        if slot >= startSlot, (slot - startSlot) < displayCount {
+                            let entry = entries[slot - startSlot]
                             Color.clear
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -187,8 +186,9 @@ struct MainDotBarChart: View {
                 // Floating hover tooltip
                 if let hid = hoveredID, let hi = entries.firstIndex(where: { $0.id == hid }) {
                     let entry = entries[hi]
-                    let fraction = (CGFloat(hi) + 0.5) / CGFloat(max(slotCount, 1))
-                    let clampedFrac = min(max(fraction, 0.07), 0.93)
+                    let slot = startSlot + hi
+                    let fraction = (CGFloat(slot) + 0.5) / CGFloat(max(slotCount, 1))
+                    let clampedFrac = min(max(fraction, 0.08), 0.92)
                     Text(entry.formattedTooltip)
                         .font(MalmTheme.mono(11))
                         .foregroundStyle(MalmTheme.tooltipText)
@@ -203,22 +203,18 @@ struct MainDotBarChart: View {
                                 .strokeBorder(MalmTheme.tooltipBorder, lineWidth: 1)
                         )
                         .fixedSize()
-                        .position(x: width * clampedFrac, y: 10)
+                        .position(x: width * clampedFrac, y: 12)
                         .allowsHitTesting(false)
                 }
             }
-            .coordinateSpace(name: "chart")
-            // Keep unused scale vars quiet
             .accessibilityLabel("Metrics bar chart")
-            .onChange(of: slotCount) { _, _ in
-                _ = (scaleX, scaleY)
-            }
         }
     }
 }
 
 /// Compact dotted molten-ember bar chart used in the Chat right column (`216 × 36`)
 /// and Menu Bar popover (`216 × 63`). Dot mask: `1.7 pt` squares on `2.25 pt` grid.
+/// Bars are right-aligned so the newest sample anchors on the right edge.
 struct SmallDotBarChart: View {
     let values: [Double]
     let maxValue: Double
@@ -247,10 +243,11 @@ struct SmallDotBarChart: View {
             }
             ctx.stroke(gridPath, with: .color(MalmTheme.miniChartGrid), lineWidth: 0.7)
 
-            // 2. Dotted bars
+            // 2. Dotted bars (right-aligned to slot 23)
             let slice = Array(values.suffix(maxBars))
             guard !slice.isEmpty, maxValue > 0 else { return }
 
+            let startSlot = maxBars - slice.count
             let gradient = Gradient(stops: [
                 .init(color: MalmTheme.chartStop0, location: 0.0),
                 .init(color: MalmTheme.chartStop41, location: 0.41),
@@ -269,7 +266,8 @@ struct SmallDotBarChart: View {
                 let clamped = min(max(val / maxValue, 0), 1)
                 let barH = CGFloat(clamped) * viewBoxHeight
                 guard barH > 0.5 else { continue }
-                let bx = CGFloat(i) * barStep
+                let slot = startSlot + i
+                let bx = CGFloat(slot) * barStep
                 let by = viewBoxHeight - barH
 
                 let startCol = Int(floor(bx / gridStep))
