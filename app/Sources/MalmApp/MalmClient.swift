@@ -231,6 +231,28 @@ final class MalmStore {
     var isManagingDaemon = false
     var lastError: String?
     var messages: [ChatMessageItem] = []
+    var decodeHistory: [Double] = []
+    let hostMemoryMib: UInt64 = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
+
+    var sessionTurns: Int {
+        messages.filter { $0.role == "user" }.count
+    }
+
+    var sessionOutputTokens: Int {
+        messages.compactMap(\.tokenCount).reduce(0, +)
+    }
+
+    var sessionAvgTokS: Double? {
+        let vals = messages.compactMap(\.tokPerSec).filter { $0 > 0 }
+        guard !vals.isEmpty else { return nil }
+        return vals.reduce(0, +) / Double(vals.count)
+    }
+
+    var sessionAvgTtftMs: Double? {
+        let vals = messages.compactMap(\.ttftMs).filter { $0 > 0 }
+        guard !vals.isEmpty else { return nil }
+        return vals.reduce(0, +) / Double(vals.count)
+    }
 
     private(set) var isPopoverVisible = false
     private(set) var isChatVisible = false
@@ -315,6 +337,14 @@ final class MalmStore {
             stats = decoded
             isConnected = true
             lastError = nil
+            if decoded.decodeTokS > 0 {
+                if decodeHistory.last != decoded.decodeTokS || decoded.status == "generating" {
+                    decodeHistory.append(decoded.decodeTokS)
+                    if decodeHistory.count > 36 {
+                        decodeHistory.removeFirst(decodeHistory.count - 36)
+                    }
+                }
+            }
         } catch {
             isConnected = false
         }

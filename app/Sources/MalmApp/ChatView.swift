@@ -7,10 +7,11 @@ struct ChatView: View {
     @AppStorage("malm.reasoningEffort") private var reasoningEffortRaw = ReasoningEffort.off.rawValue
     @AppStorage("malm.systemPrompt") private var systemPrompt = ""
     @AppStorage("malm.showMetricsAlways") private var showMetricsAlways = false
+    @AppStorage("malm.showInspector") private var showInspector = true
+    @Environment(\.openSettings) private var openSettings
 
     @State private var draft = ""
     @State private var pendingImages: [AttachedImage] = []
-    @State private var showSystemPromptBar = false
     @State private var isDropTargeted = false
     @State private var keyMonitor: Any?
     @FocusState private var composerFocused: Bool
@@ -32,22 +33,25 @@ struct ChatView: View {
             headerBar
             Rectangle().fill(MalmTheme.border).frame(height: 1)
 
-            if showSystemPromptBar {
-                systemPromptEditor
-                Rectangle().fill(MalmTheme.border).frame(height: 1)
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    messageList
+                    if let err = store.lastError {
+                        errorBanner(err)
+                    }
+                    composerSection
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if showInspector {
+                    Rectangle().fill(MalmTheme.border).frame(width: 1)
+                    InspectorSidebarView(store: store)
+                }
             }
-
-            messageList
-
-            if let err = store.lastError {
-                errorBanner(err)
-            }
-
-            composerSection
         }
         .background(MalmTheme.surface)
         .ignoresSafeArea(.container, edges: .top)
-        .frame(minWidth: 680, minHeight: 500)
+        .frame(minWidth: 740, minHeight: 520)
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -125,29 +129,9 @@ struct ChatView: View {
 
             HStack(spacing: 5) {
                 if !store.isConnected {
-                    HeaderButton(
-                        title: "Start Engine",
-                        isActive: false
-                    ) {
+                    HeaderButton(title: "Start Engine", isActive: false) {
                         store.toggleDaemon()
                     }
-                }
-
-                HeaderButton(
-                    title: "System",
-                    isActive: showSystemPromptBar,
-                    showIndicatorDot: hasSystemPrompt
-                ) {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        showSystemPromptBar.toggle()
-                    }
-                }
-
-                HeaderButton(
-                    title: "Metrics",
-                    isActive: showMetricsAlways
-                ) {
-                    showMetricsAlways.toggle()
                 }
 
                 HeaderButton(
@@ -159,6 +143,25 @@ struct ChatView: View {
                     composerFocused = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
+
+                HeaderButton(
+                    title: "Settings",
+                    isActive: false,
+                    showIndicatorDot: hasSystemPrompt
+                ) {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openSettings()
+                }
+
+                HeaderButton(
+                    title: "Stats",
+                    isActive: showInspector
+                ) {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showInspector.toggle()
+                    }
+                }
+                .keyboardShortcut("\\", modifiers: .command)
             }
         }
         .padding(.leading, 78)
@@ -175,66 +178,6 @@ struct ChatView: View {
 
     private func shortGPUName(_ raw: String) -> String {
         raw.replacingOccurrences(of: "Apple ", with: "")
-    }
-
-    // MARK: - Multi-line System Prompt Drawer
-
-    private var systemPromptEditor: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                Text("System Prompt")
-                    .font(MalmTheme.sans(11.5, .semibold))
-                    .foregroundStyle(MalmTheme.text2)
-
-                Spacer()
-
-                if !systemPrompt.isEmpty {
-                    Button("Clear") {
-                        systemPrompt = ""
-                    }
-                    .buttonStyle(.plain)
-                    .font(MalmTheme.sans(11))
-                    .foregroundStyle(MalmTheme.muted)
-                }
-
-                Button("Done") {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        showSystemPromptBar = false
-                    }
-                    composerFocused = true
-                }
-                .buttonStyle(.plain)
-                .font(MalmTheme.sans(11, .medium))
-                .foregroundStyle(MalmTheme.text)
-            }
-
-            ZStack(alignment: .topLeading) {
-                TextEditor(text: $systemPrompt)
-                    .font(MalmTheme.sans(12.5))
-                    .foregroundStyle(MalmTheme.text)
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: 74, maxHeight: 150)
-
-                if systemPrompt.isEmpty {
-                    Text("Optional system instructions sent with each request…")
-                        .font(MalmTheme.sans(12.5))
-                        .foregroundStyle(MalmTheme.muted)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .allowsHitTesting(false)
-                }
-            }
-            .background(MalmTheme.ground, in: RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
-                    .strokeBorder(MalmTheme.borderStrong, lineWidth: 1)
-            )
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(MalmTheme.soft.opacity(0.7))
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -315,7 +258,7 @@ struct ChatView: View {
                 .foregroundStyle(MalmTheme.muted)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 140)
+        .padding(.top, 150)
     }
 
     // MARK: - Composer Card
