@@ -39,6 +39,16 @@ clean:
 wired-limit mb="26624":
     sudo sysctl iogpu.wired_limit_mb={{mb}}
 
+# ── models ────────────────────────────────────────────────────────────
+
+# Download Qwen4-35B-A3B split GGUF (backbone + engram) and MTP head into models/.
+[group('models')]
+fetch-model quant="UD-IQ4_XS":
+    mkdir -p models/Qwen4-35B-A3B
+    huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
+      --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" \
+      --local-dir models/Qwen4-35B-A3B
+
 # ── check ─────────────────────────────────────────────────────────────
 
 # Typecheck, ownership-check, and lint.
