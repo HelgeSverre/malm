@@ -11,6 +11,7 @@ pub struct ChatCompletionRequest {
     pub model: str = "qwen4-35b-a3b"
     pub messages: Vec<ChatMessage> = []
     pub stream: bool = false
+    pub max_tokens: u64 = 512
 }
 
 @derive(std.Json)
@@ -62,6 +63,17 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             total_tokens: 0,
         },
     }
+}
+
+pub fn format_qwen4_chat_prompt(messages: Vec<ChatMessage>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n")
+    for m in messages {
+        let role = if m.role == "developer" { "system" } else { m.role.clone() }
+        out.push_str("<|im_start|>$role\n${m.content}<|im_end|>\n")
+    }
+    out.push_str("<|im_start|>assistant\n<think></think>")
+    out.to_str() catch { std.Malformed => "<|im_start|>assistant\n<think></think>" }
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
@@ -200,16 +212,9 @@ priv fn build_stub_tokens(prompt: str, state: ServerState) -> Vec<str> {
         gpu,
         " ",
         "(${ws} MiB)] ",
-        "Pipeline ",
-        "connected. ",
+        "Stub mode (no model loaded). ",
         "Received: ",
-        "\"$preview\" ",
-        "— ",
-        "Qwen4-35B-A3B ",
-        "Metal ",
-        "kernels ",
-        "are ",
-        "next."
+        "\"$preview\""
     ]
 }
 
@@ -302,7 +307,137 @@ priv fn send_str(conn: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.
     std.sys.Net.send(conn, bs)?
 }
 
-priv fn serve_connection(move conn: std.os.Fd, mut state: ServerState) needs { std.sys.Net } {
+priv fn serve_qwen4_chat(
+    conn: std.os.Fd,
+    parsed: ChatCompletionRequest,
+    tok: Tokenizer,
+    eng: Qwen4EngineHandle,
+    mut state: ServerState
+) needs { std.sys.Net, Qwen4Sys } {
+    state.stats.status = "generating"
+    state.stats.total_requests += 1
+    let req_id = state.stats.total_requests
+    let max_new = if parsed.max_tokens > 0 && parsed.max_tokens <= 2048 { parsed.max_tokens } else { 512u64 }
+
+    qwen4_engine_reset(eng)
+    let prompt_str = format_qwen4_chat_prompt(parsed.messages)
+    let prompt_ids = tokenizer_encode(tok, prompt_str, true)
+
+    let t0 = std.perf.now_ns()
+    let next_tok: u32 = 0u32
+    let pos: u32 = 0u32
+    for i in 0..prompt_ids.len() {
+        let is_last = (i + 1 == prompt_ids.len())
+        next_tok = qwen4_engine_step(eng, prompt_ids[i], pos, is_last)
+        pos += 1u32
+    }
+    let t_first = std.perf.now_ns()
+    let pre_ns = t_first - t0
+    state.stats.ttft_ms = pre_ns.to_f64() / 1000000.0
+    if pre_ns > 0 {
+        state.stats.prefill_tok_s = (prompt_ids.len().to_f64() * 1000000000.0) / pre_ns.to_f64()
+    }
+
+    if parsed.stream {
+        let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        send_str(conn, sse_head) catch {
+            std.sys.IoError => {
+                state.stats.status = "ready"
+                return
+            }
+        }
+        let sent: u64 = 0
+        let t_dec = std.perf.now_ns()
+        for _ in 0..max_new {
+            if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                break
+            }
+            let piece = tokenizer_decode(tok, [next_tok])
+            let chunk = sse_chunk_line(req_id, parsed.model, piece)
+            send_str(conn, chunk) catch {
+                std.sys.IoError => {
+                    state.stats.status = "ready"
+                    return
+                }
+            }
+            sent += 1
+            next_tok = qwen4_engine_step(eng, next_tok, pos, true)
+            pos += 1u32
+        }
+        let stop = sse_stop_line(req_id, parsed.model)
+        send_str(conn, stop) catch {
+            std.sys.IoError => {
+                state.stats.status = "ready"
+                return
+            }
+        }
+        let dec_ns = std.perf.now_ns() - t_dec
+        if dec_ns > 0 && sent > 0 {
+            state.stats.decode_tok_s = (sent.to_f64() * 1000000000.0) / dec_ns.to_f64()
+        }
+        state.stats.total_tokens += sent
+    } else {
+        let acc = std.bytes.Bytes.with_capacity(1024)
+        let sent: u64 = 0
+        let t_dec = std.perf.now_ns()
+        for _ in 0..max_new {
+            if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                break
+            }
+            acc.push_str(tokenizer_decode(tok, [next_tok]))
+            sent += 1
+            next_tok = qwen4_engine_step(eng, next_tok, pos, true)
+            pos += 1u32
+        }
+        let dec_ns = std.perf.now_ns() - t_dec
+        if dec_ns > 0 && sent > 0 {
+            state.stats.decode_tok_s = (sent.to_f64() * 1000000000.0) / dec_ns.to_f64()
+        }
+        state.stats.total_tokens += sent
+        let full_text = acc.to_str() catch { std.Malformed => "<invalid-utf8>" }
+        let body = completion_json(req_id, parsed.model, full_text, prompt_ids.len(), sent)
+        send_str(conn, http_json_response("200 OK", body)) catch {
+            std.sys.IoError => {
+                state.stats.status = "ready"
+                return
+            }
+        }
+    }
+
+    let (ehits, emiss) = qwen4_engine_engram_stats(eng)
+    let etot = ehits + emiss
+    if etot > 0 {
+        state.stats.engram_hit_rate = ehits.to_f64() / etot.to_f64()
+    }
+    state.stats.status = "ready"
+}
+
+priv fn serve_connection_live(
+    move conn: std.os.Fd,
+    tok: Tokenizer,
+    eng: Qwen4EngineHandle,
+    mut state: ServerState
+) needs { std.sys.Net, Qwen4Sys } {
+    defer std.sys.Net.close_quiet(move conn)
+    let raw = read_full_http_request(conn) catch { std.sys.IoError | std.Malformed => return }
+    let .Some(req) = parse_http_request(raw) else { return }
+
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let parsed = std.json.decode<ChatCompletionRequest>(req.body) catch {
+            std.json.Bad => {
+                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
+                send_str(conn, err_resp) catch { std.sys.IoError => return }
+                return
+            }
+        }
+        serve_qwen4_chat(conn, parsed, tok, eng, mut state)
+        return
+    }
+    let resp = handle_buffered_route(req, mut state)
+    send_str(conn, resp) catch { std.sys.IoError => return }
+}
+
+priv fn serve_connection_stub(move conn: std.os.Fd, mut state: ServerState) needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move conn)
     let raw = read_full_http_request(conn) catch { std.sys.IoError | std.Malformed => return }
     let .Some(req) = parse_http_request(raw) else { return }
@@ -330,7 +465,6 @@ priv fn serve_connection(move conn: std.os.Fd, mut state: ServerState) needs { s
                     return
                 }
             }
-            let first = true
             let sent: u64 = 0
             for tok in tokens {
                 let chunk = sse_chunk_line(req_id, parsed.model, tok)
@@ -340,15 +474,9 @@ priv fn serve_connection(move conn: std.os.Fd, mut state: ServerState) needs { s
                         return
                     }
                 }
-                if first {
-                    let dt_first = std.perf.now_ns() - t0
-                    state.stats.ttft_ms = dt_first.to_f64() / 1000000.0
-                    first = false
-                }
                 sent += 1
             }
-            let stop = sse_stop_line(req_id, parsed.model)
-            send_str(conn, stop) catch {
+            send_str(conn, sse_stop_line(req_id, parsed.model)) catch {
                 std.sys.IoError => {
                     state.stats.status = "ready"
                     return
@@ -367,17 +495,40 @@ priv fn serve_connection(move conn: std.os.Fd, mut state: ServerState) needs { s
     send_str(conn, resp) catch { std.sys.IoError => return }
 }
 
-pub fn run_server(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_server_stub(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.localhost(port)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
 
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
-    std.sys.Stdio.write_out("malm server listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB)\n")?
+    std.sys.Stdio.write_out("malm server (stub) listening on http://127.0.0.1:$port\n")?
 
     loop (n: u64 = 0) {
         let conn = std.sys.Net.accept(listener)?
-        serve_connection(move conn, mut state)
+        serve_connection_stub(move conn, mut state)
+        continue(n + 1)
+    }
+}
+
+pub fn run_server_live(
+    port: u16,
+    gpu_name: str,
+    working_set_mib: u64,
+    max_buffer_mib: u64,
+    tok: Tokenizer,
+    eng: Qwen4EngineHandle
+) needs { std.sys.Net, std.sys.Stdio, Qwen4Sys } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
+    state.stats.backend = "qwen4-metal3"
+    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB)\n")?
+
+    loop (n: u64 = 0) {
+        let conn = std.sys.Net.accept(listener)?
+        serve_connection_live(move conn, tok, eng, mut state)
         continue(n + 1)
     }
 }

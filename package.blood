@@ -3,9 +3,9 @@ Package {
     version: "0.1.0"
     entry: "malm.main"
     ffi: Ffi {
-        symbols: ["malm_metal_*", "malm_io_*"]
+        symbols: ["malm_metal_*", "malm_io_*", "malm_qwen4_*"]
         macos: Link {
-            c_sources: ["metal/bridge.m"]
+            c_sources: ["metal/bridge.m", "metal/engram.c", "metal/qwen4_engine.m"]
             include_dirs: ["metal"]
             c_flags: ["-O3", "-fobjc-arc"]
             frameworks: ["Foundation", "Metal"]

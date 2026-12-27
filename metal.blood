@@ -156,6 +156,10 @@ pub fn metal_buf_handle(b: MetalBuffer) -> u64 {
     b.handle
 }
 
+pub fn metal_dev_ctx(dev: MetalDevice) -> u64 {
+    dev.ctx
+}
+
 pub fn metal_allocated_bytes(dev: MetalDevice) -> u64 needs { MetalSys } {
     MetalSys.device_allocated_bytes(dev.ctx)
 }

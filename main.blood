@@ -36,7 +36,58 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
         let args = std.os.args()
         if args.len() > 0 && args[0] == "serve" {
             let port = parse_port_arg(args)
-            run_server(port, name, ws_mb, max_buf_mb)?
+            let force_stub = false
+            for a in args {
+                if a == "--stub" {
+                    force_stub = true
+                }
+            }
+            if force_stub {
+                run_server_stub(port, name, ws_mb, max_buf_mb)?
+                return
+            }
+            let s1 = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            let s2 = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+            provide { IoSys, Qwen4Sys } {
+                let tok = load_tokenizer_from_gguf_file(s1) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                    TokenizerError.MissingVocab | TokenizerError.MalformedVocab => {
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                }
+                let s2_info = inspect_gguf_file(s2) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                }
+                std.sys.Stdio.write_out("malm: loading Qwen4-35B-A3B into 5 Metal slabs + MTLResidencySet...\n")?
+                let weights = load_weights_to_metal(dev, s1) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                    MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                }
+                let cache_bytes: u64 = 256u64 * 1024u64 * 1024u64
+                let eng = qwen4_engine_create(dev, weights, s2, s2_info.data_offset, 4096u32, cache_bytes) catch {
+                    EngineError.MissingTensor | EngineError.EngineInitFailed => {
+                        loaded_weights_free(dev, move weights)
+                        run_server_stub(port, name, ws_mb, max_buf_mb)?
+                        return
+                    }
+                }
+                defer loaded_weights_free(dev, move weights)
+                defer qwen4_engine_destroy(move eng)
+                run_server_live(port, name, ws_mb, max_buf_mb, tok, eng)?
+            }
             return
         }
         if args.len() > 1 && args[0] == "inspect" {
@@ -101,6 +152,97 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 loaded_weights_free(dev, move loaded)
                 std.sys.Stdio.write_out(
                     "malm load-check: loaded $n_tensors tensors (${total_mib} MiB) into $n_slabs Metal slabs + MTLResidencySet in ${dt_ms} ms (Metal currentAllocatedSize: ${alloc_mib} MiB)\n"
+                )?
+            }
+            return
+        }
+        if args.len() > 3 && args[0] == "generate" {
+            let shard1 = args[1].clone()
+            let shard2 = args[2].clone()
+            let prompt = args[3].clone()
+            let max_new: u64 = if args.len() > 4 { parse_u64_digits(args[4]) } else { 24u64 }
+            provide { IoSys, Qwen4Sys } {
+                let tok = load_tokenizer_from_gguf_file(shard1) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        std.sys.Stdio.write_out("malm generate: failed to read shard1 vocab\n")?
+                        return
+                    }
+                    TokenizerError.MissingVocab | TokenizerError.MalformedVocab => {
+                        std.sys.Stdio.write_out("malm generate: invalid vocab\n")?
+                        return
+                    }
+                }
+                let s2_info = inspect_gguf_file(shard2) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        std.sys.Stdio.write_out("malm generate: failed to inspect shard2 engram\n")?
+                        return
+                    }
+                }
+                let t_load = std.perf.now_ns()
+                let weights = load_weights_to_metal(dev, shard1) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        std.sys.Stdio.write_out("malm generate: failed to load shard1 weights\n")?
+                        return
+                    }
+                    MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                        std.sys.Stdio.write_out("malm generate: Metal allocation failed\n")?
+                        return
+                    }
+                }
+                let load_ms = (std.perf.now_ns() - t_load) / 1000000u64
+
+                // 256 MiB 4-way IQ4_NL Engram hot cache (~3.35M rows)
+                let cache_bytes: u64 = 256u64 * 1024u64 * 1024u64
+                let eng = qwen4_engine_create(dev, weights, shard2, s2_info.data_offset, 4096u32, cache_bytes) catch {
+                    EngineError.MissingTensor | EngineError.EngineInitFailed => {
+                        loaded_weights_free(dev, move weights)
+                        std.sys.Stdio.write_out("malm generate: engine init failed\n")?
+                        return
+                    }
+                }
+                qwen4_engine_reset(eng)
+
+                let prompt_ids = tokenizer_encode(tok, prompt, true)
+                let t_pre = std.perf.now_ns()
+                let next_tok: u32 = 0u32
+                let pos: u32 = 0u32
+                for i in 0..prompt_ids.len() {
+                    let is_last = (i + 1 == prompt_ids.len())
+                    next_tok = qwen4_engine_step(eng, prompt_ids[i], pos, is_last)
+                    pos += 1u32
+                }
+                let pre_ms = (std.perf.now_ns() - t_pre) / 1000000u64
+
+                let gen_ids: Vec<u32> = []
+                let t_dec = std.perf.now_ns()
+                for _ in 0..max_new {
+                    if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                        break
+                    }
+                    gen_ids.push(next_tok)
+                    let piece = tokenizer_decode(tok, [next_tok])
+                    std.sys.Stdio.write_out(piece) catch {
+                        std.sys.IoError => break
+                    }
+                    next_tok = qwen4_engine_step(eng, next_tok, pos, true)
+                    pos += 1u32
+                }
+                let dec_ns = std.perf.now_ns() - t_dec
+                let dec_ms = dec_ns / 1000000u64
+                let dec_tps: u64 = if dec_ns > 0 && gen_ids.len() > 0 {
+                    (gen_ids.len() * 1000000000u64) / dec_ns
+                } else {
+                    0u64
+                }
+                let (ehits, emiss) = qwen4_engine_engram_stats(eng)
+                let etot = ehits + emiss
+                let ehit_pct = if etot > 0 { (ehits * 100u64) / etot } else { 0u64 }
+
+                qwen4_engine_destroy(move eng)
+                loaded_weights_free(dev, move weights)
+
+                std.sys.Stdio.write_out(
+                    "\n---\n[malm] load=${load_ms}ms | prefill=${prompt_ids.len()}tok (${pre_ms}ms) | decode=${gen_ids.len()}tok (${dec_ms}ms, ~${dec_tps} tok/s) | engram_hit=${ehit_pct}% (${ehits}/${etot})\n"
                 )?
             }
             return

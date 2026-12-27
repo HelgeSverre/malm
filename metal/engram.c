@@ -1,0 +1,363 @@
+#include "engram.h"
+#include <arm_neon.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define ENGRAM_THREADS 8
+#define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
+#define ENGRAM_BLOCK_BYTES 18ULL // half d + 16 nibble bytes
+#define ENGRAM_HEADS 16
+#define ENGRAM_PLE_EOS 248044U
+
+static const uint64_t kMultipliers[3] = {
+    23703573157769ULL, 20109073645365ULL, 8052911324071ULL
+};
+
+static const uint64_t kHeadVocab[16] = {
+    10000019ULL, 10000079ULL, 10000103ULL, 10000121ULL,
+    10000139ULL, 10000141ULL, 10000169ULL, 10000189ULL,
+    10000223ULL, 10000229ULL, 10000247ULL, 10000253ULL,
+    10000261ULL, 10000271ULL, 10000303ULL, 10000339ULL
+};
+
+static const uint64_t kHeadOffsets[16] = {
+    0ULL, 10000019ULL, 20000098ULL, 30000201ULL,
+    40000322ULL, 50000461ULL, 60000602ULL, 70000771ULL,
+    80000960ULL, 90001183ULL, 100001412ULL, 110001659ULL,
+    120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL
+};
+
+static const float kIq4NlF[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+       1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+};
+
+static inline float fp16_bits_to_f32(uint16_t h) {
+    __fp16 v;
+    memcpy(&v, &h, sizeof(v));
+    return (float)v;
+}
+
+static inline void dequant_iq4_nl_row(const uint8_t *raw72, float *dst128) {
+    for (int blk = 0; blk < 4; ++blk) {
+        const uint8_t *b = raw72 + blk * 18;
+        uint16_t dh;
+        memcpy(&dh, b, 2);
+        float d = fp16_bits_to_f32(dh);
+        const uint8_t *qs = b + 2;
+        float *y = dst128 + blk * 32;
+        for (int j = 0; j < 16; ++j) {
+            uint8_t q = qs[j];
+            y[j]      = d * kIq4NlF[q & 0x0Fu];
+            y[j + 16] = d * kIq4NlF[q >> 4];
+        }
+    }
+}
+
+// 4-way set-associative quantized IQ4_NL cache entry (80 bytes/slot: 4B tag + 4B freq/lru + 72B row)
+typedef struct {
+    uint32_t row_id;   // 0xFFFFFFFF = empty
+    uint32_t touch;    // monotonic access stamp for LRU replacement within 4-way set
+    uint8_t  data[72];
+} EngramSlot;
+
+typedef struct {
+    MalmEngramPager *pager;
+    int worker_id;
+    uint8_t *scratch; // 16 KiB aligned, 8 KiB buffer for 4 KiB-aligned direct pread
+} EngramWorkerArg;
+
+struct MalmEngramPager {
+    int fd;
+    uint64_t data_offset;
+
+    // 4-way set-associative cache (num_sets is power of 2)
+    EngramSlot *slots;
+    uint64_t num_sets;
+    uint32_t clock_tick;
+
+    // 2-token sequence history for n-gram window
+    int32_t prev_tok[2]; // prev_tok[0] = t_{i-2}, prev_tok[1] = t_{i-1}
+
+    // Persistent 8-thread pool
+    pthread_t threads[ENGRAM_THREADS];
+    EngramWorkerArg wargs[ENGRAM_THREADS];
+    pthread_mutex_t mu;
+    pthread_cond_t  cv_work;
+    pthread_cond_t  cv_done;
+    int shutdown;
+
+    // Current batch job (up to 16 missed heads)
+    uint64_t job_gen;
+    int miss_count;
+    int miss_head[ENGRAM_HEADS];
+    uint32_t miss_row[ENGRAM_HEADS];
+    float *cur_dst;
+    uint8_t miss_raw[ENGRAM_HEADS][72];
+    atomic_int remaining_workers;
+    int active_workers;
+    int job_complete;
+    void (*on_done)(void *);
+    void *on_done_ctx;
+
+    uint64_t hits;
+    uint64_t misses;
+};
+
+static inline uint64_t hash_row_set(uint32_t row_id, uint64_t mask) {
+    uint64_t x = (uint64_t)row_id * 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 32;
+    return x & mask;
+}
+
+static int cache_lookup(MalmEngramPager *p, uint32_t row_id, float *dst128) {
+    if (!p->slots) return 0;
+    uint64_t set = hash_row_set(row_id, p->num_sets - 1);
+    EngramSlot *way = p->slots + set * 4;
+    for (int w = 0; w < 4; ++w) {
+        if (way[w].row_id == row_id) {
+            way[w].touch = ++p->clock_tick;
+            dequant_iq4_nl_row(way[w].data, dst128);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void cache_insert(MalmEngramPager *p, uint32_t row_id, const uint8_t *raw72) {
+    if (!p->slots) return;
+    uint64_t set = hash_row_set(row_id, p->num_sets - 1);
+    EngramSlot *way = p->slots + set * 4;
+    int victim = 0;
+    uint32_t oldest = 0xFFFFFFFFu;
+    for (int w = 0; w < 4; ++w) {
+        if (way[w].row_id == row_id || way[w].row_id == 0xFFFFFFFFu) {
+            victim = w;
+            break;
+        }
+        if (way[w].touch < oldest) {
+            oldest = way[w].touch;
+            victim = w;
+        }
+    }
+    way[victim].row_id = row_id;
+    way[victim].touch = ++p->clock_tick;
+    memcpy(way[victim].data, raw72, 72);
+}
+
+static void read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
+    uint64_t byte_off = data_offset + (uint64_t)row_id * ENGRAM_ROW_BYTES;
+    uint64_t aligned = byte_off & ~4095ULL;
+    uint64_t lead = byte_off - aligned;
+    size_t read_len = (lead + ENGRAM_ROW_BYTES <= 4096ULL) ? 4096ULL : 8192ULL;
+    ssize_t n = pread(fd, scratch, read_len, (off_t)aligned);
+    if (n >= (ssize_t)(lead + ENGRAM_ROW_BYTES)) {
+        memcpy(dst72, scratch + lead, ENGRAM_ROW_BYTES);
+    } else {
+        memset(dst72, 0, ENGRAM_ROW_BYTES);
+    }
+}
+
+static void *engram_worker_fn(void *arg) {
+    EngramWorkerArg *wa = (EngramWorkerArg *)arg;
+    MalmEngramPager *p = wa->pager;
+    uint64_t seen_gen = 0;
+
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->shutdown && p->job_gen == seen_gen) {
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->shutdown) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        seen_gen = p->job_gen;
+        int mcount = p->miss_count;
+        pthread_mutex_unlock(&p->mu);
+
+        // Strided work assignment across workers (0..7)
+        for (int idx = wa->worker_id; idx < mcount; idx += ENGRAM_THREADS) {
+            read_row_direct(p->fd, p->data_offset, p->miss_row[idx], wa->scratch, p->miss_raw[idx]);
+            dequant_iq4_nl_row(p->miss_raw[idx], p->cur_dst + p->miss_head[idx] * 128);
+        }
+
+        if (atomic_fetch_sub_explicit(&p->remaining_workers, 1, memory_order_acq_rel) == 1) {
+            // Last worker inserts into cache and signals completion (including Metal SharedEvent!)
+            for (int idx = 0; idx < mcount; ++idx) {
+                cache_insert(p, p->miss_row[idx], p->miss_raw[idx]);
+            }
+            if (p->on_done) {
+                p->on_done(p->on_done_ctx);
+            }
+            pthread_mutex_lock(&p->mu);
+            p->job_complete = 1;
+            pthread_cond_signal(&p->cv_done);
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
+    return NULL;
+}
+
+MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offset, uint64_t cache_bytes) {
+    int fd = open(shard2_path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "malm_engram: failed to open %s\n", shard2_path);
+        return NULL;
+    }
+    (void)fcntl(fd, F_NOCACHE, 1);
+#ifdef F_GLOBAL_NOCACHE
+    (void)fcntl(fd, F_GLOBAL_NOCACHE, 1);
+#endif
+    (void)fcntl(fd, F_RDAHEAD, 0);
+
+    MalmEngramPager *p = (MalmEngramPager *)calloc(1, sizeof(MalmEngramPager));
+    if (!p) { close(fd); return NULL; }
+    p->fd = fd;
+    p->data_offset = data_offset;
+    p->prev_tok[0] = -1;
+    p->prev_tok[1] = -1;
+    p->job_complete = 1;
+
+    // Power-of-2 number of 4-way sets
+    if (cache_bytes >= 320 * 1024) {
+        uint64_t max_sets = cache_bytes / (4ULL * sizeof(EngramSlot));
+        uint64_t sets = 1;
+        while ((sets << 1) <= max_sets) sets <<= 1;
+        p->slots = (EngramSlot *)malloc((size_t)(sets * 4ULL * sizeof(EngramSlot)));
+        if (p->slots) {
+            p->num_sets = sets;
+            for (uint64_t i = 0; i < sets * 4ULL; ++i) {
+                p->slots[i].row_id = 0xFFFFFFFFu;
+                p->slots[i].touch = 0;
+            }
+        }
+    }
+
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv_work, NULL);
+    pthread_cond_init(&p->cv_done, NULL);
+
+    for (int i = 0; i < ENGRAM_THREADS; ++i) {
+        p->wargs[i].pager = p;
+        p->wargs[i].worker_id = i;
+        if (posix_memalign((void **)&p->wargs[i].scratch, 16384, 8192) != 0) {
+            p->wargs[i].scratch = NULL;
+        }
+        pthread_create(&p->threads[i], NULL, engram_worker_fn, &p->wargs[i]);
+    }
+    return p;
+}
+
+void malm_engram_destroy(MalmEngramPager *p) {
+    if (!p) return;
+    malm_engram_wait(p);
+    pthread_mutex_lock(&p->mu);
+    p->shutdown = 1;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+    for (int i = 0; i < ENGRAM_THREADS; ++i) {
+        pthread_join(p->threads[i], NULL);
+        free(p->wargs[i].scratch);
+    }
+    pthread_mutex_destroy(&p->mu);
+    pthread_cond_destroy(&p->cv_work);
+    pthread_cond_destroy(&p->cv_done);
+    free(p->slots);
+    close(p->fd);
+    free(p);
+}
+
+void malm_engram_reset(MalmEngramPager *p) {
+    if (!p) return;
+    malm_engram_wait(p);
+    p->prev_tok[0] = -1;
+    p->prev_tok[1] = -1;
+}
+
+void malm_engram_wait(MalmEngramPager *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    while (!p->job_complete) {
+        pthread_cond_wait(&p->cv_done, &p->mu);
+    }
+    pthread_mutex_unlock(&p->mu);
+}
+
+void malm_engram_fetch_async(
+    MalmEngramPager *p,
+    uint32_t token_id,
+    float *dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+) {
+    malm_engram_wait(p);
+
+    // Exact Qwen4 PLE n-gram context window (resets predecessors on 248044, NOT on token_id itself)
+    uint64_t ctx[3];
+    ctx[0] = (uint64_t)token_id;
+    int cut = 0;
+    int32_t preds[2] = { p->prev_tok[1], p->prev_tok[0] }; // s=1 is t_{i-1}, s=2 is t_{i-2}
+    for (int s = 0; s < 2; ++s) {
+        if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
+            cut = 1;
+        }
+        ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
+    }
+    // Advance history
+    p->prev_tok[0] = p->prev_tok[1];
+    p->prev_tok[1] = (int32_t)token_id;
+
+    uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
+    uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
+
+    uint32_t rows[ENGRAM_HEADS];
+    for (int g = 0; g < 8; ++g) {
+        rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
+        rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
+    }
+
+    int mcount = 0;
+    for (int h = 0; h < ENGRAM_HEADS; ++h) {
+        if (cache_lookup(p, rows[h], dst_f32 + h * 128)) {
+            p->hits++;
+        } else {
+            p->misses++;
+            p->miss_head[mcount] = h;
+            p->miss_row[mcount] = rows[h];
+            mcount++;
+        }
+    }
+
+    if (mcount == 0) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+
+    p->miss_count = mcount;
+    p->cur_dst = dst_f32;
+    p->on_done = on_done;
+    p->on_done_ctx = on_done_ctx;
+    atomic_store_explicit(&p->remaining_workers, ENGRAM_THREADS, memory_order_release);
+
+    pthread_mutex_lock(&p->mu);
+    p->job_complete = 0;
+    p->job_gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+}
+
+void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out) {
+    if (!p) {
+        if (hits_out) *hits_out = 0;
+        if (misses_out) *misses_out = 0;
+        return;
+    }
+    if (hits_out) *hits_out = p->hits;
+    if (misses_out) *misses_out = p->misses;
+}

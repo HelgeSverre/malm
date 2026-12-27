@@ -1,0 +1,157 @@
+namespace malm
+
+@repr(C) @derive(Copy)
+pub struct TensorRefC {
+    pub slab_idx: u32
+    pub elem_type: u32
+    pub offset: u64
+}
+
+@derive(Copy)
+pub enum EngineError {
+    MissingTensor
+    EngineInitFailed
+}
+
+priv extern service Qwen4Sys {
+    fn create(
+        metal_ctx: u64,
+        slabs: [u64],
+        refs: [TensorRefC],
+        shard2_path: [u8],
+        shard2_data_offset: u64,
+        max_ctx: u32,
+        engram_cache_bytes: u64
+    ) -> u64 = "malm_qwen4_create"
+    fn destroy(eng: u64) = "malm_qwen4_destroy"
+    fn reset(eng: u64) = "malm_qwen4_reset"
+    fn step(eng: u64, token_id: u32, pos: u32, compute_logits: u32) -> u32 = "malm_qwen4_step"
+    fn engram_stats(eng: u64, mut hits: u64, mut misses: u64) = "malm_qwen4_engram_stats"
+}
+
+pub linear struct Qwen4EngineHandle {
+    priv handle: u64
+}
+
+pub const GLOBAL_SLOTS: u64 = 16
+pub const LAYER_STRIDE: u64 = 24
+pub const NUM_LAYERS: u64 = 40
+pub const TOTAL_TENSOR_SLOTS: u64 = 16 + 40 * 24
+
+priv fn lookup_ref(w: LoadedWeights, name: str) -> TensorRefC fails { EngineError } {
+    let .Some(idx) = w.index.get_cloned(name) else {
+        fail EngineError.MissingTensor
+    }
+    let loc = w.tensors[idx]
+    TensorRefC {
+        slab_idx: loc.slab_idx,
+        elem_type: loc.elem_type,
+        offset: loc.slab_offset,
+    }
+}
+
+pub fn build_qwen4_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { EngineError } {
+    let empty = TensorRefC { slab_idx: 0u32, elem_type: 0u32, offset: 0u64 }
+    let table = Vec.with_capacity<TensorRefC>(TOTAL_TENSOR_SLOTS)
+    for _ in 0..TOTAL_TENSOR_SLOTS {
+        table.push(empty)
+    }
+
+    table[0]  = lookup_ref(w, "token_embd.weight")?
+    table[1]  = lookup_ref(w, "output_hc_norm.weight")?
+    table[2]  = lookup_ref(w, "output_hc_down.weight")?
+    table[3]  = lookup_ref(w, "output_hc_up.weight")?
+    table[4]  = lookup_ref(w, "output.weight")?
+    table[5]  = lookup_ref(w, "blk.1.ple_key.weight")?
+    table[6]  = lookup_ref(w, "blk.1.ple_value.weight")?
+    table[7]  = lookup_ref(w, "blk.1.ple_norm_key.weight")?
+    table[8]  = lookup_ref(w, "blk.1.ple_norm_query.weight")?
+    table[9]  = lookup_ref(w, "blk.1.ple_norm_conv.weight")?
+    table[10] = lookup_ref(w, "blk.1.ple_conv1d.weight")?
+
+    for il in 0..NUM_LAYERS {
+        let base = GLOBAL_SLOTS + il * LAYER_STRIDE
+        table[base + 0]  = lookup_ref(w, "blk.$il.hc_attn_norm.weight")?
+        table[base + 1]  = lookup_ref(w, "blk.$il.hc_attn_down_inject.weight")?
+        table[base + 2]  = lookup_ref(w, "blk.$il.hc_attn_up.weight")?
+        table[base + 3]  = lookup_ref(w, "blk.$il.hc_ffn_norm.weight")?
+        table[base + 4]  = lookup_ref(w, "blk.$il.hc_ffn_down_inject.weight")?
+        table[base + 5]  = lookup_ref(w, "blk.$il.hc_ffn_up.weight")?
+        table[base + 6]  = lookup_ref(w, "blk.$il.ffn_gate_inp.weight")?
+        table[base + 7]  = lookup_ref(w, "blk.$il.ffn_gate_exps.weight")?
+        table[base + 8]  = lookup_ref(w, "blk.$il.ffn_up_exps.weight")?
+        table[base + 9]  = lookup_ref(w, "blk.$il.ffn_down_exps.weight")?
+        table[base + 10] = lookup_ref(w, "blk.$il.ffn_gate_inp_shexp.weight")?
+        table[base + 11] = lookup_ref(w, "blk.$il.ffn_gate_shexp.weight")?
+        table[base + 12] = lookup_ref(w, "blk.$il.ffn_up_shexp.weight")?
+        table[base + 13] = lookup_ref(w, "blk.$il.ffn_down_shexp.weight")?
+
+        if ((il + 1) % 4) != 0 {
+            table[base + 14] = lookup_ref(w, "blk.$il.attn_qkv_gate.weight")?
+            table[base + 15] = lookup_ref(w, "blk.$il.ssm_conv1d.weight")?
+            table[base + 16] = lookup_ref(w, "blk.$il.ssm_beta_alpha.weight")?
+            table[base + 17] = lookup_ref(w, "blk.$il.ssm_a")?
+            table[base + 18] = lookup_ref(w, "blk.$il.ssm_dt.bias")?
+            table[base + 19] = lookup_ref(w, "blk.$il.ssm_norm.weight")?
+            table[base + 20] = lookup_ref(w, "blk.$il.ssm_out.weight")?
+        } else {
+            table[base + 14] = lookup_ref(w, "blk.$il.attn_q.weight")?
+            table[base + 15] = lookup_ref(w, "blk.$il.attn_k.weight")?
+            table[base + 16] = lookup_ref(w, "blk.$il.attn_v.weight")?
+            table[base + 17] = lookup_ref(w, "blk.$il.attn_q_norm.weight")?
+            table[base + 18] = lookup_ref(w, "blk.$il.attn_k_norm.weight")?
+            table[base + 19] = lookup_ref(w, "blk.$il.attn_output.weight")?
+        }
+    }
+    table
+}
+
+pub fn qwen4_engine_create(
+    dev: MetalDevice,
+    w: LoadedWeights,
+    shard2_path: str,
+    shard2_data_offset: u64,
+    max_ctx: u32,
+    engram_cache_bytes: u64
+) -> Qwen4EngineHandle needs { Qwen4Sys } fails { EngineError } {
+    let table = build_qwen4_tensor_table(w)?
+    let slab_handles = Vec.with_capacity<u64>(w.slabs.len())
+    for i in 0..w.slabs.len() {
+        slab_handles.push(metal_buf_handle(w.slabs[i]))
+    }
+    let s2b: [u8] = shard2_path
+    let h = Qwen4Sys.create(
+        metal_dev_ctx(dev),
+        slab_handles,
+        table,
+        s2b,
+        shard2_data_offset,
+        max_ctx,
+        engram_cache_bytes
+    )
+    if h == 0 {
+        fail EngineError.EngineInitFailed
+    }
+    Qwen4EngineHandle { handle: h }
+}
+
+pub fn qwen4_engine_destroy(move eng: Qwen4EngineHandle) needs { Qwen4Sys } {
+    let Qwen4EngineHandle { handle } = eng
+    Qwen4Sys.destroy(handle)
+}
+
+pub fn qwen4_engine_reset(eng: Qwen4EngineHandle) needs { Qwen4Sys } {
+    Qwen4Sys.reset(eng.handle)
+}
+
+pub fn qwen4_engine_step(eng: Qwen4EngineHandle, token_id: u32, pos: u32, compute_logits: bool) -> u32 needs { Qwen4Sys } {
+    let flag: u32 = if compute_logits { 1u32 } else { 0u32 }
+    Qwen4Sys.step(eng.handle, token_id, pos, flag)
+}
+
+pub fn qwen4_engine_engram_stats(eng: Qwen4EngineHandle) -> (u64, u64) needs { Qwen4Sys } {
+    let hits: u64 = 0
+    let misses: u64 = 0
+    Qwen4Sys.engram_stats(eng.handle, mut hits, mut misses)
+    (hits, misses)
+}

@@ -10,16 +10,21 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build the development Blood engine binary.
+# Compile Metal 3 compute shaders to target/malm.metallib.
 [group('build')]
-@build:
+@metal:
     mkdir -p target
+    xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
+    xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
+
+# Build the development Blood engine binary + Metal shader library.
+[group('build')]
+@build: metal
     blood build malm.main -o target/malm
 
 # Build the M2-native optimized Blood engine binary (opt 3 + thin LTO).
 [group('build')]
-@release-build:
-    mkdir -p target
+@release-build: metal
     BLOOD_CPU=native blood build malm.main --opt 3 --lto thin -o target/malm-release
 
 # Build the development Malm.app bundle (Swift menubar/chat + engine).
