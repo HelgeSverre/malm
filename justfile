@@ -56,6 +56,11 @@ clean:
 @dev: app-build
     open -n "$MALM_ROOT/dist/Malm.app"
 
+# Inspect one or more GGUF files (metadata, quant breakdown, M2 Max slab plan).
+[group('run')]
+@inspect *paths: build
+    ./target/malm inspect "$@"
+
 # Raise macOS Metal wired memory cap (default 26 GiB for 32 GB M2 Max).
 [group('run')]
 wired-limit mb="26624":

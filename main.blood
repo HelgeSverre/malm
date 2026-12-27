@@ -39,6 +39,24 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             run_server(port, name, ws_mb, max_buf_mb)?
             return
         }
+        if args.len() > 1 && args[0] == "inspect" {
+            provide { IoSys } {
+                for i in 1..args.len() {
+                    let s = inspect_gguf_file(args[i]) catch {
+                        GgufLoadError.OpenFailed => {
+                            std.sys.Stdio.write_out("malm inspect: failed to open ${args[i]}\n")?
+                            continue
+                        }
+                        GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                            std.sys.Stdio.write_out("malm inspect: invalid GGUF ${args[i]}\n")?
+                            continue
+                        }
+                    }
+                    std.sys.Stdio.write_out(format_gguf_summary(s))?
+                }
+            }
+            return
+        }
 
         let gpu_sec = metal_self_check(dev) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {

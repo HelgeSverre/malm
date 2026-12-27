@@ -1,10 +1,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "bridge.h"
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     id<MTLDevice> device;
@@ -181,4 +184,40 @@ double malm_metal_dispatch_1d(
         double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
         return (gpu_dt > 0.0) ? gpu_dt : (malm_now_sec() - t0);
     }
+}
+
+int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache) {
+    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    char cpath[4096];
+    memcpy(cpath, path, (size_t)path_len);
+    cpath[path_len] = '\0';
+    int fd = open(cpath, O_RDONLY);
+    if (fd < 0) return -1;
+    if (nocache) {
+        (void)fcntl(fd, F_NOCACHE, 1);
+    }
+    return (int32_t)fd;
+}
+
+int64_t malm_io_file_size(int32_t fd) {
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len) {
+    if (fd < 0 || (!dst && len > 0)) return -1;
+    uint64_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, dst + done, (size_t)(len - done), (off_t)(offset + done));
+        if (n < 0) return -1;
+        if (n == 0) break;
+        done += (uint64_t)n;
+    }
+    return (int64_t)done;
+}
+
+void malm_io_close(int32_t fd) {
+    if (fd >= 0) close(fd);
 }

@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "malm.main"
     ffi: Ffi {
-        symbols: ["malm_metal_*"]
+        symbols: ["malm_metal_*", "malm_io_*"]
         macos: Link {
             c_sources: ["metal/bridge.m"]
             include_dirs: ["metal"]
@@ -11,4 +11,5 @@ Package {
             frameworks: ["Foundation", "Metal"]
         }
     }
+    deps: [Dep { name: "gguf", source: .Blood }]
 }

@@ -1,0 +1,291 @@
+namespace malm
+
+@derive(Copy)
+pub enum GgufLoadError {
+    OpenFailed
+    ReadFailed
+    HeaderTooLarge
+    InvalidGguf
+}
+
+priv extern service IoSys {
+    fn open_ro(path: [u8], nocache: u32) -> i32 = "malm_io_open_ro"
+    fn file_size(fd: i32) -> i64 = "malm_io_file_size"
+    fn pread(fd: i32, offset: u64, mut dst: [u8]) -> i64 = "malm_io_pread"
+    fn close(fd: i32) = "malm_io_close"
+}
+
+pub linear struct MFile {
+    priv fd: i32
+    pub size: u64
+}
+
+pub fn mfile_open(path: str, nocache: bool) -> MFile needs { IoSys } fails { GgufLoadError } {
+    let pb: [u8] = path
+    let nc: u32 = if nocache { 1u32 } else { 0u32 }
+    let fd = IoSys.open_ro(pb, nc)
+    if fd < 0 {
+        fail GgufLoadError.OpenFailed
+    }
+    let sz = IoSys.file_size(fd)
+    if sz < 0 {
+        IoSys.close(fd)
+        fail GgufLoadError.ReadFailed
+    }
+    MFile { fd, size: sz.to_u64() }
+}
+
+pub fn mfile_pread(f: MFile, offset: u64, mut dst: [u8]) -> u64 needs { IoSys } fails { GgufLoadError } {
+    let n = IoSys.pread(f.fd, offset, mut dst)
+    if n < 0 {
+        fail GgufLoadError.ReadFailed
+    }
+    n.to_u64()
+}
+
+pub fn mfile_close(move f: MFile) needs { IoSys } {
+    let MFile { fd, size: _ } = f
+    IoSys.close(fd)
+}
+
+pub fn ggml_type_name(ty: u32) -> str {
+    match ty {
+        0u32 => "F32"
+        1u32 => "F16"
+        2u32 => "Q4_0"
+        3u32 => "Q4_1"
+        6u32 => "Q5_0"
+        7u32 => "Q5_1"
+        8u32 => "Q8_0"
+        9u32 => "Q8_1"
+        10u32 => "Q2_K"
+        11u32 => "Q3_K"
+        12u32 => "Q4_K"
+        13u32 => "Q5_K"
+        14u32 => "Q6_K"
+        15u32 => "Q8_K"
+        16u32 => "IQ2_XXS"
+        17u32 => "IQ2_XS"
+        18u32 => "IQ3_XXS"
+        19u32 => "IQ1_S"
+        20u32 => "IQ4_NL"
+        21u32 => "IQ3_S"
+        22u32 => "IQ2_S"
+        23u32 => "IQ4_XS"
+        24u32 => "I8"
+        25u32 => "I16"
+        26u32 => "I32"
+        27u32 => "I64"
+        28u32 => "F64"
+        29u32 => "IQ1_M"
+        30u32 => "BF16"
+        _ => "TYPE_$ty"
+    }
+}
+
+@derive(Copy)
+pub struct TypeBucket {
+    pub elem_type: u32
+    pub count: u64
+    pub bytes: u64
+}
+
+pub struct GgufSummary {
+    pub path: str
+    pub file_size: u64
+    pub version: u32
+    pub arch: str
+    pub name: str
+    pub split_no: u64
+    pub split_count: u64
+    pub kv_count: u64
+    pub tensor_count: u64
+    pub data_offset: u64
+    pub alignment: u64
+    pub block_count: u64
+    pub embedding_length: u64
+    pub expert_count: u64
+    pub expert_used_count: u64
+    pub context_length: u64
+    pub resident_bytes: u64
+    pub engram_bytes: u64
+    pub engram_tensors: u64
+    pub metal_slabs_needed: u64
+    pub type_buckets: Vec<TypeBucket>
+    pub sample_tensors: Vec<str>
+}
+
+// Cap each Metal slab at 12 GiB (comfortably below M2 Max 16 GiB maxBufferLength).
+pub const METAL_SLAB_LIMIT_BYTES: u64 = 12u64 * 1024u64 * 1024u64 * 1024u64
+
+pub fn plan_metal_slabs(resident_bytes: u64, slab_limit: u64) -> u64 {
+    if resident_bytes == 0 || slab_limit == 0 {
+        return 0
+    }
+    (resident_bytes + slab_limit - 1) / slab_limit
+}
+
+priv fn add_type_bucket(mut buckets: Vec<TypeBucket>, elem_type: u32, byte_len: u64) {
+    for i in 0..buckets.len() {
+        if buckets[i].elem_type == elem_type {
+            buckets[i].count += 1
+            buckets[i].bytes += byte_len
+            return
+        }
+    }
+    buckets.push(TypeBucket { elem_type, count: 1, bytes: byte_len })
+}
+
+priv fn get_u64_or_u32(buf: [u8], key: str) -> u64 {
+    if gguf.get_u64(buf, key) is .Some(v) {
+        return v
+    }
+    if gguf.get_u32(buf, key) is .Some(v) {
+        return v.to_u64()
+    }
+    if gguf.get_u16(buf, key) is .Some(v) {
+        return v.to_u64()
+    }
+    0
+}
+
+pub fn inspect_gguf_header_bytes(path: str, buf: [u8], file_size: u64) -> GgufSummary fails { GgufLoadError } {
+    let info = gguf.inspect(buf, file_size)
+    if !info.is_ok() {
+        fail GgufLoadError.InvalidGguf
+    }
+
+    let arch = if info.arch is .Some(sp) {
+        sp.to_str(buf) ?? "unknown"
+    } else {
+        gguf.get_str(buf, "general.architecture") ?? "unknown"
+    }
+    let name = if info.name is .Some(sp) {
+        sp.to_str(buf) ?? "unnamed"
+    } else {
+        gguf.get_str(buf, "general.name") ?? "unnamed"
+    }
+
+    let split_no = get_u64_or_u32(buf, "split.no")
+    let split_count = get_u64_or_u32(buf, "split.count")
+    let block_count = get_u64_or_u32(buf, "$arch.block_count")
+    let embedding_length = get_u64_or_u32(buf, "$arch.embedding_length")
+    let expert_count = get_u64_or_u32(buf, "$arch.expert_count")
+    let expert_used_count = get_u64_or_u32(buf, "$arch.expert_used_count")
+    let context_length = get_u64_or_u32(buf, "$arch.context_length")
+
+    let buckets: Vec<TypeBucket> = []
+    let samples: Vec<str> = []
+    let resident_bytes: u64 = 0
+    let engram_bytes: u64 = 0
+    let engram_tensors: u64 = 0
+
+    let it = gguf.TensorIter.new(info)
+    loop (seen: u64 = 0) {
+        let .Some(t) = it.next(buf) else { break }
+        add_type_bucket(mut buckets, t.elem_type, t.byte_len)
+        let tname = t.name.to_str(buf) ?? "<non-utf8>"
+        let is_engram = tname.contains("per_layer_token_embd") || tname.contains("engram")
+        if is_engram {
+            engram_tensors += 1
+            engram_bytes += t.byte_len
+        } else {
+            resident_bytes += t.byte_len
+        }
+        if samples.len() < 12 || is_engram {
+            let ty_s = ggml_type_name(t.elem_type)
+            let mib = t.byte_len / (1024u64 * 1024u64)
+            let d0 = t.dims[0]
+            let d1 = t.dims[1]
+            let d2 = t.dims[2]
+            samples.push("  $tname | $ty_s | [${d0}, ${d1}, ${d2}] | ${mib} MiB (off ${t.offset})")
+        }
+        continue(seen + 1)
+    }
+
+    let slabs = plan_metal_slabs(resident_bytes, METAL_SLAB_LIMIT_BYTES)
+    GgufSummary {
+        path: path.clone(),
+        file_size,
+        version: info.version,
+        arch,
+        name,
+        split_no,
+        split_count,
+        kv_count: info.kv_count,
+        tensor_count: info.tensor_count,
+        data_offset: info.data_offset,
+        alignment: info.alignment,
+        block_count,
+        embedding_length,
+        expert_count,
+        expert_used_count,
+        context_length,
+        resident_bytes,
+        engram_bytes,
+        engram_tensors,
+        metal_slabs_needed: slabs,
+        type_buckets: buckets,
+        sample_tensors: samples,
+    }
+}
+
+pub fn inspect_gguf_file(path: str) -> GgufSummary needs { IoSys } fails { GgufLoadError } {
+    let f = mfile_open(path, false)?
+    defer mfile_close(move f)
+
+    let max_prefix: u64 = 64u64 * 1024u64 * 1024u64
+    let prefix_len: u64 = 4u64 * 1024u64 * 1024u64
+    if prefix_len > f.size {
+        prefix_len = f.size
+    }
+
+    loop (attempt: u64 = 0) {
+        if attempt >= 6 {
+            fail GgufLoadError.HeaderTooLarge
+        }
+        let buf = zero_bytes(prefix_len)
+        let got = mfile_pread(f, 0, mut buf)?
+        buf.truncate(got)
+        let info = gguf.inspect(buf, f.size)
+        if info.is_ok() {
+            return inspect_gguf_header_bytes(path, buf, f.size)?
+        }
+        if info.status != gguf.Status.NeedMoreBytes || prefix_len >= f.size || prefix_len >= max_prefix {
+            fail GgufLoadError.InvalidGguf
+        }
+        let next_len = prefix_len * 2
+        prefix_len = if next_len > f.size { f.size } else if next_len > max_prefix { max_prefix } else { next_len }
+        continue(attempt + 1)
+    }
+    fail GgufLoadError.HeaderTooLarge
+}
+
+pub fn format_gguf_summary(s: GgufSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let f_mib = s.file_size / (1024u64 * 1024u64)
+    let res_mib = s.resident_bytes / (1024u64 * 1024u64)
+    let eng_mib = s.engram_bytes / (1024u64 * 1024u64)
+    out.push_str("=== GGUF: ${s.path} ===\n")
+    out.push_str("  version: ${s.version} | size: ${f_mib} MiB | data_offset: ${s.data_offset} | align: ${s.alignment}\n")
+    out.push_str("  arch: ${s.arch} | name: ${s.name}\n")
+    if s.split_count > 0 {
+        out.push_str("  split: ${s.split_no + 1}/${s.split_count}\n")
+    }
+    out.push_str("  kv: ${s.kv_count} | tensors: ${s.tensor_count}\n")
+    if s.block_count > 0 || s.expert_count > 0 {
+        out.push_str("  model: layers=${s.block_count} dim=${s.embedding_length} experts=${s.expert_count} active=${s.expert_used_count} ctx=${s.context_length}\n")
+    }
+    out.push_str("  M2 Max plan: GPU resident=${res_mib} MiB (${s.metal_slabs_needed} Metal slabs <=12 GiB) | NVMe engram=${eng_mib} MiB (${s.engram_tensors} tensors)\n")
+    out.push_str("  quant breakdown:\n")
+    for b in s.type_buckets {
+        let tn = ggml_type_name(b.elem_type)
+        let bm = b.bytes / (1024u64 * 1024u64)
+        out.push_str("    $tn: ${b.count} tensors (${bm} MiB)\n")
+    }
+    out.push_str("  sample tensors:\n")
+    for line in s.sample_tensors {
+        out.push_str("$line\n")
+    }
+    out.to_str() catch { std.Malformed => "gguf summary formatting error\n" }
+}

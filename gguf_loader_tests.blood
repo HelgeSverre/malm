@@ -1,0 +1,65 @@
+namespace malm
+
+test "plan metal slabs respects 12 GiB cap" {
+    let lim = METAL_SLAB_LIMIT_BYTES
+    assert plan_metal_slabs(0, lim) == 0
+    assert plan_metal_slabs(1, lim) == 1
+    assert plan_metal_slabs(lim, lim) == 1
+    assert plan_metal_slabs(lim + 1, lim) == 2
+    assert plan_metal_slabs(20u64 * 1024u64 * 1024u64 * 1024u64, lim) == 2
+}
+
+test "ggml type names cover qwen4 quants" {
+    assert ggml_type_name(0u32) == "F32"
+    assert ggml_type_name(12u32) == "Q4_K"
+    assert ggml_type_name(20u32) == "IQ4_NL"
+    assert ggml_type_name(23u32) == "IQ4_XS"
+    assert ggml_type_name(30u32) == "BF16"
+}
+
+test "inspect minimal synthetic gguf v3 header" {
+    // Build a valid minimal GGUF v3 header with 1 KV ("general.architecture"="qwen4") and 1 F32 tensor ("blk.0.attn_norm.weight", [4])
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_u32_le(gguf.MAGIC_LE)
+    b.push_u32_le(3u32)        // version 3
+    b.push_u64_le(1u64)        // tensor_count = 1
+    b.push_u64_le(1u64)        // kv_count = 1
+
+    // KV 0: "general.architecture" = "qwen4" (string type = 8)
+    let k0 = "general.architecture"
+    b.push_u64_le(k0.len())
+    b.push_str(k0)
+    b.push_u32_le(8u32)
+    let v0 = "qwen4"
+    b.push_u64_le(v0.len())
+    b.push_str(v0)
+
+    // Tensor 0: "blk.0.attn_norm.weight", n_dims=1, dims=[4], type=F32(0), offset=0
+    let t0 = "blk.0.attn_norm.weight"
+    b.push_u64_le(t0.len())
+    b.push_str(t0)
+    b.push_u32_le(1u32)
+    b.push_u64_le(4u64)
+    b.push_u32_le(0u32)
+    b.push_u64_le(0u64)
+
+    // Pad to 32-byte alignment + 16 bytes of tensor payload
+    while (b.len() % 32) != 0 {
+        b.push_byte(0u8)
+    }
+    for _ in 0..16 {
+        b.push_byte(0u8)
+    }
+
+    let raw = b.view_of()
+    let summary = inspect_gguf_header_bytes("synthetic.gguf", raw, raw.len())?
+    assert summary.version == 3u32
+    assert summary.arch == "qwen4"
+    assert summary.tensor_count == 1
+    assert summary.resident_bytes == 16
+    assert summary.engram_bytes == 0
+    assert summary.metal_slabs_needed == 1
+    let text = format_gguf_summary(summary)
+    assert text.contains("arch: qwen4")
+    assert text.contains("blk.0.attn_norm.weight")
+}
