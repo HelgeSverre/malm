@@ -1,12 +1,15 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class MalmAppDelegate: NSObject, NSApplicationDelegate {
-    var onTerminate: (@MainActor () -> Void)?
+    var onLaunch: (() -> Void)?
+    var onTerminate: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        onLaunch?()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -18,28 +21,31 @@ final class MalmAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated {
-            onTerminate?()
-        }
+        onTerminate?()
     }
 }
 
 @main
 struct MalmApp: App {
     @NSApplicationDelegateAdaptor(MalmAppDelegate.self) private var delegate
-    @State private var store = MalmStore()
+    @State private var store: MalmStore
+
+    init() {
+        let s = MalmStore()
+        _store = State(initialValue: s)
+        delegate.onLaunch = {
+            s.ensureEngineRunningIfNeeded()
+        }
+        delegate.onTerminate = {
+            s.shutdownOwnedDaemon()
+        }
+    }
 
     var body: some Scene {
         Window("Malm", id: "chat") {
             ChatView(store: store)
-                .onAppear {
-                    delegate.onTerminate = { [store] in
-                        store.shutdownOwnedDaemon()
-                    }
-                    store.ensureEngineRunningIfNeeded()
-                }
         }
-        .defaultSize(width: 780, height: 580)
+        .defaultSize(width: 820, height: 620)
 
         MenuBarExtra {
             MenuBarView(store: store)
@@ -51,6 +57,8 @@ struct MalmApp: App {
                         .monospacedDigit()
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Malm")
         }
         .menuBarExtraStyle(.window)
     }

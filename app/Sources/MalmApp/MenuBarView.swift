@@ -4,6 +4,8 @@ import SwiftUI
 struct MenuBarView: View {
     @Bindable var store: MalmStore
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedURL = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -21,6 +23,12 @@ struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 300)
+        .onAppear {
+            store.setPopoverVisible(true)
+        }
+        .onDisappear {
+            store.setPopoverVisible(false)
+        }
     }
 
     private var header: some View {
@@ -84,11 +92,22 @@ struct MenuBarView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var engineButtonTitle: String {
+        if store.isManagingDaemon { return "Stop Engine" }
+        if store.isConnected { return "External Engine" }
+        return "Start Engine"
+    }
+
+    private var engineButtonIcon: String {
+        if store.isManagingDaemon { return "stop.fill" }
+        if store.isConnected { return "server.rack" }
+        return "play.fill"
+    }
+
     private var actions: some View {
         VStack(spacing: 6) {
             Button {
-                openWindow(id: "chat")
-                NSApp.activate(ignoringOtherApps: true)
+                openChatWindow()
             } label: {
                 Label("Open Chat", systemImage: "bubble.left.and.bubble.right")
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -99,8 +118,7 @@ struct MenuBarView: View {
                 Button {
                     store.toggleDaemon()
                 } label: {
-                    Label(store.isManagingDaemon ? "Stop Engine" : "Start Engine",
-                          systemImage: store.isManagingDaemon ? "stop.fill" : "play.fill")
+                    Label(engineButtonTitle, systemImage: engineButtonIcon)
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(store.isConnected && !store.isManagingDaemon)
@@ -108,8 +126,20 @@ struct MenuBarView: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString("http://127.0.0.1:7420/v1", forType: .string)
+                    copiedURL = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedURL = false
+                    }
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedURL ? "checkmark" : "doc.on.doc")
+                        if copiedURL {
+                            Text("Copied")
+                                .font(.caption)
+                        }
+                    }
+                    .foregroundStyle(copiedURL ? .green : .primary)
                 }
                 .help("Copy OpenAI API Base URL (http://127.0.0.1:7420/v1)")
             }
@@ -129,6 +159,15 @@ struct MenuBarView: View {
             }
             .padding(.top, 2)
         }
+    }
+
+    private func openChatWindow() {
+        dismiss()
+        for win in NSApp.windows where win.isVisible && win.title != "Malm" && win is NSPanel {
+            win.orderOut(nil)
+        }
+        openWindow(id: "chat")
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private var statusColor: Color {

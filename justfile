@@ -59,7 +59,7 @@ clean:
 # Launch the development Malm.app menubar & chat app.
 [group('run')]
 @dev: app-build
-    open -n "$MALM_ROOT/dist/Malm.app"
+    open "$MALM_ROOT/dist/Malm.app"
 
 # Inspect one or more GGUF files (metadata, quant breakdown, M2 Max slab plan).
 [group('run')]

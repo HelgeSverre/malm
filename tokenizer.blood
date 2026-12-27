@@ -67,7 +67,7 @@ priv fn is_direct_gpt2_byte(b: u32) -> bool {
     (b >= 33u32 && b <= 126u32) || (b >= 161u32 && b <= 172u32) || (b >= 174u32 && b <= 255u32)
 }
 
-priv fn build_gpt2_tables() -> (Vec<str>, Vec<i32>) {
+pub fn build_gpt2_tables() -> (Vec<str>, Vec<i32>) {
     let b2g = Vec.with_capacity<str>(256)
     let g2b = Vec.with_capacity<i32>(324)
     for _ in 0..324 {
