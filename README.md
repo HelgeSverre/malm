@@ -1,3 +1,5 @@
+![malm](assets/banner.png)
+
 # malm
 
 Hyper-optimized local LLM inference engine for **Qwen4-35B-A3B**, built specifically around the memory hierarchy and Metal 3 GPU of an **Apple M2 Max (38-core GPU, 32 GB unified memory @ 400 GB/s)**.
