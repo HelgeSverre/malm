@@ -76,6 +76,15 @@ uint32_t malm_qwen4_prefill_batch(
     uint32_t compute_last_logits
 );
 
+// Prefix-cached multi-turn prompt prefill: reuses live state or turn-boundary checkpoint
+// when `tokens` extends the cached conversation prefix, prefills only the new suffix,
+// and saves an updated checkpoint at the end of the prompt.
+uint32_t malm_qwen4_prefill_cached(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t compute_last_logits
+);
+
 // Embedded blk.40 MTP speculative decode round (greedy exact, bit-identical to malm_qwen4_step):
 // Drafts up to `max_draft` tokens (clamped to 1..4) via blk.40, verifies all K+1 tokens in one
 // batched 40-layer pass, rolls back GDN/PLE/Engram/QSA state on partial rejection, and writes

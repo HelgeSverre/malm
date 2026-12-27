@@ -27,6 +27,7 @@ priv extern service Qwen4Sys {
     fn reset(eng: u64) = "malm_qwen4_reset"
     fn step(eng: u64, token_id: u32, pos: u32, compute_logits: u32) -> u32 = "malm_qwen4_step"
     fn prefill_batch(eng: u64, tokens: [u32], pos0: u32, compute_last_logits: u32) -> u32 = "malm_qwen4_prefill_batch"
+    fn prefill_cached(eng: u64, tokens: [u32], compute_last_logits: u32) -> u32 = "malm_qwen4_prefill_cached"
     fn spec_step(eng: u64, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: [u32]) -> u32 = "malm_qwen4_spec_step"
     fn set_sampling(eng: u64, temperature: f32, top_p: f32, top_k: u32, seed: u64) = "malm_qwen4_set_sampling"
     fn engram_stats(eng: u64, mut hits: u64, mut misses: u64) = "malm_qwen4_engram_stats"
@@ -209,6 +210,11 @@ pub fn qwen4_engine_step(eng: Qwen4EngineHandle, token_id: u32, pos: u32, comput
 pub fn qwen4_engine_prefill_batch(eng: Qwen4EngineHandle, tokens: Vec<u32>, pos0: u32, compute_last_logits: bool) -> u32 needs { Qwen4Sys } {
     let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
     Qwen4Sys.prefill_batch(eng.handle, tokens, pos0, flag)
+}
+
+pub fn qwen4_engine_prefill_cached(eng: Qwen4EngineHandle, tokens: Vec<u32>, compute_last_logits: bool) -> u32 needs { Qwen4Sys } {
+    let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
+    Qwen4Sys.prefill_cached(eng.handle, tokens, flag)
 }
 
 pub fn qwen4_engine_spec_step(eng: Qwen4EngineHandle, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: Vec<u32>) -> u32 needs { Qwen4Sys } {

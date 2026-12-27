@@ -249,8 +249,11 @@ pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs
     }
 
     if !mmap_ok {
-        // Fallback: allocate shared Metal slabs + direct pread
+        // Fallback: allocate wired shared Metal slabs + direct F_NOCACHE pread (zero page-cache duplication!)
         free_buffer_vec(move slabs)
+        let f_nc = mfile_open(path, true)?
+        defer mfile_close(move f_nc)
+        let fd_nc = mfile_fd(f_nc)
         let fb_plan = build_weight_plan(header_buf, f.size, WEIGHT_SLAB_MAX_BYTES)?
         let fb_slabs = Vec.new_linear<MetalBuffer>()
         let fb_handles = Vec.with_capacity<u64>(fb_plan.slabs.len())
@@ -266,7 +269,7 @@ pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs
         }
         for loc in fb_plan.tensors {
             let sidx = loc.slab_idx.to_u64()
-            let _ = metal_buf_pread_fd(fb_slabs[sidx], loc.slab_offset, fd, loc.file_offset, loc.byte_len) catch {
+            let _ = metal_buf_pread_fd(fb_slabs[sidx], loc.slab_offset, fd_nc, loc.file_offset, loc.byte_len) catch {
                 MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
                     free_buffer_vec(move fb_slabs)
                     fail MetalError.InvalidRange

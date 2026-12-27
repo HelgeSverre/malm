@@ -616,13 +616,12 @@ priv fn serve_qwen4_chat(
     let in_think = effort != "off"
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
-    qwen4_engine_reset(eng)
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
-    let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
     let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, effort)
 
     let t0 = std.perf.now_ns()
-    let next_tok = qwen4_engine_prefill_batch(eng, prompt_ids, 0u32, true)
+    let next_tok = qwen4_engine_prefill_cached(eng, prompt_ids, true)
+    let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
     let pos: u32 = prompt_ids.len().to_u32()
     let t_first = std.perf.now_ns()
     let pre_ns = t_first - t0

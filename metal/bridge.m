@@ -128,6 +128,10 @@ uint64_t malm_metal_buf_alloc(uint64_t ctx_handle, uint64_t bytes) {
 
 uint64_t malm_metal_buf_mmap_fd(uint64_t ctx_handle, int32_t fd, uint64_t file_offset, uint64_t len) {
     if (!ctx_handle || fd < 0 || len == 0) return 0;
+    const char *env_mmap = getenv("MALM_USE_MMAP");
+    if (env_mmap && atoi(env_mmap) == 0) {
+        return 0;
+    }
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
         // Metal requires PROT_READ|PROT_WRITE for newBufferWithBytesNoCopy; MAP_PRIVATE keeps file pages clean & read-only on disk!
