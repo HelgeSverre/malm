@@ -28,6 +28,7 @@ uint64_t malm_metal_compile_kernel(
 void malm_metal_pipeline_free(uint64_t pipe_handle);
 
 uint64_t malm_metal_buf_alloc(uint64_t ctx_handle, uint64_t bytes);
+uint64_t malm_metal_buf_mmap_fd(uint64_t ctx_handle, int32_t fd, uint64_t file_offset, uint64_t len);
 void     malm_metal_buf_free(uint64_t buf_handle);
 int32_t  malm_metal_buf_write(uint64_t buf_handle, uint64_t offset, const uint8_t *src, uint64_t len);
 int32_t  malm_metal_buf_read(uint64_t buf_handle, uint64_t offset, uint8_t *dst, uint64_t len);

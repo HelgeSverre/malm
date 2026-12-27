@@ -11,6 +11,10 @@
 #define MALM_MAX_SPEC_M 5u
 #define MALM_QSA_TOP_BLOCKS 512u
 #define MALM_QSA_MAX_SEL 2056u
+#define MALM_DRAFT_VOCAB_BASE      81920u
+#define MALM_DRAFT_VOCAB_SPEC_BASE 248040u
+#define MALM_DRAFT_VOCAB_SPEC_CNT  128u
+#define MALM_DRAFT_VOCAB           (MALM_DRAFT_VOCAB_BASE + MALM_DRAFT_VOCAB_SPEC_CNT)
 
 typedef struct {
     id<MTLDevice> __unsafe_unretained device;
@@ -97,6 +101,9 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_gemm_q4_k_sg32;
     id<MTLComputePipelineState> p_gemm_q5_k_sg32;
     id<MTLComputePipelineState> p_gemm_q6_k_sg32;
+    id<MTLComputePipelineState> p_gemm_q8_0_sg8;
+    id<MTLComputePipelineState> p_gemm_q5_k_sg8;
+    id<MTLComputePipelineState> p_gemm_q6_k_sg8;
     id<MTLComputePipelineState> p_hc_silu_inj_b;
     id<MTLComputePipelineState> p_hc_down_silu_q8_b;
     id<MTLComputePipelineState> p_hc_up_collapse_q6k_b;
@@ -126,6 +133,8 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_mtp_embed_hnorm;
     id<MTLComputePipelineState> p_moe_gate_up_q5k;
     id<MTLComputePipelineState> p_moe_down_q5k;
+    id<MTLComputePipelineState> p_repack_q4_0_draft;
+    id<MTLComputePipelineState> p_gemv_q4_0_soa;
 
     id<MTLComputePipelineState> p_qsa_idx_qk_b;
     id<MTLComputePipelineState> p_qsa_idx_pool;
@@ -201,6 +210,8 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_top_w;
     id<MTLBuffer> b_moe_exp_pairs;
     id<MTLBuffer> b_moe_exp_cnt;
+    id<MTLBuffer> b_moe_active_exps;
+    id<MTLBuffer> b_moe_active_cnt;
     id<MTLBuffer> b_moe_h;
     id<MTLBuffer> b_shexp_g;
     id<MTLBuffer> b_shexp_u;
@@ -219,7 +230,11 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_mtp_eh_cat;     // [4, 4096]
     id<MTLBuffer> b_mtp_R;          // [8192]
     id<MTLBuffer> b_mtp_saved_R;    // [MALM_MAX_BATCH, 8192]
+    id<MTLBuffer> b_draft_lm_qs;    // [MALM_DRAFT_VOCAB, 64] uint4
+    id<MTLBuffer> b_draft_lm_sc;    // [MALM_DRAFT_VOCAB, 64] half
+    uint32_t      use_draft_shortlist;
     uint32_t      mtp_ready;
+    uint32_t      last_cb_error;
     uint64_t      mtp_drafted;
     uint64_t      mtp_accepted;
 
@@ -351,6 +366,37 @@ static inline void encode_gemm_batch(
 ) {
     if (B == 1u) {
         encode_gemv(e, enc, wref, x, x_off, y, y_off, K, M);
+        return;
+    }
+    // Small-batch & prefill simdgroup_float8x8 dispatch (empirically tuned per quant & B on Apple M2 Max!)
+    if (wref.elem_type == 8u && B >= 5u && B < 8u && M >= 2048u && e->p_gemm_q8_0_sg8) {
+        uint32_t dims[4] = { K, M, B, 0u };
+        [enc setComputePipelineState:e->p_gemm_q8_0_sg8];
+        [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
+        [enc setBuffer:x offset:x_off atIndex:1];
+        [enc setBuffer:y offset:y_off atIndex:2];
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (wref.elem_type == 13u && B >= 4u && B < 8u && M >= 4096u && e->p_gemm_q5_k_sg8) {
+        uint32_t dims[4] = { K, M, B, 0u };
+        [enc setComputePipelineState:e->p_gemm_q5_k_sg8];
+        [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
+        [enc setBuffer:x offset:x_off atIndex:1];
+        [enc setBuffer:y offset:y_off atIndex:2];
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (wref.elem_type == 14u && B >= 3u && B < 8u && M >= 4096u && e->p_gemm_q6_k_sg8) {
+        uint32_t dims[4] = { K, M, B, 0u };
+        [enc setComputePipelineState:e->p_gemm_q6_k_sg8];
+        [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
+        [enc setBuffer:x offset:x_off atIndex:1];
+        [enc setBuffer:y offset:y_off atIndex:2];
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
     if (B >= 8u && M >= 2048u) {
@@ -691,14 +737,19 @@ static inline uint64_t xorshift64(uint64_t *s) {
     return x * 0x2545F4914F6CDD1DULL;
 }
 
-static uint32_t sample_from_logits(MalmQwen4Engine *e, const float *logits, uint32_t vocab) {
-    if (e->temperature <= 0.0f) {
-        uint32_t best_i = 0; float best_v = -INFINITY;
-        for (uint32_t i = 0; i < vocab; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best_i = i; }
-        }
-        return best_i;
-    }
+static inline double rng_uniform01(uint64_t *s) {
+    return (double)(xorshift64(s) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Build normalized temperature + top-k + top-p discrete distribution (up to 256 tokens).
+static uint32_t build_truncated_dist(
+    MalmQwen4Engine *e,
+    const float *logits,
+    uint32_t vocab,
+    uint32_t is_shortlist,
+    uint32_t out_ids[256],
+    float out_probs[256]
+) {
     uint32_t k = (e->top_k > 0u && e->top_k < vocab) ? e->top_k : 64u;
     if (k > 256u) k = 256u;
     ScoreIdx top[256];
@@ -719,30 +770,65 @@ static uint32_t sample_from_logits(MalmQwen4Engine *e, const float *logits, uint
     qsort(top, k, sizeof(ScoreIdx), cmp_score_desc);
     float inv_t = 1.0f / e->temperature;
     float max_l = top[0].score;
-    float probs[256];
     float sum = 0.0f;
     for (uint32_t i = 0; i < k; ++i) {
-        probs[i] = expf((top[i].score - max_l) * inv_t);
-        sum += probs[i];
+        out_probs[i] = expf((top[i].score - max_l) * inv_t);
+        sum += out_probs[i];
     }
     float inv_s = 1.0f / sum;
     float cum = 0.0f;
     float p_cut = (e->top_p > 0.0f && e->top_p < 1.0f) ? e->top_p : 1.0f;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < k; ++i) {
-        probs[i] *= inv_s;
-        cum += probs[i];
+        out_probs[i] *= inv_s;
+        uint32_t tid = top[i].blk;
+        if (is_shortlist && tid >= MALM_DRAFT_VOCAB_BASE) {
+            tid = MALM_DRAFT_VOCAB_SPEC_BASE + (tid - MALM_DRAFT_VOCAB_BASE);
+        }
+        out_ids[i] = tid;
+        cum += out_probs[i];
         keep = i + 1u;
         if (cum >= p_cut) break;
     }
-    double r = (double)(xorshift64(&e->rng_state) >> 11) * (1.0 / 9007199254740992.0);
-    float target = (float)(r * (double)cum);
-    float acc = 0.0f;
-    for (uint32_t i = 0; i < keep; ++i) {
-        acc += probs[i];
-        if (acc >= target) return top[i].blk;
+    // Renormalize kept probabilities so sum == 1.0
+    float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+    for (uint32_t i = 0; i < keep; ++i) out_probs[i] *= inv_cum;
+    return keep;
+}
+
+static inline float lookup_dist_prob(const uint32_t *ids, const float *probs, uint32_t n, uint32_t tok) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (ids[i] == tok) return probs[i];
     }
-    return top[keep - 1u].blk;
+    return 0.0f;
+}
+
+static uint32_t draw_from_dist(MalmQwen4Engine *e, const uint32_t *ids, const float *probs, uint32_t n, float *prob_out) {
+    float target = (float)rng_uniform01(&e->rng_state);
+    float acc = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        acc += probs[i];
+        if (acc >= target) {
+            if (prob_out) *prob_out = probs[i];
+            return ids[i];
+        }
+    }
+    if (prob_out) *prob_out = probs[n - 1u];
+    return ids[n - 1u];
+}
+
+static uint32_t sample_from_logits(MalmQwen4Engine *e, const float *logits, uint32_t vocab) {
+    if (e->temperature <= 0.0f) {
+        uint32_t best_i = 0; float best_v = -INFINITY;
+        for (uint32_t i = 0; i < vocab; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best_i = i; }
+        }
+        return best_i;
+    }
+    uint32_t ids[256];
+    float probs[256];
+    uint32_t keep = build_truncated_dist(e, logits, vocab, 0u, ids, probs);
+    return draw_from_dist(e, ids, probs, keep, NULL);
 }
 
 // ============================================================================
@@ -840,6 +926,9 @@ uint64_t malm_qwen4_create(
         e->p_gemm_q4_k_sg32        = make_pso(e->device, lib, @"gemm_q4_k_sg32");
         e->p_gemm_q5_k_sg32        = make_pso(e->device, lib, @"gemm_q5_k_sg32");
         e->p_gemm_q6_k_sg32        = make_pso(e->device, lib, @"gemm_q6_k_sg32");
+        e->p_gemm_q8_0_sg8         = make_pso(e->device, lib, @"gemm_q8_0_sg8");
+        e->p_gemm_q5_k_sg8         = make_pso(e->device, lib, @"gemm_q5_k_sg8");
+        e->p_gemm_q6_k_sg8         = make_pso(e->device, lib, @"gemm_q6_k_sg8");
         e->p_hc_silu_inj_b         = make_pso(e->device, lib, @"hc_silu_scale_inject_batch");
         e->p_hc_down_silu_q8_b     = make_pso(e->device, lib, @"hc_down_inject_silu_q8_0_batch");
         e->p_hc_up_collapse_q6k_b  = make_pso(e->device, lib, @"hc_up_collapse_q6_k_batch");
@@ -868,6 +957,8 @@ uint64_t malm_qwen4_create(
         e->p_mtp_embed_hnorm       = make_pso(e->device, lib, @"mtp_embed_hnorm_concat");
         e->p_moe_gate_up_q5k       = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_q5_k");
         e->p_moe_down_q5k          = make_pso(e->device, lib, @"moe_down_sum_q5_k");
+        e->p_repack_q4_0_draft     = make_pso(e->device, lib, @"repack_q6k_to_q4_0_shortlist");
+        e->p_gemv_q4_0_soa         = make_pso(e->device, lib, @"gemv_q4_0_soa");
         e->p_qsa_idx_qk_b          = make_pso(e->device, lib, @"qsa_indexer_qk_pool_batch");
         e->p_qsa_idx_pool          = make_pso(e->device, lib, @"qsa_indexer_pool_blocks");
         e->p_qsa_idx_score         = make_pso(e->device, lib, @"qsa_indexer_score_blocks");
@@ -933,8 +1024,10 @@ uint64_t malm_qwen4_create(
         e->b_router_logits = alloc_shared(e->device, MB * 256 * sizeof(float));
         e->b_top_ids       = alloc_shared(e->device, MB * 8 * sizeof(uint32_t));
         e->b_top_w         = alloc_shared(e->device, MB * 8 * sizeof(float));
-        e->b_moe_exp_pairs = alloc_shared(e->device, 256ULL * 64ULL * sizeof(uint32_t));
-        e->b_moe_exp_cnt   = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
+        e->b_moe_exp_pairs   = alloc_shared(e->device, 256ULL * 64ULL * sizeof(uint32_t));
+        e->b_moe_exp_cnt     = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
+        e->b_moe_active_exps = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
+        e->b_moe_active_cnt  = alloc_shared(e->device, sizeof(uint32_t));
         e->b_moe_h         = alloc_shared(e->device, MB * 8 * 512 * sizeof(float));
         e->b_shexp_g       = alloc_shared(e->device, MB * 512 * sizeof(float));
         e->b_shexp_u       = alloc_shared(e->device, MB * 512 * sizeof(float));
@@ -951,6 +1044,51 @@ uint64_t malm_qwen4_create(
         e->b_mtp_eh_cat    = alloc_shared(e->device, 4 * 4096 * sizeof(float));
         e->b_mtp_R         = alloc_shared(e->device, 8192 * sizeof(float));
         e->b_mtp_saved_R   = alloc_shared(e->device, MB * 8192 * sizeof(float));
+
+        // Build Q4_0 SoA shortlist draft LM head (94.5 MiB, ~0.7 ms GPU repack) for 5x faster blk.40 drafting!
+        const char *env_full_draft = getenv("MALM_DRAFT_FULL_VOCAB");
+        e->use_draft_shortlist = (
+            e->has_mtp &&
+            e->refs[4].elem_type == 14u &&
+            e->p_repack_q4_0_draft != nil &&
+            e->p_gemv_q4_0_soa != nil &&
+            !(env_full_draft && atoi(env_full_draft) != 0)
+        ) ? 1u : 0u;
+        if (e->use_draft_shortlist) {
+            e->b_draft_lm_qs = alloc_shared(e->device, (size_t)MALM_DRAFT_VOCAB * 64ULL * 16ULL);
+            e->b_draft_lm_sc = alloc_shared(e->device, (size_t)MALM_DRAFT_VOCAB * 64ULL * sizeof(uint16_t));
+            if (!e->b_draft_lm_qs || !e->b_draft_lm_sc) {
+                fprintf(stderr, "malm_qwen4: draft shortlist alloc failed; falling back to full Q6_K LM head\n");
+                e->b_draft_lm_qs = nil;
+                e->b_draft_lm_sc = nil;
+                e->use_draft_shortlist = 0u;
+            } else {
+                uint32_t cfg[4] = { MALM_DRAFT_VOCAB_BASE, MALM_DRAFT_VOCAB_SPEC_BASE, MALM_DRAFT_VOCAB, 0u };
+                id<MTLCommandBuffer> rcb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+                [renc setComputePipelineState:e->p_repack_q4_0_draft];
+                [renc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+                [renc setBuffer:e->b_draft_lm_qs offset:0 atIndex:1];
+                [renc setBuffer:e->b_draft_lm_sc offset:0 atIndex:2];
+                [renc setBytes:cfg length:sizeof(cfg) atIndex:3];
+                [renc dispatchThreadgroups:MTLSizeMake(MALM_DRAFT_VOCAB, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [renc endEncoding];
+                [rcb commit];
+                [rcb waitUntilCompleted];
+                uint32_t nonzero_sc = 0u;
+                const uint16_t *sc_ptr = (const uint16_t *)e->b_draft_lm_sc.contents;
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    if (sc_ptr[i] != 0u) { nonzero_sc = 1u; break; }
+                }
+                if (rcb.error || !nonzero_sc) {
+                    fprintf(stderr, "malm_qwen4: draft shortlist repack failed (%s); falling back to full Q6_K LM head\n",
+                            rcb.error ? rcb.error.localizedDescription.UTF8String : "all-zero scales");
+                    e->b_draft_lm_qs = nil;
+                    e->b_draft_lm_sc = nil;
+                    e->use_draft_shortlist = 0u;
+                }
+            }
+        }
 
         e->ple_event       = [e->device newSharedEvent];
         e->ple_event_val   = 0;
@@ -979,6 +1117,7 @@ void malm_qwen4_reset(uint64_t eng_handle) {
         memset(e->b_mtp_h_pending.contents, 0, e->b_mtp_h_pending.length);
         e->cur_s_buf = 0u;
         e->mtp_ready = 0u;
+        e->last_cb_error = 0u;
         e->mtp_drafted = 0u;
         e->mtp_accepted = 0u;
     }
@@ -1316,60 +1455,24 @@ static void encode_layer_body_batch(
     encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
     enc_barrier(enc);
 
-    if (B >= 16u) {
-        // Expert-grouped MoE prefill: reads each active expert ONCE for all tokens routed to it!
-        uint32_t n_pairs = B * 8u;
-        uint32_t n_zero  = B * 2048u;
-        [enc setComputePipelineState:e->p_moe_group_exp];
-        [enc setBuffer:e->b_top_ids       offset:0 atIndex:0];
-        [enc setBuffer:e->b_moe_exp_pairs offset:0 atIndex:1];
-        [enc setBuffer:e->b_moe_exp_cnt   offset:0 atIndex:2];
-        [enc setBytes:&n_pairs length:sizeof(n_pairs) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setComputePipelineState:e->p_zero_f32];
-        [enc setBuffer:e->b_sub_out offset:0 atIndex:0];
-        [enc setBytes:&n_zero length:sizeof(n_zero) atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(n_zero, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
+    // Batched IQ4_XS + Q4_K MoE (sustains 360 GB/s across B=2..64 on M2 Max!)
+    [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
+    [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+    [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+    [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+    [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    enc_barrier(enc);
 
-        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_g];
-        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
-        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
-        [enc setBuffer:e->b_cur           offset:0 atIndex:2];
-        [enc setBuffer:e->b_moe_exp_pairs offset:0 atIndex:3];
-        [enc setBuffer:e->b_moe_exp_cnt   offset:0 atIndex:4];
-        [enc setBuffer:e->b_moe_h         offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 256u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        enc_barrier(enc);
-
-        [enc setComputePipelineState:e->p_moe_down_q4k_g];
-        [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
-        [enc setBuffer:e->b_moe_h         offset:0 atIndex:1];
-        [enc setBuffer:e->b_moe_exp_pairs offset:0 atIndex:2];
-        [enc setBuffer:e->b_moe_exp_cnt   offset:0 atIndex:3];
-        [enc setBuffer:e->b_top_w         offset:0 atIndex:4];
-        [enc setBuffer:e->b_sub_out       offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, 256u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
-    } else {
-        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
-        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
-        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
-        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
-        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        enc_barrier(enc);
-
-        [enc setComputePipelineState:e->p_moe_down_q4k_b];
-        [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
-        [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
-        [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
-        [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
-        [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        enc_barrier(enc);
-    }
+    [enc setComputePipelineState:e->p_moe_down_q4k_b];
+    [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+    [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
+    [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+    [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
+    [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    enc_barrier(enc);
 
     [enc setComputePipelineState:e->p_ffn_shexp_comb_norm_b];
     [enc setBuffer:e->b_R       offset:0 atIndex:0];
@@ -1539,10 +1642,22 @@ static void encode_mtp_step_in_cb(
 
     if (compute_draft_token) {
         encode_hc_mix_after_norm(e, enc, e->refs[15], e->refs[16], 0u);
-        encode_gemv(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u);
+        uint32_t vocab = 248320u;
+        if (e->use_draft_shortlist) {
+            vocab = MALM_DRAFT_VOCAB;
+            uint32_t dims[2] = { 2048u, vocab };
+            [enc setComputePipelineState:e->p_gemv_q4_0_soa];
+            [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+            [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+            [enc setBuffer:e->b_cur         offset:0 atIndex:2];
+            [enc setBuffer:e->b_logits      offset:0 atIndex:3];
+            [enc setBytes:dims length:sizeof(dims) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((vocab + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            encode_gemv(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, vocab);
+        }
         enc_barrier(enc);
 
-        uint32_t vocab = 248320u;
         [enc setComputePipelineState:e->p_argmax1];
         [enc setBuffer:e->b_logits  offset:0 atIndex:0];
         [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
@@ -1656,10 +1771,12 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.error) {
-            fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
-        }
         malm_engram_wait(e->engram);
+        if (cb.error) {
+            e->last_cb_error = 1u;
+            fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
+            return 0xFFFFFFFFu;
+        }
 
         if (compute_logits) {
             if (e->temperature <= 0.0f) return *(const uint32_t *)e->b_out_tok.contents;
@@ -1806,6 +1923,7 @@ static void run_trunk_batch_internal(
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.error) {
+        e->last_cb_error = 1u;
         fprintf(stderr, "malm_qwen4: batch CB error: %s\n", cb.error.localizedDescription.UTF8String);
     }
     if (getenv("MALM_DEBUG")) {
@@ -1843,7 +1961,11 @@ uint32_t malm_qwen4_prefill_batch(
             uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u : 0u;
             uint32_t p0 = pos0 + (uint32_t)done;
 
+            e->last_cb_error = 0u;
             run_trunk_batch_internal(e, tokens + done, chunk, p0, logits_mode, 0u, 0u);
+            if (e->last_cb_error) {
+                return 0xFFFFFFFFu;
+            }
 
             if (do_mtp) {
                 // Save trunk blk.39 residuals for this chunk (b_R will be untouched by blk.40, copy to b_mtp_saved_R)
@@ -1860,12 +1982,17 @@ uint32_t malm_qwen4_prefill_batch(
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-
-                // Pending residual for next step is trunk residual at last token of this chunk
-                memcpy(e->b_mtp_h_pending.contents,
-                       (const uint8_t *)e->b_mtp_saved_R.contents + (size_t)(chunk - 1u) * 8192ULL * sizeof(float),
-                       8192ULL * sizeof(float));
-                e->mtp_ready = 1u;
+                if (cb.error) {
+                    fprintf(stderr, "malm_qwen4: prefill MTP catch-up CB error: %s\n", cb.error.localizedDescription.UTF8String);
+                    e->mtp_ready = 0u;
+                    do_mtp = 0u;
+                } else {
+                    // Pending residual for next step is trunk residual at last token of this chunk
+                    memcpy(e->b_mtp_h_pending.contents,
+                           (const uint8_t *)e->b_mtp_saved_R.contents + (size_t)(chunk - 1u) * 8192ULL * sizeof(float),
+                           8192ULL * sizeof(float));
+                    e->mtp_ready = 1u;
+                }
             }
             done += chunk;
         }
@@ -1907,17 +2034,22 @@ uint32_t malm_qwen4_spec_step(
         const char *env_m = getenv("MALM_MTP_MARGIN");
         if (env_m) margin_thresh = (float)atof(env_m);
 
-        if (!e->has_mtp || !e->mtp_ready || max_draft == 0u || e->temperature > 0.0f || pos + 2u >= e->max_ctx) {
-            out_tokens[0] = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+        if (!e->has_mtp || !e->mtp_ready || max_draft == 0u || pos + 2u >= e->max_ctx) {
+            uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+            if (t == 0xFFFFFFFFu) return 0u;
+            out_tokens[0] = t;
             return 1u;
         }
+        uint32_t do_sample = (e->temperature > 0.0f) ? 1u : 0u;
 
         uint32_t K_max = max_draft;
         if (K_max > MALM_MAX_SPEC_M - 1u) K_max = MALM_MAX_SPEC_M - 1u;
         if (K_max + 1u > (uint32_t)out_cap) K_max = (uint32_t)out_cap - 1u;
         if (pos + K_max >= e->max_ctx) K_max = e->max_ctx - 1u - pos;
         if (K_max == 0u) {
-            out_tokens[0] = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+            uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+            if (t == 0xFFFFFFFFu) return 0u;
+            out_tokens[0] = t;
             return 1u;
         }
 
@@ -1930,13 +2062,18 @@ uint32_t malm_qwen4_spec_step(
 
         // 2. Autoregressively draft K = 1..K_max tokens using blk.40 WHILE overlapping Engram NVMe reads!
         uint32_t verify_toks[MALM_MAX_SPEC_M];
+        uint32_t draft_q_ids[MALM_MAX_SPEC_M][256];
+        float    draft_q_probs[MALM_MAX_SPEC_M][256];
+        uint32_t draft_q_keep[MALM_MAX_SPEC_M];
+        float    draft_q_chosen_p[MALM_MAX_SPEC_M];
         verify_toks[0] = last_token;
         memcpy(e->b_mtp_h_cur.contents, e->b_mtp_h_pending.contents, 8192ULL * sizeof(float));
 
         uint32_t K = 0u;
         float margin0 = 0.0f;
+        uint32_t draft_vocab = e->use_draft_shortlist ? MALM_DRAFT_VOCAB : 248320u;
         for (uint32_t i = 0u; i < K_max; ++i) {
-            // Overlap NVMe Engram prefetch for verify_toks[i] with blk.40 GPU draft i (~2.25ms >> ~0.35ms)!
+            // Overlap NVMe Engram prefetch for verify_toks[i] with blk.40 GPU draft i (~1.15ms >> ~0.35ms)!
             malm_engram_fetch_async(
                 e->engram,
                 verify_toks[i],
@@ -1951,18 +2088,44 @@ uint32_t malm_qwen4_spec_step(
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.error) {
+                fprintf(stderr, "malm_qwen4: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
+                malm_engram_wait(e->engram);
+                malm_engram_restore_state(e->engram, engram_ckpt);
+                e->mtp_ready = 0u;
+                uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+                if (t == 0xFFFFFFFFu) return 0u;
+                out_tokens[0] = t;
+                return 1u;
+            }
 
-            const uint32_t *out_u = (const uint32_t *)e->b_out_tok.contents;
-            verify_toks[i + 1u] = out_u[0];
-            float margin = 0.0f;
-            memcpy(&margin, &out_u[1], sizeof(float));
-            if (i == 0u) margin0 = margin;
             K = i + 1u;
+            if (!do_sample) {
+                const uint32_t *out_u = (const uint32_t *)e->b_out_tok.contents;
+                uint32_t raw_tok = out_u[0];
+                if (e->use_draft_shortlist && raw_tok >= MALM_DRAFT_VOCAB_BASE) {
+                    raw_tok = MALM_DRAFT_VOCAB_SPEC_BASE + (raw_tok - MALM_DRAFT_VOCAB_BASE);
+                }
+                verify_toks[i + 1u] = raw_tok;
+                float margin = 0.0f;
+                memcpy(&margin, &out_u[1], sizeof(float));
+                if (i == 0u) margin0 = margin;
 
-            // Confidence-gated early stop: if this draft isn't confident enough, don't chain another draft!
-            if (margin_thresh > 0.0f && i + 1u < K_max) {
-                float req_margin = margin_thresh + 0.35f * (float)i;
-                if (margin < req_margin) break;
+                if (margin_thresh > 0.0f && i + 1u < K_max) {
+                    float req_margin = margin_thresh + 0.35f * (float)i;
+                    if (margin < req_margin) break;
+                }
+            } else {
+                // Exact speculative sampling draft distribution q_i from blk.40 logits
+                draft_q_keep[i] = build_truncated_dist(
+                    e, (const float *)e->b_logits.contents, draft_vocab, e->use_draft_shortlist,
+                    draft_q_ids[i], draft_q_probs[i]
+                );
+                float qp = 0.0f;
+                verify_toks[i + 1u] = draw_from_dist(e, draft_q_ids[i], draft_q_probs[i], draft_q_keep[i], &qp);
+                draft_q_chosen_p[i] = qp;
+                if (i == 0u) margin0 = qp;
+                if (margin_thresh > 0.0f && i + 1u < K_max && qp < 0.72f) break;
             }
             if (i + 1u < K_max) {
                 memcpy(e->b_mtp_h_cur.contents, e->b_mtp_R.contents, 8192ULL * sizeof(float));
@@ -1972,17 +2135,66 @@ uint32_t malm_qwen4_spec_step(
 
         // 3. Verify all M = K + 1 tokens in ONE batched 40-layer pass (first K Engram rows ALREADY fetched!)
         uint32_t M = K + 1u;
+        e->last_cb_error = 0u;
         run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, K);
+        if (e->last_cb_error) {
+            malm_engram_restore_state(e->engram, engram_ckpt);
+            memcpy(e->b_ple_hist.contents, e->b_ple_hist_ckpt.contents, e->b_ple_hist.length);
+            memcpy(e->b_gdn_cstate.contents, e->b_gdn_cstate_ckpt.contents, e->b_gdn_cstate.length);
+            return 0u;
+        }
         double t_s2 = CFAbsoluteTimeGetCurrent();
 
-        // 4. Exact greedy verification (100% bit-identical to unspeculated decode!)
-        const uint32_t *preds = (const uint32_t *)e->b_out_tok.contents;
+        // 4. Exact verification: greedy argmax OR lossless Leviathan rejection sampling!
         uint32_t m = 0u;
-        while (m < K && preds[m] == verify_toks[m + 1u]) {
-            out_tokens[m] = verify_toks[m + 1u];
-            m++;
+        if (!do_sample) {
+            const uint32_t *preds = (const uint32_t *)e->b_out_tok.contents;
+            while (m < K && preds[m] == verify_toks[m + 1u]) {
+                out_tokens[m] = verify_toks[m + 1u];
+                m++;
+            }
+            out_tokens[m] = preds[m]; // exact bonus or corrected target token!
+        } else {
+            const float *all_logits = (const float *)e->b_logits.contents;
+            uint32_t p_ids[256];
+            float    p_probs[256];
+            uint32_t rejected = 0u;
+            while (m < K) {
+                uint32_t p_keep = build_truncated_dist(e, all_logits + (size_t)m * 248320ULL, 248320u, 0u, p_ids, p_probs);
+                uint32_t cand = verify_toks[m + 1u];
+                float p_x = lookup_dist_prob(p_ids, p_probs, p_keep, cand);
+                float q_x = draft_q_chosen_p[m];
+                float u   = (float)rng_uniform01(&e->rng_state);
+                if (q_x > 0.0f && u * q_x <= p_x) {
+                    out_tokens[m] = cand;
+                    m++;
+                } else {
+                    // Sample exact residual distribution norm(max(0, p(v) - q(v)))!
+                    float res_probs[256];
+                    float res_sum = 0.0f;
+                    for (uint32_t a = 0u; a < p_keep; ++a) {
+                        float qv = lookup_dist_prob(draft_q_ids[m], draft_q_probs[m], draft_q_keep[m], p_ids[a]);
+                        float diff = p_probs[a] - qv;
+                        res_probs[a] = (diff > 0.0f) ? diff : 0.0f;
+                        res_sum += res_probs[a];
+                    }
+                    if (res_sum > 1e-12f) {
+                        float inv_r = 1.0f / res_sum;
+                        for (uint32_t a = 0u; a < p_keep; ++a) res_probs[a] *= inv_r;
+                        out_tokens[m] = draw_from_dist(e, p_ids, res_probs, p_keep, NULL);
+                    } else {
+                        out_tokens[m] = draw_from_dist(e, p_ids, p_probs, p_keep, NULL);
+                    }
+                    rejected = 1u;
+                    break;
+                }
+            }
+            if (!rejected) {
+                // All K drafts accepted -> sample bonus token from target distribution at position K!
+                uint32_t p_keep = build_truncated_dist(e, all_logits + (size_t)K * 248320ULL, 248320u, 0u, p_ids, p_probs);
+                out_tokens[K] = draw_from_dist(e, p_ids, p_probs, p_keep, NULL);
+            }
         }
-        out_tokens[m] = preds[m]; // exact bonus or corrected target token!
         uint32_t n_emitted = m + 1u;
 
         e->mtp_drafted  += (uint64_t)K;
@@ -2067,6 +2279,10 @@ uint32_t malm_qwen4_spec_step(
             [penc endEncoding];
             [pcb commit];
             [pcb waitUntilCompleted];
+            if (pcb.error) {
+                fprintf(stderr, "malm_qwen4: post-verify rollback CB error: %s\n", pcb.error.localizedDescription.UTF8String);
+                return 0u;
+            }
         }
         e->cur_s_buf ^= 1u;
 

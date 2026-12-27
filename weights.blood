@@ -20,6 +20,7 @@ pub struct TensorLoc {
 pub struct SlabPlan {
     pub bytes: u64
     pub tensor_count: u64
+    pub file_start: u64
 }
 
 pub struct WeightPlan {
@@ -70,7 +71,7 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
         }
         let aligned_off = align_up(cur_slab_bytes, TENSOR_ALIGN_BYTES)
         if cur_slab_count > 0 && aligned_off + t.byte_len > max_slab_bytes {
-            slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count })
+            slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count, file_start: 0u64 })
             cur_slab_bytes = 0
             cur_slab_count = 0
         }
@@ -95,7 +96,86 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
     }
 
     if cur_slab_count > 0 {
-        slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count })
+        slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count, file_start: 0u64 })
+    }
+
+    WeightPlan {
+        slabs,
+        tensors,
+        names,
+        index,
+        total_bytes,
+    }
+}
+
+// Build a zero-copy 16 KiB-aligned mmap slab plan directly over the GGUF file!
+pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> WeightPlan fails { GgufLoadError } {
+    let info = gguf.inspect(buf, file_size)
+    if !info.is_ok() {
+        fail GgufLoadError.InvalidGguf
+    }
+
+    let slabs: Vec<SlabPlan> = []
+    let tensors: Vec<TensorLoc> = []
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+
+    let cur_file_start: u64 = 0
+    let cur_file_end: u64 = 0
+    let cur_slab_count: u64 = 0
+    let total_bytes: u64 = 0
+
+    let it = gguf.TensorIter.new(info)
+    loop (seen: u64 = 0) {
+        let .Some(t) = it.next(buf) else { break }
+        let tname = t.name.to_str(buf) ?? ""
+        if tname.contains("per_layer_token_embd") || tname.contains("engram") {
+            continue(seen + 1)
+        }
+        let foff = info.data_offset + t.offset
+        let fend = foff + t.byte_len
+        if cur_slab_count == 0 {
+            cur_file_start = (foff / SLAB_PAGE_ALIGN) * SLAB_PAGE_ALIGN
+            cur_file_end = fend
+        } else {
+            let candidate_len = align_up(fend - cur_file_start, SLAB_PAGE_ALIGN)
+            if foff < cur_file_start || candidate_len > max_slab_bytes {
+                slabs.push(SlabPlan {
+                    bytes: align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN),
+                    tensor_count: cur_slab_count,
+                    file_start: cur_file_start,
+                })
+                cur_file_start = (foff / SLAB_PAGE_ALIGN) * SLAB_PAGE_ALIGN
+                cur_file_end = fend
+                cur_slab_count = 0
+            } else if fend > cur_file_end {
+                cur_file_end = fend
+            }
+        }
+        let slab_idx = slabs.len().to_u32()
+        let loc_idx = tensors.len()
+        tensors.push(TensorLoc {
+            slab_idx,
+            slab_offset: foff - cur_file_start,
+            file_offset: foff,
+            byte_len: t.byte_len,
+            elem_type: t.elem_type,
+            n_dims: t.n_dims,
+            dims: [t.dims[0].to_u32(), t.dims[1].to_u32(), t.dims[2].to_u32(), t.dims[3].to_u32()],
+        })
+        names.push(tname.clone())
+        index.insert(tname, loc_idx)
+        cur_slab_count += 1
+        total_bytes += t.byte_len
+        continue(seen + 1)
+    }
+
+    if cur_slab_count > 0 {
+        slabs.push(SlabPlan {
+            bytes: align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN),
+            tensor_count: cur_slab_count,
+            file_start: cur_file_start,
+        })
     }
 
     WeightPlan {
@@ -114,8 +194,8 @@ priv fn free_buffer_vec(move bufs: Vec<MetalBuffer>) needs { MetalSys } {
 }
 
 pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs { IoSys, MetalSys } fails { GgufLoadError, MetalError } {
-    // Open with F_NOCACHE + F_RDAHEAD(0) so streaming 19.1 GiB never pollutes macOS UBC!
-    let f = mfile_open(path, true)?
+    // Open with page-cache enabled for zero-copy mmap + newBufferWithBytesNoCopy (clean file-backed pages, zero swap!).
+    let f = mfile_open(path, false)?
     defer mfile_close(move f)
 
     let max_prefix: u64 = 64u64 * 1024u64 * 1024u64
@@ -150,30 +230,61 @@ pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs
         fail GgufLoadError.HeaderTooLarge
     }
 
-    let plan = build_weight_plan(header_buf, f.size, WEIGHT_SLAB_MAX_BYTES)?
+    let plan = build_mmap_weight_plan(header_buf, f.size, WEIGHT_SLAB_MAX_BYTES)?
     let slabs = Vec.new_linear<MetalBuffer>()
     let handles = Vec.with_capacity<u64>(plan.slabs.len())
+    let fd = mfile_fd(f)
 
-    for sp in plan.slabs {
-        let b = metal_alloc(dev, sp.bytes) catch {
+    // Zero-copy mmap each <=4 GiB 16 KiB-aligned slab straight into Metal!
+    let mmap_ok = for sp in plan.slabs {
+        let b = metal_buf_mmap_fd(dev, fd, sp.file_start, sp.bytes) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                free_buffer_vec(move slabs)
-                fail MetalError.AllocFailed
+                break false
             }
         }
         handles.push(metal_buf_handle(b))
         slabs.push_linear(move b)
+    } else {
+        true
     }
 
-    // Stream each tensor directly from F_NOCACHE fd into its slab offset
-    let fd = mfile_fd(f)
-    for loc in plan.tensors {
-        let sidx = loc.slab_idx.to_u64()
-        let _ = metal_buf_pread_fd(slabs[sidx], loc.slab_offset, fd, loc.file_offset, loc.byte_len) catch {
-            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                free_buffer_vec(move slabs)
-                fail MetalError.InvalidRange
+    if !mmap_ok {
+        // Fallback: allocate shared Metal slabs + direct pread
+        free_buffer_vec(move slabs)
+        let fb_plan = build_weight_plan(header_buf, f.size, WEIGHT_SLAB_MAX_BYTES)?
+        let fb_slabs = Vec.new_linear<MetalBuffer>()
+        let fb_handles = Vec.with_capacity<u64>(fb_plan.slabs.len())
+        for sp in fb_plan.slabs {
+            let b = metal_alloc(dev, sp.bytes) catch {
+                MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                    free_buffer_vec(move fb_slabs)
+                    fail MetalError.AllocFailed
+                }
             }
+            fb_handles.push(metal_buf_handle(b))
+            fb_slabs.push_linear(move b)
+        }
+        for loc in fb_plan.tensors {
+            let sidx = loc.slab_idx.to_u64()
+            let _ = metal_buf_pread_fd(fb_slabs[sidx], loc.slab_offset, fd, loc.file_offset, loc.byte_len) catch {
+                MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                    free_buffer_vec(move fb_slabs)
+                    fail MetalError.InvalidRange
+                }
+            }
+        }
+        let fb_rset = metal_residency_create(dev, fb_handles) catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                free_buffer_vec(move fb_slabs)
+                fail MetalError.AllocFailed
+            }
+        }
+        return LoadedWeights {
+            slabs: fb_slabs,
+            residency: fb_rset,
+            tensors: fb_plan.tensors,
+            index: fb_plan.index,
+            total_bytes: fb_plan.total_bytes,
         }
     }
 

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -121,6 +122,31 @@ uint64_t malm_metal_buf_alloc(uint64_t ctx_handle, uint64_t bytes) {
         id<MTLBuffer> buf = [ctx->device newBufferWithLength:(NSUInteger)bytes
                                                      options:MTLResourceStorageModeShared];
         if (!buf) return 0;
+        return (uint64_t)(uintptr_t)(__bridge_retained void *)buf;
+    }
+}
+
+uint64_t malm_metal_buf_mmap_fd(uint64_t ctx_handle, int32_t fd, uint64_t file_offset, uint64_t len) {
+    if (!ctx_handle || fd < 0 || len == 0) return 0;
+    @autoreleasepool {
+        MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        // Metal requires PROT_READ|PROT_WRITE for newBufferWithBytesNoCopy; MAP_PRIVATE keeps file pages clean & read-only on disk!
+        void *ptr = mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, (off_t)file_offset);
+        if (ptr == MAP_FAILED) {
+            fprintf(stderr, "malm_metal: mmap failed off=%llu len=%llu\n", file_offset, len);
+            return 0;
+        }
+        id<MTLBuffer> buf = [ctx->device newBufferWithBytesNoCopy:ptr
+                                                           length:(NSUInteger)len
+                                                          options:MTLResourceStorageModeShared
+                                                      deallocator:^(void *p, NSUInteger l) {
+                                                          munmap(p, (size_t)l);
+                                                      }];
+        if (!buf) {
+            fprintf(stderr, "malm_metal: newBufferWithBytesNoCopy failed off=%llu len=%llu\n", file_offset, len);
+            munmap(ptr, (size_t)len);
+            return 0;
+        }
         return (uint64_t)(uintptr_t)(__bridge_retained void *)buf;
     }
 }

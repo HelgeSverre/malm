@@ -26,6 +26,7 @@ priv extern service MetalSys {
     fn compile_kernel(ctx: u64, src: [u8], fn_name: [u8]) -> u64 = "malm_metal_compile_kernel"
     fn pipeline_free(pipe: u64) = "malm_metal_pipeline_free"
     fn buf_alloc(ctx: u64, bytes: u64) -> u64 = "malm_metal_buf_alloc"
+    fn buf_mmap_fd(ctx: u64, fd: i32, file_offset: u64, len: u64) -> u64 = "malm_metal_buf_mmap_fd"
     fn buf_free(buf: u64) = "malm_metal_buf_free"
     fn buf_write(buf: u64, offset: u64, src: [u8]) -> i32 = "malm_metal_buf_write"
     fn buf_read(buf: u64, offset: u64, mut dst: [u8]) -> i32 = "malm_metal_buf_read"
@@ -113,6 +114,14 @@ pub fn metal_pipeline_free(move p: MetalPipeline) needs { MetalSys } {
 
 pub fn metal_alloc(dev: MetalDevice, bytes: u64) -> MetalBuffer needs { MetalSys } fails { MetalError } {
     let h = MetalSys.buf_alloc(dev.ctx, bytes)
+    if h == 0 {
+        fail MetalError.AllocFailed
+    }
+    MetalBuffer { handle: h, bytes }
+}
+
+pub fn metal_buf_mmap_fd(dev: MetalDevice, fd: i32, file_offset: u64, bytes: u64) -> MetalBuffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.buf_mmap_fd(dev.ctx, fd, file_offset, bytes)
     if h == 0 {
         fail MetalError.AllocFailed
     }

@@ -86,7 +86,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
                 defer loaded_weights_free(dev, move weights)
                 defer qwen4_engine_destroy(move eng)
-                run_server_live(port, name, ws_mb, max_buf_mb, tok, eng)?
+                let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
+                let cache_mib = cache_bytes / (1024u64 * 1024u64)
+                run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, tok, eng)?
             }
             return
         }
@@ -219,7 +221,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 let t_dec = std.perf.now_ns()
                 let done_gen = false
                 // Emit first token predicted from prompt
-                if max_new > 0 && next_tok != tok.eos_id && next_tok != tok.pad_id {
+                if max_new > 0 && next_tok != 0xFFFFFFFFu32 && next_tok != tok.eos_id && next_tok != tok.pad_id {
                     gen_ids.push(next_tok)
                     let piece0 = tokenizer_decode(tok, [next_tok])
                     std.sys.Stdio.write_out(piece0) catch {
@@ -232,7 +234,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
                 while !done_gen && gen_ids.len() < max_new {
                     let rem = max_new - gen_ids.len()
-                    let want_draft: u32 = if rem > 3u64 { 3u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+                    let want_draft: u32 = if rem > 4u64 { 4u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
                     let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
                     if n_emit == 0u32 {
                         break
@@ -240,7 +242,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     pos += n_emit
                     for k in 0..n_emit.to_u64() {
                         let t_out = spec_buf[k]
-                        if t_out == tok.eos_id || t_out == tok.pad_id || gen_ids.len() >= max_new {
+                        if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id || gen_ids.len() >= max_new {
                             done_gen = true
                             break
                         }

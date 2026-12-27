@@ -27,6 +27,19 @@ pub struct ChatCompletionRequest {
 }
 
 @derive(std.Json)
+pub struct RequestStat {
+    pub id: u64
+    pub prompt_tokens: u64
+    pub output_tokens: u64
+    pub ttft_ms: f64
+    pub prefill_tok_s: f64
+    pub decode_tok_s: f64
+    pub mtp_accept_rate: f64
+    pub engram_hit_rate: f64
+    pub drafting_enabled: bool
+}
+
+@derive(std.Json)
 pub struct EngineStats {
     pub status: str
     pub engine: str
@@ -36,6 +49,8 @@ pub struct EngineStats {
     pub gpu_name: str
     pub working_set_mib: u64
     pub max_buffer_mib: u64
+    pub allocated_mib: u64
+    pub engram_cache_mib: u64
     pub decode_tok_s: f64
     pub prefill_tok_s: f64
     pub ttft_ms: f64
@@ -45,6 +60,7 @@ pub struct EngineStats {
     pub total_tokens: u64
     pub vision_ready: bool
     pub reasoning_effort_default: str
+    pub recent_requests: Vec<RequestStat>
 }
 
 pub struct HttpRequest {
@@ -68,6 +84,8 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             gpu_name: gpu_name.clone(),
             working_set_mib,
             max_buffer_mib,
+            allocated_mib: 0,
+            engram_cache_mib: 0,
             decode_tok_s: 0.0,
             prefill_tok_s: 0.0,
             ttft_ms: 0.0,
@@ -77,7 +95,20 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             total_tokens: 0,
             vision_ready: false,
             reasoning_effort_default: "off",
+            recent_requests: [],
         },
+    }
+}
+
+priv fn push_recent_request(mut state: ServerState, move rec: RequestStat) {
+    state.stats.recent_requests.push(move rec)
+    if state.stats.recent_requests.len() > 96 {
+        let kept = Vec.with_capacity<RequestStat>(96)
+        let start = state.stats.recent_requests.len() - 96
+        for i in start..state.stats.recent_requests.len() {
+            kept.push(state.stats.recent_requests[i].clone())
+        }
+        state.stats.recent_requests = kept
     }
 }
 
@@ -516,6 +547,20 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
         state.stats.ttft_ms = elapsed_s * 1000.0
         state.stats.decode_tok_s = n_tok.to_f64() / elapsed_s
         let p_tok: u64 = (formatted_prompt.len() / 4) + 1
+        push_recent_request(
+            mut state,
+            RequestStat {
+                id: state.stats.total_requests,
+                prompt_tokens: p_tok,
+                output_tokens: n_tok,
+                ttft_ms: state.stats.ttft_ms,
+                prefill_tok_s: if elapsed_s > 0.0 { p_tok.to_f64() / elapsed_s } else { 0.0 },
+                decode_tok_s: state.stats.decode_tok_s,
+                mtp_accept_rate: state.stats.mtp_accept_rate,
+                engram_hit_rate: state.stats.engram_hit_rate,
+                drafting_enabled: parsed.temperature == 0.0,
+            }
+        )
         let body = completion_json_with_reasoning(state.stats.total_requests, parsed.model, full, reasoning_full, p_tok, n_tok)
         return http_json_response("200 OK", body)
     }
@@ -573,6 +618,7 @@ priv fn serve_qwen4_chat(
 
     qwen4_engine_reset(eng)
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
+    let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
     let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, effort)
 
     let t0 = std.perf.now_ns()
@@ -586,6 +632,7 @@ priv fn serve_qwen4_chat(
     }
 
     let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32]
+    let total_sent: u64 = 0
 
     if parsed.stream {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
@@ -606,7 +653,7 @@ priv fn serve_qwen4_chat(
             if have_pending {
                 have_pending = false
                 let t_out = pending_tok
-                if t_out == tok.eos_id || t_out == tok.pad_id {
+                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
                     done_stream = true
                     break
                 }
@@ -649,7 +696,7 @@ priv fn serve_qwen4_chat(
                 continue
             }
             let rem = max_new - sent
-            let want_draft: u32 = if rem > 3u64 { 3u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let want_draft: u32 = if rem > 4u64 { 4u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
@@ -657,7 +704,7 @@ priv fn serve_qwen4_chat(
             pos += n_emit
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
-                if t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
+                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
                     done_stream = true
                     break
                 }
@@ -720,6 +767,7 @@ priv fn serve_qwen4_chat(
             state.stats.decode_tok_s = (sent.to_f64() * 1000000000.0) / dec_ns.to_f64()
         }
         state.stats.total_tokens += sent
+        total_sent = sent
     } else {
         let reasoning_acc = std.bytes.Bytes.with_capacity(512)
         let content_acc = std.bytes.Bytes.with_capacity(1024)
@@ -733,7 +781,7 @@ priv fn serve_qwen4_chat(
         while !done_buf && sent < max_new {
             if have_first {
                 have_first = false
-                if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                if next_tok == 0xFFFFFFFFu32 || next_tok == tok.eos_id || next_tok == tok.pad_id {
                     done_buf = true
                     break
                 }
@@ -751,7 +799,7 @@ priv fn serve_qwen4_chat(
                 continue
             }
             let rem = max_new - sent
-            let want_draft: u32 = if rem > 3u64 { 3u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let want_draft: u32 = if rem > 4u64 { 4u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
@@ -759,7 +807,7 @@ priv fn serve_qwen4_chat(
             pos += n_emit
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
-                if t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
+                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
                     done_buf = true
                     break
                 }
@@ -782,6 +830,7 @@ priv fn serve_qwen4_chat(
             state.stats.decode_tok_s = (sent.to_f64() * 1000000000.0) / dec_ns.to_f64()
         }
         state.stats.total_tokens += sent
+        total_sent = sent
         let full_reasoning = if reasoning_acc.len() > 0 {
             reasoning_acc.to_str() catch { std.Malformed => "<invalid-utf8>" }
         } else {
@@ -802,10 +851,31 @@ priv fn serve_qwen4_chat(
     if etot > 0 {
         state.stats.engram_hit_rate = ehits.to_f64() / etot.to_f64()
     }
-    let (mdraft, macc) = qwen4_engine_mtp_stats(eng)
-    if mdraft > 0 {
-        state.stats.mtp_accept_rate = macc.to_f64() / mdraft.to_f64()
+    let (mdraft1, macc1) = qwen4_engine_mtp_stats(eng)
+    let req_mtp_rate = if mdraft1 > mdraft0 {
+        (macc1 - macc0).to_f64() / (mdraft1 - mdraft0).to_f64()
+    } else if mdraft1 > 0 {
+        macc1.to_f64() / mdraft1.to_f64()
+    } else {
+        0.0
     }
+    if mdraft1 > 0 {
+        state.stats.mtp_accept_rate = req_mtp_rate
+    }
+    push_recent_request(
+        mut state,
+        RequestStat {
+            id: req_id,
+            prompt_tokens: prompt_ids.len(),
+            output_tokens: total_sent,
+            ttft_ms: state.stats.ttft_ms,
+            prefill_tok_s: state.stats.prefill_tok_s,
+            decode_tok_s: state.stats.decode_tok_s,
+            mtp_accept_rate: req_mtp_rate,
+            engram_hit_rate: state.stats.engram_hit_rate,
+            drafting_enabled: mdraft1 > mdraft0,
+        }
+    )
     state.stats.status = "ready"
 }
 
@@ -895,6 +965,21 @@ priv fn serve_connection_stub(move conn: std.os.Fd, mut state: ServerState) need
             state.stats.total_tokens += sent
             state.stats.ttft_ms = total_s * 1000.0
             state.stats.decode_tok_s = sent.to_f64() / total_s
+            let p_tok: u64 = (format_qwen4_chat_prompt(parsed.messages, parsed.reasoning_effort).len() / 4) + 1
+            push_recent_request(
+                mut state,
+                RequestStat {
+                    id: req_id,
+                    prompt_tokens: p_tok,
+                    output_tokens: sent,
+                    ttft_ms: state.stats.ttft_ms,
+                    prefill_tok_s: if total_s > 0.0 { p_tok.to_f64() / total_s } else { 0.0 },
+                    decode_tok_s: state.stats.decode_tok_s,
+                    mtp_accept_rate: state.stats.mtp_accept_rate,
+                    engram_hit_rate: state.stats.engram_hit_rate,
+                    drafting_enabled: parsed.temperature == 0.0,
+                }
+            )
             state.stats.status = "ready"
             return
         }
@@ -924,6 +1009,8 @@ pub fn run_server_live(
     gpu_name: str,
     working_set_mib: u64,
     max_buffer_mib: u64,
+    allocated_mib: u64,
+    engram_cache_mib: u64,
     tok: Tokenizer,
     eng: Qwen4EngineHandle
 ) needs { std.sys.Net, std.sys.Stdio, Qwen4Sys } fails { std.sys.IoError } {
@@ -933,7 +1020,9 @@ pub fn run_server_live(
 
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
     state.stats.backend = "qwen4-metal3"
-    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB)\n")?
+    state.stats.allocated_mib = allocated_mib
+    state.stats.engram_cache_mib = engram_cache_mib
+    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB)\n")?
 
     loop (n: u64 = 0) {
         let conn = std.sys.Net.accept(listener)?
