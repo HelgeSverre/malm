@@ -8,6 +8,7 @@ final class MalmAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
         onLaunch?()
     }
@@ -28,12 +29,7 @@ final class MalmAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct MalmApp: App {
     @NSApplicationDelegateAdaptor(MalmAppDelegate.self) private var delegate
-    @AppStorage("malm.colorMode") private var colorModeRaw = ColorMode.system.rawValue
     @State private var store: MalmStore
-
-    private var colorMode: ColorMode {
-        ColorMode(rawValue: colorModeRaw) ?? .system
-    }
 
     init() {
         let s = MalmStore()
@@ -47,31 +43,53 @@ struct MalmApp: App {
     }
 
     var body: some Scene {
-        Window("Malm", id: "chat") {
-            ChatView(store: store)
-                .preferredColorScheme(colorMode.preferredColorScheme)
+        Window("Malm", id: "main") {
+            MainWindowView(store: store)
+                .preferredColorScheme(.dark)
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1060, height: 660)
+        .defaultSize(width: 1200, height: 860)
+        .commands {
+            CommandGroup(after: .toolbar) {
+                Button("Monitor") {
+                    store.selectedTab = .monitor
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button("Chat") {
+                    store.selectedTab = .chat
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Divider()
+
+                Button("Copy API URL") {
+                    store.copyAPIURL()
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+            }
+        }
 
         Settings {
             SettingsView(store: store)
-                .preferredColorScheme(colorMode.preferredColorScheme)
+                .preferredColorScheme(.dark)
         }
 
         MenuBarExtra {
             MenuBarView(store: store)
-                .preferredColorScheme(colorMode.preferredColorScheme)
+                .preferredColorScheme(.dark)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: store.isConnected ? "flame.fill" : "flame")
-                if let label = store.compactMenuBarLabel {
-                    Text(label)
-                        .monospacedDigit()
+            // Design rule: "The icon has no label when idle, and Busy during a reply.
+            // Do not show a live speed there; the engine cannot report one mid-reply."
+            HStack(spacing: 4) {
+                Image(nsImage: MenuBarMarkImage.makeTemplateImage(dimmed: !store.engineMode.isUp))
+                if store.isBusy {
+                    Text("Busy")
+                        .font(.system(size: 11, weight: .medium))
                 }
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Malm")
+            .accessibilityLabel(store.isBusy ? "malm Busy" : "malm")
         }
         .menuBarExtraStyle(.window)
     }

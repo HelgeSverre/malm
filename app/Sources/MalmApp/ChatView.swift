@@ -4,444 +4,327 @@ import UniformTypeIdentifiers
 
 struct ChatView: View {
     @Bindable var store: MalmStore
-    @AppStorage("malm.reasoningEffort") private var reasoningEffortRaw = ReasoningEffort.off.rawValue
-    @AppStorage("malm.systemPrompt") private var systemPrompt = ""
-    @AppStorage("malm.showMetricsAlways") private var showMetricsAlways = false
-    @AppStorage("malm.showInspector") private var showInspector = true
-    @Environment(\.openSettings) private var openSettings
+    let isNarrow: Bool
 
-    @State private var draft = ""
-    @State private var pendingImages: [AttachedImage] = []
-    @State private var isDropTargeted = false
-    @State private var keyMonitor: Any?
-    @FocusState private var composerFocused: Bool
+    @State private var draft: String = ""
+    @State private var attachedFiles: [AttachedTextFile] = []
+    @State private var attachmentWarning: String = ""
+    @State private var showHistoryMenu: Bool = false
+    @State private var isDragOver: Bool = false
+    @State private var isComposerFocused: Bool = false
+    @State private var composerHeight: CGFloat = 87
 
-    private var reasoningEffort: ReasoningEffort {
-        ReasoningEffort(rawValue: reasoningEffortRaw) ?? .off
+    private var draftTotalEstimate: Int {
+        store.conversationBaseTokens + store.estimateDraftTokens(draft: draft, files: attachedFiles)
+    }
+
+    private var isOverContext: Bool {
+        draftTotalEstimate >= store.contextLimit
+    }
+
+    private var hasDraftContent: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachedFiles.isEmpty
     }
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && store.engineMode == .ready
+            && !store.isGenerating
+            && !isOverContext
     }
 
-    private var hasSystemPrompt: Bool {
-        !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var placeholderText: String {
+        switch store.engineMode {
+        case .ready, .answering:
+            return "Message malm…"
+        case .loading:
+            return "Send when the model has loaded"
+        case .stopped, .failed:
+            return "Start the engine to send a message"
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Rectangle().fill(MalmTheme.border).frame(height: 1)
-
-            HStack(spacing: 0) {
+        HStack(spacing: 0) {
+            // Left main chat column
+            ZStack(alignment: .topLeading) {
                 VStack(spacing: 0) {
-                    messageList
-                    if let err = store.lastError {
-                        errorBanner(err)
-                    }
-                    composerSection
+                    chatSubheader
+                        .padding(.horizontal, isNarrow ? 15 : 23)
+
+                    messageLog
+                        .padding(.horizontal, isNarrow ? 15 : 23)
+
+                    composerBox
+                        .padding(.horizontal, isNarrow ? 15 : 23)
+
+                    composerHintBar
+                        .padding(.horizontal, isNarrow ? 15 : 23)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MalmTheme.background)
 
-                if showInspector {
-                    Rectangle().fill(MalmTheme.border).frame(width: 1)
-                    InspectorSidebarView(store: store)
+                if showHistoryMenu {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            showHistoryMenu = false
+                        }
+
+                    ChatHistoryDropdown(store: store, isPresented: $showHistoryMenu)
+                        .padding(.top, 44)
+                        .padding(.leading, isNarrow ? 15 : 23)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
+                        .zIndex(10)
                 }
             }
-        }
-        .background(MalmTheme.surface)
-        .ignoresSafeArea(.container, edges: .top)
-        .frame(minWidth: 740, minHeight: 520)
-        .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        Label("Drop images to attach", systemImage: "photo.badge.plus")
-                            .font(MalmTheme.sans(13.5, .semibold))
-                            .foregroundStyle(MalmTheme.text)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.regularMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(MalmTheme.borderStrong, lineWidth: 1))
-                    }
-                    .padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: [.fileURL, .image], isTargeted: $isDropTargeted) { providers in
-            handleDrop(providers: providers)
-        }
-        .onAppear {
-            store.setChatVisible(true)
-            installPasteMonitor()
-            composerFocused = true
-        }
-        .onDisappear {
-            store.setChatVisible(false)
-            removePasteMonitor()
+            .animation(.easeOut(duration: 0.14), value: showHistoryMenu)
+
+            Rectangle()
+                .fill(MalmTheme.line)
+                .frame(width: 1)
+
+            // Right inspector column (independently scrollable)
+            ChatRightColumn(store: store, isNarrow: isNarrow)
         }
     }
 
-    // MARK: - Unified Header Bar
+    // MARK: - Chat Subheader (48 pt high)
 
-    private var headerBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
-
-                Text(store.stats?.model ?? "qwen4-35b-a3b")
-                    .font(MalmTheme.sans(13, .semibold))
-                    .foregroundStyle(MalmTheme.text)
-                    .lineLimit(1)
-
-                if let s = store.stats, store.isConnected {
-                    Text(shortGPUName(s.gpuName))
-                        .font(MalmTheme.mono(10.5))
-                        .foregroundStyle(MalmTheme.muted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(MalmTheme.soft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(MalmTheme.border, lineWidth: 1)
-                        )
-                } else {
-                    Text("offline")
-                        .font(MalmTheme.mono(10.5))
-                        .foregroundStyle(MalmTheme.muted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(MalmTheme.soft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                }
-
-                if store.isGenerating, let tps = store.stats?.decodeTokS, tps > 0 {
-                    Text(String(format: "%.1f t/s", tps))
-                        .font(MalmTheme.mono(10.5, .medium))
-                        .foregroundStyle(MalmTheme.text2)
-                }
-            }
-
-            Spacer(minLength: 12)
-
-            HStack(spacing: 5) {
-                if !store.isConnected {
-                    HeaderButton(title: "Start Engine", isActive: false) {
-                        store.toggleDaemon()
-                    }
-                }
-
-                HeaderButton(
-                    title: "Clear",
-                    isActive: false,
-                    disabled: store.messages.isEmpty
-                ) {
-                    store.clearChat()
-                    composerFocused = true
-                }
-                .keyboardShortcut("k", modifiers: .command)
-
-                HeaderButton(
-                    title: "Settings",
-                    isActive: false,
-                    showIndicatorDot: hasSystemPrompt
-                ) {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openSettings()
-                }
-
-                HeaderButton(
-                    title: "Stats",
-                    isActive: showInspector
-                ) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        showInspector.toggle()
-                    }
-                }
-                .keyboardShortcut("\\", modifiers: .command)
-            }
-        }
-        .padding(.leading, 78)
-        .padding(.trailing, 12)
-        .frame(height: 38)
-        .background(MalmTheme.surface)
-    }
-
-    private var statusDotColor: Color {
-        if !store.isConnected { return MalmTheme.muted }
-        if store.isGenerating { return MalmTheme.warn }
-        return MalmTheme.online
-    }
-
-    private func shortGPUName(_ raw: String) -> String {
-        raw.replacingOccurrences(of: "Apple ", with: "")
-    }
-
-    private func errorBanner(_ message: String) -> some View {
+    private var chatSubheader: some View {
         HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11.5))
-                .foregroundStyle(MalmTheme.err)
-            Text(message)
-                .font(MalmTheme.sans(12))
-                .foregroundStyle(MalmTheme.text)
-                .lineLimit(2)
-            Spacer()
-            Button("Dismiss") {
-                store.lastError = nil
+            Button {
+                showHistoryMenu.toggle()
+            } label: {
+                MalmIcon(kind: .history, size: 15)
+                    .foregroundStyle(Color(hex: 0x898582))
+                    .padding(4)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .font(MalmTheme.sans(11))
-            .foregroundStyle(MalmTheme.muted)
+            .focusEffectDisabled()
+            .help("Chat history")
+
+            Text(store.chatTitle)
+                .font(MalmTheme.sans(12, .semibold))
+                .tracking(-0.1)
+                .foregroundStyle(MalmTheme.text)
+                .lineLimit(1)
+
+            Spacer()
+
+            NewChatButton {
+                showHistoryMenu = false
+                store.startNewChat()
+                draft = ""
+                attachedFiles = []
+                attachmentWarning = ""
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(MalmTheme.removedBackground, in: RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
-                .strokeBorder(MalmTheme.err.opacity(0.35), lineWidth: 1)
-        )
-        .frame(maxWidth: MalmTheme.chatMaxWidth)
-        .padding(.horizontal, 20)
-        .padding(.bottom, 8)
+        .frame(height: 48)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MalmTheme.chatHeadLine).frame(height: 1)
+        }
     }
 
-    // MARK: - Message List
+    // MARK: - Scrollable Message Log
 
-    private var messageList: some View {
+    private var messageLog: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 22) {
-                    if store.messages.isEmpty {
-                        emptyState
+                VStack(alignment: .leading, spacing: 0) {
+                    if store.turns.isEmpty {
+                        Text("Send a message to test the engine.")
+                            .font(MalmTheme.sans(13))
+                            .foregroundStyle(MalmTheme.textMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
-                        ForEach(Array(store.messages.enumerated()), id: \.element.id) { idx, msg in
-                            let isLast = idx == store.messages.count - 1
-                            MessageRowView(
-                                message: msg,
-                                isStreaming: isLast && store.isGenerating && msg.role == "assistant",
-                                showMetricsAlways: showMetricsAlways
+                        ForEach(store.turns) { turn in
+                            ChatTurnView(
+                                turn: turn,
+                                isLive: store.isGenerating && store.activeTurnID == turn.id,
+                                streamingPhase: store.streamingPhase,
+                                liveElapsedSeconds: store.liveElapsedSeconds,
+                                onCopy: {
+                                    store.copyText(turn.content, toast: "Reply copied")
+                                }
                             )
-                            .id(msg.id)
+                            .id(turn.id)
                         }
                     }
-                    Color.clear.frame(height: 8).id("bottom-anchor")
+                    Color.clear.frame(height: 8).id("chat-bottom")
                 }
-                .frame(maxWidth: MalmTheme.chatMaxWidth)
-                .padding(.horizontal, 24)
-                .padding(.top, 20)
-                .padding(.bottom, 12)
+                .frame(maxWidth: MalmTheme.chatMaxWidth, alignment: .leading)
+                .padding(.top, 23)
+                .padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: store.messages.last?.content) { _, _ in
-                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            .onChange(of: store.turns.last?.content) { _, _ in
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
-            .onChange(of: store.messages.last?.reasoning) { _, _ in
-                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            .onChange(of: store.turns.last?.reasoning) { _, _ in
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
-            .onChange(of: store.messages.count) { _, _ in
-                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+            .onChange(of: store.turns.count) { _, _ in
+                proxy.scrollTo("chat-bottom", anchor: .bottom)
             }
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 6) {
-            Text(store.stats?.model ?? "qwen4-35b-a3b")
-                .font(MalmTheme.mono(13, .medium))
-                .foregroundStyle(MalmTheme.text2)
-            Text(verbatim: "\(store.stats?.gpuName ?? "Apple M2 Max") · http://127.0.0.1:7420/v1")
-                .font(MalmTheme.mono(11))
-                .foregroundStyle(MalmTheme.muted)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 150)
-    }
+    // MARK: - Composer Box (fixed at bottom, maxWidth 760)
 
-    // MARK: - Composer Card
+    private var composerBox: some View {
+        let borderColor: Color = isDragOver
+            ? MalmTheme.accent
+            : (isComposerFocused ? MalmTheme.composerFocusBorder : MalmTheme.composerBorder)
 
-    private var composerSection: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                if !pendingImages.isEmpty {
-                    attachmentStrip
-                        .padding(.horizontal, 12)
-                        .padding(.top, 10)
-                        .padding(.bottom, 4)
+        return VStack(alignment: .leading, spacing: 0) {
+            if !attachedFiles.isEmpty {
+                FlowLayout(spacing: 7) {
+                    ForEach(attachedFiles) { file in
+                        AttachmentChip(file: file) {
+                            attachedFiles.removeAll { $0.id == file.id }
+                            attachmentWarning = ""
+                        }
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+
+            ComposerTextView(
+                text: $draft,
+                placeholder: placeholderText,
+                isFocused: $isComposerFocused,
+                measuredHeight: $composerHeight,
+                onSubmit: { submit() }
+            )
+            .frame(height: min(max(composerHeight, 84), 260))
+            .padding(.bottom, 6)
+
+            HStack(spacing: 8) {
+                ComposerControlButton(title: "Attach", icon: .attach) {
+                    pickFiles()
                 }
 
-                TextField("Message…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(MalmTheme.sans(13.5))
-                    .foregroundStyle(MalmTheme.text)
-                    .lineLimit(1...8)
-                    .focused($composerFocused)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 11)
-                    .padding(.bottom, 7)
-                    .onSubmit {
+                Spacer(minLength: 8)
+
+                Text("Thinking")
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textMuted)
+
+                ThinkingEffortSegment(selection: $store.reasoningEffort)
+
+                if store.isGenerating {
+                    Button {
+                        store.cancelGeneration()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Stop")
+                                .font(MalmTheme.sans(12, .semibold))
+                            MalmIcon(kind: .stop, size: 10)
+                        }
+                        .foregroundStyle(MalmTheme.accentInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                                .fill(MalmTheme.accent)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                } else {
+                    SendActionButton(enabled: canSend) {
                         submit()
                     }
-
-                HStack(spacing: 8) {
-                    ComposerActionButton(title: "Attach", systemImage: "paperclip") {
-                        pickImages()
-                    }
-
-                    ReasoningEffortControl(selection: $reasoningEffortRaw)
-
-                    Spacer(minLength: 8)
-
-                    if store.isGenerating {
-                        Button {
-                            store.cancelGeneration()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "stop.fill")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                Text("Stop")
-                                    .font(MalmTheme.sans(11.5, .medium))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(MalmTheme.err, in: RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                    } else {
-                        Button {
-                            submit()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("Send")
-                                    .font(MalmTheme.sans(11.5, .medium))
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                            }
-                            .foregroundStyle(canSend ? MalmTheme.ground : MalmTheme.muted)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(
-                                canSend ? MalmTheme.text : MalmTheme.raised,
-                                in: RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .disabled(!canSend)
-                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 9)
-                .padding(.top, 2)
             }
-            .background(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
-                    .fill(MalmTheme.soft)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
-                    .strokeBorder(
-                        composerFocused ? MalmTheme.text2.opacity(0.45) : MalmTheme.borderStrong,
-                        lineWidth: 1
-                    )
-            )
-            .animation(.easeOut(duration: 0.14), value: composerFocused)
-            .frame(maxWidth: MalmTheme.chatMaxWidth)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 20)
+        .padding(12)
+        .frame(maxWidth: MalmTheme.chatMaxWidth)
+        .background(
+            RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
+                .fill(MalmTheme.composer)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: 1)
+        )
+        .onDrop(of: [.fileURL, .image], isTargeted: $isDragOver) { providers in
+            handleDrop(providers: providers)
+        }
         .padding(.top, 4)
-        .padding(.bottom, 16)
+        .frame(maxWidth: .infinity)
     }
 
-    private var attachmentStrip: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(pendingImages) { img in
-                        ZStack(alignment: .topTrailing) {
-                            if let nsImg = NSImage(data: img.data) {
-                                Image(nsImage: nsImg)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                                    .frame(width: 54, height: 54)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(MalmTheme.borderStrong, lineWidth: 1)
-                                    )
-                            }
-                            Button {
-                                pendingImages.removeAll { $0.id == img.id }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundStyle(.white, Color.black.opacity(0.75))
-                            }
-                            .buttonStyle(.plain)
-                            .offset(x: 4, y: -4)
-                            .help("Remove \(img.filename)")
-                        }
-                        .padding(.top, 4)
-                        .padding(.trailing, 4)
+    // MARK: - Composer Hint Bar
+
+    private var composerHintBar: some View {
+        HStack(spacing: 8) {
+            if !attachmentWarning.isEmpty {
+                Text(attachmentWarning)
+                    .foregroundStyle(MalmTheme.failedText)
+                    .lineLimit(2)
+            } else if hasDraftContent {
+                HStack(spacing: 0) {
+                    Text("~\(MalmTheme.formatInt(draftTotalEstimate)) tokens · ")
+                        .foregroundStyle(Color(hex: 0x797570))
+                    if isOverContext {
+                        Text("over the 8,192 context. Remove a file or start a new chat.")
+                            .foregroundStyle(MalmTheme.failedText)
+                    } else if store.hasMeasuredPrefillSpeed {
+                        let waitSec = Double(draftTotalEstimate) / store.lastPrefillTokS
+                        Text(String(format: "%.1f s to first token", waitSec))
+                            .foregroundStyle(MalmTheme.accentSoft)
+                    } else {
+                        Text("– s to first token")
+                            .foregroundStyle(MalmTheme.accentSoft)
                     }
                 }
+                .monospacedDigit()
             }
 
-            if store.stats?.visionReady == false {
-                HStack(spacing: 5) {
-                    Image(systemName: "info.circle")
-                        .font(.caption2)
-                    Text("Vision encoder (mmproj) not yet wired — images are sent in the request payload and ready once M6 vision lands.")
-                        .font(.caption2)
-                }
-                .foregroundStyle(MalmTheme.muted)
-            }
+            Spacer(minLength: 8)
+
+            Text("⇧ Return for a new line")
+                .foregroundStyle(Color(hex: 0x797570))
         }
+        .font(MalmTheme.sans(10.5))
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .padding(.horizontal, 1)
+        .frame(maxWidth: MalmTheme.chatMaxWidth)
+        .frame(maxWidth: .infinity)
     }
+
+    // MARK: - Actions & File Handling
 
     private func submit() {
-        guard canSend, !store.isGenerating else { return }
-        let text = draft
-        let imgs = pendingImages
+        guard canSend else { return }
+        let q = draft
+        let files = attachedFiles
         draft = ""
-        pendingImages = []
-        store.send(
-            prompt: text,
-            images: imgs,
-            reasoningEffort: reasoningEffort,
-            systemPrompt: systemPrompt
-        )
+        attachedFiles = []
+        attachmentWarning = ""
+        store.send(prompt: q, files: files)
     }
 
-    // MARK: - Image Picking, Drag & Drop, and Clipboard Paste
-
-    private func pickImages() {
+    private func pickFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .heic, .tiff, .gif, .image]
         panel.prompt = "Attach"
         if panel.runModal() == .OK {
-            for url in panel.urls {
-                if let attached = AttachedImage.from(url: url) {
-                    pendingImages.append(attached)
-                }
-            }
+            ingestFileURLs(panel.urls)
         }
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
-        var accepted = false
+        var handled = false
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                accepted = true
+                handled = true
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     let url: URL?
                     if let data = item as? Data {
@@ -449,135 +332,649 @@ struct ChatView: View {
                     } else {
                         url = item as? URL
                     }
-                    guard let url, let attached = AttachedImage.from(url: url) else { return }
+                    guard let url else { return }
                     Task { @MainActor in
-                        pendingImages.append(attached)
+                        ingestFileURLs([url])
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                accepted = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    guard let data, let nsImg = NSImage(data: data),
-                          let attached = AttachedImage.from(nsImage: nsImg, filename: "dropped-image.png")
-                    else { return }
-                    Task { @MainActor in
-                        pendingImages.append(attached)
+                handled = true
+                Task { @MainActor in
+                    attachmentWarning = "dropped-image.png is an image, and the engine reads text only."
+                }
+            }
+        }
+        return handled
+    }
+
+    private func ingestFileURLs(_ urls: [URL]) {
+        var warnings: [String] = []
+        let visionReady = store.stats?.visionReady == true
+        for url in urls {
+            switch TextFileLoader.load(url: url, visionReady: visionReady) {
+            case .accepted(let file):
+                attachedFiles.append(file)
+            case .rejected(let reason):
+                warnings.append(reason)
+            }
+        }
+        attachmentWarning = warnings.joined(separator: " ")
+    }
+}
+
+// MARK: - Chat Turn Row
+
+private struct ChatTurnView: View {
+    let turn: ChatTurn
+    let isLive: Bool
+    let streamingPhase: StreamingPhase?
+    let liveElapsedSeconds: Double
+    let onCopy: () -> Void
+
+    @State private var thoughtExpanded = false
+
+    private var hasAnyTokens: Bool {
+        turn.totalOutputTokens > 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // User bubble (right-aligned, asymmetric 10/10/3/10 radius)
+            HStack {
+                Spacer(minLength: 80)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(turn.userPrompt)
+                        .font(MalmTheme.sans(13))
+                        .lineSpacing(4)
+                        .foregroundStyle(MalmTheme.userBubbleText)
+                        .textSelection(.enabled)
+
+                    ForEach(turn.attachedFiles) { file in
+                        HStack(spacing: 6) {
+                            MalmIcon(kind: .file, size: 12)
+                            Text(file.filename)
+                                .font(MalmTheme.sans(11))
+                        }
+                        .foregroundStyle(MalmTheme.userBubbleFileText)
                     }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 10,
+                        bottomLeadingRadius: 10,
+                        bottomTrailingRadius: 3,
+                        topTrailingRadius: 10,
+                        style: .continuous
+                    )
+                    .fill(MalmTheme.userBubbleBg)
+                )
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 10,
+                        bottomLeadingRadius: 10,
+                        bottomTrailingRadius: 3,
+                        topTrailingRadius: 10,
+                        style: .continuous
+                    )
+                    .strokeBorder(MalmTheme.userBubbleBorder, lineWidth: 1)
+                )
             }
-        }
-        return accepted
-    }
+            .padding(.bottom, 20)
 
-    private func installPasteMonitor() {
-        removePasteMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "v" else {
-                return event
-            }
-            if attachImageFromPasteboard() {
-                return nil
-            }
-            return event
-        }
-    }
+            // Assistant reply
+            VStack(alignment: .leading, spacing: 0) {
+                // Author header: orange mark + "malm"
+                HStack(spacing: 7) {
+                    MalmIcon(kind: .mark, size: 15)
+                        .foregroundStyle(MalmTheme.accent)
+                    Text("malm")
+                        .font(MalmTheme.sans(12, .semibold))
+                        .foregroundStyle(Color(hex: 0xEFEDEA))
+                }
+                .padding(.bottom, 6)
 
-    private func removePasteMonitor() {
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
-        }
-    }
+                // Thinking block (live or collapsed disclosure)
+                if isLive && streamingPhase == .thinking && !turn.reasoning.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Thinking · \(MalmTheme.formatInt(turn.thinkingTokens)) tokens")
+                            .font(MalmTheme.sans(11))
+                            .monospacedDigit()
+                            .foregroundStyle(MalmTheme.accent)
+                        Text(turn.reasoning)
+                            .font(MalmTheme.sans(11.5))
+                            .lineSpacing(4)
+                            .foregroundStyle(Color(hex: 0x888581))
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 7)
+                } else if !turn.reasoning.isEmpty {
+                    let thinkSec = turn.thinkingSeconds ?? (turn.decodeTokS.map { Double(turn.thinkingTokens) / max($0, 1) } ?? 0)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                thoughtExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(thoughtExpanded ? "▾" : "▸")
+                                    .font(MalmTheme.sans(10))
+                                Text(String(format: "Thought for %.2f s · %@ tokens", thinkSec, MalmTheme.formatInt(turn.thinkingTokens)))
+                                    .font(MalmTheme.sans(11))
+                                    .monospacedDigit()
+                            }
+                            .foregroundStyle(Color(hex: 0x888581))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
 
-    private func attachImageFromPasteboard() -> Bool {
-        let pb = NSPasteboard.general
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            let attached = urls.compactMap { AttachedImage.from(url: $0) }
-            if !attached.isEmpty {
-                pendingImages.append(contentsOf: attached)
-                return true
+                        if thoughtExpanded {
+                            Text(turn.reasoning)
+                                .font(MalmTheme.sans(11.5))
+                                .lineSpacing(4)
+                                .foregroundStyle(Color(hex: 0x888581))
+                                .padding(.leading, 10)
+                                .padding(.vertical, 4)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 5)
+                    .padding(.bottom, 9)
+                }
+
+                // Reply text (rich markdown)
+                if !turn.content.isEmpty {
+                    MarkdownMessageView(text: turn.content, streaming: isLive && streamingPhase == .writingReply)
+                }
+
+                // Footer stats line
+                HStack(spacing: 12) {
+                    if isLive {
+                        if hasAnyTokens {
+                            if let tps = turn.decodeTokS, tps > 0 {
+                                Text(String(format: "%.1f tok/s", tps))
+                                    .foregroundStyle(MalmTheme.accentSoft)
+                            }
+                            Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) tokens so far")
+                                .foregroundStyle(Color(hex: 0x777370))
+                        } else {
+                            Text(String(format: "Reading %@ tokens · %.1f s", MalmTheme.formatInt(turn.promptTokens), liveElapsedSeconds))
+                                .foregroundStyle(MalmTheme.accentSoft)
+                        }
+                    } else {
+                        if let err = turn.errorMessage {
+                            Text(err)
+                                .foregroundStyle(MalmTheme.failedText)
+                        } else if turn.wasStopped {
+                            Text("Stopped")
+                                .foregroundStyle(MalmTheme.accentAction)
+                        } else if turn.hitReplyLimit {
+                            Text("Reply limit reached")
+                                .foregroundStyle(MalmTheme.accentAction)
+                        }
+
+                        if let tps = turn.decodeTokS, tps > 0 {
+                            Text(String(format: "%.1f tok/s", tps))
+                                .foregroundStyle(MalmTheme.accentSoft)
+                        }
+                        if let ttft = turn.ttftSeconds {
+                            Text(String(format: "%.2f s first token", ttft))
+                                .foregroundStyle(Color(hex: 0x777370))
+                        }
+                        if turn.totalOutputTokens > 0 {
+                            Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) output")
+                                .foregroundStyle(Color(hex: 0x777370))
+                        }
+                        if turn.promptTokens > 0 {
+                            Text("\(MalmTheme.formatInt(turn.promptTokens)) prompt")
+                                .foregroundStyle(Color(hex: 0x777370))
+                        }
+
+                        if !turn.content.isEmpty {
+                            CopyIconButton(action: onCopy)
+                        }
+                    }
+                }
+                .font(MalmTheme.mono(10))
+                .monospacedDigit()
+                .padding(.top, 11)
             }
+            .padding(.bottom, 23)
         }
-        let hasPlainText = pb.string(forType: .string)?.isEmpty == false
-        if !hasPlainText, let nsImg = NSImage(pasteboard: pb),
-           let attached = AttachedImage.from(nsImage: nsImg, filename: "pasted-image.png")
-        {
-            pendingImages.append(attached)
-            return true
-        }
-        return false
     }
 }
 
-// MARK: - Header & Composer Controls
-
-private struct HeaderButton: View {
-    let title: String
-    let isActive: Bool
-    var showIndicatorDot: Bool = false
-    var disabled: Bool = false
+private struct CopyIconButton: View {
     let action: () -> Void
-
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                if showIndicatorDot {
-                    Circle()
-                        .fill(MalmTheme.online)
-                        .frame(width: 5, height: 5)
+            MalmIcon(kind: .copy, size: 12)
+                .foregroundStyle(hovering ? MalmTheme.text : Color(hex: 0x777777))
+                .padding(2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .help("Copy reply")
+    }
+}
+
+// MARK: - Chat Right Column (245 pt / 215 pt narrow)
+
+private struct ChatRightColumn: View {
+    @Bindable var store: MalmStore
+    let isNarrow: Bool
+
+    private var activeTurn: ChatTurn? {
+        store.turns.last
+    }
+
+    private var isLive: Bool {
+        store.isGenerating
+    }
+
+    var body: some View {
+        let pad: CGFloat = isNarrow ? 13 : 18
+        let colW: CGFloat = isNarrow ? 215 : 245
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                replyStatsBlock
+                sectionDivider
+                contextBlock
+                sectionDivider
+                generationBlock
+                sectionDivider
+                systemPromptBlock
+            }
+            .padding(.horizontal, pad)
+        }
+        .frame(width: colW)
+        .background(MalmTheme.column)
+    }
+
+    private var sectionDivider: some View {
+        Rectangle().fill(MalmTheme.line).frame(height: 1)
+    }
+
+    private var replyStatsBlock: some View {
+        let t = activeTurn
+        let hasTokens = (t?.totalOutputTokens ?? 0) > 0
+        let speedStr: String = {
+            if let tps = t?.decodeTokS, tps > 0, (!isLive || hasTokens) {
+                return String(format: "%.1f", tps)
+            }
+            return "–"
+        }()
+
+        let firstTokStr: String = {
+            if isLive && !hasTokens {
+                return String(format: "%.1f s", store.liveElapsedSeconds)
+            }
+            if let ttft = t?.ttftSeconds {
+                return String(format: "%.2f s", ttft)
+            }
+            return "–"
+        }()
+
+        let thinkTokStr: String = {
+            guard let t, (!isLive || hasTokens) else { return "–" }
+            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "–" }
+            return MalmTheme.formatInt(t.thinkingTokens)
+        }()
+
+        let replyTokStr: String = {
+            guard let t, (!isLive || hasTokens) else { return "–" }
+            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "–" }
+            return MalmTheme.formatInt(t.replyTokens)
+        }()
+
+        let draftsStr: String = {
+            guard let t else { return "–" }
+            if isLive {
+                if !hasTokens { return "–" }
+                return t.draftingOff ? "Off" : "Pending"
+            }
+            if t.wasStopped || t.errorMessage != nil { return "–" }
+            if t.draftingOff { return "Off" }
+            if let rate = t.mtpAcceptRate {
+                return String(format: "%.0f%%", rate * 100.0)
+            }
+            return "–"
+        }()
+
+        let sparkValues = store.recentDecodeSpeeds
+        let sparkMax = max(100.0, sparkValues.max() ?? 100.0)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(isLive ? "THIS REPLY" : "LAST REPLY")
+                .font(MalmTheme.sans(10, .semibold))
+                .tracking(1)
+                .foregroundStyle(MalmTheme.textKicker)
+                .padding(.bottom, 13)
+
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(speedStr)
+                    .font(.system(size: isNarrow ? 25 : 27, weight: .semibold))
+                    .tracking(-1)
+                    .monospacedDigit()
+                    .foregroundStyle(MalmTheme.text)
+                Text("tok/s")
+                    .font(MalmTheme.mono(11))
+                    .foregroundStyle(Color(hex: 0x8B8783))
+            }
+
+            SmallDotBarChart(
+                values: sparkValues,
+                maxValue: sparkMax,
+                viewBoxHeight: 36,
+                gridLineCount: 3
+            )
+            .frame(height: 36)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
+
+            VStack(spacing: 11) {
+                RightPairRow(label: "First token", value: firstTokStr)
+                RightPairRow(label: "Thinking tokens", value: thinkTokStr)
+                RightPairRow(label: "Reply tokens", value: replyTokStr)
+                RightPairRow(label: "Drafts accepted", value: draftsStr)
+            }
+        }
+        .padding(.vertical, 18)
+    }
+
+    private var contextBlock: some View {
+        let used = store.chatContextUsedTokens
+        let pct = Double(used) / Double(store.contextLimit) * 100.0
+        let remaining = max(0, store.contextLimit - used)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("CONTEXT")
+                    .font(MalmTheme.sans(10, .semibold))
+                    .tracking(1)
+                    .foregroundStyle(MalmTheme.textKicker)
+                Spacer()
+                Text(String(format: "%.1f%%", pct))
+                    .font(MalmTheme.mono(10))
+                    .foregroundStyle(MalmTheme.textKicker)
+            }
+            .padding(.bottom, 13)
+
+            RightPairRow(
+                label: "Tokens used",
+                value: "\(MalmTheme.formatInt(used)) / \(MalmTheme.formatInt(store.contextLimit))"
+            )
+
+            MeterBar(fraction: Double(used) / Double(store.contextLimit), height: 5)
+                .padding(.vertical, 10)
+
+            Text("\(MalmTheme.formatInt(remaining)) tokens remaining")
+                .font(MalmTheme.sans(10.5))
+                .foregroundStyle(Color(hex: 0x7C7976))
+        }
+        .padding(.vertical, 18)
+    }
+
+    private var generationBlock: some View {
+        let showRaise = (store.reasoningEffort == .high || store.reasoningEffort == .xhigh) && store.replyLimit < 2048
+        let limNote: String = {
+            if store.reasoningEffort == .off {
+                return "Thinking is disabled."
+            }
+            if showRaise {
+                return "Thinking uses the reply budget."
+            }
+            return "Thinking is included in the reply budget."
+        }()
+        let isSampled = store.temperature > 0.0
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("GENERATION")
+                .font(MalmTheme.sans(10, .semibold))
+                .tracking(1)
+                .foregroundStyle(MalmTheme.textKicker)
+                .padding(.bottom, 13)
+
+            VStack(spacing: 11) {
+                HStack {
+                    Text("Reply limit")
+                        .font(MalmTheme.sans(11.5))
+                        .foregroundStyle(MalmTheme.textPairLabel)
+                    Spacer(minLength: 6)
+                    MalmDropdown(
+                        selection: $store.replyLimit,
+                        options: [
+                            .init(value: 256, label: "256 tokens"),
+                            .init(value: 512, label: "512 tokens"),
+                            .init(value: 1024, label: "1,024 tokens"),
+                            .init(value: 2048, label: "2,048 tokens"),
+                            .init(value: 4096, label: "4,096 tokens"),
+                        ],
+                        minWidth: isNarrow ? 94 : 108
+                    )
+                }
+
+                HStack {
+                    Text("Temperature")
+                        .font(MalmTheme.sans(11.5))
+                        .foregroundStyle(MalmTheme.textPairLabel)
+                    Spacer(minLength: 6)
+                    MalmDropdown(
+                        selection: $store.temperature,
+                        options: [
+                            .init(value: 0.0, label: "0.0"),
+                            .init(value: 0.3, label: "0.3"),
+                            .init(value: 0.7, label: "0.7"),
+                            .init(value: 1.0, label: "1.0"),
+                        ],
+                        minWidth: isNarrow ? 94 : 108
+                    )
+                }
+
+                HStack {
+                    Text("Top P")
+                        .font(MalmTheme.sans(11.5))
+                        .foregroundStyle(MalmTheme.textPairLabel)
+                    Spacer(minLength: 6)
+                    MalmDropdown(
+                        selection: $store.topP,
+                        options: [
+                            .init(value: 0.9, label: "0.9"),
+                            .init(value: 0.95, label: "0.95"),
+                            .init(value: 1.0, label: "1.0"),
+                        ],
+                        minWidth: isNarrow ? 94 : 108
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(limNote)
+                    .foregroundStyle(Color(hex: 0x7C7976))
+
+                if showRaise {
+                    Button("Raise to 2,048") {
+                        store.replyLimit = 2048
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .foregroundStyle(MalmTheme.accentAction)
+                }
+
+                if isSampled {
+                    Text("Drafting is off above temperature 0, so decode is slower.")
+                        .foregroundStyle(MalmTheme.accentAction)
+                        .padding(.top, 2)
+                }
+            }
+            .font(MalmTheme.sans(10.5))
+            .lineSpacing(3)
+            .padding(.top, 13)
+        }
+        .padding(.vertical, 18)
+    }
+
+    private var systemPromptBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("SYSTEM PROMPT")
+                .font(MalmTheme.sans(10, .semibold))
+                .tracking(1)
+                .foregroundStyle(MalmTheme.textKicker)
+                .padding(.bottom, 13)
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $store.systemPrompt)
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.text)
+                    .lineSpacing(3)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .frame(minHeight: 104, maxHeight: 160)
+
+                if store.systemPrompt.isEmpty {
+                    Text("Optional instructions for the model…")
+                        .font(MalmTheme.sans(11))
+                        .foregroundStyle(MalmTheme.textPlaceholder)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous)
+                    .fill(MalmTheme.control)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous)
+                    .strokeBorder(MalmTheme.dropdownBorder, lineWidth: 1)
+            )
+
+            Text("Sent before every message.")
+                .font(MalmTheme.sans(10.5))
+                .foregroundStyle(Color(hex: 0x7C7976))
+                .padding(.top, 7)
+        }
+        .padding(.vertical, 18)
+    }
+}
+
+// MARK: - Chat Controls & Popovers
+
+private struct ChatHistoryDropdown: View {
+    @Bindable var store: MalmStore
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("RECENT CHATS")
+                .font(MalmTheme.sans(10, .semibold))
+                .tracking(1)
+                .foregroundStyle(MalmTheme.textKicker)
+                .padding(8)
+
+            if store.savedChats.isEmpty {
+                Text("No saved chats yet")
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textFaint)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(store.savedChats) { session in
+                            HistoryRowButton(
+                                title: session.title,
+                                isActive: session.id == store.activeChatID
+                            ) {
+                                store.selectChat(session)
+                                isPresented = false
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+
+            HistoryRowButton(title: "Start a new chat", icon: .plus, isActive: false) {
+                store.startNewChat()
+                isPresented = false
+            }
+        }
+        .padding(6)
+        .frame(width: 230)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(MalmTheme.historyMenu)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(MalmTheme.historyBorder, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.6), radius: 18, y: 10)
+    }
+}
+
+private struct HistoryRowButton: View {
+    let title: String
+    var icon: MalmIconKind? = nil
+    let isActive: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                if let icon {
+                    MalmIcon(kind: icon, size: 11)
+                        .foregroundStyle(MalmTheme.textMuted)
                 }
                 Text(title)
-                    .font(MalmTheme.sans(11.5, isActive ? .semibold : .medium))
+                    .font(MalmTheme.sans(12, isActive ? .medium : .regular))
+                    .foregroundStyle(isActive ? MalmTheme.accentText : MalmTheme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
             }
-            .foregroundStyle(isActive ? MalmTheme.text : (hovering ? MalmTheme.text : MalmTheme.text2))
-            .padding(.horizontal, 9)
-            .frame(height: 24)
+            .padding(9)
             .background(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                    .fill(isActive ? MalmTheme.raised : (hovering ? MalmTheme.soft : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                    .strokeBorder(isActive ? MalmTheme.borderStrong : (hovering ? MalmTheme.border : Color.clear), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(hovering ? Color.white.opacity(0.05) : Color.clear)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .disabled(disabled)
-        .opacity(disabled ? 0.38 : 1)
         .onHover { hovering = $0 }
     }
 }
 
-private struct ComposerActionButton: View {
-    let title: String
-    let systemImage: String
+private struct NewChatButton: View {
     let action: () -> Void
-
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 11.5, weight: .medium))
-                Text(title)
-                    .font(MalmTheme.sans(11.5, .medium))
+            HStack(spacing: 6) {
+                MalmIcon(kind: .plus, size: 11)
+                Text("New chat")
+                    .font(MalmTheme.sans(11))
             }
-            .foregroundStyle(hovering ? MalmTheme.text : MalmTheme.text2)
+            .foregroundStyle(hovering ? Color.white : Color(hex: 0xD7D4D0))
             .padding(.horizontal, 9)
-            .frame(height: 26)
+            .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                    .fill(hovering ? MalmTheme.raised : MalmTheme.ground.opacity(0.65))
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .fill(hovering ? MalmTheme.controlHover : MalmTheme.controlSubtle)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                    .strokeBorder(hovering ? MalmTheme.borderStrong : MalmTheme.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .strokeBorder(Color(hex: 0x30302F), lineWidth: 1)
             )
             .contentShape(Rectangle())
         }
@@ -587,36 +984,99 @@ private struct ComposerActionButton: View {
     }
 }
 
-private struct ReasoningEffortControl: View {
-    @Binding var selection: String
+private struct AttachmentChip: View {
+    let file: AttachedTextFile
+    let onRemove: () -> Void
+    @State private var hoveringRemove = false
 
-    private var current: ReasoningEffort {
-        ReasoningEffort(rawValue: selection) ?? .off
+    var body: some View {
+        HStack(spacing: 9) {
+            MalmIcon(kind: .file, size: 17)
+                .foregroundStyle(MalmTheme.accent)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(file.filename)
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(Color(hex: 0xDAD4CE))
+                    .lineLimit(1)
+                Text("~\(MalmTheme.formatInt(file.estimatedTokens)) tokens")
+                    .font(MalmTheme.mono(9))
+                    .foregroundStyle(Color(hex: 0x867C74))
+            }
+
+            Button(action: onRemove) {
+                MalmIcon(kind: .x, size: 12)
+                    .foregroundStyle(hoveringRemove ? MalmTheme.text : Color(hex: 0x8A827B))
+                    .padding(2)
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .onHover { hoveringRemove = $0 }
+            .help("Remove \(file.filename)")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(MalmTheme.attachmentBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(MalmTheme.attachmentBorder, lineWidth: 1)
+        )
     }
+}
+
+private struct ComposerControlButton: View {
+    let title: String
+    let icon: MalmIconKind
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                MalmIcon(kind: icon, size: 13)
+                Text(title)
+                    .font(MalmTheme.sans(11))
+            }
+            .foregroundStyle(hovering ? Color.white : Color(hex: 0xD7D4D0))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .fill(hovering ? MalmTheme.popoverControlHover : MalmTheme.popoverControl)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .strokeBorder(MalmTheme.popoverControlBorder, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct ThinkingEffortSegment: View {
+    @Binding var selection: ReasoningEffort
 
     var body: some View {
         HStack(spacing: 2) {
-            Text("Thinking")
-                .font(MalmTheme.sans(11, .medium))
-                .foregroundStyle(MalmTheme.muted)
-                .padding(.leading, 8)
-                .padding(.trailing, 4)
-
             ForEach(ReasoningEffort.allCases) { effort in
-                let active = effort == current
+                let active = selection == effort
                 Button {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        selection = effort.rawValue
-                    }
+                    selection = effort
                 } label: {
                     Text(effort.label)
-                        .font(MalmTheme.sans(11, active ? .semibold : .regular))
-                        .foregroundStyle(active ? MalmTheme.text : MalmTheme.muted)
-                        .padding(.horizontal, 7)
-                        .frame(height: 20)
+                        .font(MalmTheme.sans(10.5, active ? .medium : .regular))
+                        .foregroundStyle(active ? MalmTheme.thinkingSelectedText : Color(hex: 0x898581))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(active ? MalmTheme.raised : Color.clear)
+                                .fill(active ? MalmTheme.thinkingSelectedBg : Color.clear)
                         )
                         .contentShape(Rectangle())
                 }
@@ -624,269 +1084,229 @@ private struct ReasoningEffortControl: View {
                 .focusEffectDisabled()
             }
         }
-        .padding(.trailing, 3)
-        .frame(height: 26)
+        .padding(2)
         .background(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                .fill(MalmTheme.ground.opacity(0.65))
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(MalmTheme.chatSegmentTrack)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusChip, style: .continuous)
-                .strokeBorder(MalmTheme.border, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color(hex: 0x2B2928), lineWidth: 1)
         )
     }
 }
 
-// MARK: - Message Row
-
-private struct MessageRowView: View {
-    let message: ChatMessageItem
-    let isStreaming: Bool
-    let showMetricsAlways: Bool
-
-    @State private var isHovering = false
-    @State private var copiedMessage = false
-
-    private var isUser: Bool { message.role == "user" }
+private struct SendActionButton: View {
+    let enabled: Bool
+    let action: () -> Void
+    @State private var hovering = false
 
     var body: some View {
-        if isUser {
-            userRow
-        } else {
-            assistantRow
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text("Send")
+                    .font(MalmTheme.sans(12, .semibold))
+                MalmIcon(kind: .up, size: 11)
+            }
+            .foregroundStyle(MalmTheme.accentInk)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                    .fill(hovering && enabled ? MalmTheme.accentHover : MalmTheme.accent)
+            )
         }
-    }
-
-    private var userRow: some View {
-        HStack {
-            Spacer(minLength: 80)
-            VStack(alignment: .trailing, spacing: 8) {
-                if !message.images.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(message.images) { img in
-                            if let nsImg = NSImage(data: img.data) {
-                                Image(nsImage: nsImg)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                                    .frame(maxWidth: 180, maxHeight: 140)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(MalmTheme.borderStrong, lineWidth: 1)
-                                    )
-                            }
-                        }
-                    }
-                }
-                if !message.content.isEmpty {
-                    Text(message.content)
-                        .font(MalmTheme.sans(13.5))
-                        .foregroundStyle(MalmTheme.text)
-                        .lineSpacing(3.5)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(
-                            MalmTheme.raised,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(MalmTheme.borderStrong.opacity(0.8), lineWidth: 1)
-                        )
-                }
-            }
-        }
-    }
-
-    private var assistantRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("Assistant")
-                    .font(MalmTheme.sans(11.5, .semibold))
-                    .foregroundStyle(MalmTheme.muted)
-                if isStreaming {
-                    Text(message.isThinking ? "thinking…" : "streaming…")
-                        .font(MalmTheme.mono(10.5))
-                        .foregroundStyle(MalmTheme.muted)
-                }
-                Spacer(minLength: 0)
-            }
-
-            if message.isThinking || !message.reasoning.isEmpty {
-                ThinkingDisclosureCard(
-                    reasoning: message.reasoning,
-                    isThinking: message.isThinking,
-                    thinkingSeconds: message.thinkingSeconds
-                )
-            }
-
-            if !message.content.isEmpty {
-                MarkdownMessageView(text: message.content, streaming: isStreaming && !message.isThinking)
-            } else if !message.isThinking && isStreaming {
-                HStack(spacing: 7) {
-                    ThinkingSpinner()
-                    Text("Prefilling…")
-                        .font(MalmTheme.sans(12.5))
-                        .foregroundStyle(MalmTheme.muted)
-                }
-                .padding(.vertical, 2)
-            }
-
-            HStack(spacing: 10) {
-                if let statsLine = formattedStats {
-                    Text(statsLine)
-                        .font(MalmTheme.mono(10.5))
-                        .foregroundStyle(MalmTheme.muted)
-                }
-
-                if !message.content.isEmpty && !isStreaming {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(message.content, forType: .string)
-                        copiedMessage = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedMessage = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copiedMessage ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10))
-                            Text(copiedMessage ? "Copied" : "Copy")
-                                .font(MalmTheme.sans(11))
-                        }
-                        .foregroundStyle(copiedMessage ? MalmTheme.online : MalmTheme.text2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(MalmTheme.soft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(MalmTheme.border, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(isHovering || copiedMessage ? 1 : 0)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .frame(minHeight: 20)
-            .opacity((isHovering || showMetricsAlways || copiedMessage) && !isStreaming ? 1 : 0)
-            .animation(.easeOut(duration: 0.14), value: isHovering)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onHover { isHovering = $0 }
-    }
-
-    private var formattedStats: String? {
-        guard let tps = message.tokPerSec, let count = message.tokenCount else { return nil }
-        var parts: [String] = [String(format: "%.1f t/s", tps)]
-        if let ttft = message.ttftMs {
-            parts.append("TTFT \(MalmTheme.formatLatencyMs(ttft))")
-        }
-        parts.append("\(count) tok")
-        return parts.joined(separator: " · ")
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(!enabled)
+        .opacity(enabled ? 1.0 : 0.4)
+        .onHover { hovering = $0 }
     }
 }
 
-// MARK: - Collapsible Chain-of-Thought Card
+// MARK: - Auto-Growing Return-to-Send NSTextView
 
-private struct ThinkingDisclosureCard: View {
-    let reasoning: String
-    let isThinking: Bool
-    let thinkingSeconds: Double?
+private struct ComposerTextView: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    @Binding var isFocused: Bool
+    @Binding var measuredHeight: CGFloat
+    let onSubmit: () -> Void
 
-    @State private var isExpanded = false
-    @State private var userToggled = false
-    @State private var isHovering = false
-
-    private var headerTitle: String {
-        if isThinking {
-            if let s = thinkingSeconds {
-                return String(format: "Thinking… (%.1fs)", s)
-            }
-            return "Thinking…"
-        }
-        if let s = thinkingSeconds {
-            return String(format: "Thought for %.1fs", s)
-        }
-        return "Thought"
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                userToggled = true
-                withAnimation(.easeOut(duration: 0.15)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    if isThinking {
-                        ThinkingSpinner()
-                    }
-                    Text(headerTitle)
-                        .font(MalmTheme.sans(12, .medium).monospacedDigit())
-                        .foregroundStyle(MalmTheme.text2)
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(MalmTheme.muted)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(isHovering ? MalmTheme.raised : MalmTheme.soft)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .onHover { isHovering = $0 }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
 
-            if isExpanded && !reasoning.isEmpty {
-                Rectangle().fill(MalmTheme.border).frame(height: 1)
-                Text(reasoning.trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(MalmTheme.sans(12.5))
-                    .foregroundStyle(MalmTheme.text2)
-                    .lineSpacing(3.5)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(MalmTheme.ground)
+        let textView = SubmittingNSTextView()
+        textView.delegate = context.coordinator
+        textView.onSubmit = { context.coordinator.parent.onSubmit() }
+        textView.onFocusChange = { focused in
+            DispatchQueue.main.async {
+                context.coordinator.parent.isFocused = focused
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
-                .strokeBorder(MalmTheme.borderStrong, lineWidth: 1)
-        )
-        .onChange(of: isThinking) { _, active in
-            if !active && !userToggled {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    isExpanded = false
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.font = NSFont.systemFont(ofSize: 12.5)
+        textView.textColor = NSColor(srgbRed: 0xDE / 255.0, green: 0xDB / 255.0, blue: 0xD8 / 255.0, alpha: 1)
+        textView.insertionPointColor = NSColor(srgbRed: 1.0, green: 0x8B / 255.0, blue: 0x43 / 255.0, alpha: 1)
+        textView.textContainerInset = NSSize(width: 0, height: 4)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+        textView.defaultParagraphStyle = para
+        textView.typingAttributes = [
+            .font: NSFont.systemFont(ofSize: 12.5),
+            .foregroundColor: textView.textColor!,
+            .paragraphStyle: para,
+        ]
+        textView.placeholderText = placeholder
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let textView = scrollView.documentView as? SubmittingNSTextView else { return }
+        textView.onSubmit = onSubmit
+        if textView.placeholderText != placeholder {
+            textView.placeholderText = placeholder
+            textView.needsDisplay = true
+        }
+        if textView.string != text {
+            textView.string = text
+            textView.needsDisplay = true
+            context.coordinator.recalculateHeight(textView)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposerTextView
+
+        init(_ parent: ComposerTextView) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? SubmittingNSTextView else { return }
+            parent.text = tv.string
+            tv.needsDisplay = true
+            recalculateHeight(tv)
+        }
+
+        func recalculateHeight(_ tv: NSTextView) {
+            guard let lm = tv.layoutManager, let tc = tv.textContainer else { return }
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc).height + tv.textContainerInset.height * 2 + 8
+            let clamped = min(max(used, 84), 260)
+            if abs(parent.measuredHeight - clamped) > 1 {
+                Task { @MainActor [weak self] in
+                    self?.parent.measuredHeight = clamped
                 }
             }
         }
     }
 }
 
-private struct ThinkingSpinner: View {
-    @State private var spinning = false
+private final class SubmittingNSTextView: NSTextView {
+    var onSubmit: (() -> Void)?
+    var onFocusChange: ((Bool) -> Void)?
+    var placeholderText: String = ""
 
-    var body: some View {
-        Circle()
-            .trim(from: 0, to: 0.7)
-            .stroke(MalmTheme.text2, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-            .frame(width: 10, height: 10)
-            .rotationEffect(.degrees(spinning ? 360 : 0))
-            .onAppear {
-                withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
-                    spinning = true
-                }
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocusChange?(true) }
+        return ok
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocusChange?(false) }
+        return ok
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn && !hasMarkedText() {
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if !mods.contains(.shift) {
+                onSubmit?()
+                return
             }
+        }
+        super.keyDown(with: event)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if string.isEmpty && !placeholderText.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5),
+                .foregroundColor: NSColor(srgbRed: 0x6D / 255.0, green: 0x69 / 255.0, blue: 0x66 / 255.0, alpha: 1),
+            ]
+            let pt = NSPoint(x: textContainerInset.width, y: textContainerInset.height)
+            (placeholderText as NSString).draw(at: pt, withAttributes: attrs)
+        }
+    }
+}
+
+// MARK: - Simple Wrapping FlowLayout for Attachment Chips
+
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 7
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxW = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowH: CGFloat = 0
+
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxW {
+                x = 0
+                y += rowH + spacing
+                rowH = 0
+            }
+            x += size.width + spacing
+            rowH = max(rowH, size.height)
+        }
+        return CGSize(width: min(maxW, x), height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowH: CGFloat = 0
+
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowH + spacing
+                rowH = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowH = max(rowH, size.height)
+        }
     }
 }

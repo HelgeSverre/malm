@@ -3,6 +3,15 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+// MARK: - App Navigation & Reasoning
+
+enum AppTab: String, CaseIterable, Identifiable, Sendable {
+    case monitor
+    case chat
+
+    var id: String { rawValue }
+}
+
 enum ReasoningEffort: String, CaseIterable, Identifiable, Sendable {
     case off
     case low
@@ -13,61 +22,139 @@ enum ReasoningEffort: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .off: return "Off"
-        case .low: return "Low"
-        case .high: return "High"
-        case .xhigh: return "XHigh"
+        case .off: "Off"
+        case .low: "Low"
+        case .high: "High"
+        case .xhigh: "Max"
         }
     }
 }
 
-struct AttachedImage: Identifiable, Sendable {
-    let id = UUID()
-    let filename: String
-    let mimeType: String
-    let data: Data
+enum StreamingPhase: Equatable, Sendable {
+    case readingPrompt
+    case thinking
+    case writingReply
 
-    var dataURI: String {
-        "data:\(mimeType);base64,\(data.base64EncodedString())"
-    }
-
-    static func from(url: URL) -> AttachedImage? {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        guard NSImage(data: data) != nil else { return nil }
-        let ext = url.pathExtension.lowercased()
-        let mime: String
-        switch ext {
-        case "jpg", "jpeg": mime = "image/jpeg"
-        case "webp": mime = "image/webp"
-        case "gif": mime = "image/gif"
-        case "heic": mime = "image/heic"
-        default:
-            // Convert non-standard formats (e.g. TIFF) to PNG for broad multimodal API compatibility
-            if ext == "png" {
-                mime = "image/png"
-            } else if let img = NSImage(data: data), let png = pngData(from: img) {
-                return AttachedImage(
-                    filename: url.deletingPathExtension().lastPathComponent + ".png",
-                    mimeType: "image/png",
-                    data: png
-                )
-            } else {
-                mime = "image/png"
-            }
+    var statusText: String {
+        switch self {
+        case .readingPrompt: "Reading prompt"
+        case .thinking: "Thinking"
+        case .writingReply: "Writing reply"
         }
-        return AttachedImage(filename: url.lastPathComponent, mimeType: mime, data: data)
+    }
+}
+
+enum EngineStatusMode: Equatable, Sendable {
+    case ready
+    case answering
+    case loading
+    case stopped
+    case failed(String)
+
+    var isUp: Bool {
+        self == .ready || self == .answering
     }
 
-    static func from(nsImage: NSImage, filename: String = "pasted-image.png") -> AttachedImage? {
-        guard let png = pngData(from: nsImage) else { return nil }
-        return AttachedImage(filename: filename, mimeType: "image/png", data: png)
+    var isLoading: Bool {
+        self == .loading
     }
 
-    private static func pngData(from image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff)
-        else { return nil }
-        return rep.representation(using: .png, properties: [:])
+    var dotKind: StatusDotKind {
+        switch self {
+        case .ready: .ready
+        case .answering, .loading: .busy
+        case .stopped: .stopped
+        case .failed: .failed
+        }
+    }
+}
+
+// MARK: - Attachments (Text Files Only while vision_ready == false)
+
+struct AttachedTextFile: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let filename: String
+    let byteCount: Int
+    let content: String
+
+    init(id: UUID = UUID(), filename: String, byteCount: Int, content: String) {
+        self.id = id
+        self.filename = filename
+        self.byteCount = byteCount
+        self.content = content
+    }
+
+    var estimatedTokens: Int {
+        max(1, Int(ceil(Double(byteCount) / 4.0)))
+    }
+}
+
+enum FileAttachmentResult {
+    case accepted(AttachedTextFile)
+    case rejected(String)
+}
+
+enum TextFileLoader {
+    static let maxBytes = 4_000_000
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "ico", "svg", "avif",
+    ]
+
+    static func load(url: URL, visionReady: Bool) -> FileAttachmentResult {
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+
+        // Check UTType or extension for images
+        let isImageExt = imageExtensions.contains(ext)
+        let isImageUTType = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) ?? false
+        if (isImageExt || isImageUTType) && !visionReady {
+            return .rejected("\(name) is an image, and the engine reads text only.")
+        }
+
+        guard let data = try? Data(contentsOf: url) else {
+            return .rejected("Could not read \(name).")
+        }
+
+        if data.count > maxBytes {
+            return .rejected("\(name) is too large for the 8,192-token context.")
+        }
+
+        // Binary check: NUL byte or non-UTF8
+        if data.contains(0) {
+            return .rejected("\(name) is not a text file.")
+        }
+
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return .rejected("\(name) is not a text file.")
+        }
+
+        return .accepted(AttachedTextFile(filename: name, byteCount: data.count, content: text))
+    }
+}
+
+// MARK: - Engine Stats & Request History
+
+struct EngineRequestStat: Codable, Sendable {
+    let id: UInt64
+    let promptTokens: UInt64
+    let outputTokens: UInt64
+    let ttftMs: Double
+    let prefillTokS: Double
+    let decodeTokS: Double
+    let mtpAcceptRate: Double
+    let engramHitRate: Double
+    let draftingEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case promptTokens = "prompt_tokens"
+        case outputTokens = "output_tokens"
+        case ttftMs = "ttft_ms"
+        case prefillTokS = "prefill_tok_s"
+        case decodeTokS = "decode_tok_s"
+        case mtpAcceptRate = "mtp_accept_rate"
+        case engramHitRate = "engram_hit_rate"
+        case draftingEnabled = "drafting_enabled"
     }
 }
 
@@ -80,6 +167,8 @@ struct EngineStats: Codable, Sendable {
     var gpuName: String
     var workingSetMib: UInt64
     var maxBufferMib: UInt64
+    var allocatedMib: UInt64?
+    var engramCacheMib: UInt64?
     var decodeTokS: Double
     var prefillTokS: Double
     var ttftMs: Double
@@ -89,12 +178,15 @@ struct EngineStats: Codable, Sendable {
     var totalTokens: UInt64
     var visionReady: Bool
     var reasoningEffortDefault: String
+    var recentRequests: [EngineRequestStat]?
 
     enum CodingKeys: String, CodingKey {
         case status, engine, version, backend, model
         case gpuName = "gpu_name"
         case workingSetMib = "working_set_mib"
         case maxBufferMib = "max_buffer_mib"
+        case allocatedMib = "allocated_mib"
+        case engramCacheMib = "engram_cache_mib"
         case decodeTokS = "decode_tok_s"
         case prefillTokS = "prefill_tok_s"
         case ttftMs = "ttft_ms"
@@ -104,6 +196,7 @@ struct EngineStats: Codable, Sendable {
         case totalTokens = "total_tokens"
         case visionReady = "vision_ready"
         case reasoningEffortDefault = "reasoning_effort_default"
+        case recentRequests = "recent_requests"
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +209,8 @@ struct EngineStats: Codable, Sendable {
         gpuName = try c.decode(String.self, forKey: .gpuName)
         workingSetMib = try c.decode(UInt64.self, forKey: .workingSetMib)
         maxBufferMib = try c.decode(UInt64.self, forKey: .maxBufferMib)
+        allocatedMib = try c.decodeIfPresent(UInt64.self, forKey: .allocatedMib)
+        engramCacheMib = try c.decodeIfPresent(UInt64.self, forKey: .engramCacheMib)
         decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
         prefillTokS = try c.decode(Double.self, forKey: .prefillTokS)
         ttftMs = try c.decode(Double.self, forKey: .ttftMs)
@@ -125,21 +220,121 @@ struct EngineStats: Codable, Sendable {
         totalTokens = try c.decode(UInt64.self, forKey: .totalTokens)
         visionReady = try c.decodeIfPresent(Bool.self, forKey: .visionReady) ?? false
         reasoningEffortDefault = try c.decodeIfPresent(String.self, forKey: .reasoningEffortDefault) ?? "off"
+        recentRequests = try c.decodeIfPresent([EngineRequestStat].self, forKey: .recentRequests)
     }
 }
 
-struct ChatMessageItem: Identifiable, Sendable {
-    let id = UUID()
-    let role: String
-    var content: String
-    var reasoning: String = ""
-    var isThinking: Bool = false
-    var thinkingSeconds: Double?
-    var images: [AttachedImage] = []
-    var tokPerSec: Double?
-    var ttftMs: Double?
-    var tokenCount: Int?
+struct RequestRecord: Identifiable, Equatable, Sendable {
+    let id: UInt64
+    let seenAt: Date
+    let promptTokens: Int
+    let outputTokens: Int
+    let ttftSeconds: Double
+    let prefillTokS: Double
+    let decodeTokS: Double
+    let acceptPercent: Double? // nil if drafting was off
+    let cacheHitPercent: Double
+
+    var timeString: String {
+        Self.timeFormatter.string(from: seenAt)
+    }
+
+    var writeSeconds: Double {
+        guard decodeTokS > 0 else { return 0 }
+        return Double(outputTokens) / decodeTokS
+    }
+
+    var totalSeconds: Double {
+        ttftSeconds + writeSeconds
+    }
+
+    var contextTokens: Int {
+        promptTokens + outputTokens
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 }
+
+// MARK: - Chat Models & Persistence
+
+struct ChatTurn: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var userPrompt: String
+    var attachedFiles: [AttachedTextFile]
+    var reasoning: String
+    var content: String
+    var promptTokens: Int
+    var thinkingTokens: Int
+    var replyTokens: Int
+    var ttftSeconds: Double?
+    var thinkingSeconds: Double?
+    var decodeTokS: Double?
+    var mtpAcceptRate: Double? // nil when stopped or drafting off
+    var draftingOff: Bool
+    var wasStopped: Bool
+    var hitReplyLimit: Bool
+    var errorMessage: String?
+
+    init(
+        id: UUID = UUID(),
+        userPrompt: String,
+        attachedFiles: [AttachedTextFile] = [],
+        reasoning: String = "",
+        content: String = "",
+        promptTokens: Int = 0,
+        thinkingTokens: Int = 0,
+        replyTokens: Int = 0,
+        ttftSeconds: Double? = nil,
+        thinkingSeconds: Double? = nil,
+        decodeTokS: Double? = nil,
+        mtpAcceptRate: Double? = nil,
+        draftingOff: Bool = false,
+        wasStopped: Bool = false,
+        hitReplyLimit: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.userPrompt = userPrompt
+        self.attachedFiles = attachedFiles
+        self.reasoning = reasoning
+        self.content = content
+        self.promptTokens = promptTokens
+        self.thinkingTokens = thinkingTokens
+        self.replyTokens = replyTokens
+        self.ttftSeconds = ttftSeconds
+        self.thinkingSeconds = thinkingSeconds
+        self.decodeTokS = decodeTokS
+        self.mtpAcceptRate = mtpAcceptRate
+        self.draftingOff = draftingOff
+        self.wasStopped = wasStopped
+        self.hitReplyLimit = hitReplyLimit
+        self.errorMessage = errorMessage
+    }
+
+    var totalOutputTokens: Int {
+        thinkingTokens + replyTokens
+    }
+}
+
+struct ChatSession: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    var title: String
+    var updatedAt: Date
+    var turns: [ChatTurn]
+
+    init(id: UUID = UUID(), title: String = "New chat", updatedAt: Date = Date(), turns: [ChatTurn] = []) {
+        self.id = id
+        self.title = title
+        self.updatedAt = updatedAt
+        self.turns = turns
+    }
+}
+
+// MARK: - SSE Parsing
 
 private struct StreamChunk: Decodable {
     struct Choice: Decodable {
@@ -157,7 +352,6 @@ private struct StreamChunk: Decodable {
     let choices: [Choice]
 }
 
-/// Handles fallback inline `<think>...</think>` tags if a model or server ever emits them inside `delta.content`.
 private struct InlineThinkParser {
     private var inThink = false
     private var pending = ""
@@ -181,7 +375,6 @@ private struct InlineThinkParser {
                 pending = String(pending[range.upperBound...])
                 inThink.toggle()
             } else {
-                // Keep any trailing prefix that could be the start of `tag`
                 let hold = trailingPartialTagLength(pending, tag: tag)
                 let emitCount = pending.count - hold
                 if emitCount > 0 {
@@ -220,67 +413,284 @@ private struct InlineThinkParser {
     }
 }
 
+// MARK: - MalmStore
+
 @Observable
 @MainActor
 final class MalmStore {
     let baseURL = URL(string: "http://127.0.0.1:7420")!
+    let apiURLString = "http://127.0.0.1:7420/v1"
+    let contextLimit = 8192
 
+    // Navigation & toast
+    var selectedTab: AppTab = .monitor
+    var toastMessage: String?
+
+    // Engine state
     var stats: EngineStats?
-    var isConnected = false
-    var isGenerating = false
+    var engineMode: EngineStatusMode = .stopped
     var isManagingDaemon = false
-    var lastError: String?
-    var messages: [ChatMessageItem] = []
-    var decodeHistory: [Double] = []
+    var engineStartedAt: Date?
+    var loadingStartedAt: Date?
+    var busyStartedAt: Date?
+    var nowTick = Date()
+    var lastColdStartSeconds: Double?
+
+    // Request history (retained when engine stops per design spec)
+    var requests: [RequestRecord] = []
+    private var seenRequestTimes: [UInt64: Date] = [:]
+    private var lastObservedTotalRequests: UInt64 = 0
+    private var lastObservedTotalTokens: UInt64 = 0
+
+    // Chat state & persistence
+    var savedChats: [ChatSession] = []
+    var activeChatID: UUID
+    var turns: [ChatTurn] = []
+    var chatTitle: String = "New chat"
+
+    // Live generation state
+    var isGenerating = false
+    var streamingPhase: StreamingPhase?
+    var liveElapsedSeconds: Double = 0
+    var activeTurnID: UUID?
+
+    // Generation settings (persisted in UserDefaults)
+    var replyLimit: Int {
+        didSet { UserDefaults.standard.set(replyLimit, forKey: "malm.replyLimit") }
+    }
+    var temperature: Double {
+        didSet { UserDefaults.standard.set(temperature, forKey: "malm.temperature") }
+    }
+    var topP: Double {
+        didSet { UserDefaults.standard.set(topP, forKey: "malm.topP") }
+    }
+    var reasoningEffort: ReasoningEffort {
+        didSet { UserDefaults.standard.set(reasoningEffort.rawValue, forKey: "malm.reasoningEffort") }
+    }
+    var systemPrompt: String {
+        didSet { UserDefaults.standard.set(systemPrompt, forKey: "malm.systemPrompt") }
+    }
+
     let hostMemoryMib: UInt64 = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
 
-    var sessionTurns: Int {
-        messages.filter { $0.role == "user" }.count
-    }
-
-    var sessionOutputTokens: Int {
-        messages.compactMap(\.tokenCount).reduce(0, +)
-    }
-
-    var sessionAvgTokS: Double? {
-        let vals = messages.compactMap(\.tokPerSec).filter { $0 > 0 }
-        guard !vals.isEmpty else { return nil }
-        return vals.reduce(0, +) / Double(vals.count)
-    }
-
-    var sessionAvgTtftMs: Double? {
-        let vals = messages.compactMap(\.ttftMs).filter { $0 > 0 }
-        guard !vals.isEmpty else { return nil }
-        return vals.reduce(0, +) / Double(vals.count)
-    }
-
+    // Visibility & tasks
     private(set) var isPopoverVisible = false
-    private(set) var isChatVisible = false
-
+    private(set) var isMainWindowVisible = false
     private var pollTask: Task<Void, Never>?
+    private var tickTask: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
     private var daemonProcess: Process?
     private var didAutoStart = false
 
-    /// Strictly nil when idle so the status bar item stays compact (~29px) and avoids MacBook Pro notch clipping.
-    var compactMenuBarLabel: String? {
-        guard isConnected, let s = stats else { return nil }
-        if isGenerating || s.status == "generating" {
-            return String(format: "%.0f t/s", s.decodeTokS)
+    // MARK: - Computed Properties
+
+    var isConnected: Bool {
+        engineMode.isUp
+    }
+
+    var isBusy: Bool {
+        isGenerating || engineMode == .answering
+    }
+
+    var modelName: String {
+        stats?.model ?? "qwen4-35b-a3b"
+    }
+
+    var gpuName: String {
+        stats?.gpuName ?? "Apple M2 Max"
+    }
+
+    var engineVersion: String {
+        stats?.version ?? "0.1.0"
+    }
+
+    var workingSetMib: UInt64 {
+        stats?.workingSetMib ?? 21845 // ~21.3 GiB fallback only if no stats seen yet
+    }
+
+    /// Only returns a value when the engine explicitly reported `allocated_mib > 0`.
+    var allocatedMib: UInt64? {
+        guard engineMode.isUp, let alloc = stats?.allocatedMib, alloc > 0 else { return nil }
+        return alloc
+    }
+
+    var engramCacheMib: UInt64? {
+        guard let cache = stats?.engramCacheMib, cache > 0 else { return nil }
+        return cache
+    }
+
+    var loadingElapsedSeconds: Double {
+        guard let start = loadingStartedAt else { return 0 }
+        return max(0, nowTick.timeIntervalSince(start))
+    }
+
+    var answeringElapsedSeconds: Double {
+        if isGenerating {
+            return liveElapsedSeconds
         }
+        guard let start = busyStartedAt else { return 0 }
+        return max(0, nowTick.timeIntervalSince(start))
+    }
+
+    var uptimeSeconds: TimeInterval? {
+        guard engineMode.isUp, let started = engineStartedAt else { return nil }
+        return max(0, nowTick.timeIntervalSince(started))
+    }
+
+    var lastPrefillTokS: Double {
+        if let latest = requests.last, latest.prefillTokS > 0 {
+            return latest.prefillTokS
+        }
+        if let s = stats, s.prefillTokS > 0 {
+            return s.prefillTokS
+        }
+        return 68.7 // fallback only if no prior prefill speed exists; avoided in display if zero
+    }
+
+    var hasMeasuredPrefillSpeed: Bool {
+        (requests.last?.prefillTokS ?? 0) > 0 || (stats?.prefillTokS ?? 0) > 0
+    }
+
+    /// Label shown on the header model/status pill.
+    var headerStatusLabel: String {
+        switch engineMode {
+        case .ready, .answering:
+            return modelName
+        case .stopped:
+            return "Stopped"
+        case .loading:
+            return String(format: "Loading %.0f s", loadingElapsedSeconds)
+        case .failed:
+            return "Not running"
+        }
+    }
+
+    /// Engine menu headline.
+    var menuStatusTitle: String {
+        switch engineMode {
+        case .ready:
+            return isGenerating ? "Engine answering" : "Engine ready"
+        case .answering:
+            return "Engine answering"
+        case .loading:
+            return "Loading model"
+        case .stopped:
+            return "Engine stopped"
+        case .failed:
+            return "Engine did not start"
+        }
+    }
+
+    /// Footer status text.
+    var footerStatusText: String {
+        if let phase = streamingPhase, isGenerating {
+            return phase.statusText
+        }
+        switch engineMode {
+        case .ready: return "Ready"
+        case .answering: return "Answering"
+        case .loading: return "Loading model"
+        case .stopped: return "Stopped"
+        case .failed: return "Engine did not start"
+        }
+    }
+
+    var footerDotKind: StatusDotKind {
+        if isGenerating { return .busy }
+        return engineMode.dotKind
+    }
+
+    var failedErrorMessage: String? {
+        if case .failed(let msg) = engineMode { return msg }
         return nil
     }
 
-    private var currentPollInterval: Duration {
-        if isGenerating || stats?.status == "generating" || isPopoverVisible || isChatVisible {
-            return .seconds(1)
-        }
-        return isConnected ? .seconds(5) : .seconds(8)
+    /// Last 24 decode speeds for sparklines (Chat right column & Menu bar popover).
+    var recentDecodeSpeeds: [Double] {
+        let fromReqs = requests.suffix(24).map(\.decodeTokS)
+        if !fromReqs.isEmpty { return fromReqs }
+        let fromTurns = turns.compactMap(\.decodeTokS).suffix(24)
+        return Array(fromTurns)
     }
 
-    init() {
-        startPolling(immediate: false)
+    /// Base conversation token count already in context for the current chat.
+    var conversationBaseTokens: Int {
+        guard let last = turns.last else { return 0 }
+        return last.promptTokens + last.replyTokens + 8
     }
+
+    /// Current context used in Chat (including active streaming turn if any).
+    var chatContextUsedTokens: Int {
+        guard let last = turns.last else { return 0 }
+        return last.promptTokens + last.totalOutputTokens
+    }
+
+    // MARK: - Init
+
+    init() {
+        let ud = UserDefaults.standard
+        let savedLimit = ud.integer(forKey: "malm.replyLimit")
+        self.replyLimit = [256, 512, 1024, 2048, 4096].contains(savedLimit) ? savedLimit : 512
+
+        if ud.object(forKey: "malm.temperature") != nil {
+            self.temperature = ud.double(forKey: "malm.temperature")
+        } else {
+            self.temperature = 0.0
+        }
+
+        if ud.object(forKey: "malm.topP") != nil {
+            self.topP = ud.double(forKey: "malm.topP")
+        } else {
+            self.topP = 0.95
+        }
+
+        if let raw = ud.string(forKey: "malm.reasoningEffort"), let eff = ReasoningEffort(rawValue: raw) {
+            self.reasoningEffort = eff
+        } else {
+            self.reasoningEffort = .high
+        }
+
+        self.systemPrompt = ud.string(forKey: "malm.systemPrompt") ?? ""
+
+        if ud.object(forKey: "malm.lastColdStartSeconds") != nil {
+            let v = ud.double(forKey: "malm.lastColdStartSeconds")
+            self.lastColdStartSeconds = v > 0 ? v : nil
+        }
+
+        self.activeChatID = UUID()
+        loadSavedChats()
+
+        startPolling(immediate: false)
+        startTicker()
+    }
+
+    // MARK: - Toast & Clipboard
+
+    func copyAPIURL() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(apiURLString, forType: .string)
+        showToast("API URL copied")
+    }
+
+    func copyText(_ text: String, toast: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(toast)
+    }
+
+    func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(2300))
+            if !Task.isCancelled {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Visibility & Polling
 
     func setPopoverVisible(_ visible: Bool) {
         isPopoverVisible = visible
@@ -289,20 +699,32 @@ final class MalmStore {
         }
     }
 
-    func setChatVisible(_ visible: Bool) {
-        isChatVisible = visible
+    func setMainWindowVisible(_ visible: Bool) {
+        isMainWindowVisible = visible
         if visible {
             startPolling(immediate: true)
         }
     }
 
-    func ensureEngineRunningIfNeeded() {
-        guard !didAutoStart else { return }
-        didAutoStart = true
-        Task {
-            await refreshStats()
-            if !isConnected && daemonProcess == nil {
-                toggleDaemon()
+    private var currentPollInterval: Duration {
+        if engineMode == .loading {
+            return .milliseconds(350)
+        }
+        if isGenerating || engineMode == .answering || isPopoverVisible || isMainWindowVisible {
+            return .seconds(1)
+        }
+        return engineMode.isUp ? .seconds(5) : .seconds(8)
+    }
+
+    private func startTicker() {
+        tickTask?.cancel()
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !Task.isCancelled else { break }
+                if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.engineStartedAt != nil {
+                    self.nowTick = Date()
+                }
             }
         }
     }
@@ -323,43 +745,198 @@ final class MalmStore {
         }
     }
 
-    func refreshStats() async {
-        let url = baseURL.appending(path: "v1/stats")
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.5
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                isConnected = false
-                return
+    func ensureEngineRunningIfNeeded() {
+        guard !didAutoStart else { return }
+        didAutoStart = true
+        Task {
+            await refreshStats()
+            if !engineMode.isUp && engineMode != .loading && daemonProcess == nil {
+                startEngine()
             }
-            let decoded = try JSONDecoder().decode(EngineStats.self, from: data)
-            stats = decoded
-            isConnected = true
-            lastError = nil
-            if decoded.decodeTokS > 0 {
-                if decodeHistory.last != decoded.decodeTokS || decoded.status == "generating" {
-                    decodeHistory.append(decoded.decodeTokS)
-                    if decodeHistory.count > 36 {
-                        decodeHistory.removeFirst(decodeHistory.count - 36)
-                    }
-                }
-            }
-        } catch {
-            isConnected = false
         }
     }
 
-    func toggleDaemon() {
-        if let proc = daemonProcess, proc.isRunning {
-            proc.terminate()
+    func refreshStats() async {
+        // Check if owned daemon died unexpectedly while loading or running
+        if let proc = daemonProcess, !proc.isRunning {
+            let status = proc.terminationStatus
             daemonProcess = nil
             isManagingDaemon = false
-            isConnected = false
+            engineStartedAt = nil
+            if engineMode == .loading {
+                loadingStartedAt = nil
+                engineMode = .failed("Engine exited during startup (status \(status)).")
+                return
+            }
+        }
+
+        let url = baseURL.appending(path: "v1/stats")
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.5
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                if engineMode != .loading {
+                    engineMode = .stopped
+                }
+                return
+            }
+
+            let decoded = try JSONDecoder().decode(EngineStats.self, from: data)
+            let wasLoading = engineMode == .loading
+
+            stats = decoded
+
+            if wasLoading, let lStart = loadingStartedAt {
+                let elapsed = Date().timeIntervalSince(lStart)
+                if elapsed > 0.1 {
+                    lastColdStartSeconds = elapsed
+                    UserDefaults.standard.set(elapsed, forKey: "malm.lastColdStartSeconds")
+                }
+                loadingStartedAt = nil
+                engineStartedAt = Date()
+            }
+
+            if isGenerating || decoded.status == "generating" {
+                if engineMode != .answering {
+                    busyStartedAt = Date()
+                }
+                engineMode = .answering
+            } else {
+                busyStartedAt = nil
+                engineMode = .ready
+            }
+
+            ingestRequests(from: decoded)
+        } catch let urlErr as URLError {
+            // TRAP FIX from docs/design/README.md:
+            // The engine serves one connection at a time, so /v1/stats times out during a reply.
+            // Treat a timeout as busy (answering), NOT stopped. Treat refused connection as stopped.
+            switch urlErr.code {
+            case .timedOut:
+                if engineMode == .loading {
+                    // Still loading model weights
+                    return
+                }
+                if isGenerating || engineMode.isUp || (daemonProcess?.isRunning == true) {
+                    if engineMode != .answering {
+                        busyStartedAt = Date()
+                    }
+                    engineMode = .answering
+                }
+            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
+                if engineMode == .loading {
+                    // Wait while daemon starts listening
+                    if let proc = daemonProcess, !proc.isRunning {
+                        daemonProcess = nil
+                        isManagingDaemon = false
+                        loadingStartedAt = nil
+                        engineMode = .failed("Engine process exited before listening.")
+                    }
+                    return
+                }
+                if isGenerating {
+                    // Active stream failed or engine died; streamTask handles error
+                    return
+                }
+                if case .failed = engineMode {
+                    return
+                }
+                busyStartedAt = nil
+                engineMode = .stopped
+            default:
+                if engineMode != .loading && !isGenerating {
+                    if case .failed = engineMode { return }
+                    engineMode = .stopped
+                }
+            }
+        } catch {
+            if engineMode != .loading && !isGenerating {
+                if case .failed = engineMode { return }
+                engineMode = .stopped
+            }
+        }
+    }
+
+    private func ingestRequests(from decoded: EngineStats) {
+        let now = Date()
+        if let recent = decoded.recentRequests {
+            if recent.isEmpty {
+                lastObservedTotalRequests = decoded.totalRequests
+                lastObservedTotalTokens = decoded.totalTokens
+                return
+            }
+            var updated: [RequestRecord] = []
+            updated.reserveCapacity(recent.count)
+            for item in recent {
+                let ts = seenRequestTimes[item.id] ?? now
+                seenRequestTimes[item.id] = ts
+                updated.append(RequestRecord(
+                    id: item.id,
+                    seenAt: ts,
+                    promptTokens: Int(item.promptTokens),
+                    outputTokens: Int(item.outputTokens),
+                    ttftSeconds: item.ttftMs / 1000.0,
+                    prefillTokS: item.prefillTokS,
+                    decodeTokS: item.decodeTokS,
+                    acceptPercent: item.draftingEnabled ? (item.mtpAcceptRate * 100.0) : nil,
+                    cacheHitPercent: item.engramHitRate * 100.0
+                ))
+            }
+            // Merge by ID so historical requests from prior runs before restart remain if IDs reset?
+            // If engine restarted with total_requests smaller than our max ID, start fresh or replace with current session list.
+            requests = updated
+            lastObservedTotalRequests = decoded.totalRequests
+            lastObservedTotalTokens = decoded.totalTokens
             return
         }
+
+        // Fallback for older engine binaries without `recent_requests`
+        if decoded.totalRequests > lastObservedTotalRequests {
+            let outputDelta: Int
+            if decoded.totalTokens >= lastObservedTotalTokens {
+                outputDelta = Int(decoded.totalTokens - lastObservedTotalTokens)
+            } else {
+                outputDelta = Int(decoded.totalTokens)
+            }
+            let promptEst = Int((decoded.prefillTokS * decoded.ttftMs / 1000.0).rounded())
+            let id = decoded.totalRequests
+            seenRequestTimes[id] = now
+            let rec = RequestRecord(
+                id: id,
+                seenAt: now,
+                promptTokens: max(0, promptEst),
+                outputTokens: max(0, outputDelta),
+                ttftSeconds: decoded.ttftMs / 1000.0,
+                prefillTokS: decoded.prefillTokS,
+                decodeTokS: decoded.decodeTokS,
+                acceptPercent: decoded.mtpAcceptRate * 100.0,
+                cacheHitPercent: decoded.engramHitRate * 100.0
+            )
+            requests.append(rec)
+            if requests.count > 96 {
+                requests.removeFirst(requests.count - 96)
+            }
+        }
+        lastObservedTotalRequests = decoded.totalRequests
+        lastObservedTotalTokens = decoded.totalTokens
+    }
+
+    // MARK: - Daemon Lifecycle
+
+    func toggleEngine() {
+        if engineMode.isUp {
+            stopEngine()
+        } else if engineMode != .loading {
+            startEngine()
+        }
+    }
+
+    func startEngine() {
+        guard engineMode != .loading else { return }
         guard let binary = locateMalmBinary() else {
-            lastError = "malm binary not found; run `just build` first"
+            engineMode = .failed("malm binary not found. Run just build, then start the engine again.")
             return
         }
         let proc = Process()
@@ -371,14 +948,28 @@ final class MalmStore {
             try proc.run()
             daemonProcess = proc
             isManagingDaemon = true
-            lastError = nil
-            Task {
-                try? await Task.sleep(for: .milliseconds(250))
-                await refreshStats()
-            }
+            loadingStartedAt = Date()
+            busyStartedAt = nil
+            engineMode = .loading
+            startPolling(immediate: false)
         } catch {
-            lastError = "Failed to launch malm: \(error.localizedDescription)"
+            engineMode = .failed("Failed to launch malm: \(error.localizedDescription)")
         }
+    }
+
+    func stopEngine() {
+        if isGenerating {
+            cancelGeneration()
+        }
+        if let proc = daemonProcess, proc.isRunning {
+            proc.terminate()
+        }
+        daemonProcess = nil
+        isManagingDaemon = false
+        engineStartedAt = nil
+        loadingStartedAt = nil
+        busyStartedAt = nil
+        engineMode = .stopped
     }
 
     func shutdownOwnedDaemon() {
@@ -386,6 +977,10 @@ final class MalmStore {
             proc.terminate()
         }
         daemonProcess = nil
+    }
+
+    var canStopEngine: Bool {
+        isManagingDaemon && engineMode.isUp
     }
 
     private func locateMalmBinary() -> URL? {
@@ -404,107 +999,205 @@ final class MalmStore {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    func clearChat() {
-        cancelGeneration()
-        messages.removeAll()
-        lastError = nil
+    // MARK: - Chat History Persistence
+
+    private static var chatsFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = appSupport.appending(path: "Malm", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appending(path: "chats.json")
+    }
+
+    private func loadSavedChats() {
+        let url = Self.chatsFileURL
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([ChatSession].self, from: data)
+        else { return }
+        savedChats = decoded.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func persistCurrentChat() {
+        guard !turns.isEmpty else { return }
+        let now = Date()
+        if let idx = savedChats.firstIndex(where: { $0.id == activeChatID }) {
+            savedChats[idx].title = chatTitle
+            savedChats[idx].updatedAt = now
+            savedChats[idx].turns = turns
+        } else {
+            savedChats.insert(
+                ChatSession(id: activeChatID, title: chatTitle, updatedAt: now, turns: turns),
+                at: 0
+            )
+        }
+        savedChats.sort { $0.updatedAt > $1.updatedAt }
+        if savedChats.count > 30 {
+            savedChats = Array(savedChats.prefix(30))
+        }
+        if let data = try? JSONEncoder().encode(savedChats) {
+            try? data.write(to: Self.chatsFileURL, options: .atomic)
+        }
+    }
+
+    func startNewChat() {
+        if isGenerating {
+            cancelGeneration()
+        }
+        persistCurrentChat()
+        activeChatID = UUID()
+        turns = []
+        chatTitle = "New chat"
+    }
+
+    func selectChat(_ session: ChatSession) {
+        if isGenerating {
+            cancelGeneration()
+        }
+        persistCurrentChat()
+        activeChatID = session.id
+        chatTitle = session.title
+        turns = session.turns
+    }
+
+    // MARK: - Chat Streaming
+
+    func estimateDraftTokens(draft: String, files: [AttachedTextFile]) -> Int {
+        let draftTok = Int(ceil(Double(draft.trimmingCharacters(in: .whitespacesAndNewlines).count) / 4.0))
+        let fileTok = files.reduce(0) { $0 + $1.estimatedTokens + 12 }
+        let sysTok = Int(ceil(Double(systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).count) / 4.0))
+        return draftTok + fileTok + sysTok
     }
 
     func cancelGeneration() {
         streamTask?.cancel()
         streamTask = nil
-        if let lastIdx = messages.indices.last, messages[lastIdx].isThinking {
-            messages[lastIdx].isThinking = false
+        if let tid = activeTurnID, let idx = turns.firstIndex(where: { $0.id == tid }) {
+            turns[idx].wasStopped = true
+            turns[idx].mtpAcceptRate = nil
         }
         isGenerating = false
+        streamingPhase = nil
+        activeTurnID = nil
+        persistCurrentChat()
+        Task {
+            await refreshStats()
+        }
     }
 
-    func send(
-        prompt: String,
-        images: [AttachedImage] = [],
-        reasoningEffort: ReasoningEffort = .off,
-        systemPrompt: String = ""
-    ) {
+    func send(prompt: String, files: [AttachedTextFile]) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !images.isEmpty), !isGenerating else { return }
+        guard !trimmed.isEmpty, !isGenerating, engineMode == .ready else { return }
 
-        messages.append(ChatMessageItem(role: "user", content: trimmed, images: images))
-        let assistantIdx = messages.count
-        messages.append(ChatMessageItem(
-            role: "assistant",
-            content: "",
-            reasoning: "",
-            isThinking: reasoningEffort != .off
-        ))
-        isGenerating = true
-        lastError = nil
-        startPolling(immediate: false)
+        let promptEst = conversationBaseTokens + estimateDraftTokens(draft: trimmed, files: files)
+        guard promptEst < contextLimit else { return }
 
-        var payloadMessages: [[String: Any]] = []
-        let trimmedSystem = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSystem.isEmpty {
-            payloadMessages.append(["role": "system", "content": trimmedSystem])
+        if turns.isEmpty {
+            let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
+            chatTitle = String(firstLine.prefix(48))
         }
-        for msg in messages.prefix(assistantIdx) {
-            if msg.role == "user" && !msg.images.isEmpty {
-                var parts: [[String: Any]] = []
-                if !msg.content.isEmpty {
-                    parts.append(["type": "text", "text": msg.content])
+
+        let isSampled = temperature > 0.0
+        let reqMaxTokens = replyLimit
+        let reqTemp = temperature
+        let reqTopP = topP
+        let reqEffort = reasoningEffort
+
+        let turnID = UUID()
+        let newTurn = ChatTurn(
+            id: turnID,
+            userPrompt: trimmed,
+            attachedFiles: files,
+            promptTokens: promptEst,
+            draftingOff: isSampled
+        )
+        turns.append(newTurn)
+        activeTurnID = turnID
+        isGenerating = true
+        streamingPhase = .readingPrompt
+        liveElapsedSeconds = 0
+        busyStartedAt = Date()
+        engineMode = .answering
+
+        // Assemble OpenAI messages payload (pasting attached text files into user message)
+        var payloadMessages: [[String: Any]] = []
+        let trimmedSys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSys.isEmpty {
+            payloadMessages.append(["role": "system", "content": trimmedSys])
+        }
+        for t in turns {
+            var userContent = t.userPrompt
+            if !t.attachedFiles.isEmpty {
+                for f in t.attachedFiles {
+                    userContent += "\n\n--- \(f.filename) ---\n\(f.content)"
                 }
-                for img in msg.images {
-                    parts.append([
-                        "type": "image_url",
-                        "image_url": ["url": img.dataURI],
-                    ])
+            }
+            payloadMessages.append(["role": "user", "content": userContent])
+            if t.id != turnID {
+                var assistantEntry: [String: Any] = ["role": "assistant", "content": t.content]
+                if !t.reasoning.isEmpty {
+                    assistantEntry["reasoning_content"] = t.reasoning
                 }
-                payloadMessages.append(["role": msg.role, "content": parts])
-            } else {
-                var entry: [String: Any] = ["role": msg.role, "content": msg.content]
-                if msg.role == "assistant", !msg.reasoning.isEmpty {
-                    entry["reasoning_content"] = msg.reasoning
-                }
-                payloadMessages.append(entry)
+                payloadMessages.append(assistantEntry)
             }
         }
 
-        let modelID = stats?.model ?? "qwen4-35b-a3b"
         let bodyObj: [String: Any] = [
-            "model": modelID,
+            "model": modelName,
             "messages": payloadMessages,
             "stream": true,
-            "reasoning_effort": reasoningEffort.rawValue,
+            "max_tokens": reqMaxTokens,
+            "temperature": reqTemp,
+            "top_p": reqTopP,
+            "reasoning_effort": reqEffort.rawValue,
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
             isGenerating = false
+            streamingPhase = nil
+            activeTurnID = nil
             return
         }
 
         streamTask = Task { [weak self] in
             guard let self else { return }
             let start = ContinuousClock.now
-            var firstTokenTime: ContinuousClock.Instant?
-            var thinkingStart: ContinuousClock.Instant? = reasoningEffort != .off ? start : nil
-            var chunks = 0
+            var firstTokenInstant: ContinuousClock.Instant?
+            var thinkingStartInstant: ContinuousClock.Instant?
+            var thinkingCount = 0
+            var replyCount = 0
             var inlineParser = InlineThinkParser()
 
-            func elapsedSeconds(from origin: ContinuousClock.Instant) -> Double {
+            func secs(since origin: ContinuousClock.Instant) -> Double {
                 let d = origin.duration(to: .now)
                 return max(Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18, 0.0)
             }
+
+            // Live timer while reading prompt / streaming
+            let elapsedUpdater = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard let self, !Task.isCancelled else { break }
+                    self.liveElapsedSeconds = secs(since: start)
+                }
+            }
+            defer { elapsedUpdater.cancel() }
 
             do {
                 var req = URLRequest(url: baseURL.appending(path: "v1/chat/completions"))
                 req.httpMethod = "POST"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.timeoutInterval = 300
                 req.httpBody = bodyData
 
                 let (bytes, resp) = try await URLSession.shared.bytes(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    lastError = "Server returned error status"
-                    if assistantIdx < messages.count {
-                        messages[assistantIdx].isThinking = false
+                    if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                        turns[idx].errorMessage = "Engine returned an error"
                     }
                     isGenerating = false
+                    streamingPhase = nil
+                    activeTurnID = nil
+                    persistCurrentChat()
+                    await refreshStats()
                     return
                 }
 
@@ -519,83 +1212,124 @@ final class MalmStore {
                     else { continue }
 
                     if let rPiece = delta.reasoningContent, !rPiece.isEmpty {
-                        if firstTokenTime == nil { firstTokenTime = ContinuousClock.now }
-                        if thinkingStart == nil { thinkingStart = ContinuousClock.now }
-                        chunks += 1
-                        if assistantIdx < messages.count {
-                            messages[assistantIdx].isThinking = true
-                            messages[assistantIdx].reasoning += rPiece
-                            if let ts = thinkingStart {
-                                messages[assistantIdx].thinkingSeconds = elapsedSeconds(from: ts)
+                        if firstTokenInstant == nil {
+                            firstTokenInstant = ContinuousClock.now
+                            if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                                turns[idx].ttftSeconds = secs(since: start)
+                            }
+                        }
+                        if thinkingStartInstant == nil {
+                            thinkingStartInstant = ContinuousClock.now
+                        }
+                        thinkingCount += 1
+                        streamingPhase = .thinking
+                        if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                            turns[idx].reasoning += rPiece
+                            turns[idx].thinkingTokens = thinkingCount
+                            if let ts = thinkingStartInstant {
+                                turns[idx].thinkingSeconds = secs(since: ts)
+                            }
+                            if let ft = firstTokenInstant {
+                                let decSec = max(secs(since: ft), 0.05)
+                                turns[idx].decodeTokS = Double(thinkingCount + replyCount) / decSec
                             }
                         }
                     }
 
                     if let cPiece = delta.content, !cPiece.isEmpty {
-                        if firstTokenTime == nil { firstTokenTime = ContinuousClock.now }
-                        chunks += 1
+                        if firstTokenInstant == nil {
+                            firstTokenInstant = ContinuousClock.now
+                            if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                                turns[idx].ttftSeconds = secs(since: start)
+                            }
+                        }
                         let parsed = inlineParser.consume(cPiece)
-                        if assistantIdx < messages.count {
+                        if let idx = turns.firstIndex(where: { $0.id == turnID }) {
                             if !parsed.reasoning.isEmpty {
-                                if thinkingStart == nil { thinkingStart = ContinuousClock.now }
-                                messages[assistantIdx].isThinking = true
-                                messages[assistantIdx].reasoning += parsed.reasoning
-                                if let ts = thinkingStart {
-                                    messages[assistantIdx].thinkingSeconds = elapsedSeconds(from: ts)
+                                if thinkingStartInstant == nil {
+                                    thinkingStartInstant = ContinuousClock.now
+                                }
+                                thinkingCount += 1
+                                streamingPhase = .thinking
+                                turns[idx].reasoning += parsed.reasoning
+                                turns[idx].thinkingTokens = thinkingCount
+                                if let ts = thinkingStartInstant {
+                                    turns[idx].thinkingSeconds = secs(since: ts)
                                 }
                             }
                             if !parsed.content.isEmpty {
-                                if messages[assistantIdx].isThinking {
-                                    messages[assistantIdx].isThinking = false
-                                    if let ts = thinkingStart {
-                                        messages[assistantIdx].thinkingSeconds = elapsedSeconds(from: ts)
-                                    }
+                                if streamingPhase == .thinking, let ts = thinkingStartInstant {
+                                    turns[idx].thinkingSeconds = secs(since: ts)
                                 }
-                                messages[assistantIdx].content += parsed.content
-                            } else if parsed.insideThink {
-                                if thinkingStart == nil { thinkingStart = ContinuousClock.now }
-                                messages[assistantIdx].isThinking = true
+                                replyCount += 1
+                                streamingPhase = .writingReply
+                                turns[idx].content += parsed.content
+                                turns[idx].replyTokens = replyCount
+                            }
+                            if let ft = firstTokenInstant {
+                                let decSec = max(secs(since: ft), 0.05)
+                                turns[idx].decodeTokS = Double(thinkingCount + replyCount) / decSec
                             }
                         }
                     }
                 }
 
-                // Flush any buffered partial inline tag characters
+                // Flush inline parser tail
                 let tail = inlineParser.flush()
-                if assistantIdx < messages.count {
-                    if !tail.reasoning.isEmpty {
-                        messages[assistantIdx].reasoning += tail.reasoning
+                if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                    if !tail.reasoning.isEmpty { turns[idx].reasoning += tail.reasoning }
+                    if !tail.content.isEmpty { turns[idx].content += tail.content }
+                    if let ts = thinkingStartInstant, !turns[idx].reasoning.isEmpty, turns[idx].thinkingSeconds == nil {
+                        turns[idx].thinkingSeconds = secs(since: ts)
                     }
-                    if !tail.content.isEmpty {
-                        messages[assistantIdx].content += tail.content
-                    }
-                    if messages[assistantIdx].isThinking {
-                        messages[assistantIdx].isThinking = false
-                        if let ts = thinkingStart, !messages[assistantIdx].reasoning.isEmpty {
-                            messages[assistantIdx].thinkingSeconds = elapsedSeconds(from: ts)
+                    if Task.isCancelled {
+                        turns[idx].wasStopped = true
+                        turns[idx].mtpAcceptRate = nil
+                    } else {
+                        let totalOut = thinkingCount + replyCount
+                        if totalOut >= reqMaxTokens {
+                            turns[idx].hitReplyLimit = true
                         }
-                    }
-                }
-
-                let totalSec = max(elapsedSeconds(from: start), 0.0001)
-                if assistantIdx < messages.count {
-                    messages[assistantIdx].tokenCount = chunks
-                    messages[assistantIdx].tokPerSec = Double(chunks) / totalSec
-                    if let ft = firstTokenTime {
-                        let ttftDur = start.duration(to: ft)
-                        messages[assistantIdx].ttftMs = (Double(ttftDur.components.seconds) + Double(ttftDur.components.attoseconds) * 1e-18) * 1000.0
                     }
                 }
             } catch {
                 if !Task.isCancelled {
-                    lastError = error.localizedDescription
-                }
-                if assistantIdx < messages.count {
-                    messages[assistantIdx].isThinking = false
+                    if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                        turns[idx].errorMessage = error.localizedDescription
+                    }
                 }
             }
+
+            let wasCancelled = Task.isCancelled
             isGenerating = false
+            streamingPhase = nil
+            activeTurnID = nil
+
             await refreshStats()
+
+            // Adopt authoritative engine stats after reply finishes (trap fix from docs/design/README.md)
+            if !wasCancelled, let s = stats, let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                if turns[idx].errorMessage == nil {
+                    if s.decodeTokS > 0 {
+                        turns[idx].decodeTokS = s.decodeTokS
+                    }
+                    if s.ttftMs > 0 {
+                        turns[idx].ttftSeconds = s.ttftMs / 1000.0
+                    }
+                    if let lastReq = requests.last {
+                        if lastReq.promptTokens > 0 {
+                            turns[idx].promptTokens = lastReq.promptTokens
+                        }
+                    }
+                    if !isSampled {
+                        turns[idx].mtpAcceptRate = s.mtpAcceptRate
+                    } else {
+                        turns[idx].mtpAcceptRate = nil
+                    }
+                }
+            }
+
+            persistCurrentChat()
         }
     }
 }

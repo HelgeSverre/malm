@@ -1,88 +1,170 @@
 import AppKit
 import SwiftUI
 
-enum ColorMode: String, CaseIterable, Identifiable, Sendable {
-    case system
-    case dark
-    case light
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .system: "Match system"
-        case .dark: "Dark"
-        case .light: "Light"
-        }
-    }
-
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: nil
-        case .dark: .dark
-        case .light: .light
-        }
-    }
-}
-
-/// Adaptive Dark/Light color, radius, and typography tokens aligned with ../helge-browser's Palette.
+/// Dark-only design tokens matching `docs/design/README.md` and `docs/design/prototype/*.html`.
 enum MalmTheme {
-    private static func dynamic(
-        _ dark: UInt32,
-        _ light: UInt32,
-        darkAlpha: CGFloat = 1,
-        lightAlpha: CGFloat = 1
-    ) -> Color {
-        Color(
-            nsColor: NSColor(name: nil) { appearance in
-                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                return NSColor(hex: isDark ? dark : light, alpha: isDark ? darkAlpha : lightAlpha)
-            }
-        )
-    }
+    // MARK: - Core Surfaces
+    static let background = Color(hex: 0x090909)
+    static let chrome = Color(hex: 0x101010)
+    static let column = Color(hex: 0x0E0E0E)
+    static let control = Color(hex: 0x171717)
+    static let controlHover = Color(hex: 0x252525)
+    static let controlSubtle = Color(hex: 0x141414)
+    static let popoverControl = Color(hex: 0x1B1B1B)
+    static let popoverControlHover = Color(hex: 0x292827)
+    static let popoverChip = Color(hex: 0x151414)
+    static let menu = Color(hex: 0x181818)
+    static let historyMenu = Color(hex: 0x191919)
+    static let composer = Color(hex: 0x121212)
+    static let segmentTrack = Color(hex: 0x111111)
+    static let chatSegmentTrack = Color(hex: 0x0E0E0E)
+    static let segmentActive = Color(hex: 0x292827)
+    static let attachmentBg = Color(hex: 0x1B1917)
+    static let tooltipBg = Color(hex: 0x201D1A)
+    static let toastBg = Color(hex: 0x262320)
+    static let codeBg = Color(hex: 0x191817)
 
-    // Surfaces (matching helge-browser Palette hierarchy)
-    static let page = dynamic(0x111214, 0xF3F4F6)
-    static let ground = dynamic(0x0F1012, 0xFBFBFC)
-    static let surface = dynamic(0x18191C, 0xFFFFFF)
-    static let card = dynamic(0x1C1D21, 0xFFFFFF)
-    static let soft = dynamic(0x1E2025, 0xF5F6F8)
-    static let raised = dynamic(0x2B2D33, 0xE8E9EC)
-    static let hover = dynamic(0x26282D, 0xEAECEF)
+    // MARK: - Lines & Borders
+    static let line = Color(hex: 0x262524)
+    static let metricDivider = Color(hex: 0x222222)
+    static let chatHeadLine = Color(hex: 0x1E1E1E)
+    static let tableRowLine = Color(hex: 0x191919)
+    static let tableHeaderLine = Color(hex: 0x282725)
+    static let chartGrid = Color(hex: 0x232221)
+    static let miniChartGrid = Color(hex: 0x272523)
+    static let controlBorder = Color(hex: 0x2C2B2B)
+    static let dropdownBorder = Color(hex: 0x302E2D)
+    static let popoverControlBorder = Color(hex: 0x30302F)
+    static let popoverChipBorder = Color(hex: 0x302E2C)
+    static let popoverSep = Color(hex: 0x292827)
+    static let menuBorder = Color(hex: 0x393736)
+    static let menuDivider = Color(hex: 0x303030)
+    static let historyBorder = Color(hex: 0x353331)
+    static let composerBorder = Color(hex: 0x34312E)
+    static let composerFocusBorder = Color(hex: 0x564236)
+    static let attachmentBorder = Color(hex: 0x342C26)
+    static let tooltipBorder = Color(hex: 0x493326)
+    static let toastBorder = Color(hex: 0x4C4035)
+    static let searchBorder = Color(hex: 0x282828)
+    static let codeBorder = Color(hex: 0x272523)
 
-    // Hairlines & borders
-    static let rule = dynamic(0x202226, 0xECEDF0)
-    static let border = dynamic(0x2E3138, 0xD8DBE0)
-    static let borderStrong = dynamic(0x3D4048, 0xC6CAD2)
+    // MARK: - Text
+    static let text = Color(hex: 0xE8E6E3)
+    static let textBright = Color(hex: 0xF1EFEB)
+    static let textBrand = Color(hex: 0xF8F7F5)
+    static let textControl = Color(hex: 0xD6D4D1)
+    static let textBody = Color(hex: 0xD4D1CD)
+    static let textTable = Color(hex: 0xC8C5C0)
+    static let textPairValue = Color(hex: 0xDAD7D1)
+    static let textPopoverValue = Color(hex: 0xDEDBD7)
+    static let textMuted = Color(hex: 0x898784)
+    static let textNav = Color(hex: 0x92908E)
+    static let textLabel = Color(hex: 0x969390)
+    static let textPairLabel = Color(hex: 0x92908D)
+    static let textKicker = Color(hex: 0x817E7B)
+    static let textFaint = Color(hex: 0x777572)
+    static let textPlaceholder = Color(hex: 0x6D6966)
+    static let textAxis = Color(hex: 0x736F6B)
+    static let textFooter = Color(hex: 0x817E7B)
+    static let textToast = Color(hex: 0xE4D8CF)
+    static let codeText = Color(hex: 0xE5B18D)
 
-    // Ink
-    static let text = dynamic(0xECEDEF, 0x1B1C1F)
-    static let text2 = dynamic(0xB1B5BD, 0x4E5259)
-    static let muted = dynamic(0x8E939D, 0x666B73)
+    // MARK: - Accent & Semantic
+    static let accent = Color(hex: 0xFF8B43)
+    static let accentHover = Color(hex: 0xFFA05C)
+    static let accentText = Color(hex: 0xFF9656)
+    static let accentSoft = Color(hex: 0xC48C67)
+    static let accentAction = Color(hex: 0xD28F62)
+    static let accentMenuPower = Color(hex: 0xF19A70)
+    static let accentInk = Color(hex: 0x210E02)
+    static let tooltipText = Color(hex: 0xFFAE73)
+    static let selectedTickText = Color(hex: 0xF49A60)
+    static let popoverHoverBg = Color(hex: 0x913E1E)
 
-    // Semantic
-    static let online = dynamic(0x34D399, 0x1F7A46)
-    static let note = dynamic(0x8AB4FF, 0x2F5FD0)
-    static let warn = dynamic(0xF2C46D, 0x8A5A00)
-    static let err = dynamic(0xFF8A80, 0xB3261E)
+    // Selected row & bubbles
+    static let selectedRowBg = Color(hex: 0x211811)
+    static let selectedRowBorder = Color(hex: 0x312219)
+    static let selectedRowText = Color(hex: 0xF5E7DA)
+    static let selectedRowDecode = Color(hex: 0xFFA361)
+    static let rowHoverBg = Color(hex: 0x1B1A19)
 
-    // Syntax & diff colors (dark / light adaptive)
-    static let synKeyword = dynamic(0x8AB4FF, 0x2F5FD0)
-    static let synString = dynamic(0x7DD3A0, 0x1F7A46)
-    static let synType = dynamic(0x8FC1E8, 0x1F6AA5)
-    static let synNumber = dynamic(0xB79CFF, 0x7445C7)
-    static let synFunction = dynamic(0xC9B6F2, 0x6E48B8)
-    static let synRemoved = dynamic(0xFF8A80, 0xB3261E)
-    static let addedBackground = dynamic(0x6EBE64, 0x2F6A22, darkAlpha: 0.14, lightAlpha: 0.10)
-    static let removedBackground = dynamic(0xFF6B6B, 0xB3261E, darkAlpha: 0.12, lightAlpha: 0.09)
+    static let userBubbleBg = Color(hex: 0x241B15)
+    static let userBubbleBorder = Color(hex: 0x3B2B20)
+    static let userBubbleText = Color(hex: 0xF0DFD1)
+    static let userBubbleFileText = Color(hex: 0xC9A88F)
 
-    static let radiusComposer: CGFloat = 14
-    static let radiusCard: CGFloat = 10
-    static let radiusRow: CGFloat = 8
+    static let thinkingSelectedBg = Color(hex: 0x42291A)
+    static let thinkingSelectedText = Color(hex: 0xFFAC75)
+
+    // Status dots
+    static let ready = Color(hex: 0x59C893)
+    static let busy = Color(hex: 0xFF8B43)
+    static let stopped = Color(hex: 0x6E6C69)
+    static let failed = Color(hex: 0xE5534B)
+    static let failedText = Color(hex: 0xFF8F73)
+
+    // Bars & meters
+    static let barTrack = Color(hex: 0x292724)
+    static let promptBarRed = Color(hex: 0xAD3824)
+    static let replyBarOrange = Color(hex: 0xF58438)
+    static let memBarStart = Color(hex: 0xB34724)
+    static let memBarEnd = Color(hex: 0xFA8C43)
+    static let popMemBarStart = Color(hex: 0xA43B22)
+    static let popMemBarEnd = Color(hex: 0xF98A3F)
+
+    // Chart gradient stops (bottom to top)
+    static let chartStop0 = Color(hex: 0x70251B)
+    static let chartStop41 = Color(hex: 0xC24420)
+    static let chartStop82 = Color(hex: 0xF77A2F)
+    static let chartStop100 = Color(hex: 0xFFB45E)
+    static let chartSelectedCap = Color(hex: 0xFFC17F)
+    static let chartAvgLine = Color(hex: 0xD7B99A)
+
+    // MARK: - Backwards-compatible aliases (MarkdownRenderer, SyntaxHighlighter, SettingsView)
+    static let page = background
+    static let ground = column
+    static let surface = chrome
+    static let card = composer
+    static let soft = control
+    static let raised = Color(hex: 0x222120)
+    static let hover = controlHover
+    static let rule = line
+    static let border = controlBorder
+    static let borderStrong = menuBorder
+    static let text2 = textBody
+    static let muted = textMuted
+    static let online = ready
+    static let note = Color(hex: 0x8AB4FF)
+    static let warn = accent
+    static let err = failed
+
+    // Syntax & diff colors (warm dark)
+    static let synKeyword = Color(hex: 0xFF9656)
+    static let synString = Color(hex: 0x7DD3A0)
+    static let synType = Color(hex: 0xE5B18D)
+    static let synNumber = Color(hex: 0xB79CFF)
+    static let synFunction = Color(hex: 0xFFB45E)
+    static let synRemoved = failedText
+    static let addedBackground = Color(hex: 0x59C893, alpha: 0.14)
+    static let removedBackground = Color(hex: 0xE5534B, alpha: 0.14)
+
+    // MARK: - Radii & Layout
+    static let radiusControl: CGFloat = 6
+    static let radiusDropdown: CGFloat = 5
+    static let radiusMenu: CGFloat = 9
+    static let radiusComposer: CGFloat = 10
+    static let radiusPopover: CGFloat = 12
+    static let radiusBar: CGFloat = 2
+    static let radiusCard: CGFloat = 8
+    static let radiusRow: CGFloat = 6
     static let radiusChip: CGFloat = 6
-    static let chatMaxWidth: CGFloat = 760
-    static let inspectorWidth: CGFloat = 264
 
+    static let headerHeight: CGFloat = 52
+    static let footerHeight: CGFloat = 29
+    static let chatMaxWidth: CGFloat = 760
+    static let narrowBreakpoint: CGFloat = 970
+
+    // MARK: - Typography
     static func sans(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight)
     }
@@ -91,25 +173,46 @@ enum MalmTheme {
         .system(size: size, weight: weight, design: .monospaced)
     }
 
-    static func formatLatencyMs(_ ms: Double) -> String {
-        if ms >= 1000.0 {
-            return String(format: "%.1f s", ms / 1000.0)
-        }
-        return String(format: "%.0f ms", ms)
+    // MARK: - Formatters
+    static func formatInt(_ value: Int) -> String {
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        fmt.locale = Locale(identifier: "en_US")
+        return fmt.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func formatUInt64(_ value: UInt64) -> String {
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        fmt.locale = Locale(identifier: "en_US")
+        return fmt.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
     static func formatGiB(mib: UInt64) -> String {
+        String(format: "%.1f", Double(mib) / 1024.0)
+    }
+
+    static func formatGiBUnit(mib: UInt64) -> String {
         String(format: "%.1f GiB", Double(mib) / 1024.0)
+    }
+
+    static func formatUptime(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
     }
 }
 
-private extension NSColor {
-    convenience init(hex: UInt32, alpha: CGFloat = 1) {
+extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
         self.init(
-            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255,
-            alpha: alpha
+            .sRGB,
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: alpha
         )
     }
 }

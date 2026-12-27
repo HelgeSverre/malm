@@ -5,7 +5,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case prompt
     case inference
     case engine
-    case appearance
 
     var id: String { rawValue }
 
@@ -14,7 +13,6 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .prompt: "Prompt"
         case .inference: "Inference"
         case .engine: "Engine"
-        case .appearance: "Appearance"
         }
     }
 
@@ -23,21 +21,14 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .prompt: "text.alignleft"
         case .inference: "slider.horizontal.3"
         case .engine: "cpu"
-        case .appearance: "circle.lefthalf.filled"
         }
     }
 }
 
-/// Two-column settings window modeled on ../helge-browser's SettingsPage, SettingsNavigation, Card, and SettingsRow.
+/// Settings window using the dark obsidian & ember palette from `docs/design/README.md`.
 struct SettingsView: View {
     @Bindable var store: MalmStore
     @AppStorage("malm.settingsSection") private var selectedSectionRaw = SettingsSection.prompt.rawValue
-    @AppStorage("malm.systemPrompt") private var systemPrompt = ""
-    @AppStorage("malm.reasoningEffort") private var reasoningEffortRaw = ReasoningEffort.off.rawValue
-    @AppStorage("malm.showMetricsAlways") private var showMetricsAlways = false
-    @AppStorage("malm.showInspector") private var showInspector = true
-    @AppStorage("malm.colorMode") private var colorModeRaw = ColorMode.system.rawValue
-
     @State private var copiedEndpoint = false
 
     private var selectedSection: SettingsSection {
@@ -47,14 +38,15 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             navigationColumn
-            Rectangle().fill(MalmTheme.border).frame(width: 1)
+            Rectangle().fill(MalmTheme.line).frame(width: 1)
             contentColumn
         }
-        .background(MalmTheme.page)
-        .frame(width: 760, height: 520)
+        .background(MalmTheme.background)
+        .frame(width: 720, height: 480)
+        .preferredColorScheme(.dark)
     }
 
-    // MARK: - Left Navigation (SettingsNavigation)
+    // MARK: - Left Navigation
 
     private var navigationColumn: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -81,15 +73,15 @@ struct SettingsView: View {
         .padding(.horizontal, 16)
         .padding(.top, 24)
         .padding(.bottom, 16)
-        .frame(width: 196, alignment: .leading)
-        .background(MalmTheme.page)
+        .frame(width: 190, alignment: .leading)
+        .background(MalmTheme.column)
     }
 
-    // MARK: - Right Content Column (SettingsColumn)
+    // MARK: - Right Content Column
 
     private var contentColumn: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 26) {
+            VStack(alignment: .leading, spacing: 24) {
                 Text(selectedSection.title)
                     .font(MalmTheme.sans(22, .semibold))
                     .foregroundStyle(MalmTheme.text)
@@ -101,23 +93,21 @@ struct SettingsView: View {
                     inferenceContent
                 case .engine:
                     engineContent
-                case .appearance:
-                    appearanceContent
                 }
             }
-            .frame(maxWidth: 520, alignment: .leading)
-            .padding(.horizontal, 32)
+            .frame(maxWidth: 490, alignment: .leading)
+            .padding(.horizontal, 30)
             .padding(.top, 24)
-            .padding(.bottom, 32)
+            .padding(.bottom, 30)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(MalmTheme.page)
+        .background(MalmTheme.background)
     }
 
     // MARK: - Prompt Section
 
     private var promptContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 22) {
             SettingsGroup(title: "System Prompt") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .firstTextBaseline) {
@@ -125,70 +115,81 @@ struct SettingsView: View {
                             Text("Instructions")
                                 .font(MalmTheme.sans(13, .semibold))
                                 .foregroundStyle(MalmTheme.text)
-                            Text("Prepended as the system message on every chat request.")
+                            Text("Sent before every message in Chat.")
                                 .font(MalmTheme.sans(11.5))
-                                .foregroundStyle(MalmTheme.text2)
+                                .foregroundStyle(MalmTheme.textMuted)
                         }
                         Spacer()
-                        if !systemPrompt.isEmpty {
+                        if !store.systemPrompt.isEmpty {
                             Button("Clear") {
-                                systemPrompt = ""
+                                store.systemPrompt = ""
                             }
                             .buttonStyle(.plain)
                             .font(MalmTheme.sans(11.5, .medium))
-                            .foregroundStyle(MalmTheme.muted)
+                            .foregroundStyle(MalmTheme.accentAction)
                         }
                     }
 
                     ZStack(alignment: .topLeading) {
-                        TextEditor(text: $systemPrompt)
-                            .font(MalmTheme.sans(12.5))
+                        TextEditor(text: $store.systemPrompt)
+                            .font(MalmTheme.sans(12))
                             .foregroundStyle(MalmTheme.text)
                             .scrollContentBackground(.hidden)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 6)
-                            .frame(minHeight: 150, maxHeight: 220)
+                            .padding(6)
+                            .frame(minHeight: 130, maxHeight: 200)
 
-                        if systemPrompt.isEmpty {
-                            Text("Enter system instructions…")
-                                .font(MalmTheme.sans(12.5))
-                                .foregroundStyle(MalmTheme.muted)
-                                .padding(.horizontal, 11)
+                        if store.systemPrompt.isEmpty {
+                            Text("Optional instructions for the model…")
+                                .font(MalmTheme.sans(12))
+                                .foregroundStyle(MalmTheme.textPlaceholder)
+                                .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
                                 .allowsHitTesting(false)
                         }
                     }
-                    .background(MalmTheme.ground, in: RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous))
+                    .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
-                            .strokeBorder(MalmTheme.border, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: MalmTheme.radiusDropdown, style: .continuous)
+                            .strokeBorder(MalmTheme.dropdownBorder, lineWidth: 1)
                     )
 
-                    HStack {
-                        let chars = systemPrompt.count
-                        let approxTok = (chars + 3) / 4
-                        Text(chars == 0 ? "Empty" : "\(chars) chars · ~\(approxTok) tok")
-                            .font(MalmTheme.mono(10.5))
-                            .foregroundStyle(MalmTheme.muted)
-                        Spacer()
-                    }
+                    let chars = store.systemPrompt.count
+                    let approxTok = (chars + 3) / 4
+                    Text(chars == 0 ? "Empty" : "\(chars) chars · ~\(approxTok) tokens")
+                        .font(MalmTheme.mono(10.5))
+                        .foregroundStyle(MalmTheme.textFaint)
                 }
                 .padding(16)
             }
 
-            SettingsGroup(title: "Reasoning") {
+            SettingsGroup(title: "Thinking") {
                 SettingsRowView(
-                    title: "Thinking effort",
-                    help: "Controls Qwen4 chain-of-thought budget sent in the chat template."
+                    title: "Default thinking effort",
+                    help: "Controls the reasoning effort sent to the engine."
                 ) {
-                    Picker("Thinking effort", selection: $reasoningEffortRaw) {
+                    HStack(spacing: 2) {
                         ForEach(ReasoningEffort.allCases) { effort in
-                            Text(effort.label).tag(effort.rawValue)
+                            let active = store.reasoningEffort == effort
+                            Button {
+                                store.reasoningEffort = effort
+                            } label: {
+                                Text(effort.label)
+                                    .font(MalmTheme.sans(11, active ? .medium : .regular))
+                                    .foregroundStyle(active ? MalmTheme.thinkingSelectedText : MalmTheme.textMuted)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(active ? MalmTheme.thinkingSelectedBg : Color.clear)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .padding(2)
+                    .background(MalmTheme.chatSegmentTrack, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color(hex: 0x2B2928), lineWidth: 1))
                 }
             }
         }
@@ -197,48 +198,66 @@ struct SettingsView: View {
     // MARK: - Inference Section
 
     private var inferenceContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            SettingsGroup(title: "Chat Display") {
+        VStack(alignment: .leading, spacing: 22) {
+            SettingsGroup(title: "Generation Defaults") {
                 SettingsRowView(
-                    title: "Always show message metrics",
-                    help: "When off, decode speed, TTFT, and token counts appear on hover."
+                    title: "Reply limit",
+                    help: "Maximum tokens generated per reply (up to 4,096)."
                 ) {
-                    Toggle("Always show message metrics", isOn: $showMetricsAlways)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
+                    MalmDropdown(
+                        selection: $store.replyLimit,
+                        options: [
+                            .init(value: 256, label: "256 tokens"),
+                            .init(value: 512, label: "512 tokens"),
+                            .init(value: 1024, label: "1,024 tokens"),
+                            .init(value: 2048, label: "2,048 tokens"),
+                            .init(value: 4096, label: "4,096 tokens"),
+                        ]
+                    )
                 }
 
                 SettingsRowDivider()
 
                 SettingsRowView(
-                    title: "Show stats sidebar",
-                    help: "Keep live throughput, memory residency, and session counters beside chat."
+                    title: "Temperature",
+                    help: "Drafting is active at 0.0 and turns off above 0."
                 ) {
-                    Toggle("Show stats sidebar", isOn: $showInspector)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
+                    MalmDropdown(
+                        selection: $store.temperature,
+                        options: [
+                            .init(value: 0.0, label: "0.0"),
+                            .init(value: 0.3, label: "0.3"),
+                            .init(value: 0.7, label: "0.7"),
+                            .init(value: 1.0, label: "1.0"),
+                        ]
+                    )
+                }
+
+                SettingsRowDivider()
+
+                SettingsRowView(
+                    title: "Top P",
+                    help: "Nucleus sampling threshold when temperature is above 0."
+                ) {
+                    MalmDropdown(
+                        selection: $store.topP,
+                        options: [
+                            .init(value: 0.9, label: "0.9"),
+                            .init(value: 0.95, label: "0.95"),
+                            .init(value: 1.0, label: "1.0"),
+                        ]
+                    )
                 }
             }
 
-            SettingsGroup(title: "Model Capabilities") {
+            SettingsGroup(title: "Capabilities") {
                 SettingsRowView(
-                    title: "Vision encoder (mmproj)",
-                    help: "Multimodal image inputs are accepted in payloads and become active once mmproj is wired."
+                    title: "Vision",
+                    help: "Image attachments are rejected while vision is unavailable."
                 ) {
-                    Text(store.stats?.visionReady == true ? "Ready" : "Not loaded")
+                    Text(store.stats?.visionReady == true ? "Ready" : "Unavailable")
                         .font(MalmTheme.mono(11.5))
-                        .foregroundStyle(store.stats?.visionReady == true ? MalmTheme.online : MalmTheme.muted)
-                }
-
-                SettingsRowDivider()
-
-                SettingsRowView(
-                    title: "Server default reasoning",
-                    help: "Fallback reasoning_effort reported by the local engine."
-                ) {
-                    Text(store.stats?.reasoningEffortDefault ?? "off")
-                        .font(MalmTheme.mono(11.5))
-                        .foregroundStyle(MalmTheme.text2)
+                        .foregroundStyle(store.stats?.visionReady == true ? MalmTheme.ready : MalmTheme.textFaint)
                 }
             }
         }
@@ -247,117 +266,107 @@ struct SettingsView: View {
     // MARK: - Engine Section
 
     private var engineContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: 22) {
             SettingsGroup(title: "Local Server") {
                 SettingsRowView(
-                    title: "Engine daemon",
+                    title: "Engine",
                     help: store.isConnected
-                        ? (store.isManagingDaemon ? "Managed by Malm.app." : "Connected to an external malm serve process.")
+                        ? (store.isManagingDaemon ? "Managed by malm." : "Connected to an external engine process.")
                         : "Not reachable on 127.0.0.1:7420."
                 ) {
                     HStack(spacing: 10) {
-                        Text(store.isConnected ? (store.stats?.status ?? "ready") : "offline")
+                        StatusDot(kind: store.footerDotKind, size: 6)
+                        Text(store.footerStatusText)
                             .font(MalmTheme.mono(11.5))
-                            .foregroundStyle(store.isConnected ? MalmTheme.online : MalmTheme.muted)
+                            .foregroundStyle(MalmTheme.textBody)
 
                         Button(engineButtonTitle) {
-                            store.toggleDaemon()
+                            store.toggleEngine()
                         }
-                        .controlSize(.small)
-                        .disabled(store.isConnected && !store.isManagingDaemon)
+                        .buttonStyle(.plain)
+                        .font(MalmTheme.sans(11, .medium))
+                        .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.accentInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(store.isConnected ? MalmTheme.control : MalmTheme.accent)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(store.isConnected ? MalmTheme.controlBorder : MalmTheme.accent, lineWidth: 1)
+                        )
+                        .disabled((store.isConnected && !store.isManagingDaemon) || store.engineMode.isLoading)
+                        .opacity(((store.isConnected && !store.isManagingDaemon) || store.engineMode.isLoading) ? 0.45 : 1)
                     }
                 }
 
                 SettingsRowDivider()
 
                 SettingsRowView(
-                    title: "OpenAI-compatible endpoint",
-                    help: "Base URL for OpenCode, pi.dev, or any OpenAI SDK client."
+                    title: "API endpoint",
+                    help: "OpenAI-compatible local HTTP server."
                 ) {
                     HStack(spacing: 8) {
-                        Text(verbatim: "http://127.0.0.1:7420/v1")
-                            .font(MalmTheme.mono(11.5))
-                            .foregroundStyle(MalmTheme.text2)
+                        Text(verbatim: store.apiURLString)
+                            .font(MalmTheme.mono(11))
+                            .foregroundStyle(MalmTheme.textBody)
                             .textSelection(.enabled)
 
                         Button(copiedEndpoint ? "Copied" : "Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString("http://127.0.0.1:7420/v1", forType: .string)
+                            store.copyAPIURL()
                             copiedEndpoint = true
                             Task {
                                 try? await Task.sleep(for: .seconds(1.5))
                                 copiedEndpoint = false
                             }
                         }
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
+                        .font(MalmTheme.sans(11, .medium))
+                        .foregroundStyle(copiedEndpoint ? MalmTheme.ready : MalmTheme.textControl)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
                     }
                 }
             }
 
-            SettingsGroup(title: "Hardware & Residency") {
-                SettingsRowView(title: "Model", help: "Active GGUF model reported by /v1/stats.") {
-                    Text(store.stats?.model ?? "qwen4-35b-a3b")
+            SettingsGroup(title: "Hardware") {
+                SettingsRowView(title: "Model", help: "Active model reported by /v1/stats.") {
+                    Text(store.modelName)
                         .font(MalmTheme.mono(11.5))
-                        .foregroundStyle(MalmTheme.text2)
+                        .foregroundStyle(MalmTheme.textPairValue)
                 }
 
                 SettingsRowDivider()
 
-                SettingsRowView(title: "Backend & version", help: "Compute path and Blood engine binary version.") {
-                    let backend = store.stats?.backend ?? "—"
-                    let version = store.stats?.version ?? "—"
-                    Text("\(backend) · v\(version)")
+                SettingsRowView(title: "Backend & version", help: "Compute backend and engine binary version.") {
+                    Text("\(store.stats?.backend ?? "–") · v\(store.engineVersion)")
                         .font(MalmTheme.mono(11.5))
-                        .foregroundStyle(MalmTheme.text2)
+                        .foregroundStyle(MalmTheme.textPairValue)
                 }
 
                 SettingsRowDivider()
 
-                SettingsRowView(title: "GPU & memory budget", help: "Metal working set and maximum single buffer allocation.") {
-                    if let s = store.stats {
-                        Text("\(s.gpuName) · \(MalmTheme.formatGiB(mib: s.workingSetMib)) / \(MalmTheme.formatGiB(mib: store.hostMemoryMib))")
-                            .font(MalmTheme.mono(11.5))
-                            .foregroundStyle(MalmTheme.text2)
-                    } else {
-                        Text("—")
-                            .font(MalmTheme.mono(11.5))
-                            .foregroundStyle(MalmTheme.muted)
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Appearance Section
-
-    private var appearanceContent: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            SettingsGroup(title: "Theme") {
-                SettingsRowView(
-                    title: "Colour mode",
-                    help: "Applies to the chat window, sidebar, menubar popover, and settings."
-                ) {
-                    Picker("Colour mode", selection: $colorModeRaw) {
-                        ForEach(ColorMode.allCases) { mode in
-                            Text(mode.label).tag(mode.rawValue)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 248)
+                SettingsRowView(title: "GPU & memory limit", help: "Metal device and recommended working set.") {
+                    Text("\(store.gpuName) · \(MalmTheme.formatGiBUnit(mib: store.workingSetMib))")
+                        .font(MalmTheme.mono(11.5))
+                        .foregroundStyle(MalmTheme.textPairValue)
                 }
             }
         }
     }
 
     private var engineButtonTitle: String {
-        if store.isManagingDaemon { return "Stop" }
+        if store.engineMode.isLoading { return "Starting" }
+        if store.isManagingDaemon && store.isConnected { return "Stop" }
         if store.isConnected { return "External" }
         return "Start"
     }
 }
 
-// MARK: - Browser-style Settings Building Blocks
+// MARK: - Settings Subcomponents
 
 private struct SettingsNavItem: View {
     let title: String
@@ -372,18 +381,18 @@ private struct SettingsNavItem: View {
             HStack(spacing: 9) {
                 Image(systemName: systemImage)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(selected ? MalmTheme.text : MalmTheme.muted)
+                    .foregroundStyle(selected ? MalmTheme.accentText : MalmTheme.textMuted)
                     .frame(width: 16)
                 Text(title)
-                    .font(MalmTheme.sans(13, selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? MalmTheme.text : MalmTheme.text2)
+                    .font(MalmTheme.sans(12.5, selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? MalmTheme.text : MalmTheme.textBody)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
-                    .fill(selected ? MalmTheme.raised : (hovering ? MalmTheme.hover : Color.clear))
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(selected ? MalmTheme.selectedRowBg : (hovering ? MalmTheme.rowHoverBg : Color.clear))
             )
             .contentShape(Rectangle())
         }
@@ -399,18 +408,19 @@ private struct SettingsGroup<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(MalmTheme.sans(12, .semibold))
-                .foregroundStyle(MalmTheme.muted)
+            Text(title.uppercased())
+                .font(MalmTheme.sans(10, .semibold))
+                .tracking(1)
+                .foregroundStyle(MalmTheme.textKicker)
                 .padding(.leading, 2)
 
             VStack(alignment: .leading, spacing: 0) {
                 content
             }
-            .background(MalmTheme.card, in: RoundedRectangle(cornerRadius: MalmTheme.radiusCard, style: .continuous))
+            .background(MalmTheme.composer, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: MalmTheme.radiusCard, style: .continuous)
-                    .strokeBorder(MalmTheme.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(MalmTheme.line, lineWidth: 1)
             )
         }
     }
@@ -422,29 +432,29 @@ private struct SettingsRowView<Control: View>: View {
     @ViewBuilder let control: Control
 
     var body: some View {
-        HStack(alignment: .center, spacing: 20) {
+        HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(MalmTheme.sans(13, .semibold))
+                    .font(MalmTheme.sans(12.5, .semibold))
                     .foregroundStyle(MalmTheme.text)
                 Text(help)
-                    .font(MalmTheme.sans(11.5))
-                    .foregroundStyle(MalmTheme.text2)
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 12)
+            Spacer(minLength: 10)
             control
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .frame(minHeight: 56)
+        .frame(minHeight: 54)
     }
 }
 
 private struct SettingsRowDivider: View {
     var body: some View {
         Rectangle()
-            .fill(MalmTheme.rule)
+            .fill(MalmTheme.line)
             .frame(height: 1)
     }
 }
