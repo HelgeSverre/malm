@@ -1,13 +1,34 @@
 namespace malm
 
-pub fn greet() -> str {
-    "hello from malm\n"
-}
-
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
+    provide { MetalSys } {
+        let dev = metal_init() catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                std.sys.Stdio.write_out("malm: no Metal device available\n")?
+                return
+            }
+        }
+        defer metal_destroy(move dev)
 
-test "greets" {
-    assert greet() == "hello from malm\n"
+        let name = metal_device_name(dev)
+        let info = metal_device_info(dev) catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                std.sys.Stdio.write_out("malm: failed to query Metal device info\n")?
+                return
+            }
+        }
+        let gpu_sec = metal_self_check(dev) catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                std.sys.Stdio.write_out("malm: Metal compute self-check failed\n")?
+                return
+            }
+        }
+        let ws_mb = info.recommended_working_set_bytes / (1024u64 * 1024u64)
+        let max_buf_mb = info.max_buffer_bytes / (1024u64 * 1024u64)
+        let tg_kb = info.max_threadgroup_mem_bytes / 1024u64
+        let gpu_us = (gpu_sec * 1000000.0).to_u64()
+        std.sys.Stdio.write_out(
+            "malm 0.1.0 | GPU: $name | working set: ${ws_mb} MiB | max buf: ${max_buf_mb} MiB | tg mem: ${tg_kb} KiB | metal ok (${gpu_us} us)\n"
+        )?
+    }
 }

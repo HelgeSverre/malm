@@ -1,0 +1,203 @@
+namespace malm
+
+@repr(C) @derive(Copy)
+pub struct DeviceInfo {
+    pub recommended_working_set_bytes: u64
+    pub max_buffer_bytes: u64
+    pub max_threadgroup_mem_bytes: u64
+    pub has_unified_memory: u32
+    priv _pad: u32
+}
+
+@derive(Copy)
+pub enum MetalError {
+    NoDevice
+    CompileFailed
+    AllocFailed
+    InvalidRange
+    DispatchFailed
+}
+
+priv extern service MetalSys {
+    fn init() -> u64 = "malm_metal_init"
+    fn destroy(ctx: u64) = "malm_metal_destroy"
+    fn device_info(ctx: u64, mut out: DeviceInfo) -> i32 = "malm_metal_device_info"
+    fn device_name(ctx: u64, mut dst: [u8]) -> u64 = "malm_metal_device_name"
+    fn compile_kernel(ctx: u64, src: [u8], fn_name: [u8]) -> u64 = "malm_metal_compile_kernel"
+    fn pipeline_free(pipe: u64) = "malm_metal_pipeline_free"
+    fn buf_alloc(ctx: u64, bytes: u64) -> u64 = "malm_metal_buf_alloc"
+    fn buf_free(buf: u64) = "malm_metal_buf_free"
+    fn buf_write(buf: u64, offset: u64, src: [u8]) -> i32 = "malm_metal_buf_write"
+    fn buf_read(buf: u64, offset: u64, mut dst: [u8]) -> i32 = "malm_metal_buf_read"
+    fn dispatch_1d(ctx: u64, pipe: u64, bufs: [u64], grid_x: u32, tg_x: u32) -> f64 = "malm_metal_dispatch_1d"
+}
+
+pub linear struct MetalDevice {
+    priv ctx: u64
+}
+
+pub linear struct MetalPipeline {
+    priv handle: u64
+}
+
+pub linear struct MetalBuffer {
+    priv handle: u64
+    pub bytes: u64
+}
+
+pub fn zero_bytes(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+pub fn metal_init() -> MetalDevice needs { MetalSys } fails { MetalError } {
+    let ctx = MetalSys.init()
+    if ctx == 0 {
+        fail MetalError.NoDevice
+    }
+    MetalDevice { ctx }
+}
+
+pub fn metal_destroy(move dev: MetalDevice) needs { MetalSys } {
+    let MetalDevice { ctx } = dev
+    MetalSys.destroy(ctx)
+}
+
+pub fn metal_device_info(dev: MetalDevice) -> DeviceInfo needs { MetalSys } fails { MetalError } {
+    let info = DeviceInfo {
+        recommended_working_set_bytes: 0,
+        max_buffer_bytes: 0,
+        max_threadgroup_mem_bytes: 0,
+        has_unified_memory: 0,
+        _pad: 0,
+    }
+    let rc = MetalSys.device_info(dev.ctx, mut info)
+    if rc != 0 {
+        fail MetalError.NoDevice
+    }
+    info
+}
+
+pub fn metal_device_name(dev: MetalDevice) -> str needs { MetalSys } {
+    let buf = zero_bytes(128)
+    let n = MetalSys.device_name(dev.ctx, mut buf)
+    buf.truncate(n)
+    std.text.from_utf8(buf) catch { std.Malformed => "unknown" }
+}
+
+pub fn metal_compile(dev: MetalDevice, src: str, fn_name: str) -> MetalPipeline needs { MetalSys } fails { MetalError } {
+    let src_b: [u8] = src
+    let fn_b: [u8] = fn_name
+    let h = MetalSys.compile_kernel(dev.ctx, src_b, fn_b)
+    if h == 0 {
+        fail MetalError.CompileFailed
+    }
+    MetalPipeline { handle: h }
+}
+
+pub fn metal_pipeline_free(move p: MetalPipeline) needs { MetalSys } {
+    let MetalPipeline { handle } = p
+    MetalSys.pipeline_free(handle)
+}
+
+pub fn metal_alloc(dev: MetalDevice, bytes: u64) -> MetalBuffer needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.buf_alloc(dev.ctx, bytes)
+    if h == 0 {
+        fail MetalError.AllocFailed
+    }
+    MetalBuffer { handle: h, bytes }
+}
+
+pub fn metal_buf_free(move b: MetalBuffer) needs { MetalSys } {
+    let MetalBuffer { handle, bytes: _ } = b
+    MetalSys.buf_free(handle)
+}
+
+pub fn metal_buf_write(b: MetalBuffer, offset: u64, data: [u8]) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.buf_write(b.handle, offset, data)
+    if rc != 0 {
+        fail MetalError.InvalidRange
+    }
+}
+
+pub fn metal_buf_read(b: MetalBuffer, offset: u64, mut dst: [u8]) needs { MetalSys } fails { MetalError } {
+    let rc = MetalSys.buf_read(b.handle, offset, mut dst)
+    if rc != 0 {
+        fail MetalError.InvalidRange
+    }
+}
+
+pub fn metal_dispatch_1d(
+    dev: MetalDevice,
+    pipe: MetalPipeline,
+    bufs: [u64],
+    grid_x: u32,
+    tg_x: u32
+) -> f64 needs { MetalSys } fails { MetalError } {
+    let dt = MetalSys.dispatch_1d(dev.ctx, pipe.handle, bufs, grid_x, tg_x)
+    if dt < 0.0 {
+        fail MetalError.DispatchFailed
+    }
+    dt
+}
+
+pub fn metal_buf_handle(b: MetalBuffer) -> u64 {
+    b.handle
+}
+
+pub fn metal_self_check(dev: MetalDevice) -> f64 needs { MetalSys } fails { MetalError } {
+    let msl = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void saxpy_u32(
+    device const uint *a [[buffer(0)]],
+    device const uint *b [[buffer(1)]],
+    device uint       *c [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    c[tid] = a[tid] * 3u + b[tid];
+}
+"""
+    let pipe = metal_compile(dev, msl, "saxpy_u32")?
+    defer metal_pipeline_free(move pipe)
+
+    let n: u64 = 1024
+    let byte_len: u64 = n * 4
+    let ba = metal_alloc(dev, byte_len)?
+    defer metal_buf_free(move ba)
+    let bb = metal_alloc(dev, byte_len)?
+    defer metal_buf_free(move bb)
+    let bc = metal_alloc(dev, byte_len)?
+    defer metal_buf_free(move bc)
+
+    let in_a = std.bytes.Bytes.with_capacity(byte_len)
+    let in_b = std.bytes.Bytes.with_capacity(byte_len)
+    for i in 0..n {
+        in_a.push_u32_le(i.to_u32())
+        in_b.push_u32_le((i * 2 + 7).to_u32())
+    }
+    metal_buf_write(ba, 0, in_a.view_of())?
+    metal_buf_write(bb, 0, in_b.view_of())?
+
+    let handles: Vec<u64> = [metal_buf_handle(ba), metal_buf_handle(bb), metal_buf_handle(bc)]
+    let gpu_sec = metal_dispatch_1d(dev, pipe, handles, n.to_u32(), 64u32)?
+
+    let out_bytes = zero_bytes(byte_len)
+    metal_buf_read(bc, 0, mut out_bytes)?
+    for i in 0..n {
+        let off = i * 4
+        let got: u32 =
+            out_bytes[off].to_u32() |
+            (out_bytes[off + 1].to_u32() << 8u32) |
+            (out_bytes[off + 2].to_u32() << 16u32) |
+            (out_bytes[off + 3].to_u32() << 24u32)
+        let expected: u32 = i.to_u32() * 3u32 + (i * 2 + 7).to_u32()
+        if got != expected {
+            fail MetalError.DispatchFailed
+        }
+    }
+    gpu_sec
+}

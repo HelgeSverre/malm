@@ -2,4 +2,13 @@ Package {
     name: "malm"
     version: "0.1.0"
     entry: "malm.main"
+    ffi: Ffi {
+        symbols: ["malm_metal_*"]
+        macos: Link {
+            c_sources: ["metal/bridge.m"]
+            include_dirs: ["metal"]
+            c_flags: ["-O3", "-fobjc-arc"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    }
 }

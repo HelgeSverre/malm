@@ -1,0 +1,19 @@
+namespace malm
+
+test "metal device info and compute dispatch" {
+    provide { MetalSys } {
+        let dev = metal_init()?
+        defer metal_destroy(move dev)
+
+        let info = metal_device_info(dev)?
+        let name = metal_device_name(dev)
+        assert name.len() > 0
+        assert info.has_unified_memory == 1
+        assert info.recommended_working_set_bytes > 0
+        assert info.max_buffer_bytes > 0
+        assert info.max_threadgroup_mem_bytes >= 32768
+
+        let gpu_sec = metal_self_check(dev)?
+        assert gpu_sec >= 0.0
+    }
+}
