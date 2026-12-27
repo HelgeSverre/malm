@@ -48,6 +48,10 @@ pub fn mfile_close(move f: MFile) needs { IoSys } {
     IoSys.close(fd)
 }
 
+pub fn mfile_fd(f: MFile) -> i32 {
+    f.fd
+}
+
 pub fn ggml_type_name(ty: u32) -> str {
     match ty {
         0u32 => "F32"

@@ -39,6 +39,11 @@ double malm_metal_dispatch_1d(
     uint32_t grid_x, uint32_t tg_x
 );
 
+uint64_t malm_metal_device_allocated_bytes(uint64_t ctx_handle);
+uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_handles, uint64_t n_bufs);
+void     malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle);
+int64_t  malm_metal_buf_pread_fd(uint64_t buf_handle, uint64_t buf_offset, int32_t fd, uint64_t file_offset, uint64_t len);
+
 int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache);
 int64_t malm_io_file_size(int32_t fd);
 int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len);

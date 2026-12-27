@@ -30,6 +30,10 @@ priv extern service MetalSys {
     fn buf_write(buf: u64, offset: u64, src: [u8]) -> i32 = "malm_metal_buf_write"
     fn buf_read(buf: u64, offset: u64, mut dst: [u8]) -> i32 = "malm_metal_buf_read"
     fn dispatch_1d(ctx: u64, pipe: u64, bufs: [u64], grid_x: u32, tg_x: u32) -> f64 = "malm_metal_dispatch_1d"
+    fn device_allocated_bytes(ctx: u64) -> u64 = "malm_metal_device_allocated_bytes"
+    fn residency_create(ctx: u64, bufs: [u64]) -> u64 = "malm_metal_residency_create"
+    fn residency_free(ctx: u64, rset: u64) = "malm_metal_residency_free"
+    fn buf_pread_fd(buf: u64, buf_offset: u64, fd: i32, file_offset: u64, len: u64) -> i64 = "malm_metal_buf_pread_fd"
 }
 
 pub linear struct MetalDevice {
@@ -43,6 +47,10 @@ pub linear struct MetalPipeline {
 pub linear struct MetalBuffer {
     priv handle: u64
     pub bytes: u64
+}
+
+pub linear struct MetalResidencySet {
+    priv handle: u64
 }
 
 pub fn zero_bytes(n: u64) -> Vec<u8> {
@@ -146,6 +154,31 @@ pub fn metal_dispatch_1d(
 
 pub fn metal_buf_handle(b: MetalBuffer) -> u64 {
     b.handle
+}
+
+pub fn metal_allocated_bytes(dev: MetalDevice) -> u64 needs { MetalSys } {
+    MetalSys.device_allocated_bytes(dev.ctx)
+}
+
+pub fn metal_residency_create(dev: MetalDevice, buf_handles: [u64]) -> MetalResidencySet needs { MetalSys } fails { MetalError } {
+    let h = MetalSys.residency_create(dev.ctx, buf_handles)
+    if h == 0 {
+        fail MetalError.AllocFailed
+    }
+    MetalResidencySet { handle: h }
+}
+
+pub fn metal_residency_free(dev: MetalDevice, move rset: MetalResidencySet) needs { MetalSys } {
+    let MetalResidencySet { handle } = rset
+    MetalSys.residency_free(dev.ctx, handle)
+}
+
+pub fn metal_buf_pread_fd(b: MetalBuffer, buf_offset: u64, fd: i32, file_offset: u64, len: u64) -> u64 needs { MetalSys } fails { MetalError } {
+    let n = MetalSys.buf_pread_fd(b.handle, buf_offset, fd, file_offset, len)
+    if n < 0 {
+        fail MetalError.InvalidRange
+    }
+    n.to_u64()
 }
 
 pub fn metal_self_check(dev: MetalDevice) -> f64 needs { MetalSys } fails { MetalError } {

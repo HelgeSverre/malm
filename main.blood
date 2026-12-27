@@ -57,6 +57,54 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             }
             return
         }
+        if args.len() > 2 && args[0] == "tokenize" {
+            provide { IoSys } {
+                let tok = load_tokenizer_from_gguf_file(args[1]) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        std.sys.Stdio.write_out("malm tokenize: failed to read GGUF ${args[1]}\n")?
+                        return
+                    }
+                    TokenizerError.MissingVocab | TokenizerError.MalformedVocab => {
+                        std.sys.Stdio.write_out("malm tokenize: invalid vocab in ${args[1]}\n")?
+                        return
+                    }
+                }
+                let ids = tokenizer_encode(tok, args[2], true)
+                let decoded = tokenizer_decode(tok, ids)
+                let id_strs = Vec.with_capacity<str>(ids.len())
+                for id in ids {
+                    id_strs.push("$id")
+                }
+                let joined = std.text.join(id_strs, ", ")
+                std.sys.Stdio.write_out("[$joined]\ndecoded: $decoded\n")?
+            }
+            return
+        }
+        if args.len() > 1 && args[0] == "load-check" {
+            provide { IoSys } {
+                let t0 = std.perf.now_ns()
+                let loaded = load_weights_to_metal(dev, args[1]) catch {
+                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                        std.sys.Stdio.write_out("malm load-check: failed to read GGUF ${args[1]}\n")?
+                        return
+                    }
+                    MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                        std.sys.Stdio.write_out("malm load-check: Metal slab/residency load failed\n")?
+                        return
+                    }
+                }
+                let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+                let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
+                let total_mib = loaded.total_bytes / (1024u64 * 1024u64)
+                let n_slabs = loaded.slabs.len()
+                let n_tensors = loaded.tensors.len()
+                loaded_weights_free(dev, move loaded)
+                std.sys.Stdio.write_out(
+                    "malm load-check: loaded $n_tensors tensors (${total_mib} MiB) into $n_slabs Metal slabs + MTLResidencySet in ${dt_ms} ms (Metal currentAllocatedSize: ${alloc_mib} MiB)\n"
+                )?
+            }
+            return
+        }
 
         let gpu_sec = metal_self_check(dev) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {

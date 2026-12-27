@@ -186,6 +186,119 @@ double malm_metal_dispatch_1d(
     }
 }
 
+uint64_t malm_metal_device_allocated_bytes(uint64_t ctx_handle) {
+    if (!ctx_handle) return 0;
+    @autoreleasepool {
+        MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        return (uint64_t)ctx->device.currentAllocatedSize;
+    }
+}
+
+uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_handles, uint64_t n_bufs) {
+    if (!ctx_handle || !buf_handles || n_bufs == 0) return 0;
+    @autoreleasepool {
+        MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+            desc.initialCapacity = (NSUInteger)n_bufs;
+            NSError *err = nil;
+            id<MTLResidencySet> rset = [ctx->device newResidencySetWithDescriptor:desc error:&err];
+            if (!rset) {
+                fprintf(stderr, "malm_metal: residency set failed: %s\n",
+                        err ? err.localizedDescription.UTF8String : "unknown");
+                return 0;
+            }
+            for (uint64_t i = 0; i < n_bufs; ++i) {
+                id<MTLBuffer> b = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handles[i];
+                [rset addAllocation:b];
+            }
+            [rset commit];
+            [ctx->queue addResidencySet:rset];
+            return (uint64_t)(uintptr_t)(__bridge_retained void *)rset;
+        }
+        return 0;
+    }
+}
+
+void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
+    if (!rset_handle) return;
+    @autoreleasepool {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rset = (__bridge_transfer id<MTLResidencySet>)(void *)(uintptr_t)rset_handle;
+            if (ctx_handle) {
+                MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+                [ctx->queue removeResidencySet:rset];
+            }
+            (void)rset;
+        }
+    }
+}
+
+// Direct XNU F_NOCACHE pread straight into MTLResourceStorageModeShared buffer contents.
+// Aligns edge reads to 4 KiB blocks so XNU cluster_read_direct never falls back to UBC.
+int64_t malm_metal_buf_pread_fd(
+    uint64_t buf_handle,
+    uint64_t buf_offset,
+    int32_t fd,
+    uint64_t file_offset,
+    uint64_t len
+) {
+    if (!buf_handle || fd < 0) return -1;
+    if (len == 0) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
+        if (buf_offset + len > (uint64_t)buf.length) return -2;
+        uint8_t *dst = (uint8_t *)buf.contents + buf_offset;
+
+        // Allocate a 4 MiB 16 KiB-aligned staging buffer if either file_offset or dst is unaligned
+        const uint64_t block = 4096ULL;
+        const uint64_t chunk = 4ULL * 1024ULL * 1024ULL;
+        void *stage = NULL;
+        if (posix_memalign(&stage, 16384, (size_t)(chunk + block * 2)) != 0) return -3;
+
+        uint64_t remaining = len;
+        uint64_t cur_file = file_offset;
+        uint64_t cur_dst = 0;
+
+        while (remaining > 0) {
+            uint64_t want = remaining < chunk ? remaining : chunk;
+            // Fast path: both dst+cur_dst and cur_file are 4 KiB aligned and want >= block
+            if ((((uintptr_t)(dst + cur_dst) & (block - 1)) == 0) &&
+                ((cur_file & (block - 1)) == 0) &&
+                want >= block) {
+                uint64_t aligned_want = want & ~(block - 1);
+                uint64_t done = 0;
+                while (done < aligned_want) {
+                    ssize_t n = pread(fd, dst + cur_dst + done, (size_t)(aligned_want - done), (off_t)(cur_file + done));
+                    if (n <= 0) { free(stage); return -4; }
+                    done += (uint64_t)n;
+                }
+                cur_file += aligned_want;
+                cur_dst += aligned_want;
+                remaining -= aligned_want;
+            } else {
+                uint64_t aligned_file = cur_file & ~(block - 1);
+                uint64_t lead = cur_file - aligned_file;
+                uint64_t read_len = ((lead + want) + block - 1) & ~(block - 1);
+                uint64_t done = 0;
+                while (done < read_len) {
+                    ssize_t n = pread(fd, (uint8_t *)stage + done, (size_t)(read_len - done), (off_t)(aligned_file + done));
+                    if (n < 0) { free(stage); return -4; }
+                    if (n == 0) break;
+                    done += (uint64_t)n;
+                }
+                if (done < lead + want) { free(stage); return -5; }
+                memcpy(dst + cur_dst, (uint8_t *)stage + lead, (size_t)want);
+                cur_file += want;
+                cur_dst += want;
+                remaining -= want;
+            }
+        }
+        free(stage);
+        return (int64_t)len;
+    }
+}
+
 int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache) {
     if (!path || path_len == 0 || path_len >= 4096) return -1;
     char cpath[4096];
@@ -195,6 +308,7 @@ int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache
     if (fd < 0) return -1;
     if (nocache) {
         (void)fcntl(fd, F_NOCACHE, 1);
+        (void)fcntl(fd, F_RDAHEAD, 0);
     }
     return (int32_t)fd;
 }

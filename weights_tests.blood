@@ -1,0 +1,42 @@
+namespace malm
+
+test "weight plan shards synthetic gguf tensors under slab cap" {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_u32_le(gguf.MAGIC_LE)
+    b.push_u32_le(3u32)
+    b.push_u64_le(2u64) // 2 tensors
+    b.push_u64_le(0u64) // 0 kv
+
+    let t0 = "blk.0.attn_norm.weight"
+    b.push_u64_le(t0.len())
+    b.push_str(t0)
+    b.push_u32_le(1u32)
+    b.push_u64_le(64u64) // 256 bytes F32
+    b.push_u32_le(0u32)
+    b.push_u64_le(0u64)
+
+    let t1 = "blk.1.attn_norm.weight"
+    b.push_u64_le(t1.len())
+    b.push_str(t1)
+    b.push_u32_le(1u32)
+    b.push_u64_le(64u64) // 256 bytes F32
+    b.push_u32_le(0u32)
+    b.push_u64_le(256u64)
+
+    while (b.len() % 32) != 0 {
+        b.push_byte(0u8)
+    }
+    for _ in 0..512 {
+        b.push_byte(0u8)
+    }
+
+    let raw = b.view_of()
+    // Cap at 300 bytes -> forces 2 slabs (1 tensor each)
+    let plan = build_weight_plan(raw, raw.len(), 300u64)?
+    assert plan.slabs.len() == 2
+    assert plan.tensors.len() == 2
+    assert plan.tensors[0].slab_idx == 0u32
+    assert plan.tensors[1].slab_idx == 1u32
+    assert plan.total_bytes == 512
+    assert plan.index.get_cloned("blk.1.attn_norm.weight") == .Some(1u64)
+}
