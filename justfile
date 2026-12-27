@@ -10,17 +10,29 @@ default:
 
 # ── build ─────────────────────────────────────────────────────────────
 
-# Build the development binary.
+# Build the development Blood engine binary.
 [group('build')]
 @build:
     mkdir -p target
     blood build malm.main -o target/malm
 
-# Build the M2-native optimized binary (opt 3 + thin LTO).
+# Build the M2-native optimized Blood engine binary (opt 3 + thin LTO).
 [group('build')]
 @release-build:
     mkdir -p target
     BLOOD_CPU=native blood build malm.main --opt 3 --lto thin -o target/malm-release
+
+# Build the development Malm.app bundle (Swift menubar/chat + engine).
+[group('build')]
+@app-build: build
+    swift build --package-path app
+    tools/bundle.sh debug
+
+# Build the optimized Malm.app bundle.
+[group('build')]
+@app-release-build: release-build
+    swift build --package-path app -c release
+    tools/bundle.sh release
 
 # Remove build artifacts.
 [group('build')]
@@ -29,10 +41,20 @@ clean:
 
 # ── run ───────────────────────────────────────────────────────────────
 
-# Run the dev binary; extra args pass through.
+# Run the Blood engine; extra args pass through.
 [group('run')]
 @run *args:
     blood run malm.main -- "$@"
+
+# Start the local OpenAI-compatible HTTP server on 127.0.0.1:<port>.
+[group('run')]
+@serve port="7420": build
+    ./target/malm serve --port "{{port}}"
+
+# Launch the development Malm.app menubar & chat app.
+[group('run')]
+@dev: app-build
+    open -n "$MALM_ROOT/dist/Malm.app"
 
 # Raise macOS Metal wired memory cap (default 26 GiB for 32 GB M2 Max).
 [group('run')]
@@ -48,6 +70,23 @@ fetch-model quant="UD-IQ4_XS":
     huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
       --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" \
       --local-dir models/Qwen4-35B-A3B
+
+# ── install ───────────────────────────────────────────────────────────
+
+# Install an optimized Malm.app to ~/Applications.
+[group('install')]
+@install: release-build
+    swift build --package-path app -c release
+    tools/bundle.sh release install
+
+# Rebuild and replace ~/Applications/Malm.app.
+[group('install')]
+reinstall: install
+
+# Remove ~/Applications/Malm.app.
+[group('install')]
+uninstall:
+    rm -rf "$HOME/Applications/Malm.app"
 
 # ── check ─────────────────────────────────────────────────────────────
 
@@ -88,3 +127,13 @@ fetch-model quant="UD-IQ4_XS":
 @release-status:
     security find-identity -v -p codesigning | grep 'Developer ID Application' || echo 'no Developer ID Application identity'
     xcrun notarytool history --output-format json --keychain-profile "${APPLE_NOTARY_PROFILE:-$(plutil -extract notaryProfile raw -o - ~/.config/terminal/release.json)}" | head -c 200; echo
+
+# Build and sign Malm.app with Developer ID without notarizing.
+[group('release')]
+@package: app-release-build
+    tools/release.sh --no-notarize
+
+# Build, sign, notarize, staple, and archive Malm.app.
+[group('release')]
+@release: app-release-build
+    tools/release.sh

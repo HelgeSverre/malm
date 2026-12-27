@@ -1,0 +1,45 @@
+namespace malm
+
+test "parse http request and content length" {
+    let raw = "POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 12\r\n\r\n{\"a\":\"test\"}"
+    assert parse_content_length(raw) == 12
+    let .Some(req) = parse_http_request(raw) else {
+        assert false
+        return
+    }
+    assert req.method == "POST"
+    assert req.path == "/v1/chat/completions"
+    assert req.body == r#"{"a":"test"}"#
+}
+
+test "openai endpoints return expected json and update stats" {
+    let state = make_initial_state("Apple M2 Max", 21845, 16384)
+
+    let r_models = handle_buffered_route(HttpRequest { method: "GET", path: "/v1/models", body: "" }, mut state)
+    assert r_models.contains("200 OK")
+    assert r_models.contains("qwen4-35b-a3b")
+
+    let r_health = handle_buffered_route(HttpRequest { method: "GET", path: "/health", body: "" }, mut state)
+    assert r_health.contains("Apple M2 Max")
+
+    let chat_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"ping malm"}],"stream":false}"#
+    let r_chat = handle_buffered_route(HttpRequest { method: "POST", path: "/v1/chat/completions", body: chat_body }, mut state)
+    assert r_chat.contains("200 OK")
+    assert r_chat.contains("chat.completion")
+    assert r_chat.contains("ping malm")
+    assert state.stats.total_requests == 1
+    assert state.stats.total_tokens > 0
+
+    let r_stats = handle_buffered_route(HttpRequest { method: "GET", path: "/v1/stats", body: "" }, mut state)
+    assert r_stats.contains("\"gpu_name\":\"Apple M2 Max\"")
+    assert r_stats.contains("\"total_requests\":1")
+}
+
+test "sse formatting produces valid openai chunks" {
+    let line = sse_chunk_line(7, "qwen4-35b-a3b", "hello \"world\"")
+    assert line.starts_with("data: {")
+    assert line.contains("chatcmpl-malm-7")
+    assert line.contains("hello \\\"world\\\"")
+    let stop = sse_stop_line(7, "qwen4-35b-a3b")
+    assert stop.contains("data: [DONE]")
+}

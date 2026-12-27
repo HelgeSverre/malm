@@ -1,6 +1,18 @@
 namespace malm
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn parse_port_arg(args: Vec<str>) -> u16 {
+    for i in 0..args.len() {
+        if args[i] == "--port" && i + 1 < args.len() {
+            let p = parse_u64_digits(args[i + 1])
+            if p > 0 && p <= 65535 {
+                return p.to_u16()
+            }
+        }
+    }
+    7420u16
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
     provide { MetalSys } {
         let dev = metal_init() catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
@@ -17,15 +29,23 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
                 return
             }
         }
+        let ws_mb = info.recommended_working_set_bytes / (1024u64 * 1024u64)
+        let max_buf_mb = info.max_buffer_bytes / (1024u64 * 1024u64)
+        let tg_kb = info.max_threadgroup_mem_bytes / 1024u64
+
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "serve" {
+            let port = parse_port_arg(args)
+            run_server(port, name, ws_mb, max_buf_mb)?
+            return
+        }
+
         let gpu_sec = metal_self_check(dev) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
                 std.sys.Stdio.write_out("malm: Metal compute self-check failed\n")?
                 return
             }
         }
-        let ws_mb = info.recommended_working_set_bytes / (1024u64 * 1024u64)
-        let max_buf_mb = info.max_buffer_bytes / (1024u64 * 1024u64)
-        let tg_kb = info.max_threadgroup_mem_bytes / 1024u64
         let gpu_us = (gpu_sec * 1000000.0).to_u64()
         std.sys.Stdio.write_out(
             "malm 0.1.0 | GPU: $name | working set: ${ws_mb} MiB | max buf: ${max_buf_mb} MiB | tg mem: ${tg_kb} KiB | metal ok (${gpu_us} us)\n"

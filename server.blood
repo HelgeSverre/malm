@@ -1,0 +1,383 @@
+namespace malm
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct ChatCompletionRequest {
+    pub model: str = "qwen4-35b-a3b"
+    pub messages: Vec<ChatMessage> = []
+    pub stream: bool = false
+}
+
+@derive(std.Json)
+pub struct EngineStats {
+    pub status: str
+    pub engine: str
+    pub version: str
+    pub backend: str
+    pub model: str
+    pub gpu_name: str
+    pub working_set_mib: u64
+    pub max_buffer_mib: u64
+    pub decode_tok_s: f64
+    pub prefill_tok_s: f64
+    pub ttft_ms: f64
+    pub engram_hit_rate: f64
+    pub mtp_accept_rate: f64
+    pub total_requests: u64
+    pub total_tokens: u64
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+pub struct ServerState {
+    pub stats: EngineStats
+}
+
+pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) -> ServerState {
+    ServerState {
+        stats: EngineStats {
+            status: "ready",
+            engine: "malm",
+            version: "0.1.0",
+            backend: "metal-stub",
+            model: "qwen4-35b-a3b",
+            gpu_name: gpu_name.clone(),
+            working_set_mib,
+            max_buffer_mib,
+            decode_tok_s: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            engram_hit_rate: 0.0,
+            mtp_accept_rate: 0.0,
+            total_requests: 0,
+            total_tokens: 0,
+        },
+    }
+}
+
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let header_end = raw.find("\r\n\r\n") catch { NotFound => return .None }
+    let head = raw[0..header_end].clone()
+    let body = raw[(header_end + 4)..raw.len()].clone()
+    let line_end = head.find("\r\n") catch { NotFound => head.len() }
+    let req_line = head[0..line_end].clone()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let method = parts[0].clone()
+    let raw_path = parts[1].clone()
+    let path = raw_path.find("?") catch { NotFound => raw_path.len() }
+    .Some(HttpRequest {
+        method,
+        path: raw_path[0..path].clone(),
+        body,
+    })
+}
+
+pub fn parse_content_length(raw: str) -> u64 {
+    let header_end = raw.find("\r\n\r\n") catch { NotFound => return 0 }
+    let head = raw[0..header_end].clone()
+    let lines = head.split("\r\n")
+    for line in lines {
+        let lower = ascii_lower(line)
+        if lower.starts_with("content-length:") {
+            let val_part = line[15..line.len()].trim()
+            return parse_u64_digits(val_part)
+        }
+    }
+    0
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn parse_u64_digits(s: str) -> u64 {
+    let bs: [u8] = s
+    let acc: u64 = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10 + (b - 48u8).to_u64()
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn http_json_response(status: str, body: str) -> str {
+    let n = body.len()
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $n\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n$body"
+}
+
+pub fn http_cors_preflight() -> str {
+    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+pub fn models_json() -> str {
+    r#"{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model","created":1766865600,"owned_by":"malm"}]}"#
+}
+
+pub fn health_json(state: ServerState) -> str {
+    let gpu = json_escape(state.stats.gpu_name)
+    let st = json_escape(state.stats.status)
+    "{\"status\":\"$st\",\"engine\":\"malm\",\"version\":\"0.1.0\",\"gpu\":\"$gpu\"}"
+}
+
+pub fn stats_json(state: ServerState) -> str {
+    std.json.encode<EngineStats>(state.stats)
+}
+
+priv fn extract_last_user_prompt(req: ChatCompletionRequest) -> str {
+    let found = ""
+    for msg in req.messages {
+        if msg.role == "user" {
+            found = msg.content.clone()
+        }
+    }
+    if found.is_empty() && req.messages.len() > 0 {
+        return req.messages[req.messages.len() - 1].content.clone()
+    }
+    found
+}
+
+priv fn build_stub_tokens(prompt: str, state: ServerState) -> Vec<str> {
+    let gpu = state.stats.gpu_name.clone()
+    let ws = state.stats.working_set_mib
+    let preview = if prompt.len() > 80 {
+        let cut = prompt.floor_char_boundary(80)
+        "${prompt[0..cut]}..."
+    } else {
+        prompt.clone()
+    }
+    [
+        "[malm ",
+        "0.1.0 ",
+        "| ",
+        gpu,
+        " ",
+        "(${ws} MiB)] ",
+        "Pipeline ",
+        "connected. ",
+        "Received: ",
+        "\"$preview\" ",
+        "— ",
+        "Qwen4-35B-A3B ",
+        "Metal ",
+        "kernels ",
+        "are ",
+        "next."
+    ]
+}
+
+pub fn sse_chunk_line(req_id: u64, model: str, delta_content: str) -> str {
+    let m = json_escape(model)
+    let c = json_escape(delta_content)
+    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"$c\"},\"finish_reason\":null}]}\n\n"
+}
+
+pub fn sse_stop_line(req_id: u64, model: str) -> str {
+    let m = json_escape(model)
+    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+pub fn completion_json(req_id: u64, model: str, full_text: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+    let m = json_escape(model)
+    let c = json_escape(full_text)
+    let total = prompt_tokens + completion_tokens
+    "{\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"$c\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}"
+}
+
+pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
+    if req.method == "OPTIONS" {
+        return http_cors_preflight()
+    }
+    if req.method == "GET" && req.path == "/health" {
+        return http_json_response("200 OK", health_json(state))
+    }
+    if req.method == "GET" && req.path == "/v1/models" {
+        return http_json_response("200 OK", models_json())
+    }
+    if req.method == "GET" && req.path == "/v1/stats" {
+        return http_json_response("200 OK", stats_json(state))
+    }
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let parsed = std.json.decode<ChatCompletionRequest>(req.body) catch {
+            std.json.Bad => {
+                return http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let prompt = extract_last_user_prompt(parsed)
+        let tokens = build_stub_tokens(prompt, state)
+        let full = std.text.join(tokens, "")
+        let elapsed_ns = std.perf.now_ns() - t0
+        let elapsed_s = if elapsed_ns > 0 { elapsed_ns.to_f64() / 1000000000.0 } else { 0.0001 }
+        let n_tok = tokens.len()
+        state.stats.total_requests += 1
+        state.stats.total_tokens += n_tok
+        state.stats.ttft_ms = elapsed_s * 1000.0
+        state.stats.decode_tok_s = n_tok.to_f64() / elapsed_s
+        let p_tok: u64 = (prompt.len() / 4) + 1
+        let body = completion_json(state.stats.total_requests, parsed.model, full, p_tok, n_tok)
+        return http_json_response("200 OK", body)
+    }
+    http_json_response("404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#)
+}
+
+priv fn read_full_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let expected_total: u64 = 0
+    let headers_parsed = false
+    loop (iters: u64 = 0) {
+        if iters > 1024 || buf.len() >= 4 * 1024 * 1024 {
+            break
+        }
+        let n = std.sys.Net.recv_upto(conn, mut buf, 16384)?
+        if n == 0 {
+            break
+        }
+        let s = buf.to_str()?
+        if !headers_parsed {
+            let hend = s.find("\r\n\r\n") catch { NotFound => 0 }
+            if hend > 0 {
+                headers_parsed = true
+                let cl = parse_content_length(s)
+                expected_total = hend + 4 + cl
+            }
+        }
+        if headers_parsed && buf.len() >= expected_total {
+            break
+        }
+        continue(iters + 1)
+    }
+    buf.to_str()?
+}
+
+priv fn send_str(conn: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bs: [u8] = s
+    std.sys.Net.send(conn, bs)?
+}
+
+priv fn serve_connection(move conn: std.os.Fd, mut state: ServerState) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let raw = read_full_http_request(conn) catch { std.sys.IoError | std.Malformed => return }
+    let .Some(req) = parse_http_request(raw) else { return }
+
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let parsed = std.json.decode<ChatCompletionRequest>(req.body) catch {
+            std.json.Bad => {
+                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
+                send_str(conn, err_resp) catch { std.sys.IoError => return }
+                return
+            }
+        }
+        if parsed.stream {
+            state.stats.status = "generating"
+            let t0 = std.perf.now_ns()
+            let prompt = extract_last_user_prompt(parsed)
+            let tokens = build_stub_tokens(prompt, state)
+            state.stats.total_requests += 1
+            let req_id = state.stats.total_requests
+
+            let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            send_str(conn, sse_head) catch {
+                std.sys.IoError => {
+                    state.stats.status = "ready"
+                    return
+                }
+            }
+            let first = true
+            let sent: u64 = 0
+            for tok in tokens {
+                let chunk = sse_chunk_line(req_id, parsed.model, tok)
+                send_str(conn, chunk) catch {
+                    std.sys.IoError => {
+                        state.stats.status = "ready"
+                        return
+                    }
+                }
+                if first {
+                    let dt_first = std.perf.now_ns() - t0
+                    state.stats.ttft_ms = dt_first.to_f64() / 1000000.0
+                    first = false
+                }
+                sent += 1
+            }
+            let stop = sse_stop_line(req_id, parsed.model)
+            send_str(conn, stop) catch {
+                std.sys.IoError => {
+                    state.stats.status = "ready"
+                    return
+                }
+            }
+            let total_ns = std.perf.now_ns() - t0
+            let total_s = if total_ns > 0 { total_ns.to_f64() / 1000000000.0 } else { 0.0001 }
+            state.stats.total_tokens += sent
+            state.stats.decode_tok_s = sent.to_f64() / total_s
+            state.stats.status = "ready"
+            return
+        }
+    }
+
+    let resp = handle_buffered_route(req, mut state)
+    send_str(conn, resp) catch { std.sys.IoError => return }
+}
+
+pub fn run_server(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
+    std.sys.Stdio.write_out("malm server listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB)\n")?
+
+    loop (n: u64 = 0) {
+        let conn = std.sys.Net.accept(listener)?
+        serve_connection(move conn, mut state)
+        continue(n + 1)
+    }
+}
