@@ -26,6 +26,7 @@ enum MalmTheme {
     static let text = dynamic(0xECECEF, 0x18181B)
     static let text2 = dynamic(0xA4A8B0, 0x5A5A62)
     static let muted = dynamic(0x767B85, 0x7A7A82)
+    static let online = dynamic(0x34D399, 0x15803D)
 
     // Syntax & semantic colors (dark / light adaptive)
     static let synKeyword = dynamic(0xE8C547, 0x8A6A00)
@@ -40,9 +41,11 @@ enum MalmTheme {
     static let warn = dynamic(0xEAB308, 0xA9520C)
     static let err = dynamic(0xEF4444, 0xB83434)
 
-    static let radiusCard: CGFloat = 10
+    static let radiusComposer: CGFloat = 15
+    static let radiusCard: CGFloat = 11
     static let radiusRow: CGFloat = 8
     static let radiusChip: CGFloat = 6
+    static let chatMaxWidth: CGFloat = 760
 
     static func sans(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight)
@@ -50,6 +53,13 @@ enum MalmTheme {
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
         .system(size: size, weight: weight, design: .monospaced)
+    }
+
+    static func formatLatencyMs(_ ms: Double) -> String {
+        if ms >= 1000.0 {
+            return String(format: "%.1f s", ms / 1000.0)
+        }
+        return String(format: "%.0f ms", ms)
     }
 }
 

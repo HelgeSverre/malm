@@ -63,7 +63,7 @@ struct MenuBarView: View {
         return Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
             GridRow {
                 metricCell("Decode", value: s.map { String(format: "%.1f t/s", $0.decodeTokS) } ?? "—")
-                metricCell("TTFT", value: s.map { String(format: "%.1f ms", $0.ttftMs) } ?? "—")
+                metricCell("TTFT", value: s.map { MalmTheme.formatLatencyMs($0.ttftMs) } ?? "—")
             }
             GridRow {
                 metricCell("GPU", value: s?.gpuName ?? "Apple M2 Max")
@@ -110,7 +110,7 @@ struct MenuBarView: View {
                 openChatWindow()
             } label: {
                 Label("Open Chat", systemImage: "bubble.left.and.bubble.right")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
 

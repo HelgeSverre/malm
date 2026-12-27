@@ -45,7 +45,8 @@ struct MalmApp: App {
         Window("Malm", id: "chat") {
             ChatView(store: store)
         }
-        .defaultSize(width: 820, height: 620)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 860, height: 640)
 
         MenuBarExtra {
             MenuBarView(store: store)
