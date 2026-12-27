@@ -68,15 +68,25 @@ final class MalmStore {
     private var streamTask: Task<Void, Never>?
     private var daemonProcess: Process?
 
-    var menuBarLabel: String {
-        guard isConnected, let s = stats else { return "offline" }
-        if isGenerating || s.status == "generating" {
+    var compactMenuBarLabel: String? {
+        guard isConnected, let s = stats else { return nil }
+        if isGenerating || s.status == "generating" || s.decodeTokS > 0 {
             return String(format: "%.0f t/s", s.decodeTokS)
         }
-        if s.decodeTokS > 0 {
-            return String(format: "%.0f t/s", s.decodeTokS)
+        return nil
+    }
+
+    private var didAutoStart = false
+
+    func ensureEngineRunningIfNeeded() {
+        guard !didAutoStart else { return }
+        didAutoStart = true
+        Task {
+            await refreshStats()
+            if !isConnected && daemonProcess == nil {
+                toggleDaemon()
+            }
         }
-        return "ready"
     }
 
     init() {
