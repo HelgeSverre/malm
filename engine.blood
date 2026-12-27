@@ -26,21 +26,38 @@ priv extern service Qwen4Sys {
     fn destroy(eng: u64) = "malm_qwen4_destroy"
     fn reset(eng: u64) = "malm_qwen4_reset"
     fn step(eng: u64, token_id: u32, pos: u32, compute_logits: u32) -> u32 = "malm_qwen4_step"
+    fn prefill_batch(eng: u64, tokens: [u32], pos0: u32, compute_last_logits: u32) -> u32 = "malm_qwen4_prefill_batch"
+    fn spec_step(eng: u64, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: [u32]) -> u32 = "malm_qwen4_spec_step"
+    fn set_sampling(eng: u64, temperature: f32, top_p: f32, top_k: u32, seed: u64) = "malm_qwen4_set_sampling"
     fn engram_stats(eng: u64, mut hits: u64, mut misses: u64) = "malm_qwen4_engram_stats"
+    fn mtp_stats(eng: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_mtp_stats"
 }
 
 pub linear struct Qwen4EngineHandle {
     priv handle: u64
 }
 
-pub const GLOBAL_SLOTS: u64 = 16
+pub const GLOBAL_SLOTS: u64 = 24
 pub const LAYER_STRIDE: u64 = 24
 pub const NUM_LAYERS: u64 = 40
-pub const TOTAL_TENSOR_SLOTS: u64 = 16 + 40 * 24
+pub const TOTAL_LAYERS: u64 = 41
+pub const TOTAL_TENSOR_SLOTS: u64 = 24 + 41 * 24
 
 priv fn lookup_ref(w: LoadedWeights, name: str) -> TensorRefC fails { EngineError } {
     let .Some(idx) = w.index.get_cloned(name) else {
         fail EngineError.MissingTensor
+    }
+    let loc = w.tensors[idx]
+    TensorRefC {
+        slab_idx: loc.slab_idx,
+        elem_type: loc.elem_type,
+        offset: loc.slab_offset,
+    }
+}
+
+priv fn lookup_ref_opt(w: LoadedWeights, name: str) -> TensorRefC {
+    let .Some(idx) = w.index.get_cloned(name) else {
+        return TensorRefC { slab_idx: 0u32, elem_type: 0u32, offset: 0u64 }
     }
     let loc = w.tensors[idx]
     TensorRefC {
@@ -68,6 +85,14 @@ pub fn build_qwen4_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { Eng
     table[8]  = lookup_ref(w, "blk.1.ple_norm_query.weight")?
     table[9]  = lookup_ref(w, "blk.1.ple_norm_conv.weight")?
     table[10] = lookup_ref(w, "blk.1.ple_conv1d.weight")?
+
+    // Embedded blk.40 native MTP (optional, present in Qwen4-35B-A3B Shard 1)
+    table[11] = lookup_ref_opt(w, "blk.40.nextn.enorm.weight")
+    table[12] = lookup_ref_opt(w, "blk.40.nextn.hnorm.weight")
+    table[13] = lookup_ref_opt(w, "blk.40.nextn.eh_proj.weight")
+    table[14] = lookup_ref_opt(w, "blk.40.nextn.hc_head_norm.weight")
+    table[15] = lookup_ref_opt(w, "blk.40.nextn.hc_head_down.weight")
+    table[16] = lookup_ref_opt(w, "blk.40.nextn.hc_head_up.weight")
 
     for il in 0..NUM_LAYERS {
         let base = GLOBAL_SLOTS + il * LAYER_STRIDE
@@ -101,8 +126,40 @@ pub fn build_qwen4_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { Eng
             table[base + 17] = lookup_ref(w, "blk.$il.attn_q_norm.weight")?
             table[base + 18] = lookup_ref(w, "blk.$il.attn_k_norm.weight")?
             table[base + 19] = lookup_ref(w, "blk.$il.attn_output.weight")?
+            table[base + 20] = lookup_ref_opt(w, "blk.$il.indexer.q_proj.weight")
+            table[base + 21] = lookup_ref_opt(w, "blk.$il.indexer.k_proj.weight")
+            table[base + 22] = lookup_ref_opt(w, "blk.$il.indexer.q_norm.weight")
+            table[base + 23] = lookup_ref_opt(w, "blk.$il.indexer.k_norm.weight")
         }
     }
+
+    // Layer 40 (blk.40 MTP QSA + MoE layer, optional)
+    let b40 = GLOBAL_SLOTS + 40u64 * LAYER_STRIDE
+    table[b40 + 0]  = lookup_ref_opt(w, "blk.40.hc_attn_norm.weight")
+    table[b40 + 1]  = lookup_ref_opt(w, "blk.40.hc_attn_down_inject.weight")
+    table[b40 + 2]  = lookup_ref_opt(w, "blk.40.hc_attn_up.weight")
+    table[b40 + 3]  = lookup_ref_opt(w, "blk.40.hc_ffn_norm.weight")
+    table[b40 + 4]  = lookup_ref_opt(w, "blk.40.hc_ffn_down_inject.weight")
+    table[b40 + 5]  = lookup_ref_opt(w, "blk.40.hc_ffn_up.weight")
+    table[b40 + 6]  = lookup_ref_opt(w, "blk.40.ffn_gate_inp.weight")
+    table[b40 + 7]  = lookup_ref_opt(w, "blk.40.ffn_gate_exps.weight")
+    table[b40 + 8]  = lookup_ref_opt(w, "blk.40.ffn_up_exps.weight")
+    table[b40 + 9]  = lookup_ref_opt(w, "blk.40.ffn_down_exps.weight")
+    table[b40 + 10] = lookup_ref_opt(w, "blk.40.ffn_gate_inp_shexp.weight")
+    table[b40 + 11] = lookup_ref_opt(w, "blk.40.ffn_gate_shexp.weight")
+    table[b40 + 12] = lookup_ref_opt(w, "blk.40.ffn_up_shexp.weight")
+    table[b40 + 13] = lookup_ref_opt(w, "blk.40.ffn_down_shexp.weight")
+    table[b40 + 14] = lookup_ref_opt(w, "blk.40.attn_q.weight")
+    table[b40 + 15] = lookup_ref_opt(w, "blk.40.attn_k.weight")
+    table[b40 + 16] = lookup_ref_opt(w, "blk.40.attn_v.weight")
+    table[b40 + 17] = lookup_ref_opt(w, "blk.40.attn_q_norm.weight")
+    table[b40 + 18] = lookup_ref_opt(w, "blk.40.attn_k_norm.weight")
+    table[b40 + 19] = lookup_ref_opt(w, "blk.40.attn_output.weight")
+    table[b40 + 20] = lookup_ref_opt(w, "blk.40.indexer.q_proj.weight")
+    table[b40 + 21] = lookup_ref_opt(w, "blk.40.indexer.k_proj.weight")
+    table[b40 + 22] = lookup_ref_opt(w, "blk.40.indexer.q_norm.weight")
+    table[b40 + 23] = lookup_ref_opt(w, "blk.40.indexer.k_norm.weight")
+
     table
 }
 
@@ -149,9 +206,29 @@ pub fn qwen4_engine_step(eng: Qwen4EngineHandle, token_id: u32, pos: u32, comput
     Qwen4Sys.step(eng.handle, token_id, pos, flag)
 }
 
+pub fn qwen4_engine_prefill_batch(eng: Qwen4EngineHandle, tokens: Vec<u32>, pos0: u32, compute_last_logits: bool) -> u32 needs { Qwen4Sys } {
+    let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
+    Qwen4Sys.prefill_batch(eng.handle, tokens, pos0, flag)
+}
+
+pub fn qwen4_engine_spec_step(eng: Qwen4EngineHandle, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: Vec<u32>) -> u32 needs { Qwen4Sys } {
+    Qwen4Sys.spec_step(eng.handle, last_token, pos, max_draft, mut out_tokens)
+}
+
+pub fn qwen4_engine_set_sampling(eng: Qwen4EngineHandle, temperature: f32, top_p: f32, top_k: u32, seed: u64) needs { Qwen4Sys } {
+    Qwen4Sys.set_sampling(eng.handle, temperature, top_p, top_k, seed)
+}
+
 pub fn qwen4_engine_engram_stats(eng: Qwen4EngineHandle) -> (u64, u64) needs { Qwen4Sys } {
     let hits: u64 = 0
     let misses: u64 = 0
     Qwen4Sys.engram_stats(eng.handle, mut hits, mut misses)
     (hits, misses)
+}
+
+pub fn qwen4_engine_mtp_stats(eng: Qwen4EngineHandle) -> (u64, u64) needs { Qwen4Sys } {
+    let drafted: u64 = 0
+    let accepted: u64 = 0
+    Qwen4Sys.mtp_stats(eng.handle, mut drafted, mut accepted)
+    (drafted, accepted)
 }

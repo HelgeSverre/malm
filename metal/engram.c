@@ -12,6 +12,8 @@
 #define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
 #define ENGRAM_BLOCK_BYTES 18ULL // half d + 16 nibble bytes
 #define ENGRAM_HEADS 16
+#define ENGRAM_MAX_BATCH 64
+#define ENGRAM_MAX_MISSES (ENGRAM_HEADS * ENGRAM_MAX_BATCH)
 #define ENGRAM_PLE_EOS 248044U
 
 static const uint64_t kMultipliers[3] = {
@@ -92,13 +94,13 @@ struct MalmEngramPager {
     pthread_cond_t  cv_done;
     int shutdown;
 
-    // Current batch job (up to 16 missed heads)
+    // Current batch job (up to 64 * 16 = 1024 missed heads)
     uint64_t job_gen;
     int miss_count;
-    int miss_head[ENGRAM_HEADS];
-    uint32_t miss_row[ENGRAM_HEADS];
+    int miss_dst_off[ENGRAM_MAX_MISSES]; // float offset in cur_dst (t * 2048 + h * 128)
+    uint32_t miss_row[ENGRAM_MAX_MISSES];
     float *cur_dst;
-    uint8_t miss_raw[ENGRAM_HEADS][72];
+    uint8_t miss_raw[ENGRAM_MAX_MISSES][72];
     atomic_int remaining_workers;
     int active_workers;
     int job_complete;
@@ -184,7 +186,7 @@ static void *engram_worker_fn(void *arg) {
         // Strided work assignment across workers (0..7)
         for (int idx = wa->worker_id; idx < mcount; idx += ENGRAM_THREADS) {
             read_row_direct(p->fd, p->data_offset, p->miss_row[idx], wa->scratch, p->miss_raw[idx]);
-            dequant_iq4_nl_row(p->miss_raw[idx], p->cur_dst + p->miss_head[idx] * 128);
+            dequant_iq4_nl_row(p->miss_raw[idx], p->cur_dst + p->miss_dst_off[idx]);
         }
 
         if (atomic_fetch_sub_explicit(&p->remaining_workers, 1, memory_order_acq_rel) == 1) {
@@ -289,48 +291,70 @@ void malm_engram_wait(MalmEngramPager *p) {
     pthread_mutex_unlock(&p->mu);
 }
 
-void malm_engram_fetch_async(
+void malm_engram_save_state(MalmEngramPager *p, int32_t prev_out[2]) {
+    if (!p || !prev_out) return;
+    malm_engram_wait(p);
+    prev_out[0] = p->prev_tok[0];
+    prev_out[1] = p->prev_tok[1];
+}
+
+void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]) {
+    if (!p || !prev_in) return;
+    malm_engram_wait(p);
+    p->prev_tok[0] = prev_in[0];
+    p->prev_tok[1] = prev_in[1];
+}
+
+void malm_engram_fetch_batch_async(
     MalmEngramPager *p,
-    uint32_t token_id,
+    const uint32_t *token_ids,
+    uint32_t count,
     float *dst_f32,
     void (*on_done)(void *),
     void *on_done_ctx
 ) {
     malm_engram_wait(p);
-
-    // Exact Qwen4 PLE n-gram context window (resets predecessors on 248044, NOT on token_id itself)
-    uint64_t ctx[3];
-    ctx[0] = (uint64_t)token_id;
-    int cut = 0;
-    int32_t preds[2] = { p->prev_tok[1], p->prev_tok[0] }; // s=1 is t_{i-1}, s=2 is t_{i-2}
-    for (int s = 0; s < 2; ++s) {
-        if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
-            cut = 1;
-        }
-        ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
+    if (count == 0) {
+        if (on_done) on_done(on_done_ctx);
+        return;
     }
-    // Advance history
-    p->prev_tok[0] = p->prev_tok[1];
-    p->prev_tok[1] = (int32_t)token_id;
-
-    uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
-    uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
-
-    uint32_t rows[ENGRAM_HEADS];
-    for (int g = 0; g < 8; ++g) {
-        rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
-        rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
-    }
+    if (count > ENGRAM_MAX_BATCH) count = ENGRAM_MAX_BATCH;
 
     int mcount = 0;
-    for (int h = 0; h < ENGRAM_HEADS; ++h) {
-        if (cache_lookup(p, rows[h], dst_f32 + h * 128)) {
-            p->hits++;
-        } else {
-            p->misses++;
-            p->miss_head[mcount] = h;
-            p->miss_row[mcount] = rows[h];
-            mcount++;
+    for (uint32_t t = 0; t < count; ++t) {
+        uint32_t token_id = token_ids[t];
+        uint64_t ctx[3];
+        ctx[0] = (uint64_t)token_id;
+        int cut = 0;
+        int32_t preds[2] = { p->prev_tok[1], p->prev_tok[0] };
+        for (int s = 0; s < 2; ++s) {
+            if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
+                cut = 1;
+            }
+            ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
+        }
+        p->prev_tok[0] = p->prev_tok[1];
+        p->prev_tok[1] = (int32_t)token_id;
+
+        uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
+        uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
+
+        uint32_t rows[ENGRAM_HEADS];
+        for (int g = 0; g < 8; ++g) {
+            rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
+            rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
+        }
+
+        int base_off = (int)(t * 2048u);
+        for (int h = 0; h < ENGRAM_HEADS; ++h) {
+            if (cache_lookup(p, rows[h], dst_f32 + base_off + h * 128)) {
+                p->hits++;
+            } else {
+                p->misses++;
+                p->miss_dst_off[mcount] = base_off + h * 128;
+                p->miss_row[mcount] = rows[h];
+                mcount++;
+            }
         }
     }
 
@@ -350,6 +374,16 @@ void malm_engram_fetch_async(
     p->job_gen++;
     pthread_cond_broadcast(&p->cv_work);
     pthread_mutex_unlock(&p->mu);
+}
+
+void malm_engram_fetch_async(
+    MalmEngramPager *p,
+    uint32_t token_id,
+    float *dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+) {
+    malm_engram_fetch_batch_async(p, &token_id, 1u, dst_f32, on_done, on_done_ctx);
 }
 
 void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out) {

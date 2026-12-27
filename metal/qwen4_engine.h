@@ -14,7 +14,7 @@ typedef struct {
 } MalmTensorRef;
 
 // Exact flat table of tensor slots passed from Blood LoadedWeights into the Metal 3 engine.
-// Global slots: 0..9
+// Global slots: 0..23
 //   0: token_embd.weight
 //   1: output_hc_norm.weight
 //   2: output_hc_down.weight
@@ -26,21 +26,29 @@ typedef struct {
 //   8: blk.1.ple_norm_query.weight
 //   9: blk.1.ple_norm_conv.weight
 //  10: blk.1.ple_conv1d.weight
-// Per-layer slots (layer il = 0..39, stride = 24 slots -> index = 16 + il * 24 + slot):
+//  11: blk.40.nextn.enorm.weight
+//  12: blk.40.nextn.hnorm.weight
+//  13: blk.40.nextn.eh_proj.weight
+//  14: blk.40.nextn.hc_head_norm.weight
+//  15: blk.40.nextn.hc_head_down.weight
+//  16: blk.40.nextn.hc_head_up.weight
+// Per-layer slots (layer il = 0..40, stride = 24 slots -> index = 24 + il * 24 + slot):
 //   0: hc_attn_norm      1: hc_attn_down_inject  2: hc_attn_up
 //   3: hc_ffn_norm       4: hc_ffn_down_inject   5: hc_ffn_up
 //   6: ffn_gate_inp      7: ffn_gate_exps        8: ffn_up_exps       9: ffn_down_exps
 //  10: ffn_gate_inp_shexp 11: ffn_gate_shexp    12: ffn_up_shexp     13: ffn_down_shexp
-//  --- GDN layers ((il+1)%4 != 0) ---
+//  --- GDN layers (il < 40 && (il+1)%4 != 0) ---
 //  14: attn_qkv_gate    15: ssm_conv1d          16: ssm_beta_alpha   17: ssm_a
 //  18: ssm_dt.bias      19: ssm_norm            20: ssm_out
-//  --- QSA layers ((il+1)%4 == 0) ---
+//  --- QSA layers (il == 40 || (il+1)%4 == 0) ---
 //  14: attn_q           15: attn_k              16: attn_v           17: attn_q_norm
 //  18: attn_k_norm      19: attn_output
-#define MALM_GLOBAL_SLOTS 16
+//  20: indexer.q_proj   21: indexer.k_proj      22: indexer.q_norm   23: indexer.k_norm
+#define MALM_GLOBAL_SLOTS 24
 #define MALM_LAYER_STRIDE 24
 #define MALM_NUM_LAYERS   40
-#define MALM_TOTAL_TENSOR_SLOTS (MALM_GLOBAL_SLOTS + MALM_NUM_LAYERS * MALM_LAYER_STRIDE)
+#define MALM_TOTAL_LAYERS 41
+#define MALM_TOTAL_TENSOR_SLOTS (MALM_GLOBAL_SLOTS + MALM_TOTAL_LAYERS * MALM_LAYER_STRIDE)
 
 uint64_t malm_qwen4_create(
     uint64_t metal_ctx_handle,
@@ -55,12 +63,37 @@ uint64_t malm_qwen4_create(
 void     malm_qwen4_destroy(uint64_t eng_handle);
 void     malm_qwen4_reset(uint64_t eng_handle);
 
-// Run 1 token through all 40 layers in a single Metal command buffer with Layer-0 overlapped Engram.
-// If compute_logits != 0, runs output_hc + output.weight + GPU argmax and returns next greedy token_id.
-// If compute_logits == 0 (prefill token), skips LM head and returns 0.
+// Run 1 token through all 40 layers (plus blk.40 MTP catch-up if enabled).
+// If compute_logits != 0, returns next greedy token_id; otherwise returns 0.
 uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, uint32_t compute_logits);
 
+// Batched prompt prefill: processes `n_tokens` starting at `pos0` through all 40 layers
+// + blk.40 MTP catch-up, returning the greedy next token predicted from the last token.
+uint32_t malm_qwen4_prefill_batch(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t pos0,
+    uint32_t compute_last_logits
+);
+
+// Embedded blk.40 MTP speculative decode round (greedy exact, bit-identical to malm_qwen4_step):
+// Drafts up to `max_draft` tokens (clamped to 1..4) via blk.40, verifies all K+1 tokens in one
+// batched 40-layer pass, rolls back GDN/PLE/Engram/QSA state on partial rejection, and writes
+// 1..(max_draft+1) exact accepted tokens into `out_tokens`. Returns count of emitted tokens.
+uint32_t malm_qwen4_spec_step(
+    uint64_t eng_handle,
+    uint32_t last_token,
+    uint32_t pos,
+    uint32_t max_draft,
+    uint32_t *out_tokens,
+    uint64_t out_cap
+);
+
+// Sampling helper: same as step/spec_step, plus temperature/top_p/top_k config (0 = exact greedy).
+void     malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p, uint32_t top_k, uint64_t seed);
+
 void     malm_qwen4_engram_stats(uint64_t eng_handle, uint64_t *hits_out, uint64_t *misses_out);
+void     malm_qwen4_mtp_stats(uint64_t eng_handle, uint64_t *drafted_out, uint64_t *accepted_out);
 
 #ifdef __cplusplus
 }

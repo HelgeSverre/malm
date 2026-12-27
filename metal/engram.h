@@ -24,6 +24,21 @@ void malm_engram_fetch_async(
     void *on_done_ctx
 );
 
+// Start asynchronous batch lookup for `count` consecutive tokens (up to 64),
+// writing `count * 2048` F32 values into `dst_f32` and advancing history by `count`.
+void malm_engram_fetch_batch_async(
+    MalmEngramPager *p,
+    const uint32_t *token_ids,
+    uint32_t count,
+    float *dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+);
+
+// Snapshot / restore 2-token n-gram window (for speculative rollback!)
+void malm_engram_save_state(MalmEngramPager *p, int32_t prev_out[2]);
+void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]);
+
 // Synchronous wait if caller isn't using a GPU event
 void malm_engram_wait(MalmEngramPager *p);
 

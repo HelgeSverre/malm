@@ -171,3 +171,28 @@ test "sse formatting produces valid openai content and reasoning chunks" {
     let stop = sse_stop_line(7, "qwen4-35b-a3b")
     assert stop.contains("data: [DONE]")
 }
+
+test "sampling parameters parse cleanly with greedy defaults" {
+    let body_def = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#
+    let r_def = parse_chat_completion_request(body_def) catch {
+        std.json.Bad => {
+            assert false
+            return
+        }
+    }
+    assert r_def.temperature == 0.0
+    assert r_def.top_p == 1.0
+    assert r_def.top_k == 40u64
+
+    let body_samp = r#"{"model":"qwen4-35b-a3b","temperature":0.7,"top_p":0.9,"top_k":20,"seed":42,"messages":[{"role":"user","content":"hi"}]}"#
+    let r_samp = parse_chat_completion_request(body_samp) catch {
+        std.json.Bad => {
+            assert false
+            return
+        }
+    }
+    assert r_samp.temperature > 0.69 && r_samp.temperature < 0.71
+    assert r_samp.top_p > 0.89 && r_samp.top_p < 0.91
+    assert r_samp.top_k == 20u64
+    assert r_samp.seed == 42u64
+}

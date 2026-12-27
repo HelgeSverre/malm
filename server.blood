@@ -20,6 +20,10 @@ pub struct ChatCompletionRequest {
     pub max_tokens: u64 = 512
     pub reasoning_effort: str = "off"
     pub total_images: u64 = 0
+    pub temperature: f64 = 0.0
+    pub top_p: f64 = 1.0
+    pub top_k: u64 = 40
+    pub seed: u64 = 0
 }
 
 @derive(std.Json)
@@ -98,6 +102,10 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
     let model = c.str_or("model", "qwen4-35b-a3b")?
     let stream = c.bool_or("stream", false)?
     let max_tokens = c.u64_or("max_tokens", 512u64)?
+    let temperature = c.f64_or("temperature", 0.0)?
+    let top_p = c.f64_or("top_p", 1.0)?
+    let top_k = c.u64_or("top_k", 40u64)?
+    let seed = c.u64_or("seed", 0u64)?
 
     let reasoning_effort = "off"
     if c.opt_field("reasoning_effort")? is .Some(ec) {
@@ -161,6 +169,10 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
         max_tokens,
         reasoning_effort,
         total_images,
+        temperature,
+        top_p,
+        top_k,
+        seed,
     }
 }
 
@@ -560,22 +572,20 @@ priv fn serve_qwen4_chat(
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
     qwen4_engine_reset(eng)
+    qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
     let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, effort)
 
     let t0 = std.perf.now_ns()
-    let next_tok: u32 = 0u32
-    let pos: u32 = 0u32
-    for i in 0..prompt_ids.len() {
-        let is_last = (i + 1 == prompt_ids.len())
-        next_tok = qwen4_engine_step(eng, prompt_ids[i], pos, is_last)
-        pos += 1u32
-    }
+    let next_tok = qwen4_engine_prefill_batch(eng, prompt_ids, 0u32, true)
+    let pos: u32 = prompt_ids.len().to_u32()
     let t_first = std.perf.now_ns()
     let pre_ns = t_first - t0
     state.stats.ttft_ms = pre_ns.to_f64() / 1000000.0
     if pre_ns > 0 {
         state.stats.prefill_tok_s = (prompt_ids.len().to_f64() * 1000000000.0) / pre_ns.to_f64()
     }
+
+    let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32]
 
     if parsed.stream {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
@@ -588,16 +598,45 @@ priv fn serve_qwen4_chat(
         let sent: u64 = 0
         let vision_note_sent = false
         let t_dec = std.perf.now_ns()
-        for _ in 0..max_new {
-            if next_tok == tok.eos_id || next_tok == tok.pad_id {
-                break
-            }
-            if in_think {
-                if next_tok == QWEN4_THINK_END_ID {
-                    in_think = false
-                } else if next_tok != QWEN4_THINK_START_ID {
-                    let piece = tokenizer_decode(tok, [next_tok])
-                    let chunk = sse_reasoning_chunk_line(req_id, parsed.model, piece)
+        let done_stream = false
+        let pending_tok = next_tok
+        let have_pending = true
+
+        while !done_stream && sent < max_new {
+            if have_pending {
+                have_pending = false
+                let t_out = pending_tok
+                if t_out == tok.eos_id || t_out == tok.pad_id {
+                    done_stream = true
+                    break
+                }
+                if in_think {
+                    if t_out == QWEN4_THINK_END_ID {
+                        in_think = false
+                    } else if t_out != QWEN4_THINK_START_ID {
+                        let piece = tokenizer_decode(tok, [t_out])
+                        let chunk = sse_reasoning_chunk_line(req_id, parsed.model, piece)
+                        send_str(conn, chunk) catch {
+                            std.sys.IoError => {
+                                state.stats.status = "ready"
+                                return
+                            }
+                        }
+                        sent += 1
+                    }
+                } else if t_out != QWEN4_THINK_END_ID {
+                    if needs_vision_note && !vision_note_sent {
+                        vision_note_sent = true
+                        let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
+                        send_str(conn, note_chunk) catch {
+                            std.sys.IoError => {
+                                state.stats.status = "ready"
+                                return
+                            }
+                        }
+                    }
+                    let piece = tokenizer_decode(tok, [t_out])
+                    let chunk = sse_chunk_line(req_id, parsed.model, piece)
                     send_str(conn, chunk) catch {
                         std.sys.IoError => {
                             state.stats.status = "ready"
@@ -606,29 +645,59 @@ priv fn serve_qwen4_chat(
                     }
                     sent += 1
                 }
-            } else if next_tok != QWEN4_THINK_END_ID {
-                if needs_vision_note && !vision_note_sent {
-                    vision_note_sent = true
-                    let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
-                    send_str(conn, note_chunk) catch {
+                next_tok = t_out
+                continue
+            }
+            let rem = max_new - sent
+            let want_draft: u32 = if rem > 3u64 { 3u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
+            if n_emit == 0u32 {
+                break
+            }
+            pos += n_emit
+            for k in 0..n_emit.to_u64() {
+                let t_out = spec_buf[k]
+                if t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
+                    done_stream = true
+                    break
+                }
+                if in_think {
+                    if t_out == QWEN4_THINK_END_ID {
+                        in_think = false
+                    } else if t_out != QWEN4_THINK_START_ID {
+                        let piece = tokenizer_decode(tok, [t_out])
+                        let chunk = sse_reasoning_chunk_line(req_id, parsed.model, piece)
+                        send_str(conn, chunk) catch {
+                            std.sys.IoError => {
+                                state.stats.status = "ready"
+                                return
+                            }
+                        }
+                        sent += 1
+                    }
+                } else if t_out != QWEN4_THINK_END_ID {
+                    if needs_vision_note && !vision_note_sent {
+                        vision_note_sent = true
+                        let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
+                        send_str(conn, note_chunk) catch {
+                            std.sys.IoError => {
+                                state.stats.status = "ready"
+                                return
+                            }
+                        }
+                    }
+                    let piece = tokenizer_decode(tok, [t_out])
+                    let chunk = sse_chunk_line(req_id, parsed.model, piece)
+                    send_str(conn, chunk) catch {
                         std.sys.IoError => {
                             state.stats.status = "ready"
                             return
                         }
                     }
+                    sent += 1
                 }
-                let piece = tokenizer_decode(tok, [next_tok])
-                let chunk = sse_chunk_line(req_id, parsed.model, piece)
-                send_str(conn, chunk) catch {
-                    std.sys.IoError => {
-                        state.stats.status = "ready"
-                        return
-                    }
-                }
-                sent += 1
+                next_tok = t_out
             }
-            next_tok = qwen4_engine_step(eng, next_tok, pos, true)
-            pos += 1u32
         }
         if needs_vision_note && !vision_note_sent {
             let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
@@ -659,23 +728,54 @@ priv fn serve_qwen4_chat(
         }
         let sent: u64 = 0
         let t_dec = std.perf.now_ns()
-        for _ in 0..max_new {
-            if next_tok == tok.eos_id || next_tok == tok.pad_id {
-                break
-            }
-            if in_think {
-                if next_tok == QWEN4_THINK_END_ID {
-                    in_think = false
-                } else if next_tok != QWEN4_THINK_START_ID {
-                    reasoning_acc.push_str(tokenizer_decode(tok, [next_tok]))
+        let done_buf = false
+        let have_first = true
+        while !done_buf && sent < max_new {
+            if have_first {
+                have_first = false
+                if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                    done_buf = true
+                    break
+                }
+                if in_think {
+                    if next_tok == QWEN4_THINK_END_ID {
+                        in_think = false
+                    } else if next_tok != QWEN4_THINK_START_ID {
+                        reasoning_acc.push_str(tokenizer_decode(tok, [next_tok]))
+                        sent += 1
+                    }
+                } else if next_tok != QWEN4_THINK_END_ID {
+                    content_acc.push_str(tokenizer_decode(tok, [next_tok]))
                     sent += 1
                 }
-            } else if next_tok != QWEN4_THINK_END_ID {
-                content_acc.push_str(tokenizer_decode(tok, [next_tok]))
-                sent += 1
+                continue
             }
-            next_tok = qwen4_engine_step(eng, next_tok, pos, true)
-            pos += 1u32
+            let rem = max_new - sent
+            let want_draft: u32 = if rem > 3u64 { 3u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
+            if n_emit == 0u32 {
+                break
+            }
+            pos += n_emit
+            for k in 0..n_emit.to_u64() {
+                let t_out = spec_buf[k]
+                if t_out == tok.eos_id || t_out == tok.pad_id || sent >= max_new {
+                    done_buf = true
+                    break
+                }
+                if in_think {
+                    if t_out == QWEN4_THINK_END_ID {
+                        in_think = false
+                    } else if t_out != QWEN4_THINK_START_ID {
+                        reasoning_acc.push_str(tokenizer_decode(tok, [t_out]))
+                        sent += 1
+                    }
+                } else if t_out != QWEN4_THINK_END_ID {
+                    content_acc.push_str(tokenizer_decode(tok, [t_out]))
+                    sent += 1
+                }
+                next_tok = t_out
+            }
         }
         let dec_ns = std.perf.now_ns() - t_dec
         if dec_ns > 0 && sent > 0 {
@@ -701,6 +801,10 @@ priv fn serve_qwen4_chat(
     let etot = ehits + emiss
     if etot > 0 {
         state.stats.engram_hit_rate = ehits.to_f64() / etot.to_f64()
+    }
+    let (mdraft, macc) = qwen4_engine_mtp_stats(eng)
+    if mdraft > 0 {
+        state.stats.mtp_accept_rate = macc.to_f64() / mdraft.to_f64()
     }
     state.stats.status = "ready"
 }
