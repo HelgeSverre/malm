@@ -3,10 +3,14 @@
 #include "qwen4_engine.h"
 #include "engram.h"
 #include "qsa_splitk.h"
+#include "sam_draft.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
 
 #define MALM_MAX_BATCH  256u
 #define MALM_MAX_SPEC_M 7u
@@ -17,12 +21,52 @@
 #define MALM_DRAFT_VOCAB_SPEC_BASE 248040u
 #define MALM_DRAFT_VOCAB_SPEC_CNT  128u
 #define MALM_DRAFT_VOCAB           (MALM_DRAFT_VOCAB_BASE + MALM_DRAFT_VOCAB_SPEC_CNT)
+#define MALM_FULL_VOCAB            248320u
+#define MALM_CERT_SURV_CAP         4096u
 #define MALM_PREFIX_SLOTS          6u
 #define MALM_PREFIX_MAX_BYTES      (1024ULL * 1024ULL * 1024ULL)
+
+// Exact Qwen4-35B-A3B BPE & special token IDs for zero-dependency <tool_call> XML jump-forward
+#define MALM_QWEN4_TOK_NL          198u     // "\n"
+#define MALM_QWEN4_TOK_LT          27u      // "<"
+#define MALM_QWEN4_TOK_GT          29u      // ">"
+#define MALM_QWEN4_TOK_LT_SLASH    510u     // "</"
+#define MALM_QWEN4_TOK_FUNCTION    1628u    // "function"
+#define MALM_QWEN4_TOK_PARAM       15704u   // "parameter"
+#define MALM_QWEN4_TOK_IM_START    248045u  // "<|im_start|>"
+#define MALM_QWEN4_TOK_IM_END      248046u  // "<|im_end|>"
+#define MALM_QWEN4_TOK_TC_START    248058u  // "<tool_call>"
+#define MALM_QWEN4_TOK_TC_END      248059u  // "</tool_call>"
+#define MALM_QWEN4_TOK_THINK_START 248068u  // "<think>"
+#define MALM_QWEN4_TOK_THINK_END   248069u  // "</think>"
+
+#define MALM_TJ_MAX_TOOLS          32u
+#define MALM_TJ_MAX_PARAMS         16u
+#define MALM_TJ_MAX_TOKS           12u
+#define MALM_TJ_SCAN_LIMIT         2048u
+
+typedef struct {
+    uint32_t len;
+    uint32_t toks[MALM_TJ_MAX_TOKS]; // exact BPE tokens between "<parameter" and ">" (includes "=" or "=name")
+} MalmToolJumpParam;
+
+typedef struct {
+    uint32_t fn_len;
+    uint32_t fn_toks[MALM_TJ_MAX_TOKS]; // exact BPE tokens between "<function" and ">" (includes "=" or "=name")
+    uint32_t n_params;
+    uint32_t n_required; // first n_required params in `params` are required by schema
+    MalmToolJumpParam params[MALM_TJ_MAX_PARAMS];
+} MalmToolJumpTool;
+
+typedef struct {
+    uint32_t n_tools;
+    MalmToolJumpTool tools[MALM_TJ_MAX_TOOLS];
+} MalmToolJumpSchema;
 
 typedef struct {
     uint32_t *tokens;
     uint32_t  len;
+    uint32_t  cap;             // Allocated token capacity (rounded up to 256-token chunks)
     uint32_t  mtp_ready;
     uint32_t  is_sys_anchor;
     uint64_t  last_used;
@@ -32,12 +76,16 @@ typedef struct {
     void     *gdn_cstate;
     void     *ple_hist;
     void     *mtp_h_pending;
-    void     *K_cache;     // 10 * len * 1024 B
-    void     *V_cache;     // 10 * len * 1024 B
-    void     *mtp_K_cache; // len * 1024 B
-    void     *mtp_V_cache; // len * 1024 B
-    void     *idx_k_raw;   // 11 * (len & 3) * 512 B (trailing unpooled block only!)
-    void     *idx_k_pool;  // 11 * (len >> 2) * 512 B
+    void     *K_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
+    void     *V_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
+    void     *K_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
+    void     *V_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
+    void     *mtp_K_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
+    void     *mtp_V_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
+    void     *mtp_K_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
+    void     *mtp_V_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
+    void     *idx_k_raw;       // 11 * 3 * 512 B fixed (trailing unpooled block, max 3 tokens/layer)
+    void     *idx_k_pool[11];  // each (cap >> 2) * 512 B
 } MalmPrefixSlot;
 
 typedef struct {
@@ -98,7 +146,6 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_ple_gate_norm;
     id<MTLComputePipelineState> p_ple_conv_inj;
     id<MTLComputePipelineState> p_gdn_conv1d;
-    id<MTLComputePipelineState> p_gdn_l2norm;
     id<MTLComputePipelineState> p_gdn_recur;
     id<MTLComputePipelineState> p_gdn_gate_norm;
     id<MTLComputePipelineState> p_qsa_qknorm_rope;
@@ -144,7 +191,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_ple_gate_norm_b;
     id<MTLComputePipelineState> p_ple_conv_inj_b;
     id<MTLComputePipelineState> p_gdn_conv1d_b;
-    id<MTLComputePipelineState> p_gdn_l2norm_b;
+    id<MTLComputePipelineState> p_gdn_conv1d_par_b;
     id<MTLComputePipelineState> p_gdn_recur_b;
     id<MTLComputePipelineState> p_gdn_gate_norm_b;
     id<MTLComputePipelineState> p_qsa_qknorm_rope_b;
@@ -182,6 +229,34 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_qsa_attn_causal_gqa8_sk;
     id<MTLComputePipelineState> p_qsa_attn_splitk_red;
 
+    // Sprint M: Q8_0 Quantized QSA KV pipelines (aligned separate scale arrays)
+    id<MTLComputePipelineState> p_qsa_qknorm_rope_q8;
+    id<MTLComputePipelineState> p_qsa_qknorm_rope_b_q8;
+    id<MTLComputePipelineState> p_qsa_attn_dense_q8;
+    id<MTLComputePipelineState> p_qsa_attn_causal_b_q8;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_b_q8;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_b_q8;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_sk_q8;
+    id<MTLComputePipelineState> p_qsa_attn_causal_gqa8_b_q8;
+    id<MTLComputePipelineState> p_qsa_attn_causal_gqa8_sk_q8;
+
+    // Sprint M: 64-TG cooperative fused MoE router pipelines
+    id<MTLComputePipelineState> p_moe_router_gemv_b;
+    id<MTLComputePipelineState> p_moe_router_gemv_bf16_b;
+    id<MTLComputePipelineState> p_moe_router_gemv_q8_b;
+
+    // Sprint M: Certified Two-Stage Exact 248K LM Head pipelines
+    id<MTLComputePipelineState> p_repack_q4_0_full;
+    id<MTLComputePipelineState> p_gemm_q4_0_b3;
+    id<MTLComputePipelineState> p_gemm_q4_0_sg8;
+    id<MTLComputePipelineState> p_cert_xnorm;
+    id<MTLComputePipelineState> p_cert_lb_top4;
+    id<MTLComputePipelineState> p_cert_collect;
+    id<MTLComputePipelineState> p_cert_prep_ind;
+    id<MTLComputePipelineState> p_cert_q6k_surv;
+    id<MTLComputePipelineState> p_cert_q6k_fall;
+    id<MTLComputePipelineState> p_cert_final_arg;
+
     id<MTLBuffer> slabs[16];
     uint64_t n_slabs;
     MalmTensorRef refs[MALM_TOTAL_TENSOR_SLOTS];
@@ -212,8 +287,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_beta_alpha;
     id<MTLBuffer> b_gdn_o;
     id<MTLBuffer> b_gdn_y;
-    id<MTLBuffer> b_gdn_S[2];       // Ping-pong [2 x 60 MB] for 0ms MTP commit & 0.35ms rollback!
-    uint32_t      cur_s_buf;
+    id<MTLBuffer> b_gdn_S;          // Single 60 MiB state (ReplaySSM non-mutating verify + in-place commit!)
     id<MTLBuffer> b_gdn_cstate;
     id<MTLBuffer> b_gdn_cstate_ckpt;
 
@@ -231,10 +305,15 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_attn_o;
     id<MTLBuffer> b_attn_part_o;    // [row * splits + split, 16, 256], aliases b_Q_full
     id<MTLBuffer> b_attn_part_ml;   // [row * splits + split, 16] float2, aliases b_K_raw
-    id<MTLBuffer> b_K_cache;        // 10 trunk QSA layers
+    id<MTLBuffer> b_K_cache;        // 10 trunk QSA layers (int8_t in Q8_0, half in FP16)
     id<MTLBuffer> b_V_cache;
+    id<MTLBuffer> b_K_scales;       // 10 trunk QSA layers (half[max_ctx, 2, 8] in Q8_0, nil in FP16)
+    id<MTLBuffer> b_V_scales;
     id<MTLBuffer> b_mtp_K_cache;    // 1 blk.40 QSA layer
     id<MTLBuffer> b_mtp_V_cache;
+    id<MTLBuffer> b_mtp_K_scales;   // 1 blk.40 QSA layer (half[max_ctx, 2, 8] in Q8_0, nil in FP16)
+    id<MTLBuffer> b_mtp_V_scales;
+    uint32_t kv_q8;                 // 1 = Q8_0 KV cache (default), 0 = FP16 (MALM_KV_FP16=1)
     uint32_t max_ctx;
 
     // QSA Lightning Indexer buffers (11 QSA layers: 0..9 trunk, 10 blk.40)
@@ -249,6 +328,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
 
     // MoE + Shared Expert scratch
     id<MTLBuffer> b_router_logits;
+    id<MTLBuffer> b_router_scratch;
     id<MTLBuffer> b_top_ids;
     id<MTLBuffer> b_top_w;
     id<MTLBuffer> b_moe_exp_pairs;
@@ -273,14 +353,29 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_mtp_h_next;     // [8192] last accepted trunk row, staged until KV catch-up succeeds
     id<MTLBuffer> b_mtp_eh_cat;     // [4, 4096]
     id<MTLBuffer> b_mtp_R;          // [8192]
-    id<MTLBuffer> b_draft_lm_qs;    // [MALM_DRAFT_VOCAB, 64] uint4
-    id<MTLBuffer> b_draft_lm_sc;    // [MALM_DRAFT_VOCAB, 64] half
+    id<MTLBuffer> b_draft_lm_qs;    // [248320 or MALM_DRAFT_VOCAB, 64] uint4 (shared by certified LM + blk.40 draft!)
+    id<MTLBuffer> b_draft_lm_sc;    // [248320 or MALM_DRAFT_VOCAB, 64] half
+    id<MTLBuffer> b_lm_sketch_err;  // [248320] float certified row error norms e_i
+    id<MTLBuffer> b_cert_xnorm;     // [MALM_MAX_SPEC_M] float
+    id<MTLBuffer> b_cert_lb_val;    // [MALM_MAX_SPEC_M] float
+    id<MTLBuffer> b_cert_lb_idx;    // [MALM_MAX_SPEC_M] uint32_t
+    id<MTLBuffer> b_cert_surv_cnt;  // [MALM_MAX_SPEC_M] uint32_t
+    id<MTLBuffer> b_cert_surv_ids;  // [MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP] uint32_t
+    id<MTLBuffer> b_cert_surv_val;  // [MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP] float
+    id<MTLBuffer> b_cert_indirect;  // [8] uint32_t indirect dispatch args
     id            engine_rset;      // id<MTLResidencySet> for engine scratch/draft buffers (macOS 15+)
     uint32_t      use_draft_shortlist;
+    uint32_t      use_certified_lm;
     uint32_t      mtp_ready;
     uint32_t      last_cb_error;
     uint64_t      mtp_drafted;
     uint64_t      mtp_accepted;
+
+    // Zero-dependency Qwen4 <tool_call> structural jump-forward drafter state & telemetry
+    MalmToolJumpSchema tool_hints;
+    uint64_t      tool_jump_rounds;
+    uint64_t      tool_jump_drafted;
+    uint64_t      tool_jump_accepted;
 
     // Multi-session LRU prefix cache (pageable CPU RAM, 0 MiB Metal GPU wired!)
     uint32_t      *live_tokens;      // [max_ctx]
@@ -290,6 +385,15 @@ static int cmp_u32_asc(const void *a, const void *b) {
     size_t         prefix_cache_bytes;
     uint64_t       prefix_hits;
     uint64_t       prefix_tokens_saved;
+    uint64_t       prefix_delta_saves;
+    uint64_t       prefix_kv_bytes_copied;
+
+    // O(1) Dynamic Suffix Automaton (SAM-Decoding) + Bigram Token Recycling
+    MalmSam          sam;
+    MalmTokenRecycle recycle;
+    uint64_t         sam_hits;
+    uint64_t         recycle_drafted;
+    uint64_t         recycle_accepted;
 
     // Sampling state (temperature <= 0 -> exact greedy argmax)
     float    temperature;
@@ -311,12 +415,20 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
     free(s->gdn_cstate);
     free(s->ple_hist);
     free(s->mtp_h_pending);
-    free(s->K_cache);
-    free(s->V_cache);
+    for (uint32_t l = 0; l < 10u; ++l) {
+        free(s->K_cache[l]);
+        free(s->V_cache[l]);
+        free(s->K_scales[l]);
+        free(s->V_scales[l]);
+    }
     free(s->mtp_K_cache);
     free(s->mtp_V_cache);
+    free(s->mtp_K_scales);
+    free(s->mtp_V_scales);
     free(s->idx_k_raw);
-    free(s->idx_k_pool);
+    for (uint32_t l = 0; l < 11u; ++l) {
+        free(s->idx_k_pool[l]);
+    }
     memset(s, 0, sizeof(*s));
 }
 
@@ -331,6 +443,8 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
         }
     }
     free(live_tokens);
+    malm_sam_free(&sam);
+    malm_recycle_free(&recycle);
     for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
         free_prefix_slot(&prefix_slots[i]);
     }
@@ -360,7 +474,54 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
     return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 }
 
-static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
+static uint64_t malm_fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t malm_fnv1a64_str(uint64_t h, const char *s) {
+    if (!s) return malm_fnv1a64_bytes(h, "", 1);
+    return malm_fnv1a64_bytes(h, s, strlen(s) + 1);
+}
+
+static uint64_t malm_fnv1a64_u64(uint64_t h, uint64_t v) {
+    return malm_fnv1a64_bytes(h, &v, sizeof(v));
+}
+
+static uint64_t malm_hash_file_fingerprint(const char *path) {
+    uint64_t h = 14695981039346656037ULL;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0ULL;
+    h = malm_fnv1a64_u64(h, (uint64_t)st.st_size);
+    h = malm_fnv1a64_u64(h, (uint64_t)st.st_mtimespec.tv_sec);
+    h = malm_fnv1a64_u64(h, (uint64_t)st.st_mtimespec.tv_nsec);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        uint8_t buf[4096];
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        if (n > 0) h = malm_fnv1a64_bytes(h, buf, n);
+        if (st.st_size > (off_t)sizeof(buf)) {
+            if (fseeko(f, st.st_size - (off_t)sizeof(buf), SEEK_SET) == 0) {
+                n = fread(buf, 1, sizeof(buf), f);
+                if (n > 0) h = malm_fnv1a64_bytes(h, buf, n);
+            }
+        }
+        fclose(f);
+    }
+    return h;
+}
+
+static double malm_engine_now_ms(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-6;
+}
+
+static id<MTLLibrary> load_kernels_library_ex(id<MTLDevice> dev, uint64_t *lib_hash_out) {
     NSError *err = nil;
     NSMutableArray<NSString *> *libPaths = [NSMutableArray array];
     NSString *resPath = NSBundle.mainBundle.resourcePath;
@@ -370,7 +531,10 @@ static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
     for (NSString *p in libPaths) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
             id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
-            if (lib) return lib;
+            if (lib) {
+                if (lib_hash_out) *lib_hash_out = malm_hash_file_fingerprint(p.UTF8String);
+                return lib;
+            }
         }
     }
     NSArray<NSString *> *srcPaths = @[
@@ -384,6 +548,7 @@ static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
             opts.mathMode = MTLMathModeFast;
             id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
             if (!lib) fprintf(stderr, "malm_qwen4: compile error: %s\n", err.localizedDescription.UTF8String);
+            if (lib && lib_hash_out) *lib_hash_out = malm_hash_file_fingerprint(p.UTF8String);
             return lib;
         }
     }
@@ -391,8 +556,197 @@ static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
     return nil;
 }
 
+static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
+    return load_kernels_library_ex(dev, NULL);
+}
+
+// Persistent Metal 3.1 MTLBinaryArchive PSO disk cache (~/Library/Caches/malm/pso-archive-<hash>.bin).
+// Falls back cleanly to fresh compilation on missing, corrupt, or stale archives.
+static NSArray *malm_build_psos_with_archive(
+    id<MTLDevice> dev,
+    id<MTLLibrary> lib,
+    uint64_t lib_hash,
+    NSArray<NSString *> *psoNames,
+    uint32_t *out_hits,
+    uint32_t *out_misses
+) {
+    double t0 = malm_engine_now_ms();
+    NSUInteger nPsos = psoNames.count;
+    NSMutableArray *psos = [NSMutableArray arrayWithCapacity:nPsos];
+    for (NSUInteger i = 0; i < nPsos; ++i) [psos addObject:[NSNull null]];
+
+    const char *noCacheEnv = getenv("MALM_NO_PSO_CACHE");
+    BOOL useArchive = !(noCacheEnv && atoi(noCacheEnv) != 0) && (lib_hash != 0ULL);
+
+    NSString *archivePath = nil;
+    NSURL *archiveURL = nil;
+    id<MTLBinaryArchive> archive = nil;
+    BOOL hadArchive = NO;
+
+    if (useArchive) {
+        uint64_t h = 14695981039346656037ULL;
+        h = malm_fnv1a64_str(h, "malm-pso-archive-v1");
+        h = malm_fnv1a64_str(h, dev.name.UTF8String);
+        h = malm_fnv1a64_str(h, NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+        h = malm_fnv1a64_u64(h, lib_hash);
+        h = malm_fnv1a64_u64(h, (uint64_t)nPsos);
+        for (NSString *name in psoNames) {
+            h = malm_fnv1a64_str(h, name.UTF8String);
+        }
+
+        const char *dirEnv = getenv("MALM_PSO_CACHE_DIR");
+        NSString *cacheDir = (dirEnv && dirEnv[0] != '\0')
+            ? [NSString stringWithUTF8String:dirEnv]
+            : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/malm"];
+        archivePath = [cacheDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"pso-archive-%016llx.bin", (unsigned long long)h]];
+        archiveURL = [NSURL fileURLWithPath:archivePath];
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:archivePath]) {
+            MTLBinaryArchiveDescriptor *archDesc = [MTLBinaryArchiveDescriptor new];
+            archDesc.url = archiveURL;
+            NSError *archErr = nil;
+            archive = [dev newBinaryArchiveWithDescriptor:archDesc error:&archErr];
+            if (archive) {
+                hadArchive = YES;
+            } else {
+                // Corrupt or incompatible archive (e.g. macOS/driver change): remove & rebuild cleanly.
+                [fm removeItemAtPath:archivePath error:nil];
+            }
+        }
+        if (!archive) {
+            MTLBinaryArchiveDescriptor *emptyDesc = [MTLBinaryArchiveDescriptor new];
+            emptyDesc.url = nil;
+            NSError *emptyErr = nil;
+            archive = [dev newBinaryArchiveWithDescriptor:emptyDesc error:&emptyErr];
+        }
+    }
+
+    NSMutableArray<MTLComputePipelineDescriptor *> *missedDescs = [NSMutableArray array];
+    __block uint32_t hits = 0u, misses = 0u;
+    NSArray<id<MTLBinaryArchive>> *archiveList = archive ? @[archive] : nil;
+
+    dispatch_apply((size_t)nPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+        @autoreleasepool {
+            NSString *name = psoNames[idx];
+            id<MTLFunction> fn = [lib newFunctionWithName:name];
+            if (!fn) {
+                fprintf(stderr, "malm_qwen4: missing Metal function '%s'\n", name.UTF8String);
+                return;
+            }
+            id<MTLComputePipelineState> p = nil;
+            NSError *err = nil;
+            if (archive) {
+                MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = fn;
+                desc.binaryArchives = archiveList;
+                if (hadArchive) {
+                    p = [dev newComputePipelineStateWithDescriptor:desc
+                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                        reflection:nil
+                                                             error:&err];
+                }
+                if (p) {
+                    @synchronized(psos) { psos[idx] = p; hits++; }
+                } else {
+                    err = nil;
+                    p = [dev newComputePipelineStateWithDescriptor:desc
+                                                           options:MTLPipelineOptionNone
+                                                        reflection:nil
+                                                             error:&err];
+                    if (!p) {
+                        fprintf(stderr, "malm_qwen4: PSO '%s' failed: %s\n",
+                                name.UTF8String, err.localizedDescription.UTF8String);
+                    } else {
+                        @synchronized(psos) {
+                            psos[idx] = p;
+                            misses++;
+                            [missedDescs addObject:desc];
+                        }
+                    }
+                }
+            } else {
+                p = [dev newComputePipelineStateWithFunction:fn error:&err];
+                if (!p) {
+                    fprintf(stderr, "malm_qwen4: PSO '%s' failed: %s\n",
+                            name.UTF8String, err.localizedDescription.UTF8String);
+                } else {
+                    @synchronized(psos) { psos[idx] = p; misses++; }
+                }
+            }
+        }
+    });
+
+    // Populate and atomically serialize the binary archive if any PSOs were newly compiled.
+    if (archive && archivePath && missedDescs.count > 0) {
+        NSUInteger added = 0;
+        for (MTLComputePipelineDescriptor *desc in missedDescs) {
+            NSError *addErr = nil;
+            if ([archive addComputePipelineFunctionsWithDescriptor:desc error:&addErr]) {
+                added++;
+            }
+        }
+        if (added > 0) {
+            NSString *cacheDir = [archivePath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            NSString *tmpPath = [archivePath stringByAppendingFormat:@".tmp.%d.%llu",
+                                 (int)getpid(), (unsigned long long)mach_absolute_time()];
+            NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+            NSError *serErr = nil;
+            if ([archive serializeToURL:tmpURL error:&serErr]) {
+                if (rename(tmpPath.UTF8String, archivePath.UTF8String) != 0) {
+                    unlink(tmpPath.UTF8String);
+                }
+            } else {
+                unlink(tmpPath.UTF8String);
+            }
+        }
+    }
+
+    if (out_hits) *out_hits = hits;
+    if (out_misses) *out_misses = misses;
+    if (getenv("MALM_PSO_DEBUG")) {
+        double dt = malm_engine_now_ms() - t0;
+        fprintf(stderr, "[PSO-CACHE] %s hits=%u misses=%u time=%.2f ms path=%s\n",
+                hadArchive ? (misses == 0 ? "WARM" : "PARTIAL") : (useArchive ? "COLD" : "DISABLED"),
+                hits, misses, dt, archivePath ? archivePath.UTF8String : "(none)");
+    }
+    return psos;
+}
+
 static inline void enc_barrier(id<MTLComputeCommandEncoder> enc) {
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static inline id<MTLComputePipelineState> fused_router_pso(MalmQwen4Engine *e, MalmTensorRef wref) {
+    if (!e->b_router_scratch) return nil;
+    switch (wref.elem_type) {
+        case 0:  return e->p_moe_router_gemv_b;
+        case 30: return e->p_moe_router_gemv_bf16_b;
+        case 8:  return e->p_moe_router_gemv_q8_b;
+        default: return nil;
+    }
+}
+
+static inline void encode_moe_router_fused(
+    MalmQwen4Engine *e,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState> pso,
+    MalmTensorRef wref,
+    uint32_t B
+) {
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
+    [enc setBuffer:e->b_cur            offset:0 atIndex:1];
+    [enc setBuffer:e->b_router_scratch offset:0 atIndex:2];
+    [enc setBuffer:e->b_top_ids        offset:0 atIndex:3];
+    [enc setBuffer:e->b_top_w          offset:0 atIndex:4];
+    [enc setBytes:&B length:sizeof(B) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 // ============================================================================
@@ -771,17 +1125,134 @@ static inline int score_idx_worse(ScoreIdx a, ScoreIdx b) {
     return a.blk > b.blk;
 }
 
-static void encode_qsa_dense_attn(
+static void encode_qsa_qknorm_rope_kvstore(
+    MalmQwen4Engine *e,
+    id<MTLComputeCommandEncoder> enc,
+    const MalmTensorRef *L,
+    id<MTLBuffer> K_cache,
+    id<MTLBuffer> V_cache,
+    id<MTLBuffer> K_scales,
+    id<MTLBuffer> V_scales,
+    uint64_t kv_layer_off,
+    uint64_t sc_layer_off,
+    uint32_t pos0,
+    uint32_t B,
+    uint32_t is_batch
+) {
+    if (e->kv_q8) {
+        [enc setComputePipelineState:is_batch ? e->p_qsa_qknorm_rope_b_q8 : e->p_qsa_qknorm_rope_q8];
+        [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+        [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+        [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+        [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+        [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+        [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+        [enc setBuffer:K_scales    offset:sc_layer_off atIndex:9];
+        [enc setBuffer:V_scales    offset:sc_layer_off atIndex:10];
+        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:11];
+    } else {
+        [enc setComputePipelineState:is_batch ? e->p_qsa_qknorm_rope_b : e->p_qsa_qknorm_rope];
+        [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+        [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+        [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+        [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+        [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+        [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:9];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(5, is_batch ? B : 1u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_barrier(enc);
+}
+
+static void encode_qsa_dense_attn_ex(
     MalmQwen4Engine *e,
     id<MTLComputeCommandEncoder> enc,
     id<MTLBuffer> K_cache,
     id<MTLBuffer> V_cache,
+    id<MTLBuffer> K_scales,
+    id<MTLBuffer> V_scales,
     uint64_t kv_layer_off,
+    uint64_t sc_layer_off,
     uint32_t pos0,
     uint32_t B
 ) {
     uint32_t max_seq = pos0 + B;
     uint32_t n_splits = qsa_gqa8_splitk_count(B, max_seq);
+    if (e->kv_q8) {
+        if (!n_splits && (B >= 48u || (B >= 32u && B <= 34u)) &&
+            max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b_q8) {
+            [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_b_q8];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:4];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:5];
+            [enc setBuffer:e->b_attn_o offset:0 atIndex:6];
+            [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
+        if (n_splits && e->p_qsa_attn_causal_gqa8_sk_q8 && e->p_qsa_attn_splitk_red) {
+            uint32_t sp_params[2] = { pos0, n_splits };
+            [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_sk_q8];
+            [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
+            [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
+            [enc setBuffer:V_cache           offset:kv_layer_off atIndex:2];
+            [enc setBuffer:K_scales          offset:sc_layer_off atIndex:3];
+            [enc setBuffer:V_scales          offset:sc_layer_off atIndex:4];
+            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:5];
+            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
+            [enc setBytes:sp_params length:sizeof(sp_params) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+            [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+            [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
+        if (B == 1u) {
+            uint32_t seq_len = pos0 + 1u;
+            [enc setComputePipelineState:e->p_qsa_attn_dense_q8];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:4];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:5];
+            [enc setBuffer:e->b_attn_o offset:0 atIndex:6];
+            [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+        } else {
+            [enc setComputePipelineState:e->p_qsa_attn_causal_b_q8];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:4];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:5];
+            [enc setBuffer:e->b_attn_o offset:0 atIndex:6];
+            [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+        }
+        return;
+    }
+
     if (!n_splits && (B >= 48u || (B >= 32u && B <= 34u)) &&
         max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
         [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_b];
@@ -841,7 +1312,19 @@ static void encode_qsa_dense_attn(
     }
 }
 
-static void run_qsa_sparse_attention_sync(
+static void encode_qsa_dense_attn(
+    MalmQwen4Engine *e,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> K_cache,
+    id<MTLBuffer> V_cache,
+    uint64_t kv_layer_off,
+    uint32_t pos0,
+    uint32_t B
+) {
+    encode_qsa_dense_attn_ex(e, enc, K_cache, V_cache, nil, nil, kv_layer_off, 0ULL, pos0, B);
+}
+
+static void run_qsa_sparse_attention_sync_ex(
     MalmQwen4Engine *e,
     id<MTLCommandBuffer> *cb_io,
     id<MTLComputeCommandEncoder> *enc_io,
@@ -849,7 +1332,10 @@ static void run_qsa_sparse_attention_sync(
     uint32_t qsa_layer_slot,
     id<MTLBuffer> K_cache,
     id<MTLBuffer> V_cache,
+    id<MTLBuffer> K_scales,
+    id<MTLBuffer> V_scales,
     uint64_t kv_layer_off,
+    uint64_t sc_layer_off,
     uint32_t pos0,
     uint32_t B
 ) {
@@ -868,9 +1354,10 @@ static void run_qsa_sparse_attention_sync(
     [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     enc_barrier(enc);
 
-    // Sprint L Fast Path: 100% GPU-resident Top-512 selection + GQA-8 Shared-KV FlashAttention (ZERO GPU->CPU drain!)
-    if (n_vis_max <= 8192u && e->p_qsa_idx_topk512 && e->p_qsa_attn_sparse_gqa8_b &&
-        e->p_qsa_attn_sparse_gqa8_sk && e->p_qsa_attn_splitk_red) {
+    // Sprint L/M Fast Path: 100% GPU-resident Top-512 selection + GQA-8 Shared-KV FlashAttention (ZERO GPU->CPU drain!)
+    id<MTLComputePipelineState> p_sp_b  = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_b_q8  : e->p_qsa_attn_sparse_gqa8_b;
+    id<MTLComputePipelineState> p_sp_sk = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_sk_q8 : e->p_qsa_attn_sparse_gqa8_sk;
+    if (n_vis_max <= 8192u && e->p_qsa_idx_topk512 && p_sp_b && p_sp_sk && e->p_qsa_attn_splitk_red) {
         [enc setComputePipelineState:e->p_qsa_idx_topk512];
         [enc setBuffer:e->b_idx_scores  offset:0 atIndex:0];
         [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:1];
@@ -881,15 +1368,25 @@ static void run_qsa_sparse_attention_sync(
 
         uint32_t n_splits = qsa_gqa8_splitk_count(B, pos0 + B);
         if (n_splits) {
-            [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_sk];
-            [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
-            [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
-            [enc setBuffer:V_cache           offset:kv_layer_off atIndex:2];
-            [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:3];
-            [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:4];
-            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:5];
-            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
-            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:7];
+            [enc setComputePipelineState:p_sp_sk];
+            [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
+            [enc setBuffer:K_cache    offset:kv_layer_off atIndex:1];
+            [enc setBuffer:V_cache    offset:kv_layer_off atIndex:2];
+            if (e->kv_q8) {
+                [enc setBuffer:K_scales          offset:sc_layer_off atIndex:3];
+                [enc setBuffer:V_scales          offset:sc_layer_off atIndex:4];
+                [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:5];
+                [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:6];
+                [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:7];
+                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:8];
+                [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:9];
+            } else {
+                [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:3];
+                [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:4];
+                [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:5];
+                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
+                [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:7];
+            }
             [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             enc_barrier(enc);
 
@@ -902,14 +1399,22 @@ static void run_qsa_sparse_attention_sync(
             [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             enc_barrier(enc);
         } else {
-            [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_b];
-            [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
-            [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
-            [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
-            [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
-            [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
-            [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
-            [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+            [enc setComputePipelineState:p_sp_b];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            if (e->kv_q8) {
+                [enc setBuffer:K_scales         offset:sc_layer_off atIndex:4];
+                [enc setBuffer:V_scales         offset:sc_layer_off atIndex:5];
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+                [enc setBuffer:e->b_attn_o      offset:0 atIndex:8];
+            } else {
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+                [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+            }
             [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             enc_barrier(enc);
         }
@@ -993,18 +1498,46 @@ static void run_qsa_sparse_attention_sync(
     // Resume command buffer with sparse attention kernel!
     cb = [e->queue commandBufferWithUnretainedReferences];
     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    [enc setComputePipelineState:e->p_qsa_attn_sparse_b];
-    [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
-    [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
-    [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
-    [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
-    [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
-    [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
-    [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+    if (e->kv_q8) {
+        [enc setComputePipelineState:e->p_qsa_attn_sparse_b_q8];
+        [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
+        [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
+        [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
+        [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
+        [enc setBuffer:K_scales         offset:sc_layer_off atIndex:4];
+        [enc setBuffer:V_scales         offset:sc_layer_off atIndex:5];
+        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6];
+        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+        [enc setBuffer:e->b_attn_o      offset:0 atIndex:8];
+    } else {
+        [enc setComputePipelineState:e->p_qsa_attn_sparse_b];
+        [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
+        [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
+        [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
+        [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
+        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+        [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+    }
     [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     enc_barrier(enc);
     *cb_io = cb;
     *enc_io = enc;
+}
+
+static void run_qsa_sparse_attention_sync(
+    MalmQwen4Engine *e,
+    id<MTLCommandBuffer> *cb_io,
+    id<MTLComputeCommandEncoder> *enc_io,
+    const MalmTensorRef *L,
+    uint32_t qsa_layer_slot,
+    id<MTLBuffer> K_cache,
+    id<MTLBuffer> V_cache,
+    uint64_t kv_layer_off,
+    uint32_t pos0,
+    uint32_t B
+) {
+    run_qsa_sparse_attention_sync_ex(e, cb_io, enc_io, L, qsa_layer_slot, K_cache, V_cache, nil, nil, kv_layer_off, 0ULL, pos0, B);
 }
 
 // ============================================================================
@@ -1130,7 +1663,8 @@ uint64_t malm_qwen4_create(
     }
     @autoreleasepool {
         MalmMetalCtxView *ctx = (MalmMetalCtxView *)(uintptr_t)metal_ctx_handle;
-        id<MTLLibrary> lib = load_kernels_library(ctx->device);
+        uint64_t lib_hash = 0ULL;
+        id<MTLLibrary> lib = load_kernels_library_ex(ctx->device, &lib_hash);
         if (!lib) return 0;
 
         char s2path[4096];
@@ -1154,24 +1688,23 @@ uint64_t malm_qwen4_create(
         memcpy(e->refs, refs, MALM_TOTAL_TENSOR_SLOTS * sizeof(MalmTensorRef));
         e->has_mtp = (e->refs[13].elem_type != 0u && e->refs[MALM_GLOBAL_SLOTS + 40u * MALM_LAYER_STRIDE + 14u].elem_type != 0u) ? 1u : 0u;
         e->has_indexer = (e->refs[MALM_GLOBAL_SLOTS + 3u * MALM_LAYER_STRIDE + 21u].elem_type != 0u) ? 1u : 0u;
-        e->cur_s_buf = 0u;
         e->temperature = 0.0f;
         e->top_p = 1.0f;
         e->top_k = 40u;
         e->rng_state = 0xCAFEBABE12345678ULL;
 
-        // Build all 92 Metal compute pipelines in parallel across GCD workers (13.6ms -> ~0.2ms warm!)
+        // Build all Metal compute pipelines in parallel via persistent MTLBinaryArchive PSO disk cache!
         NSArray<NSString *> *psoNames = @[
-            // 0..31: B=1 fast pipelines
+            // B=1 fast pipelines
             @"embed_q5_k_4stream", @"gemv_f32", @"gemv_bf16", @"gemv_q8_0",
             @"gemv_q8_0_small", @"gemv_q4_k", @"gemv_q5_k", @"gemv_q6_k",
             @"hc_grouped_rmsnorm", @"hc_down_inject_silu_q8_0", @"hc_up_collapse_q6_k", @"hc_silu_scale_inject",
             @"hc_gate_collapse", @"hc_combine", @"hc_combine_rmsnorm", @"ffn_shexp_combine_rmsnorm",
-            @"ple_gate_norm", @"ple_dilated_conv_inject", @"gdn_conv1d_silu", @"gdn_l2norm_qk",
+            @"ple_gate_norm", @"ple_dilated_conv_inject", @"gdn_conv1d_silu",
             @"gdn_recurrence_decode", @"gdn_rmsnorm_sigmoid_gate", @"qsa_qknorm_rope_kvstore", @"qsa_attn_decode_dense",
             @"moe_router_topk8", @"moe_fused_gate_up_swiglu_iq4_xs", @"moe_down_sum_q4_k", @"shexp_fused_gate_up_swiglu_q8_0",
             @"swiglu_vec", @"add_gated_shared_expert", @"argmax_vocab_stage1", @"argmax_vocab_stage2",
-            // 32..91: Batched + MTP + QSA Indexer pipelines
+            // Batched + MTP + QSA Indexer pipelines
             @"embed_q5_k_4stream_batch", @"gemm_f32_batch", @"gemm_bf16_batch", @"gemm_q8_0_batch",
             @"gemm_q4_k_batch", @"gemm_q5_k_batch", @"gemm_q6_k_batch", @"gemm_q6_k_b5",
             @"gemm_f32_sg32", @"gemm_q8_0_sg32", @"gemm_q4_k_sg32", @"gemm_q5_k_sg32",
@@ -1179,7 +1712,7 @@ uint64_t malm_qwen4_create(
             @"gemm_q6_k_sg64", @"gemm_q8_0_sg8", @"gemm_q5_k_sg8", @"gemm_q6_k_sg8",
             @"hc_silu_scale_inject_batch", @"hc_down_inject_silu_q8_0_batch", @"hc_up_collapse_q6_k_batch", @"hc_gate_collapse_batch",
             @"shexp_fused_gate_up_swiglu_q8_0_batch", @"hc_grouped_rmsnorm_batch", @"hc_combine_rmsnorm_batch", @"ffn_shexp_combine_rmsnorm_batch",
-            @"ple_gate_norm_batch", @"ple_dilated_conv_inject_batch", @"gdn_conv1d_silu_batch", @"gdn_l2norm_qk_batch",
+            @"ple_gate_norm_batch", @"ple_dilated_conv_inject_batch", @"gdn_conv1d_silu_batch", @"gdn_conv1d_silu_par_batch",
             @"gdn_recurrence_batch", @"gdn_rmsnorm_sigmoid_gate_batch", @"qsa_qknorm_rope_kvstore_batch", @"qsa_attn_batch_causal",
             @"moe_router_topk8_batch", @"moe_fused_gate_up_swiglu_iq4_xs_batch", @"moe_down_sum_q4_k_batch", @"moe_group_tokens_by_expert",
             @"moe_fused_gate_up_swiglu_iq4_xs_grouped", @"moe_down_sum_q4_k_grouped", @"moe_group_b256", @"moe_gate_up_iq4_xs_sg8_grouped",
@@ -1188,120 +1721,157 @@ uint64_t malm_qwen4_create(
             @"moe_fused_gate_up_swiglu_q5_k", @"moe_down_sum_q5_k", @"repack_q6k_to_q4_0_shortlist", @"gemv_q4_0_soa",
             @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_attn_sparse_batch",
             @"qsa_indexer_topk512_select", @"qsa_attn_sparse_gqa8_batch", @"qsa_attn_sparse_gqa8_splitk",
-            @"qsa_attn_causal_gqa8_batch", @"qsa_attn_causal_gqa8_splitk", @"qsa_attn_splitk_reduce"
+            @"qsa_attn_causal_gqa8_batch", @"qsa_attn_causal_gqa8_splitk", @"qsa_attn_splitk_reduce",
+            // Sprint M: Q8_0 Quantized QSA KV pipelines
+            @"qsa_qknorm_rope_kvstore_q8", @"qsa_qknorm_rope_kvstore_batch_q8",
+            @"qsa_attn_decode_dense_q8", @"qsa_attn_batch_causal_q8", @"qsa_attn_sparse_batch_q8",
+            @"qsa_attn_sparse_gqa8_batch_q8", @"qsa_attn_sparse_gqa8_splitk_q8",
+            @"qsa_attn_causal_gqa8_batch_q8", @"qsa_attn_causal_gqa8_splitk_q8",
+            // Sprint M: 64-TG cooperative fused MoE router pipelines
+            @"moe_router_gemv_topk8_batch", @"moe_router_gemv_topk8_bf16_batch", @"moe_router_gemv_topk8_q8_0_batch",
+            // Sprint M: Certified Two-Stage Exact 248K LM Head pipelines
+            @"repack_q6k_to_q4_0_full", @"gemm_q4_0_soa_b3", @"gemm_q4_0_soa_sg8",
+            @"cert_lm_xnorm_reset", @"cert_lm_lb_top4_exact", @"cert_lm_collect_survivors",
+            @"cert_lm_prep_indirect", @"cert_lm_q6k_survivors", @"cert_lm_q6k_fallback", @"cert_lm_final_argmax"
         ];
         NSUInteger nPsos = psoNames.count;
-        NSMutableArray *psos = [NSMutableArray arrayWithCapacity:nPsos];
-        for (NSUInteger i = 0; i < nPsos; ++i) [psos addObject:[NSNull null]];
-        id<MTLDevice> devRef = e->device;
-        dispatch_apply((size_t)nPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
-            @autoreleasepool {
-                id<MTLComputePipelineState> p = make_pso(devRef, lib, psoNames[idx]);
-                if (p) {
-                    @synchronized(psos) { psos[idx] = p; }
-                }
-            }
-        });
-        #define PSO_AT(i) ((psos[(i)] == [NSNull null]) ? nil : (id<MTLComputePipelineState>)psos[(i)])
-        e->p_embed_q5k           = PSO_AT(0);
-        e->p_gemv_f32            = PSO_AT(1);
-        e->p_gemv_bf16           = PSO_AT(2);
-        e->p_gemv_q8_0           = PSO_AT(3);
-        e->p_gemv_q8_0_small     = PSO_AT(4);
-        e->p_gemv_q4_k           = PSO_AT(5);
-        e->p_gemv_q5_k           = PSO_AT(6);
-        e->p_gemv_q6_k           = PSO_AT(7);
-        e->p_hc_rmsnorm          = PSO_AT(8);
-        e->p_hc_down_silu_q8     = PSO_AT(9);
-        e->p_hc_up_collapse_q6k  = PSO_AT(10);
-        e->p_hc_silu_inj         = PSO_AT(11);
-        e->p_hc_collapse         = PSO_AT(12);
-        e->p_hc_combine          = PSO_AT(13);
-        e->p_hc_combine_rmsnorm  = PSO_AT(14);
-        e->p_ffn_shexp_comb_norm = PSO_AT(15);
-        e->p_ple_gate_norm       = PSO_AT(16);
-        e->p_ple_conv_inj        = PSO_AT(17);
-        e->p_gdn_conv1d          = PSO_AT(18);
-        e->p_gdn_l2norm          = PSO_AT(19);
-        e->p_gdn_recur           = PSO_AT(20);
-        e->p_gdn_gate_norm       = PSO_AT(21);
-        e->p_qsa_qknorm_rope     = PSO_AT(22);
-        e->p_qsa_attn_dense      = PSO_AT(23);
-        e->p_moe_router          = PSO_AT(24);
-        e->p_moe_gate_up_iq4xs   = PSO_AT(25);
-        e->p_moe_down_q4k        = PSO_AT(26);
-        e->p_shexp_gate_up_q8    = PSO_AT(27);
-        e->p_swiglu              = PSO_AT(28);
-        e->p_add_shexp           = PSO_AT(29);
-        e->p_argmax1             = PSO_AT(30);
-        e->p_argmax2             = PSO_AT(31);
-        e->p_embed_q5k_b           = PSO_AT(32);
-        e->p_gemm_f32_b            = PSO_AT(33);
-        e->p_gemm_bf16_b           = PSO_AT(34);
-        e->p_gemm_q8_0_b           = PSO_AT(35);
-        e->p_gemm_q4_k_b           = PSO_AT(36);
-        e->p_gemm_q5_k_b           = PSO_AT(37);
-        e->p_gemm_q6_k_b           = PSO_AT(38);
-        e->p_gemm_q6_k_b5          = PSO_AT(39);
-        e->p_gemm_f32_sg32         = PSO_AT(40);
-        e->p_gemm_q8_0_sg32        = PSO_AT(41);
-        e->p_gemm_q4_k_sg32        = PSO_AT(42);
-        e->p_gemm_q5_k_sg32        = PSO_AT(43);
-        e->p_gemm_q6_k_sg32        = PSO_AT(44);
-        e->p_gemm_q8_0_sg64        = PSO_AT(45);
-        e->p_gemm_q4_k_sg64        = PSO_AT(46);
-        e->p_gemm_q5_k_sg64        = PSO_AT(47);
-        e->p_gemm_q6_k_sg64        = PSO_AT(48);
-        e->p_gemm_q8_0_sg8         = PSO_AT(49);
-        e->p_gemm_q5_k_sg8         = PSO_AT(50);
-        e->p_gemm_q6_k_sg8         = PSO_AT(51);
-        e->p_hc_silu_inj_b         = PSO_AT(52);
-        e->p_hc_down_silu_q8_b     = PSO_AT(53);
-        e->p_hc_up_collapse_q6k_b  = PSO_AT(54);
-        e->p_hc_collapse_b         = PSO_AT(55);
-        e->p_shexp_gate_up_q8_b    = PSO_AT(56);
-        e->p_hc_rmsnorm_b          = PSO_AT(57);
-        e->p_hc_combine_rmsnorm_b  = PSO_AT(58);
-        e->p_ffn_shexp_comb_norm_b = PSO_AT(59);
-        e->p_ple_gate_norm_b       = PSO_AT(60);
-        e->p_ple_conv_inj_b        = PSO_AT(61);
-        e->p_gdn_conv1d_b          = PSO_AT(62);
-        e->p_gdn_l2norm_b          = PSO_AT(63);
-        e->p_gdn_recur_b           = PSO_AT(64);
-        e->p_gdn_gate_norm_b       = PSO_AT(65);
-        e->p_qsa_qknorm_rope_b     = PSO_AT(66);
-        e->p_qsa_attn_causal_b     = PSO_AT(67);
-        e->p_moe_router_b          = PSO_AT(68);
-        e->p_moe_gate_up_iq4xs_b   = PSO_AT(69);
-        e->p_moe_down_q4k_b        = PSO_AT(70);
-        e->p_moe_group_exp         = PSO_AT(71);
-        e->p_moe_gate_up_iq4xs_g   = PSO_AT(72);
-        e->p_moe_down_q4k_g        = PSO_AT(73);
-        e->p_moe_group_b256        = PSO_AT(74);
-        e->p_moe_gate_up_iq4xs_sg8_g = PSO_AT(75);
-        e->p_moe_down_q4k_noat_g   = PSO_AT(76);
-        e->p_moe_down_q4k_sg16_h16_g = PSO_AT(77);
-        e->p_moe_reduce_top8_b     = PSO_AT(78);
-        e->p_zero_f32              = PSO_AT(79);
-        e->p_argmax1_b             = PSO_AT(80);
-        e->p_argmax2_b             = PSO_AT(81);
-        e->p_mtp_embed_hnorm       = PSO_AT(82);
-        e->p_mtp_embed_hnorm_b     = PSO_AT(83);
-        e->p_moe_gate_up_q5k       = PSO_AT(84);
-        e->p_moe_down_q5k          = PSO_AT(85);
-        e->p_repack_q4_0_draft     = PSO_AT(86);
-        e->p_gemv_q4_0_soa         = PSO_AT(87);
-        e->p_qsa_idx_qk_b          = PSO_AT(88);
-        e->p_qsa_idx_pool          = PSO_AT(89);
-        e->p_qsa_idx_score         = PSO_AT(90);
-        e->p_qsa_attn_sparse_b     = PSO_AT(91);
-        e->p_qsa_idx_topk512       = PSO_AT(92);
-        e->p_qsa_attn_sparse_gqa8_b  = PSO_AT(93);
-        e->p_qsa_attn_sparse_gqa8_sk = PSO_AT(94);
-        e->p_qsa_attn_causal_gqa8_b  = PSO_AT(95);
-        e->p_qsa_attn_causal_gqa8_sk = PSO_AT(96);
-        e->p_qsa_attn_splitk_red     = PSO_AT(97);
-        #undef PSO_AT
+        NSArray *psos = malm_build_psos_with_archive(e->device, lib, lib_hash, psoNames, NULL, NULL);
+        NSUInteger pso_idx = 0;
+        #define NEXT_PSO() ((psos[pso_idx] == [NSNull null]) ? (pso_idx++, (id<MTLComputePipelineState>)nil) : (id<MTLComputePipelineState>)psos[pso_idx++])
+        e->p_embed_q5k           = NEXT_PSO();
+        e->p_gemv_f32            = NEXT_PSO();
+        e->p_gemv_bf16           = NEXT_PSO();
+        e->p_gemv_q8_0           = NEXT_PSO();
+        e->p_gemv_q8_0_small     = NEXT_PSO();
+        e->p_gemv_q4_k           = NEXT_PSO();
+        e->p_gemv_q5_k           = NEXT_PSO();
+        e->p_gemv_q6_k           = NEXT_PSO();
+        e->p_hc_rmsnorm          = NEXT_PSO();
+        e->p_hc_down_silu_q8     = NEXT_PSO();
+        e->p_hc_up_collapse_q6k  = NEXT_PSO();
+        e->p_hc_silu_inj         = NEXT_PSO();
+        e->p_hc_collapse         = NEXT_PSO();
+        e->p_hc_combine          = NEXT_PSO();
+        e->p_hc_combine_rmsnorm  = NEXT_PSO();
+        e->p_ffn_shexp_comb_norm = NEXT_PSO();
+        e->p_ple_gate_norm       = NEXT_PSO();
+        e->p_ple_conv_inj        = NEXT_PSO();
+        e->p_gdn_conv1d          = NEXT_PSO();
+        e->p_gdn_recur           = NEXT_PSO();
+        e->p_gdn_gate_norm       = NEXT_PSO();
+        e->p_qsa_qknorm_rope     = NEXT_PSO();
+        e->p_qsa_attn_dense      = NEXT_PSO();
+        e->p_moe_router          = NEXT_PSO();
+        e->p_moe_gate_up_iq4xs   = NEXT_PSO();
+        e->p_moe_down_q4k        = NEXT_PSO();
+        e->p_shexp_gate_up_q8    = NEXT_PSO();
+        e->p_swiglu              = NEXT_PSO();
+        e->p_add_shexp           = NEXT_PSO();
+        e->p_argmax1             = NEXT_PSO();
+        e->p_argmax2             = NEXT_PSO();
+        e->p_embed_q5k_b           = NEXT_PSO();
+        e->p_gemm_f32_b            = NEXT_PSO();
+        e->p_gemm_bf16_b           = NEXT_PSO();
+        e->p_gemm_q8_0_b           = NEXT_PSO();
+        e->p_gemm_q4_k_b           = NEXT_PSO();
+        e->p_gemm_q5_k_b           = NEXT_PSO();
+        e->p_gemm_q6_k_b           = NEXT_PSO();
+        e->p_gemm_q6_k_b5          = NEXT_PSO();
+        e->p_gemm_f32_sg32         = NEXT_PSO();
+        e->p_gemm_q8_0_sg32        = NEXT_PSO();
+        e->p_gemm_q4_k_sg32        = NEXT_PSO();
+        e->p_gemm_q5_k_sg32        = NEXT_PSO();
+        e->p_gemm_q6_k_sg32        = NEXT_PSO();
+        e->p_gemm_q8_0_sg64        = NEXT_PSO();
+        e->p_gemm_q4_k_sg64        = NEXT_PSO();
+        e->p_gemm_q5_k_sg64        = NEXT_PSO();
+        e->p_gemm_q6_k_sg64        = NEXT_PSO();
+        e->p_gemm_q8_0_sg8         = NEXT_PSO();
+        e->p_gemm_q5_k_sg8         = NEXT_PSO();
+        e->p_gemm_q6_k_sg8         = NEXT_PSO();
+        e->p_hc_silu_inj_b         = NEXT_PSO();
+        e->p_hc_down_silu_q8_b     = NEXT_PSO();
+        e->p_hc_up_collapse_q6k_b  = NEXT_PSO();
+        e->p_hc_collapse_b         = NEXT_PSO();
+        e->p_shexp_gate_up_q8_b    = NEXT_PSO();
+        e->p_hc_rmsnorm_b          = NEXT_PSO();
+        e->p_hc_combine_rmsnorm_b  = NEXT_PSO();
+        e->p_ffn_shexp_comb_norm_b = NEXT_PSO();
+        e->p_ple_gate_norm_b       = NEXT_PSO();
+        e->p_ple_conv_inj_b        = NEXT_PSO();
+        e->p_gdn_conv1d_b          = NEXT_PSO();
+        e->p_gdn_conv1d_par_b      = NEXT_PSO();
+        e->p_gdn_recur_b           = NEXT_PSO();
+        e->p_gdn_gate_norm_b       = NEXT_PSO();
+        e->p_qsa_qknorm_rope_b     = NEXT_PSO();
+        e->p_qsa_attn_causal_b     = NEXT_PSO();
+        e->p_moe_router_b          = NEXT_PSO();
+        e->p_moe_gate_up_iq4xs_b   = NEXT_PSO();
+        e->p_moe_down_q4k_b        = NEXT_PSO();
+        e->p_moe_group_exp         = NEXT_PSO();
+        e->p_moe_gate_up_iq4xs_g   = NEXT_PSO();
+        e->p_moe_down_q4k_g        = NEXT_PSO();
+        e->p_moe_group_b256        = NEXT_PSO();
+        e->p_moe_gate_up_iq4xs_sg8_g = NEXT_PSO();
+        e->p_moe_down_q4k_noat_g   = NEXT_PSO();
+        e->p_moe_down_q4k_sg16_h16_g = NEXT_PSO();
+        e->p_moe_reduce_top8_b     = NEXT_PSO();
+        e->p_zero_f32              = NEXT_PSO();
+        e->p_argmax1_b             = NEXT_PSO();
+        e->p_argmax2_b             = NEXT_PSO();
+        e->p_mtp_embed_hnorm       = NEXT_PSO();
+        e->p_mtp_embed_hnorm_b     = NEXT_PSO();
+        e->p_moe_gate_up_q5k       = NEXT_PSO();
+        e->p_moe_down_q5k          = NEXT_PSO();
+        e->p_repack_q4_0_draft     = NEXT_PSO();
+        e->p_gemv_q4_0_soa         = NEXT_PSO();
+        e->p_qsa_idx_qk_b          = NEXT_PSO();
+        e->p_qsa_idx_pool          = NEXT_PSO();
+        e->p_qsa_idx_score         = NEXT_PSO();
+        e->p_qsa_attn_sparse_b     = NEXT_PSO();
+        e->p_qsa_idx_topk512       = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_b  = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_sk = NEXT_PSO();
+        e->p_qsa_attn_causal_gqa8_b  = NEXT_PSO();
+        e->p_qsa_attn_causal_gqa8_sk = NEXT_PSO();
+        e->p_qsa_attn_splitk_red     = NEXT_PSO();
+        e->p_qsa_qknorm_rope_q8         = NEXT_PSO();
+        e->p_qsa_qknorm_rope_b_q8       = NEXT_PSO();
+        e->p_qsa_attn_dense_q8          = NEXT_PSO();
+        e->p_qsa_attn_causal_b_q8       = NEXT_PSO();
+        e->p_qsa_attn_sparse_b_q8       = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_b_q8  = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_sk_q8 = NEXT_PSO();
+        e->p_qsa_attn_causal_gqa8_b_q8  = NEXT_PSO();
+        e->p_qsa_attn_causal_gqa8_sk_q8 = NEXT_PSO();
+        e->p_moe_router_gemv_b          = NEXT_PSO();
+        e->p_moe_router_gemv_bf16_b     = NEXT_PSO();
+        e->p_moe_router_gemv_q8_b       = NEXT_PSO();
+        e->p_repack_q4_0_full           = NEXT_PSO();
+        e->p_gemm_q4_0_b3               = NEXT_PSO();
+        e->p_gemm_q4_0_sg8              = NEXT_PSO();
+        e->p_cert_xnorm                 = NEXT_PSO();
+        e->p_cert_lb_top4               = NEXT_PSO();
+        e->p_cert_collect               = NEXT_PSO();
+        e->p_cert_prep_ind              = NEXT_PSO();
+        e->p_cert_q6k_surv              = NEXT_PSO();
+        e->p_cert_q6k_fall              = NEXT_PSO();
+        e->p_cert_final_arg             = NEXT_PSO();
+        #undef NEXT_PSO
+        if (pso_idx != nPsos) {
+            fprintf(stderr, "malm_qwen4: PSO table mismatch (%lu != %lu)\n",
+                    (unsigned long)pso_idx, (unsigned long)nPsos);
+            return 0;
+        }
+
+        const char *env_kv_q8   = getenv("MALM_KV_Q8");
+        const char *env_kv_fp16 = getenv("MALM_KV_FP16");
+        uint32_t want_q8 = (env_kv_q8 && atoi(env_kv_q8) != 0) && !(env_kv_fp16 && atoi(env_kv_fp16) != 0);
+        e->kv_q8 = (want_q8 &&
+            e->p_qsa_qknorm_rope_q8 && e->p_qsa_qknorm_rope_b_q8 &&
+            e->p_qsa_attn_dense_q8 && e->p_qsa_attn_causal_b_q8 && e->p_qsa_attn_sparse_b_q8 &&
+            e->p_qsa_attn_sparse_gqa8_b_q8 && e->p_qsa_attn_sparse_gqa8_sk_q8 &&
+            e->p_qsa_attn_causal_gqa8_b_q8 && e->p_qsa_attn_causal_gqa8_sk_q8) ? 1u : 0u;
 
         size_t MB = (size_t)MALM_MAX_BATCH;
         e->b_tokens_in     = alloc_shared(e->device, MB * sizeof(uint32_t));
@@ -1328,8 +1898,7 @@ uint64_t malm_qwen4_create(
         e->b_gdn_o         = alloc_shared(e->device, MB * 4096 * sizeof(float));
         e->b_gdn_y         = alloc_shared(e->device, MB * 4096 * sizeof(float));
         size_t S_bytes     = 30ULL * 32ULL * 128ULL * 128ULL * sizeof(float);
-        e->b_gdn_S[0]      = alloc_shared(e->device, S_bytes);
-        e->b_gdn_S[1]      = alloc_shared(e->device, S_bytes);
+        e->b_gdn_S         = alloc_shared(e->device, S_bytes);
         size_t cs_bytes    = 30ULL * 3ULL * 8192ULL * sizeof(float);
         e->b_gdn_cstate    = alloc_shared(e->device, cs_bytes);
         e->b_gdn_cstate_ckpt = alloc_shared(e->device, cs_bytes);
@@ -1350,11 +1919,28 @@ uint64_t malm_qwen4_create(
         _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 2u <= MALM_MAX_BATCH * 512u, "K scratch");
         e->b_attn_part_o   = e->b_Q_full;
         e->b_attn_part_ml  = e->b_K_raw;
-        size_t kv_1layer   = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
-        e->b_K_cache       = alloc_shared(e->device, 10ULL * kv_1layer);
-        e->b_V_cache       = alloc_shared(e->device, 10ULL * kv_1layer);
-        e->b_mtp_K_cache   = alloc_shared(e->device, kv_1layer);
-        e->b_mtp_V_cache   = alloc_shared(e->device, kv_1layer);
+        if (e->kv_q8) {
+            size_t kv_1layer = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(int8_t);
+            size_t sc_1layer = (size_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+            e->b_K_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
+            e->b_V_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
+            e->b_K_scales     = alloc_shared(e->device, 10ULL * sc_1layer);
+            e->b_V_scales     = alloc_shared(e->device, 10ULL * sc_1layer);
+            e->b_mtp_K_cache  = alloc_shared(e->device, kv_1layer);
+            e->b_mtp_V_cache  = alloc_shared(e->device, kv_1layer);
+            e->b_mtp_K_scales = alloc_shared(e->device, sc_1layer);
+            e->b_mtp_V_scales = alloc_shared(e->device, sc_1layer);
+        } else {
+            size_t kv_1layer = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
+            e->b_K_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
+            e->b_V_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
+            e->b_K_scales     = nil;
+            e->b_V_scales     = nil;
+            e->b_mtp_K_cache  = alloc_shared(e->device, kv_1layer);
+            e->b_mtp_V_cache  = alloc_shared(e->device, kv_1layer);
+            e->b_mtp_K_scales = nil;
+            e->b_mtp_V_scales = nil;
+        }
 
         uint32_t max_blocks = (e->max_ctx + 3u) >> 2;
         e->b_idx_q_raw        = alloc_shared(e->device, MB * 512 * sizeof(float));
@@ -1366,7 +1952,8 @@ uint64_t malm_qwen4_create(
         e->b_idx_sel_pos      = alloc_shared(e->device, MB * MALM_QSA_MAX_SEL * sizeof(uint32_t));
         e->b_idx_sel_len      = alloc_shared(e->device, MB * sizeof(uint32_t));
 
-        e->b_router_logits = alloc_shared(e->device, MB * 256 * sizeof(float));
+        e->b_router_logits  = alloc_shared(e->device, MB * 256 * sizeof(float));
+        e->b_router_scratch = alloc_shared(e->device, (MALM_MAX_SPEC_M * 256u + 16u) * sizeof(uint32_t));
         e->b_top_ids       = alloc_shared(e->device, MB * 8 * sizeof(uint32_t));
         e->b_top_w         = alloc_shared(e->device, MB * 8 * sizeof(float));
         e->b_moe_exp_pairs   = alloc_shared(e->device, 256ULL * 256ULL * sizeof(uint32_t));
@@ -1392,11 +1979,16 @@ uint64_t malm_qwen4_create(
 
         // Allocate live token mirror (multi-session LRU slots allocate lazily on demand in pageable CPU RAM!)
         e->live_tokens = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
+        malm_sam_init(&e->sam, e->max_ctx);
+        malm_recycle_init(&e->recycle);
         memset(e->prefix_slots, 0, sizeof(e->prefix_slots));
         e->prefix_lru_tick = 0;
         e->prefix_cache_bytes = 0;
 
-        // Build Q4_0 SoA shortlist draft LM head (94.5 MiB, ~0.7 ms GPU repack) for 5x faster blk.40 drafting!
+        // Build Certified Full-248K Q4_0 SoA Sketch (273.8 MiB) reused by BOTH exact greedy LM head
+        // AND blk.40 draft shortlist (eliminates separate 94.5 MiB draft buffer -> +179 MiB net RAM,
+        // more than offset by -330 MiB Q8 KV cache and -60 MiB ReplaySSM single-S = -210 MiB net!).
+        // Escape hatch: MALM_NO_CERTIFIED_LM=1 reverts to legacy 82K draft shortlist + full Q6_K LM head.
         const char *env_full_draft = getenv("MALM_DRAFT_FULL_VOCAB");
         e->use_draft_shortlist = (
             e->has_mtp &&
@@ -1405,7 +1997,76 @@ uint64_t malm_qwen4_create(
             e->p_gemv_q4_0_soa != nil &&
             !(env_full_draft && atoi(env_full_draft) != 0)
         ) ? 1u : 0u;
-        if (e->use_draft_shortlist) {
+
+        const char *env_no_cert = getenv("MALM_NO_CERTIFIED_LM");
+        e->use_certified_lm = (
+            e->refs[4].elem_type == 14u &&
+            e->p_repack_q4_0_full != nil &&
+            e->p_gemv_q4_0_soa != nil &&
+            e->p_gemm_q4_0_b3 != nil &&
+            e->p_gemm_q4_0_sg8 != nil &&
+            e->p_cert_xnorm != nil &&
+            e->p_cert_lb_top4 != nil &&
+            e->p_cert_collect != nil &&
+            e->p_cert_prep_ind != nil &&
+            e->p_cert_q6k_surv != nil &&
+            e->p_cert_q6k_fall != nil &&
+            e->p_cert_final_arg != nil &&
+            !(env_no_cert && atoi(env_no_cert) != 0)
+        ) ? 1u : 0u;
+
+        if (e->use_certified_lm) {
+            e->b_draft_lm_qs   = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * 16ULL);
+            e->b_draft_lm_sc   = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * sizeof(uint16_t));
+            e->b_lm_sketch_err = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * sizeof(float));
+            e->b_cert_xnorm    = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+            e->b_cert_lb_val   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+            e->b_cert_lb_idx   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+            e->b_cert_surv_cnt = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+            e->b_cert_surv_ids = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
+            e->b_cert_surv_val = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
+            e->b_cert_indirect = alloc_shared(e->device, 8ULL * sizeof(uint32_t));
+
+            if (!e->b_draft_lm_qs || !e->b_draft_lm_sc || !e->b_lm_sketch_err ||
+                !e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
+                !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val || !e->b_cert_indirect) {
+                fprintf(stderr, "malm_qwen4: certified 248K sketch alloc failed; falling back to full Q6_K LM head\n");
+                e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
+                e->b_cert_xnorm = nil; e->b_cert_lb_val = nil; e->b_cert_lb_idx = nil;
+                e->b_cert_surv_cnt = nil; e->b_cert_surv_ids = nil; e->b_cert_surv_val = nil; e->b_cert_indirect = nil;
+                e->use_certified_lm = 0u;
+            } else {
+                uint32_t cfg[4] = { MALM_FULL_VOCAB, 0u, 0u, 0u };
+                id<MTLCommandBuffer> rcb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+                [renc setComputePipelineState:e->p_repack_q4_0_full];
+                [renc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+                [renc setBuffer:e->b_draft_lm_qs   offset:0 atIndex:1];
+                [renc setBuffer:e->b_draft_lm_sc   offset:0 atIndex:2];
+                [renc setBuffer:e->b_lm_sketch_err offset:0 atIndex:3];
+                [renc setBytes:cfg length:sizeof(cfg) atIndex:4];
+                [renc dispatchThreadgroups:MTLSizeMake(MALM_FULL_VOCAB, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [renc endEncoding];
+                [rcb commit];
+                [rcb waitUntilCompleted];
+                uint32_t nonzero_sc = 0u;
+                const uint16_t *sc_ptr = (const uint16_t *)e->b_draft_lm_sc.contents;
+                for (uint32_t i = 0u; i < 256u; ++i) {
+                    if (sc_ptr[i] != 0u) { nonzero_sc = 1u; break; }
+                }
+                if (rcb.error || !nonzero_sc) {
+                    fprintf(stderr, "malm_qwen4: certified 248K sketch repack failed (%s); falling back to full Q6_K LM head\n",
+                            rcb.error ? rcb.error.localizedDescription.UTF8String : "all-zero scales");
+                    e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
+                    e->b_cert_xnorm = nil; e->b_cert_lb_val = nil; e->b_cert_lb_idx = nil;
+                    e->b_cert_surv_cnt = nil; e->b_cert_surv_ids = nil; e->b_cert_surv_val = nil; e->b_cert_indirect = nil;
+                    e->use_certified_lm = 0u;
+                }
+            }
+        }
+
+        // Legacy 82K shortlist fallback if certified 248K sketch is disabled or failed to allocate
+        if (!e->use_certified_lm && e->use_draft_shortlist) {
             e->b_draft_lm_qs = alloc_shared(e->device, (size_t)MALM_DRAFT_VOCAB * 64ULL * 16ULL);
             e->b_draft_lm_sc = alloc_shared(e->device, (size_t)MALM_DRAFT_VOCAB * 64ULL * sizeof(uint16_t));
             if (!e->b_draft_lm_qs || !e->b_draft_lm_sc) {
@@ -1443,18 +2104,22 @@ uint64_t malm_qwen4_create(
 
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor *rdesc = [MTLResidencySetDescriptor new];
-            rdesc.initialCapacity = 16;
+            rdesc.initialCapacity = 24;
             NSError *rerr = nil;
             id<MTLResidencySet> rset = [e->device newResidencySetWithDescriptor:rdesc error:&rerr];
             if (rset) {
-                if (e->b_draft_lm_qs) [rset addAllocation:e->b_draft_lm_qs];
-                if (e->b_draft_lm_sc) [rset addAllocation:e->b_draft_lm_sc];
-                if (e->b_gdn_S[0])    [rset addAllocation:e->b_gdn_S[0]];
-                if (e->b_gdn_S[1])    [rset addAllocation:e->b_gdn_S[1]];
-                if (e->b_K_cache)     [rset addAllocation:e->b_K_cache];
-                if (e->b_V_cache)     [rset addAllocation:e->b_V_cache];
-                if (e->b_mtp_K_cache) [rset addAllocation:e->b_mtp_K_cache];
-                if (e->b_mtp_V_cache) [rset addAllocation:e->b_mtp_V_cache];
+                if (e->b_draft_lm_qs)   [rset addAllocation:e->b_draft_lm_qs];
+                if (e->b_draft_lm_sc)   [rset addAllocation:e->b_draft_lm_sc];
+                if (e->b_lm_sketch_err) [rset addAllocation:e->b_lm_sketch_err];
+                if (e->b_gdn_S)         [rset addAllocation:e->b_gdn_S];
+                if (e->b_K_cache)       [rset addAllocation:e->b_K_cache];
+                if (e->b_V_cache)       [rset addAllocation:e->b_V_cache];
+                if (e->b_K_scales)      [rset addAllocation:e->b_K_scales];
+                if (e->b_V_scales)      [rset addAllocation:e->b_V_scales];
+                if (e->b_mtp_K_cache)   [rset addAllocation:e->b_mtp_K_cache];
+                if (e->b_mtp_V_cache)   [rset addAllocation:e->b_mtp_V_cache];
+                if (e->b_mtp_K_scales)  [rset addAllocation:e->b_mtp_K_scales];
+                if (e->b_mtp_V_scales)  [rset addAllocation:e->b_mtp_V_scales];
                 [rset commit];
                 [rset requestResidency];
                 [e->queue addResidencySet:rset];
@@ -1477,17 +2142,46 @@ void malm_qwen4_destroy(uint64_t eng_handle) {
     }
 }
 
+static inline void sync_draft_history_reset(MalmQwen4Engine *e) {
+    malm_sam_reset(&e->sam);
+    malm_recycle_reset(&e->recycle);
+}
+
+static inline void sync_draft_history_rebuild(MalmQwen4Engine *e) {
+    malm_sam_rebuild(&e->sam, e->live_tokens, e->live_len);
+    malm_recycle_rebuild(&e->recycle, e->live_tokens, e->live_len);
+}
+
+static inline void sync_draft_history_append(MalmQwen4Engine *e, uint32_t start_pos, uint32_t count) {
+    if (!e->live_tokens || e->live_len != start_pos + count) {
+        sync_draft_history_reset(e);
+        return;
+    }
+    if (e->sam.built_len != start_pos && start_pos < e->sam.max_ctx) {
+        sync_draft_history_rebuild(e);
+        return;
+    }
+    for (uint32_t j = 0u; j < count; ++j) {
+        uint32_t p = start_pos + j;
+        uint32_t tok = e->live_tokens[p];
+        malm_sam_extend(&e->sam, tok, p);
+        if (p >= 2u) {
+            malm_recycle_update(&e->recycle, e->live_tokens[p - 2u], e->live_tokens[p - 1u], tok);
+        }
+    }
+}
+
 static void reset_live_state(MalmQwen4Engine *e) {
     malm_engram_reset(e->engram);
     memset(e->b_ple_hist.contents, 0, e->b_ple_hist.length);
-    memset(e->b_gdn_S[0].contents, 0, e->b_gdn_S[0].length);
-    memset(e->b_gdn_S[1].contents, 0, e->b_gdn_S[1].length);
+    memset(e->b_gdn_S.contents, 0, e->b_gdn_S.length);
     memset(e->b_gdn_cstate.contents, 0, e->b_gdn_cstate.length);
     memset(e->b_mtp_h_pending.contents, 0, e->b_mtp_h_pending.length);
-    e->cur_s_buf = 0u;
+    if (e->b_router_scratch) memset(e->b_router_scratch.contents, 0, e->b_router_scratch.length);
     e->mtp_ready = 0u;
     e->last_cb_error = 0u;
     e->live_len = 0u;
+    sync_draft_history_reset(e);
 }
 
 void malm_qwen4_reset(uint64_t eng_handle) {
@@ -1501,7 +2195,391 @@ void malm_qwen4_reset(uint64_t eng_handle) {
         e->prefix_cache_bytes = 0;
         e->mtp_drafted = 0u;
         e->mtp_accepted = 0u;
+        e->tool_hints.n_tools = 0u;
+        e->tool_jump_rounds = 0u;
+        e->tool_jump_drafted = 0u;
+        e->tool_jump_accepted = 0u;
+        e->sam_hits = 0u;
+        e->recycle_drafted = 0u;
+        e->recycle_accepted = 0u;
     }
+}
+
+static void parse_tool_jump_hints(MalmToolJumpSchema *dst, const uint32_t *packed, uint64_t n_u32) {
+    if (!dst) return;
+    dst->n_tools = 0u;
+    if (!packed || n_u32 == 0u) return;
+    uint64_t p = 0u;
+    uint32_t n_tools = packed[p++];
+    if (n_tools == 0u) return;
+    uint32_t kept = 0u;
+    for (uint32_t t = 0u; t < n_tools && p < n_u32; ++t) {
+        uint32_t fn_len = packed[p++];
+        if (p + fn_len + 2u > n_u32) {
+            dst->n_tools = 0u;
+            return;
+        }
+        uint32_t store_tool = (kept < MALM_TJ_MAX_TOOLS && fn_len > 0u && fn_len <= MALM_TJ_MAX_TOKS) ? 1u : 0u;
+        MalmToolJumpTool *tool = store_tool ? &dst->tools[kept] : NULL;
+        if (tool) {
+            tool->fn_len = fn_len;
+            memcpy(tool->fn_toks, packed + p, (size_t)fn_len * sizeof(uint32_t));
+            tool->n_params = 0u;
+            tool->n_required = 0u;
+        }
+        p += fn_len;
+        uint32_t n_params = packed[p++];
+        uint32_t n_required = packed[p++];
+        if (n_required > n_params) n_required = n_params;
+        uint32_t kept_p = 0u;
+        uint32_t kept_req = 0u;
+        for (uint32_t j = 0u; j < n_params; ++j) {
+            if (p >= n_u32) {
+                dst->n_tools = 0u;
+                return;
+            }
+            uint32_t pl = packed[p++];
+            if (p + pl > n_u32) {
+                dst->n_tools = 0u;
+                return;
+            }
+            if (tool && kept_p < MALM_TJ_MAX_PARAMS && pl > 0u && pl <= MALM_TJ_MAX_TOKS) {
+                tool->params[kept_p].len = pl;
+                memcpy(tool->params[kept_p].toks, packed + p, (size_t)pl * sizeof(uint32_t));
+                if (j < n_required && kept_p == kept_req) kept_req++;
+                kept_p++;
+            }
+            p += pl;
+        }
+        if (tool) {
+            tool->n_params = kept_p;
+            tool->n_required = kept_req;
+            kept++;
+        }
+    }
+    dst->n_tools = kept;
+}
+
+void malm_qwen4_set_tool_hints(uint64_t eng_handle, const uint32_t *packed, uint64_t n_u32) {
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        parse_tool_jump_hints(&e->tool_hints, packed, n_u32);
+    }
+}
+
+typedef enum {
+    TC_ST_START = 0,
+    TC_ST_EXPECT_FN_KW,
+    TC_ST_IN_FN_NAME,
+    TC_ST_AFTER_FN_OPEN,
+    TC_ST_EXPECT_PARAM_KW,
+    TC_ST_IN_PARAM_NAME,
+    TC_ST_IN_PARAM_VAL,
+    TC_ST_IN_PARAM_CLOSE_KW,
+    TC_ST_IN_PARAM_CLOSE_GT,
+    TC_ST_AFTER_PARAM_CLOSE,
+    TC_ST_IN_FN_CLOSE_KW,
+    TC_ST_IN_FN_CLOSE_GT,
+    TC_ST_AFTER_FN_CLOSE,
+    TC_ST_INVALID
+} MalmToolJumpState;
+
+static inline void tj_push(uint32_t *out, uint32_t *cnt, uint32_t cap, uint32_t tok) {
+    if (*cnt < cap) out[(*cnt)++] = tok;
+}
+
+static inline void tj_push_slice(uint32_t *out, uint32_t *cnt, uint32_t cap, const uint32_t *src, uint32_t n) {
+    for (uint32_t i = 0u; i < n && *cnt < cap; ++i) out[(*cnt)++] = src[i];
+}
+
+static int32_t tj_match_tool(const MalmToolJumpSchema *schema, const uint32_t *toks, uint32_t len) {
+    if (!schema || len == 0u) return -1;
+    for (uint32_t i = 0u; i < schema->n_tools; ++i) {
+        if (schema->tools[i].fn_len == len &&
+            memcmp(schema->tools[i].fn_toks, toks, (size_t)len * sizeof(uint32_t)) == 0) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int32_t tj_match_param(const MalmToolJumpTool *tool, const uint32_t *toks, uint32_t len) {
+    if (!tool || len == 0u) return -1;
+    for (uint32_t i = 0u; i < tool->n_params; ++i) {
+        if (tool->params[i].len == len &&
+            memcmp(tool->params[i].toks, toks, (size_t)len * sizeof(uint32_t)) == 0) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int32_t tj_next_required_param(const MalmToolJumpTool *tool, uint32_t seen_mask) {
+    if (!tool) return -1;
+    for (uint32_t i = 0u; i < tool->n_required; ++i) {
+        if ((seen_mask & (1u << i)) == 0u) return (int32_t)i;
+    }
+    return -1;
+}
+
+static uint32_t propose_qwen4_tool_jump(
+    const uint32_t *hist,
+    uint32_t hist_len,
+    uint32_t last_token,
+    uint32_t max_draft,
+    const MalmToolJumpSchema *schema,
+    uint32_t *out_draft
+) {
+    if (max_draft == 0u || !out_draft) return 0u;
+
+    if (last_token != MALM_QWEN4_TOK_TC_START &&
+        last_token != MALM_QWEN4_TOK_GT &&
+        last_token != MALM_QWEN4_TOK_LT_SLASH &&
+        last_token != MALM_QWEN4_TOK_NL &&
+        last_token != MALM_QWEN4_TOK_LT &&
+        last_token != MALM_QWEN4_TOK_PARAM &&
+        last_token != MALM_QWEN4_TOK_FUNCTION) {
+        return 0u;
+    }
+
+    uint32_t body_start = 0u;
+    uint32_t body_hist_len = 0u;
+    uint32_t has_body = 0u;
+    if (last_token == MALM_QWEN4_TOK_TC_START) {
+        has_body = 0u;
+    } else {
+        if (!hist || hist_len == 0u) return 0u;
+        uint32_t min_idx = (hist_len > MALM_TJ_SCAN_LIMIT) ? (hist_len - MALM_TJ_SCAN_LIMIT) : 0u;
+        int32_t found = -1;
+        for (int32_t i = (int32_t)hist_len - 1; i >= (int32_t)min_idx; --i) {
+            uint32_t t = hist[i];
+            if (t == MALM_QWEN4_TOK_TC_START) {
+                found = i;
+                break;
+            }
+            if (t == MALM_QWEN4_TOK_TC_END ||
+                t == MALM_QWEN4_TOK_IM_START ||
+                t == MALM_QWEN4_TOK_IM_END ||
+                t == MALM_QWEN4_TOK_THINK_START ||
+                t == MALM_QWEN4_TOK_THINK_END) {
+                return 0u;
+            }
+        }
+        if (found < 0) return 0u;
+        body_start = (uint32_t)found + 1u;
+        body_hist_len = hist_len - body_start;
+        has_body = 1u;
+    }
+
+    MalmToolJumpState st = TC_ST_START;
+    uint32_t trailing_nl = 0u;
+    uint32_t fn_toks[MALM_TJ_MAX_TOKS];
+    uint32_t fn_len = 0u;
+    uint32_t fn_overflow = 0u;
+    int32_t  matched_tool = -1;
+    uint32_t cur_p_toks[MALM_TJ_MAX_TOKS];
+    uint32_t cur_p_len = 0u;
+    uint32_t cur_p_overflow = 0u;
+    uint32_t seen_param_mask = 0u;
+
+    uint32_t total_body = has_body ? (body_hist_len + 1u) : 0u;
+    for (uint32_t k = 0u; k < total_body; ++k) {
+        uint32_t t = (k < body_hist_len) ? hist[body_start + k] : last_token;
+        switch (st) {
+            case TC_ST_START:
+                if (t == MALM_QWEN4_TOK_NL && !trailing_nl) { trailing_nl = 1u; }
+                else if (t == MALM_QWEN4_TOK_LT) { st = TC_ST_EXPECT_FN_KW; trailing_nl = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_EXPECT_FN_KW:
+                if (t == MALM_QWEN4_TOK_FUNCTION) { st = TC_ST_IN_FN_NAME; fn_len = 0u; fn_overflow = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_IN_FN_NAME:
+                if (t == MALM_QWEN4_TOK_GT) {
+                    if (!fn_overflow) matched_tool = tj_match_tool(schema, fn_toks, fn_len);
+                    st = TC_ST_AFTER_FN_OPEN;
+                    trailing_nl = 0u;
+                } else {
+                    if (fn_len < MALM_TJ_MAX_TOKS) fn_toks[fn_len++] = t;
+                    else fn_overflow = 1u;
+                }
+                break;
+            case TC_ST_AFTER_FN_OPEN:
+                if (t == MALM_QWEN4_TOK_NL && !trailing_nl) { trailing_nl = 1u; }
+                else if (t == MALM_QWEN4_TOK_LT) { st = TC_ST_EXPECT_PARAM_KW; trailing_nl = 0u; }
+                else if (t == MALM_QWEN4_TOK_LT_SLASH) { st = TC_ST_IN_FN_CLOSE_KW; trailing_nl = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_EXPECT_PARAM_KW:
+                if (t == MALM_QWEN4_TOK_PARAM) { st = TC_ST_IN_PARAM_NAME; cur_p_len = 0u; cur_p_overflow = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_IN_PARAM_NAME:
+                if (t == MALM_QWEN4_TOK_GT) {
+                    if (matched_tool >= 0 && !cur_p_overflow) {
+                        int32_t pi = tj_match_param(&schema->tools[matched_tool], cur_p_toks, cur_p_len);
+                        if (pi >= 0 && pi < 32) seen_param_mask |= (1u << (uint32_t)pi);
+                    }
+                    st = TC_ST_IN_PARAM_VAL;
+                    trailing_nl = 0u;
+                } else {
+                    if (cur_p_len < MALM_TJ_MAX_TOKS) cur_p_toks[cur_p_len++] = t;
+                    else cur_p_overflow = 1u;
+                }
+                break;
+            case TC_ST_IN_PARAM_VAL:
+                if (t == MALM_QWEN4_TOK_LT_SLASH) { st = TC_ST_IN_PARAM_CLOSE_KW; }
+                break;
+            case TC_ST_IN_PARAM_CLOSE_KW:
+                if (t == MALM_QWEN4_TOK_PARAM) { st = TC_ST_IN_PARAM_CLOSE_GT; }
+                else if (t == MALM_QWEN4_TOK_LT_SLASH) { st = TC_ST_IN_PARAM_CLOSE_KW; }
+                else { st = TC_ST_IN_PARAM_VAL; }
+                break;
+            case TC_ST_IN_PARAM_CLOSE_GT:
+                if (t == MALM_QWEN4_TOK_GT) { st = TC_ST_AFTER_PARAM_CLOSE; trailing_nl = 0u; }
+                else if (t == MALM_QWEN4_TOK_LT_SLASH) { st = TC_ST_IN_PARAM_CLOSE_KW; }
+                else { st = TC_ST_IN_PARAM_VAL; }
+                break;
+            case TC_ST_AFTER_PARAM_CLOSE:
+                if (t == MALM_QWEN4_TOK_NL && !trailing_nl) { trailing_nl = 1u; }
+                else if (t == MALM_QWEN4_TOK_LT) { st = TC_ST_EXPECT_PARAM_KW; trailing_nl = 0u; }
+                else if (t == MALM_QWEN4_TOK_LT_SLASH) { st = TC_ST_IN_FN_CLOSE_KW; trailing_nl = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_IN_FN_CLOSE_KW:
+                if (t == MALM_QWEN4_TOK_FUNCTION) { st = TC_ST_IN_FN_CLOSE_GT; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_IN_FN_CLOSE_GT:
+                if (t == MALM_QWEN4_TOK_GT) { st = TC_ST_AFTER_FN_CLOSE; trailing_nl = 0u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_AFTER_FN_CLOSE:
+                if (t == MALM_QWEN4_TOK_NL && !trailing_nl) { trailing_nl = 1u; }
+                else { st = TC_ST_INVALID; }
+                break;
+            case TC_ST_INVALID:
+                break;
+        }
+        if (st == TC_ST_INVALID) return 0u;
+    }
+
+    const MalmToolJumpTool *tool = (matched_tool >= 0 && schema && (uint32_t)matched_tool < schema->n_tools)
+        ? &schema->tools[matched_tool] : NULL;
+
+    uint32_t cnt = 0u;
+    uint32_t min_emit = 2u;
+
+    switch (st) {
+        case TC_ST_START:
+            if (!trailing_nl) tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_LT);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_FUNCTION);
+            if (schema && schema->n_tools == 1u) {
+                const MalmToolJumpTool *only = &schema->tools[0];
+                tj_push_slice(out_draft, &cnt, max_draft, only->fn_toks, only->fn_len);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            }
+            break;
+
+        case TC_ST_EXPECT_FN_KW:
+            if (schema && schema->n_tools == 1u) {
+                const MalmToolJumpTool *only = &schema->tools[0];
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_FUNCTION);
+                tj_push_slice(out_draft, &cnt, max_draft, only->fn_toks, only->fn_len);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            }
+            break;
+
+        case TC_ST_AFTER_FN_OPEN:
+            if (!trailing_nl) tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            if (tool && tool->n_params == 0u) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_LT_SLASH);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_FUNCTION);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_TC_END);
+            } else {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_LT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_PARAM);
+                if (tool && (tool->n_required >= 1u || tool->n_params == 1u)) {
+                    tj_push_slice(out_draft, &cnt, max_draft, tool->params[0].toks, tool->params[0].len);
+                    tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                    tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+                }
+            }
+            break;
+
+        case TC_ST_EXPECT_PARAM_KW: {
+            int32_t next_p = tj_next_required_param(tool, seen_param_mask);
+            if (next_p < 0 && tool && tool->n_params == 1u && seen_param_mask == 0u) next_p = 0;
+            if (next_p >= 0) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_PARAM);
+                tj_push_slice(out_draft, &cnt, max_draft, tool->params[next_p].toks, tool->params[next_p].len);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            }
+            break;
+        }
+
+        case TC_ST_IN_PARAM_CLOSE_KW:
+        case TC_ST_IN_PARAM_CLOSE_GT:
+        case TC_ST_AFTER_PARAM_CLOSE: {
+            if (st == TC_ST_IN_PARAM_CLOSE_KW) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_PARAM);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            } else if (st == TC_ST_IN_PARAM_CLOSE_GT) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            } else if (!trailing_nl) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            }
+            int32_t next_p = tj_next_required_param(tool, seen_param_mask);
+            if (next_p >= 0) {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_LT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_PARAM);
+                tj_push_slice(out_draft, &cnt, max_draft, tool->params[next_p].toks, tool->params[next_p].len);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            } else {
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_LT_SLASH);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_FUNCTION);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+                tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_TC_END);
+            }
+            break;
+        }
+
+        case TC_ST_IN_FN_CLOSE_KW:
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_FUNCTION);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_TC_END);
+            break;
+
+        case TC_ST_IN_FN_CLOSE_GT:
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_GT);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_TC_END);
+            break;
+
+        case TC_ST_AFTER_FN_CLOSE:
+            if (!trailing_nl) tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_NL);
+            tj_push(out_draft, &cnt, max_draft, MALM_QWEN4_TOK_TC_END);
+            min_emit = 1u;
+            break;
+
+        default:
+            break;
+    }
+
+    return (cnt >= min_emit) ? cnt : 0u;
 }
 
 void malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p, uint32_t top_k, uint64_t seed) {
@@ -1548,12 +2626,7 @@ static void encode_layer_body_single(
         [enc setBuffer:e->b_gdn_cstate offset:cstate_off atIndex:1];
         [enc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
         [enc setBuffer:e->b_qkv_conv offset:0 atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-
-        [enc setComputePipelineState:e->p_gdn_l2norm];
-        [enc setBuffer:e->b_qkv_conv offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         enc_barrier(enc);
 
         uint64_t S_off = (uint64_t)gdn_idx * 32ULL * 128ULL * 128ULL * sizeof(float);
@@ -1562,9 +2635,9 @@ static void encode_layer_body_single(
         [enc setBuffer:e->b_beta_alpha offset:0 atIndex:1];
         [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:2];
         [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:3];
-        [enc setBuffer:e->b_gdn_S[e->cur_s_buf] offset:S_off atIndex:4];
+        [enc setBuffer:e->b_gdn_S offset:S_off atIndex:4];
         [enc setBuffer:e->b_gdn_o offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         enc_barrier(enc);
 
         [enc setComputePipelineState:e->p_gdn_gate_norm];
@@ -1588,26 +2661,25 @@ static void encode_layer_body_single(
             enc_barrier(enc);
         }
 
-        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
-        [enc setComputePipelineState:e->p_qsa_qknorm_rope];
-        [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
-        [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
-        [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
-        [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
-        [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
-        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
-        [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
-        [enc setBuffer:e->b_K_cache offset:kv_layer_off atIndex:7];
-        [enc setBuffer:e->b_V_cache offset:kv_layer_off atIndex:8];
-        [enc setBytes:&pos length:sizeof(pos) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
+        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+        uint64_t sc_layer_off = e->kv_q8 ? ((uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
+        encode_qsa_qknorm_rope_kvstore(
+            e, enc, L, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+            kv_layer_off, sc_layer_off, pos, 1u, 0u
+        );
 
         if (use_sparse) {
-            run_qsa_sparse_attention_sync(e, cb_io, enc_io, L, qsa_idx, e->b_K_cache, e->b_V_cache, kv_layer_off, pos, 1u);
+            run_qsa_sparse_attention_sync_ex(
+                e, cb_io, enc_io, L, qsa_idx,
+                e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                kv_layer_off, sc_layer_off, pos, 1u
+            );
             enc = *enc_io;
         } else {
-            encode_qsa_dense_attn(e, enc, e->b_K_cache, e->b_V_cache, kv_layer_off, pos, 1u);
+            encode_qsa_dense_attn_ex(
+                e, enc, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                kv_layer_off, sc_layer_off, pos, 1u
+            );
         }
 
         encode_gemv(e, enc, L[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u);
@@ -1625,31 +2697,53 @@ static void encode_layer_body_single(
 
     encode_hc_mix_after_norm(e, enc, L[4], L[5], 1u);
 
-    encode_gemv(e, enc, L[6], e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u);
-    [enc setComputePipelineState:e->p_shexp_gate_up_q8];
-    [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
-    [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(512u / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    enc_barrier(enc);
+    id<MTLComputePipelineState> r_pso = fused_router_pso(e, L[6]);
+    if (r_pso) {
+        encode_moe_router_fused(e, enc, r_pso, L[6], 1u);
+        [enc setComputePipelineState:e->p_shexp_gate_up_q8];
+        [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
 
-    [enc setComputePipelineState:e->p_moe_router];
-    [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
-    [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
-    [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    encode_gemv(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
-    enc_barrier(enc);
+        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs];
+        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        encode_gemv(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
+        enc_barrier(enc);
+    } else {
+        encode_gemv(e, enc, L[6], e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u);
+        [enc setComputePipelineState:e->p_shexp_gate_up_q8];
+        [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 8u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
 
-    [enc setComputePipelineState:e->p_moe_gate_up_iq4xs];
-    [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
-    [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
-    [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_barrier(enc);
+        [enc setComputePipelineState:e->p_moe_router];
+        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_gemv(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs];
+        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+    }
 
     [enc setComputePipelineState:e->p_moe_down_q4k];
     [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
@@ -1711,35 +2805,48 @@ static void encode_layer_body_batch(
         enc_barrier(enc);
 
         uint64_t cstate_off = (uint64_t)gdn_idx * 3ULL * 8192ULL * sizeof(float);
-        uint32_t cparams[2] = { B, 0u };
-        [enc setComputePipelineState:e->p_gdn_conv1d_b];
-        [enc setBuffer:qkvz_buf offset:qkvz_off atIndex:0];
-        [enc setBuffer:e->b_gdn_cstate offset:cstate_off atIndex:1];
-        [enc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
-        [enc setBuffer:conv_buf offset:conv_off atIndex:3];
-        [enc setBytes:cparams length:sizeof(cparams) atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
+        if (B >= 16u && e->p_gdn_conv1d_par_b != nil) {
+            [enc setComputePipelineState:e->p_gdn_conv1d_par_b];
+            [enc setBuffer:qkvz_buf offset:qkvz_off atIndex:0];
+            [enc setBuffer:e->b_gdn_cstate offset:cstate_off atIndex:1];
+            [enc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
+            [enc setBuffer:conv_buf offset:conv_off atIndex:3];
+            [enc setBytes:&B length:sizeof(B) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
 
-        [enc setComputePipelineState:e->p_gdn_l2norm_b];
-        [enc setBuffer:conv_buf offset:conv_off atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
+            // Concurrent O(1) cstate tail copy alongside gdn_recurrence_batch (touches disjoint buffers!)
+            uint32_t tail_p[2] = { B, 1u };
+            [enc setComputePipelineState:e->p_gdn_conv1d_b];
+            [enc setBuffer:qkvz_buf offset:qkvz_off atIndex:0];
+            [enc setBuffer:e->b_gdn_cstate offset:cstate_off atIndex:1];
+            [enc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
+            [enc setBuffer:conv_buf offset:conv_off atIndex:3];
+            [enc setBytes:tail_p length:sizeof(tail_p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else {
+            uint32_t cparams[2] = { B, 0u };
+            [enc setComputePipelineState:e->p_gdn_conv1d_b];
+            [enc setBuffer:qkvz_buf offset:qkvz_off atIndex:0];
+            [enc setBuffer:e->b_gdn_cstate offset:cstate_off atIndex:1];
+            [enc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
+            [enc setBuffer:conv_buf offset:conv_off atIndex:3];
+            [enc setBytes:cparams length:sizeof(cparams) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
+        }
 
         uint64_t S_off = (uint64_t)gdn_idx * 32ULL * 128ULL * 128ULL * sizeof(float);
-        id<MTLBuffer> S_in  = e->b_gdn_S[e->cur_s_buf];
-        id<MTLBuffer> S_out = save_spec_replay ? e->b_gdn_S[1u - e->cur_s_buf] : e->b_gdn_S[e->cur_s_buf];
-        uint32_t rparams[2] = { B, 0u };
+        uint32_t rparams[2] = { B, save_spec_replay ? 2u : 0u }; // 2 = ReplaySSM readonly_state!
         [enc setComputePipelineState:e->p_gdn_recur_b];
         [enc setBuffer:conv_buf offset:conv_off atIndex:0];
         [enc setBuffer:ba_buf   offset:ba_off   atIndex:1];
         [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:2];
         [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:3];
-        [enc setBuffer:S_in  offset:S_off atIndex:4];
-        [enc setBuffer:S_out offset:S_off atIndex:5];
-        [enc setBuffer:e->b_gdn_o offset:0 atIndex:6];
-        [enc setBytes:rparams length:sizeof(rparams) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setBuffer:e->b_gdn_S offset:S_off atIndex:4];
+        [enc setBuffer:e->b_gdn_o offset:0 atIndex:5];
+        [enc setBytes:rparams length:sizeof(rparams) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         enc_barrier(enc);
 
         [enc setComputePipelineState:e->p_gdn_gate_norm_b];
@@ -1763,26 +2870,25 @@ static void encode_layer_body_batch(
             enc_barrier(enc);
         }
 
-        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
-        [enc setComputePipelineState:e->p_qsa_qknorm_rope_b];
-        [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
-        [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
-        [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
-        [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
-        [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
-        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
-        [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
-        [enc setBuffer:e->b_K_cache offset:kv_layer_off atIndex:7];
-        [enc setBuffer:e->b_V_cache offset:kv_layer_off atIndex:8];
-        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
+        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+        uint64_t sc_layer_off = e->kv_q8 ? ((uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
+        encode_qsa_qknorm_rope_kvstore(
+            e, enc, L, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+            kv_layer_off, sc_layer_off, pos0, B, 1u
+        );
 
         if (use_sparse) {
-            run_qsa_sparse_attention_sync(e, cb_io, enc_io, L, qsa_idx, e->b_K_cache, e->b_V_cache, kv_layer_off, pos0, B);
+            run_qsa_sparse_attention_sync_ex(
+                e, cb_io, enc_io, L, qsa_idx,
+                e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                kv_layer_off, sc_layer_off, pos0, B
+            );
             enc = *enc_io;
         } else {
-            encode_qsa_dense_attn(e, enc, e->b_K_cache, e->b_V_cache, kv_layer_off, pos0, B);
+            encode_qsa_dense_attn_ex(
+                e, enc, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                kv_layer_off, sc_layer_off, pos0, B
+            );
         }
 
         encode_gemm_batch(e, enc, L[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u, B);
@@ -1800,27 +2906,10 @@ static void encode_layer_body_batch(
 
     encode_hc_mix_batch_after_norm(e, enc, L[4], L[5], 1u, B);
 
-    // Concurrent: MoE router GEMM AND Shared Expert gate+up+SwiGLU!
-    encode_gemm_batch(e, enc, L[6], e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u, B);
-    if (B >= 32u) {
-        encode_gemm_batch(e, enc, L[11], e->b_cur, 0, e->b_shexp_g, 0, 2048u, 512u, B);
-        encode_gemm_batch(e, enc, L[12], e->b_cur, 0, e->b_shexp_u, 0, 2048u, 512u, B);
-        enc_barrier(enc);
-        uint32_t shexp_n = 512u * B;
-        [enc setComputePipelineState:e->p_swiglu];
-        [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
-        [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
-        [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
-        [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(shexp_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setComputePipelineState:e->p_moe_router_b];
-        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
-        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
-        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        enc_barrier(enc);
-        encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
-    } else {
+    // Concurrent: MoE router AND Shared Expert gate+up+SwiGLU!
+    id<MTLComputePipelineState> r_pso = (B <= MALM_MAX_SPEC_M) ? fused_router_pso(e, L[6]) : nil;
+    if (r_pso) {
+        encode_moe_router_fused(e, enc, r_pso, L[6], B);
         [enc setComputePipelineState:e->p_shexp_gate_up_q8_b];
         [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
         [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
@@ -1830,72 +2919,7 @@ static void encode_layer_body_batch(
         [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         enc_barrier(enc);
 
-        [enc setComputePipelineState:e->p_moe_router_b];
-        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
-        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
-        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
-        enc_barrier(enc);
-    }
-
-    if (B >= 64u && e->p_moe_group_b256 && e->p_moe_gate_up_iq4xs_sg8_g &&
-        e->p_moe_down_q4k_noat_g && e->p_moe_reduce_top8_b && e->b_moe_h_down) {
-        // Sprint I: Zero-Atomic sg8 Grouped MoE Prefill (1.25x-1.40x faster at B=64..256!)
-        uint32_t n_pairs = B * 8u;
-        [enc setComputePipelineState:e->p_moe_group_b256];
-        [enc setBuffer:e->b_top_ids         offset:0 atIndex:0];
-        [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:1];
-        [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:2];
-        [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:3];
-        [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:4];
-        [enc setBytes:&n_pairs length:sizeof(n_pairs) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-
-        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_sg8_g];
-        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
-        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
-        [enc setBuffer:e->b_cur             offset:0 atIndex:2];
-        [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:3];
-        [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:4];
-        [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:5];
-        [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:6];
-        [enc setBuffer:e->b_moe_h           offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
-
-        if (B >= 96u && e->p_moe_down_q4k_sg16_h16_g) {
-            [enc setComputePipelineState:e->p_moe_down_q4k_sg16_h16_g];
-            [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
-            [enc setBuffer:e->b_moe_h           offset:0 atIndex:1];
-            [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:2];
-            [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:3];
-            [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:4];
-            [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:5];
-            [enc setBuffer:e->b_moe_h_down      offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else {
-            [enc setComputePipelineState:e->p_moe_down_q4k_noat_g];
-            [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
-            [enc setBuffer:e->b_moe_h           offset:0 atIndex:1];
-            [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:2];
-            [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:3];
-            [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:4];
-            [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:5];
-            [enc setBuffer:e->b_moe_h_down      offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        }
-        enc_barrier(enc);
-
-        [enc setComputePipelineState:e->p_moe_reduce_top8_b];
-        [enc setBuffer:e->b_moe_h_down offset:0 atIndex:0];
-        [enc setBuffer:e->b_top_w      offset:0 atIndex:1];
-        [enc setBuffer:e->b_sub_out    offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(2048u / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-    } else {
-        // Batched IQ4_XS + Q4_K MoE (optimal for small B=2..63 where SLC deduplicates hot experts!)
+        // Concurrent: MoE Gate+Up+SwiGLU (top_ids ready!) || Shared Expert Down (saves 40 barriers/verify pass!)
         [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
         [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
         [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
@@ -1903,6 +2927,7 @@ static void encode_layer_body_batch(
         [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
         [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
         enc_barrier(enc);
 
         [enc setComputePipelineState:e->p_moe_down_q4k_b];
@@ -1913,6 +2938,120 @@ static void encode_layer_body_batch(
         [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         enc_barrier(enc);
+    } else {
+        encode_gemm_batch(e, enc, L[6], e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u, B);
+        if (B >= 32u) {
+            encode_gemm_batch(e, enc, L[11], e->b_cur, 0, e->b_shexp_g, 0, 2048u, 512u, B);
+            encode_gemm_batch(e, enc, L[12], e->b_cur, 0, e->b_shexp_u, 0, 2048u, 512u, B);
+            enc_barrier(enc);
+            uint32_t shexp_n = 512u * B;
+            [enc setComputePipelineState:e->p_swiglu];
+            [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
+            [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
+            [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
+            [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(shexp_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:e->p_moe_router_b];
+            [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+            [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+            [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
+            encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
+        } else {
+            [enc setComputePipelineState:e->p_shexp_gate_up_q8_b];
+            [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
+            [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
+            [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+            [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
+            [enc setBytes:&B length:sizeof(B) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_moe_router_b];
+            [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+            [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+            [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
+            enc_barrier(enc);
+        }
+
+        if (B >= 64u && e->p_moe_group_b256 && e->p_moe_gate_up_iq4xs_sg8_g &&
+            e->p_moe_down_q4k_noat_g && e->p_moe_reduce_top8_b && e->b_moe_h_down) {
+            // Sprint I: Zero-Atomic sg8 Grouped MoE Prefill (1.25x-1.40x faster at B=64..256!)
+            uint32_t n_pairs = B * 8u;
+            [enc setComputePipelineState:e->p_moe_group_b256];
+            [enc setBuffer:e->b_top_ids         offset:0 atIndex:0];
+            [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:1];
+            [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:2];
+            [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:3];
+            [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:4];
+            [enc setBytes:&n_pairs length:sizeof(n_pairs) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_sg8_g];
+            [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+            [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+            [enc setBuffer:e->b_cur             offset:0 atIndex:2];
+            [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:3];
+            [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:4];
+            [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:5];
+            [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:6];
+            [enc setBuffer:e->b_moe_h           offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+
+            if (B >= 96u && e->p_moe_down_q4k_sg16_h16_g) {
+                [enc setComputePipelineState:e->p_moe_down_q4k_sg16_h16_g];
+                [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+                [enc setBuffer:e->b_moe_h           offset:0 atIndex:1];
+                [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:2];
+                [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:3];
+                [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:4];
+                [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:5];
+                [enc setBuffer:e->b_moe_h_down      offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:e->p_moe_down_q4k_noat_g];
+                [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+                [enc setBuffer:e->b_moe_h           offset:0 atIndex:1];
+                [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:2];
+                [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:3];
+                [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:4];
+                [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:5];
+                [enc setBuffer:e->b_moe_h_down      offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_moe_reduce_top8_b];
+            [enc setBuffer:e->b_moe_h_down offset:0 atIndex:0];
+            [enc setBuffer:e->b_top_w      offset:0 atIndex:1];
+            [enc setBuffer:e->b_sub_out    offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(2048u / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+        } else {
+            // Batched IQ4_XS + Q4_K MoE (optimal for small B=2..63 where SLC deduplicates hot experts!)
+            [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
+            [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+            [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+            [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+            [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+            [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_moe_down_q4k_b];
+            [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+            [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
+            [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+            [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
+            [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            enc_barrier(enc);
+        }
     }
 
     [enc setComputePipelineState:e->p_ffn_shexp_comb_norm_b];
@@ -1979,28 +3118,26 @@ static void encode_mtp_step_in_cb(
         enc_barrier(enc);
     }
 
-    [enc setComputePipelineState:e->p_qsa_qknorm_rope];
-    [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
-    [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
-    [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
-    [enc setBuffer:e->slabs[L40[17].slab_idx] offset:L40[17].offset atIndex:3];
-    [enc setBuffer:e->slabs[L40[18].slab_idx] offset:L40[18].offset atIndex:4];
-    [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
-    [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
-    [enc setBuffer:e->b_mtp_K_cache offset:0 atIndex:7];
-    [enc setBuffer:e->b_mtp_V_cache offset:0 atIndex:8];
-    [enc setBytes:&pos length:sizeof(pos) atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    enc_barrier(enc);
+    encode_qsa_qknorm_rope_kvstore(
+        e, enc, L40, e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+        0ULL, 0ULL, pos, 1u, 0u
+    );
 
     // KV-catch-up-only mode (prefill & post-accept): K/V + Indexer are now updated; skip attn/FFN/MoE!
     if (!compute_draft_token) return;
 
     if (use_sparse) {
-        run_qsa_sparse_attention_sync(e, cb_io, enc_io, L40, 10u, e->b_mtp_K_cache, e->b_mtp_V_cache, 0ULL, pos, 1u);
+        run_qsa_sparse_attention_sync_ex(
+            e, cb_io, enc_io, L40, 10u,
+            e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+            0ULL, 0ULL, pos, 1u
+        );
         enc = *enc_io;
     } else {
-        encode_qsa_dense_attn(e, enc, e->b_mtp_K_cache, e->b_mtp_V_cache, 0ULL, pos, 1u);
+        encode_qsa_dense_attn_ex(
+            e, enc, e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+            0ULL, 0ULL, pos, 1u
+        );
     }
 
     encode_gemv(e, enc, L40[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u);
@@ -2019,43 +3156,77 @@ static void encode_mtp_step_in_cb(
     encode_hc_mix_after_norm(e, enc, L40[4], L40[5], 1u);
 
     // 6. blk.40 MoE (Q5_K routed experts) + Shared Expert (Q5_K)
-    encode_gemv(e, enc, L40[6],  e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u);
-    encode_gemv(e, enc, L40[11], e->b_cur, 0, e->b_shexp_g,       0, 2048u, 512u);
-    encode_gemv(e, enc, L40[12], e->b_cur, 0, e->b_shexp_u,       0, 2048u, 512u);
-    enc_barrier(enc);
+    id<MTLComputePipelineState> r40_pso = fused_router_pso(e, L40[6]);
+    if (r40_pso) {
+        encode_moe_router_fused(e, enc, r40_pso, L40[6], 1u);
+        encode_gemv(e, enc, L40[11], e->b_cur, 0, e->b_shexp_g, 0, 2048u, 512u);
+        encode_gemv(e, enc, L40[12], e->b_cur, 0, e->b_shexp_u, 0, 2048u, 512u);
+        enc_barrier(enc);
 
-    uint32_t shexp_n = 512u;
-    [enc setComputePipelineState:e->p_moe_router];
-    [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
-    [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
-    [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    [enc setComputePipelineState:e->p_swiglu];
-    [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
-    [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
-    [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
-    [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    enc_barrier(enc);
+        uint32_t shexp_n = 512u;
+        [enc setComputePipelineState:e->p_swiglu];
+        [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
+        [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
+        [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:e->p_moe_gate_up_q5k];
+        [enc setBuffer:e->slabs[L40[7].slab_idx] offset:L40[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L40[8].slab_idx] offset:L40[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 2u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
 
-    encode_gemv(e, enc, L40[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
-    [enc setComputePipelineState:e->p_moe_gate_up_q5k];
-    [enc setBuffer:e->slabs[L40[7].slab_idx] offset:L40[7].offset atIndex:0];
-    [enc setBuffer:e->slabs[L40[8].slab_idx] offset:L40[8].offset atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
-    [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(512u / 2u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_barrier(enc);
+        encode_gemv(e, enc, L40[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
+        [enc setComputePipelineState:e->p_moe_down_q5k];
+        [enc setBuffer:e->slabs[L40[9].slab_idx] offset:L40[9].offset atIndex:0];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
+        [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+    } else {
+        encode_gemv(e, enc, L40[6],  e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u);
+        encode_gemv(e, enc, L40[11], e->b_cur, 0, e->b_shexp_g,       0, 2048u, 512u);
+        encode_gemv(e, enc, L40[12], e->b_cur, 0, e->b_shexp_u,       0, 2048u, 512u);
+        enc_barrier(enc);
 
-    [enc setComputePipelineState:e->p_moe_down_q5k];
-    [enc setBuffer:e->slabs[L40[9].slab_idx] offset:L40[9].offset atIndex:0];
-    [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
-    [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
-    [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
-    [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(2048u / 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_barrier(enc);
+        uint32_t shexp_n = 512u;
+        [enc setComputePipelineState:e->p_moe_router];
+        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setComputePipelineState:e->p_swiglu];
+        [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
+        [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
+        [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+
+        encode_gemv(e, enc, L40[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u);
+        [enc setComputePipelineState:e->p_moe_gate_up_q5k];
+        [enc setBuffer:e->slabs[L40[7].slab_idx] offset:L40[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L40[8].slab_idx] offset:L40[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 2u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_moe_down_q5k];
+        [enc setBuffer:e->slabs[L40[9].slab_idx] offset:L40[9].offset atIndex:0];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
+        [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+    }
 
     // 7. Post-FFN combine + optional blk.40.nextn.hc_head_norm!
     uint32_t do_head = compute_draft_token ? 1u : 0u;
@@ -2074,10 +3245,13 @@ static void encode_mtp_step_in_cb(
 
     if (compute_draft_token) {
         encode_hc_mix_after_norm(e, enc, e->refs[15], e->refs[16], 0u);
-        uint32_t vocab = 248320u;
+        uint32_t vocab = MALM_FULL_VOCAB;
         if (e->use_draft_shortlist) {
             vocab = MALM_DRAFT_VOCAB;
-            uint32_t dims[2] = { 2048u, vocab };
+            // Reuse rows [0..81919] + [248040..248167] directly from the 248K certified sketch when active!
+            uint32_t n_base    = e->use_certified_lm ? MALM_DRAFT_VOCAB_BASE : vocab;
+            uint32_t spec_base = e->use_certified_lm ? MALM_DRAFT_VOCAB_SPEC_BASE : vocab;
+            uint32_t dims[4]   = { 2048u, vocab, n_base, spec_base };
             [enc setComputePipelineState:e->p_gemv_q4_0_soa];
             [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
             [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
@@ -2105,6 +3279,130 @@ static void encode_mtp_step_in_cb(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_barrier(enc);
     }
+}
+
+// ============================================================================
+// Sprint M: Certified Two-Stage Exact 248K Greedy LM Head (B = 1..7, Zero CPU Sync!)
+// ============================================================================
+
+static void encode_certified_lm_head(
+    MalmQwen4Engine *e,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> x_buf,
+    uint64_t x_off,
+    uint32_t B
+) {
+    const uint32_t K = 2048u;
+    const uint32_t vocab = MALM_FULL_VOCAB;
+    const uint32_t cap = MALM_CERT_SURV_CAP;
+
+    uint32_t xcfg[2] = { K, cap };
+    [enc setComputePipelineState:e->p_cert_xnorm];
+    [enc setBuffer:x_buf              offset:x_off atIndex:0];
+    [enc setBuffer:e->b_cert_xnorm    offset:0 atIndex:1];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:2];
+    [enc setBytes:xcfg length:sizeof(xcfg) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    if (B == 1u) {
+        uint32_t dims[4] = { K, vocab, vocab, vocab };
+        [enc setComputePipelineState:e->p_gemv_q4_0_soa];
+        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+        [enc setBuffer:x_buf            offset:x_off atIndex:2];
+        [enc setBuffer:e->b_logits      offset:0 atIndex:3];
+        [enc setBytes:dims length:sizeof(dims) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((vocab + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (B <= 3u) {
+        uint32_t dims[4] = { K, vocab, B, 0u };
+        [enc setComputePipelineState:e->p_gemm_q4_0_b3];
+        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+        [enc setBuffer:x_buf            offset:x_off atIndex:2];
+        [enc setBuffer:e->b_logits      offset:0 atIndex:3];
+        [enc setBytes:dims length:sizeof(dims) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((vocab + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        uint32_t dims[4] = { K, vocab, B, 0u };
+        [enc setComputePipelineState:e->p_gemm_q4_0_sg8];
+        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+        [enc setBuffer:x_buf            offset:x_off atIndex:2];
+        [enc setBuffer:e->b_logits      offset:0 atIndex:3];
+        [enc setBytes:dims length:sizeof(dims) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((vocab + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    enc_barrier(enc);
+
+    [enc setComputePipelineState:e->p_argmax1_b];
+    [enc setBuffer:e->b_logits  offset:0 atIndex:0];
+    [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
+    [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
+    [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_barrier(enc);
+
+    [enc setComputePipelineState:e->p_cert_lb_top4];
+    [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
+    [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
+    [enc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:2];
+    [enc setBuffer:x_buf            offset:x_off atIndex:3];
+    [enc setBuffer:e->b_cert_lb_val offset:0 atIndex:4];
+    [enc setBuffer:e->b_cert_lb_idx offset:0 atIndex:5];
+    [enc setBytes:&K length:sizeof(K) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_barrier(enc);
+
+    uint32_t c_cfg[2] = { vocab, cap };
+    [enc setComputePipelineState:e->p_cert_collect];
+    [enc setBuffer:e->b_logits        offset:0 atIndex:0];
+    [enc setBuffer:e->b_lm_sketch_err offset:0 atIndex:1];
+    [enc setBuffer:e->b_cert_xnorm    offset:0 atIndex:2];
+    [enc setBuffer:e->b_cert_lb_val   offset:0 atIndex:3];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:4];
+    [enc setBuffer:e->b_cert_surv_ids offset:0 atIndex:5];
+    [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_barrier(enc);
+
+    uint32_t i_cfg[4] = { B, vocab, cap, 0u };
+    [enc setComputePipelineState:e->p_cert_prep_ind];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:0];
+    [enc setBuffer:e->b_cert_indirect offset:0 atIndex:1];
+    [enc setBytes:i_cfg length:sizeof(i_cfg) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    enc_barrier(enc);
+
+    uint32_t s_cfg[2] = { K, cap };
+    [enc setComputePipelineState:e->p_cert_q6k_surv];
+    [enc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+    [enc setBuffer:x_buf              offset:x_off atIndex:1];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:2];
+    [enc setBuffer:e->b_cert_surv_ids offset:0 atIndex:3];
+    [enc setBuffer:e->b_cert_surv_val offset:0 atIndex:4];
+    [enc setBytes:s_cfg length:sizeof(s_cfg) atIndex:5];
+    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_cert_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    uint32_t f_cfg[4] = { K, vocab, cap, 0u };
+    [enc setComputePipelineState:e->p_cert_q6k_fall];
+    [enc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+    [enc setBuffer:x_buf              offset:x_off atIndex:1];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:2];
+    [enc setBuffer:e->b_logits        offset:0 atIndex:3];
+    [enc setBytes:f_cfg length:sizeof(f_cfg) atIndex:4];
+    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_cert_indirect indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_barrier(enc);
+
+    [enc setComputePipelineState:e->p_cert_final_arg];
+    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:0];
+    [enc setBuffer:e->b_cert_surv_ids offset:0 atIndex:1];
+    [enc setBuffer:e->b_cert_surv_val offset:0 atIndex:2];
+    [enc setBuffer:e->b_logits        offset:0 atIndex:3];
+    [enc setBuffer:e->b_cert_lb_val   offset:0 atIndex:4];
+    [enc setBuffer:e->b_cert_lb_idx   offset:0 atIndex:5];
+    [enc setBuffer:e->b_out_tok       offset:0 atIndex:6];
+    [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 // ============================================================================
@@ -2179,24 +3477,28 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
 
         if (compute_logits) {
             encode_hc_mix_after_norm(e, enc, e->refs[2], e->refs[3], 0u);
-            encode_gemv(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u);
-            enc_barrier(enc);
-
-            if (e->temperature <= 0.0f) {
-                uint32_t vocab = 248320u;
-                [enc setComputePipelineState:e->p_argmax1];
-                [enc setBuffer:e->b_logits  offset:0 atIndex:0];
-                [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
-                [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
-                [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (e->use_certified_lm && e->temperature <= 0.0f) {
+                encode_certified_lm_head(e, enc, e->b_cur, 0ULL, 1u);
+            } else {
+                encode_gemv(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u);
                 enc_barrier(enc);
 
-                [enc setComputePipelineState:e->p_argmax2];
-                [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
-                [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
-                [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (e->temperature <= 0.0f) {
+                    uint32_t vocab = 248320u;
+                    [enc setComputePipelineState:e->p_argmax1];
+                    [enc setBuffer:e->b_logits  offset:0 atIndex:0];
+                    [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
+                    [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
+                    [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc_barrier(enc);
+
+                    [enc setComputePipelineState:e->p_argmax2];
+                    [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
+                    [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
+                    [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
         }
 
@@ -2207,6 +3509,7 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         if (cb.error) {
             e->last_cb_error = 1u;
             e->live_len = 0u;
+            sync_draft_history_reset(e);
             fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
             return 0xFFFFFFFFu;
         }
@@ -2214,8 +3517,10 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         if (e->live_tokens && pos == e->live_len && pos < e->max_ctx) {
             e->live_tokens[pos] = token_id;
             e->live_len = pos + 1u;
+            sync_draft_history_append(e, pos, 1u);
         } else {
             e->live_len = 0u;
+            sync_draft_history_reset(e);
         }
 
         if (compute_logits) {
@@ -2319,44 +3624,52 @@ static void run_trunk_batch_internal(
         // Compute logits ONLY for the last token (index B - 1)
         encode_hc_mix_batch_after_norm(e, enc, e->refs[2], e->refs[3], 0u, B);
         uint64_t last_cur_off = (uint64_t)(B - 1u) * 2048ULL * sizeof(float);
-        encode_gemv(e, enc, e->refs[4], e->b_cur, last_cur_off, e->b_logits, 0, 2048u, 248320u);
-        enc_barrier(enc);
-        if (e->temperature <= 0.0f) {
-            uint32_t vocab = 248320u;
-            [enc setComputePipelineState:e->p_argmax1];
-            [enc setBuffer:e->b_logits  offset:0 atIndex:0];
-            [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
-            [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
-            [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (e->use_certified_lm && e->temperature <= 0.0f) {
+            encode_certified_lm_head(e, enc, e->b_cur, last_cur_off, 1u);
+        } else {
+            encode_gemv(e, enc, e->refs[4], e->b_cur, last_cur_off, e->b_logits, 0, 2048u, 248320u);
             enc_barrier(enc);
+            if (e->temperature <= 0.0f) {
+                uint32_t vocab = 248320u;
+                [enc setComputePipelineState:e->p_argmax1];
+                [enc setBuffer:e->b_logits  offset:0 atIndex:0];
+                [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
+                [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
+                [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc_barrier(enc);
 
-            [enc setComputePipelineState:e->p_argmax2];
-            [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
-            [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
-            [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:e->p_argmax2];
+                [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
+                [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
+                [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
     } else if (logits_mode == 2u) {
         // Compute logits + GPU argmax for ALL B tokens (B <= MALM_MAX_SPEC_M = 7)
         encode_hc_mix_batch_after_norm(e, enc, e->refs[2], e->refs[3], 0u, B);
-        encode_gemm_batch(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u, B);
-        enc_barrier(enc);
+        if (e->use_certified_lm && e->temperature <= 0.0f && B <= MALM_MAX_SPEC_M) {
+            encode_certified_lm_head(e, enc, e->b_cur, 0ULL, B);
+        } else {
+            encode_gemm_batch(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u, B);
+            enc_barrier(enc);
 
-        uint32_t vocab = 248320u;
-        [enc setComputePipelineState:e->p_argmax1_b];
-        [enc setBuffer:e->b_logits  offset:0 atIndex:0];
-        [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
-        [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
-        [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
+            uint32_t vocab = 248320u;
+            [enc setComputePipelineState:e->p_argmax1_b];
+            [enc setBuffer:e->b_logits  offset:0 atIndex:0];
+            [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
+            [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
+            [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
 
-        [enc setComputePipelineState:e->p_argmax2_b];
-        [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
-        [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
-        [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:e->p_argmax2_b];
+            [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
+            [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
+            [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
 
     [enc endEncoding];
@@ -2433,19 +3746,10 @@ static void encode_mtp_kv_catchup_batch_in_cb(
     }
 
     // 5. Store K_rot & V into b_mtp_K_cache / b_mtp_V_cache for all B positions [pos0 .. pos0+B-1]
-    [enc setComputePipelineState:e->p_qsa_qknorm_rope_b];
-    [enc setBuffer:e->b_Q_full      offset:0 atIndex:0];
-    [enc setBuffer:e->b_K_raw       offset:0 atIndex:1];
-    [enc setBuffer:e->b_V_raw       offset:0 atIndex:2];
-    [enc setBuffer:e->slabs[L40[17].slab_idx] offset:L40[17].offset atIndex:3];
-    [enc setBuffer:e->slabs[L40[18].slab_idx] offset:L40[18].offset atIndex:4];
-    [enc setBuffer:e->b_Q_rot       offset:0 atIndex:5];
-    [enc setBuffer:e->b_G_attn      offset:0 atIndex:6];
-    [enc setBuffer:e->b_mtp_K_cache offset:0 atIndex:7];
-    [enc setBuffer:e->b_mtp_V_cache offset:0 atIndex:8];
-    [enc setBytes:&pos0 length:sizeof(pos0) atIndex:9];
-    [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    enc_barrier(enc);
+    encode_qsa_qknorm_rope_kvstore(
+        e, enc, L40, e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+        0ULL, 0ULL, pos0, B, 1u
+    );
 }
 
 // KV catch-up reads the previous pending row and the trunk rows in b_R.
@@ -2478,6 +3782,7 @@ uint32_t malm_qwen4_prefill_batch(
             fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
                     pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
             e->live_len = 0u;
+            sync_draft_history_reset(e);
             return 0xFFFFFFFFu;
         }
         uint32_t mtp_env_disable = (getenv("MALM_MTP_K") && atoi(getenv("MALM_MTP_K")) == 0) ? 1u : 0u;
@@ -2494,6 +3799,7 @@ uint32_t malm_qwen4_prefill_batch(
             run_trunk_batch_internal(e, tokens + done, chunk, p0, logits_mode, 0u, 0u);
             if (e->last_cb_error) {
                 e->live_len = 0u;
+                sync_draft_history_reset(e);
                 return 0xFFFFFFFFu;
             }
 
@@ -2529,8 +3835,10 @@ uint32_t malm_qwen4_prefill_batch(
         if (e->live_tokens && pos0 == e->live_len && pos0 + n_tokens <= (uint64_t)e->max_ctx) {
             memcpy(e->live_tokens + pos0, tokens, (size_t)n_tokens * sizeof(uint32_t));
             e->live_len = pos0 + (uint32_t)n_tokens;
+            sync_draft_history_append(e, pos0, (uint32_t)n_tokens);
         } else {
             e->live_len = 0u;
+            sync_draft_history_reset(e);
         }
 
         if (compute_last_logits) {
@@ -2564,6 +3872,92 @@ static void evict_slot(MalmQwen4Engine *e, uint32_t idx) {
     free_prefix_slot(s);
 }
 
+static inline uint32_t prefix_round_cap(uint32_t len) {
+    return (len + 255u) & ~255u;
+}
+
+static size_t prefix_slot_bytes_for_cap(MalmQwen4Engine *e, uint32_t cap) {
+    size_t tok_bytes = (size_t)cap * sizeof(uint32_t);
+    size_t S_bytes   = e->b_gdn_S.length;
+    size_t cs_bytes  = e->b_gdn_cstate.length;
+    size_t ple_bytes = e->b_ple_hist.length;
+    size_t mtp_bytes = e->b_mtp_h_pending.length;
+    size_t kv_1l     = (size_t)cap * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+    size_t sc_1l     = e->kv_q8 ? ((size_t)cap * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
+    uint32_t has_idx = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
+    size_t idx_raw   = has_idx ? (11ULL * 3ULL * 128ULL * sizeof(float)) : 0ULL;
+    size_t idx_pl_1l = has_idx ? ((size_t)(cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+    return tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
+           22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l;
+}
+
+static int prefix_realloc_buf(void **ptr, size_t new_bytes) {
+    void *q = realloc(*ptr, new_bytes);
+    if (!q) return 0;
+    *ptr = q;
+    return 1;
+}
+
+static int prefix_grow_slot_cap(MalmQwen4Engine *e, MalmPrefixSlot *dst, uint32_t new_cap) {
+    size_t tok_bytes = (size_t)new_cap * sizeof(uint32_t);
+    size_t kv_1l     = (size_t)new_cap * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+    size_t sc_1l     = e->kv_q8 ? ((size_t)new_cap * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
+    uint32_t has_idx = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
+    size_t idx_pl_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+
+    if (!prefix_realloc_buf((void **)&dst->tokens, tok_bytes)) return 0;
+    for (uint32_t l = 0; l < 10u; ++l) {
+        if (!prefix_realloc_buf(&dst->K_cache[l], kv_1l)) return 0;
+        if (!prefix_realloc_buf(&dst->V_cache[l], kv_1l)) return 0;
+        if (sc_1l) {
+            if (!prefix_realloc_buf(&dst->K_scales[l], sc_1l)) return 0;
+            if (!prefix_realloc_buf(&dst->V_scales[l], sc_1l)) return 0;
+        }
+    }
+    if (!prefix_realloc_buf(&dst->mtp_K_cache, kv_1l)) return 0;
+    if (!prefix_realloc_buf(&dst->mtp_V_cache, kv_1l)) return 0;
+    if (sc_1l) {
+        if (!prefix_realloc_buf(&dst->mtp_K_scales, sc_1l)) return 0;
+        if (!prefix_realloc_buf(&dst->mtp_V_scales, sc_1l)) return 0;
+    }
+    if (has_idx) {
+        for (uint32_t l = 0; l < 11u; ++l) {
+            if (!prefix_realloc_buf(&dst->idx_k_pool[l], idx_pl_1l)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int prefix_evict_until_fits(
+    MalmQwen4Engine *e,
+    size_t extra_bytes,
+    size_t max_bytes,
+    uint32_t is_sys_anchor,
+    int32_t target,
+    int32_t protected_slot
+) {
+    while (e->prefix_cache_bytes + extra_bytes > max_bytes) {
+        int32_t vic = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            MalmPrefixSlot *s = &e->prefix_slots[i];
+            if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
+            if (!is_sys_anchor && s->is_sys_anchor) continue;
+            if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
+        }
+        if (vic < 0) {
+            for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+                MalmPrefixSlot *s = &e->prefix_slots[i];
+                if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
+                if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
+            }
+        }
+        if (vic < 0) return 0;
+        evict_slot(e, (uint32_t)vic);
+    }
+    return 1;
+}
+
 static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor, int32_t protected_slot) {
     if (!e->live_tokens || e->live_len < 64u || e->live_len > e->max_ctx || e->last_cb_error) return;
     uint32_t len = e->live_len;
@@ -2578,32 +3972,29 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         }
     }
 
-    // 2. Compute compact pageable CPU memory needed for `len` tokens.
-    //    Only the trailing `len & 3u` unpooled raw indexer K tokens are needed (saves up to 176 MiB at 32K!).
-    size_t tok_bytes  = (size_t)len * sizeof(uint32_t);
-    size_t S_bytes    = e->b_gdn_S[0].length;
+    size_t S_bytes    = e->b_gdn_S.length;
     size_t cs_bytes   = e->b_gdn_cstate.length;
     size_t ple_bytes  = e->b_ple_hist.length;
     size_t mtp_bytes  = e->b_mtp_h_pending.length;
-    size_t kv_1l      = (size_t)len * 2ULL * 256ULL * sizeof(uint16_t);
-    uint32_t raw_rem  = (e->has_indexer && e->max_ctx > 2051u) ? (len & 3u) : 0u;
-    size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
-    size_t n_pool     = (size_t)(len >> 2);
-    size_t idx_pl_1l  = (e->has_indexer && e->max_ctx > 2051u && n_pool > 0u) ? (n_pool * 128ULL * sizeof(float)) : 0ULL;
-    size_t need_bytes = tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
-                        22ULL * kv_1l + 11ULL * idx_raw_1l + 11ULL * idx_pl_1l;
+    uint32_t has_idx  = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
+    uint32_t raw_rem  = has_idx ? (len & 3u) : 0u;
+    size_t kv_tok_sz  = 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t)); // 512 B (Q8) or 1024 B (FP16)
+    size_t sc_tok_sz  = e->kv_q8 ? (2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;             // 32 B (Q8) or 0 B (FP16)
+    size_t kv_stride  = (size_t)e->max_ctx * kv_tok_sz;
+    size_t sc_stride  = (size_t)e->max_ctx * sc_tok_sz;
+    size_t pl_stride  = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+    size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+    size_t raw_slot_s = 3ULL * 128ULL * sizeof(float);
 
-    // Enforce total pageable CPU budget BEFORE evicting anything!
     size_t max_bytes = MALM_PREFIX_MAX_BYTES;
     const char *env_mb = getenv("MALM_CACHE_MAX_MB");
     if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
-    size_t prot_bytes = (protected_slot >= 0 && protected_slot < MALM_PREFIX_SLOTS)
+    size_t prot_bytes = (protected_slot >= 0 && protected_slot < (int32_t)MALM_PREFIX_SLOTS)
         ? e->prefix_slots[protected_slot].bytes_used : 0ULL;
-    if (need_bytes + prot_bytes > max_bytes) return;
 
-    // 3. Choose target slot: if saving a non-anchor turn, update the longest non-anchor prefix of this same
-    //    conversation in-place (never touching `protected_slot`, and never overwriting a pre-</think> turn
-    //    checkpoint with a post-</think> live tail that would miss on <think>-stripped follow-ups!).
+    // 2. Choose target slot: if saving a non-anchor turn, update the longest non-anchor prefix of this same
+    //    conversation IN-PLACE via incremental delta-copy (never touching `protected_slot`, and never
+    //    overwriting a pre-</think> turn checkpoint with a post-</think> live tail!).
     int32_t target = -1;
     if (!is_sys_anchor) {
         uint32_t best_len = 0u;
@@ -2622,141 +4013,298 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
             }
         }
     }
-    if (target < 0) target = find_lru_victim_slot(e, 1u, protected_slot);
+
+    // 3A. In-place incremental delta-copy path: reuse buffers & copy ONLY [old_len .. len-1]!
+    if (target >= 0) {
+        MalmPrefixSlot *dst = &e->prefix_slots[target];
+        uint32_t old_len = dst->len;
+        uint32_t new_cap = (len <= dst->cap) ? dst->cap : prefix_round_cap(len);
+        size_t new_bytes = prefix_slot_bytes_for_cap(e, new_cap);
+        if (new_bytes + prot_bytes > max_bytes) return;
+
+        size_t grow_bytes = (new_bytes > dst->bytes_used) ? (new_bytes - dst->bytes_used) : 0ULL;
+        if (grow_bytes > 0ULL &&
+            !prefix_evict_until_fits(e, grow_bytes, max_bytes, is_sys_anchor, target, protected_slot)) {
+            return;
+        }
+
+        if (new_cap > dst->cap) {
+            if (!prefix_grow_slot_cap(e, dst, new_cap)) {
+                evict_slot(e, (uint32_t)target);
+                return;
+            }
+            if (e->prefix_cache_bytes >= dst->bytes_used) e->prefix_cache_bytes -= dst->bytes_used;
+            else e->prefix_cache_bytes = 0ULL;
+            dst->bytes_used = new_bytes;
+            dst->cap = new_cap;
+            e->prefix_cache_bytes += new_bytes;
+        }
+
+        uint32_t delta_len = len - old_len;
+        memcpy(dst->tokens + old_len, e->live_tokens + old_len, (size_t)delta_len * sizeof(uint32_t));
+        memcpy(dst->gdn_S, e->b_gdn_S.contents, S_bytes);
+        memcpy(dst->gdn_cstate, e->b_gdn_cstate.contents, cs_bytes);
+        memcpy(dst->ple_hist, e->b_ple_hist.contents, ple_bytes);
+        memcpy(dst->mtp_h_pending, e->b_mtp_h_pending.contents, mtp_bytes);
+        if (e->engram) malm_engram_save_state(e->engram, dst->engram);
+
+        size_t kv_off   = (size_t)old_len * kv_tok_sz;
+        size_t kv_delta = (size_t)delta_len * kv_tok_sz;
+        const uint8_t *srcK = (const uint8_t *)e->b_K_cache.contents;
+        const uint8_t *srcV = (const uint8_t *)e->b_V_cache.contents;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            memcpy((uint8_t *)dst->K_cache[l] + kv_off, srcK + (size_t)l * kv_stride + kv_off, kv_delta);
+            memcpy((uint8_t *)dst->V_cache[l] + kv_off, srcV + (size_t)l * kv_stride + kv_off, kv_delta);
+        }
+        size_t copied_kv = 20ULL * kv_delta;
+        if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
+            memcpy((uint8_t *)dst->mtp_K_cache + kv_off, (const uint8_t *)e->b_mtp_K_cache.contents + kv_off, kv_delta);
+            memcpy((uint8_t *)dst->mtp_V_cache + kv_off, (const uint8_t *)e->b_mtp_V_cache.contents + kv_off, kv_delta);
+            copied_kv += 2ULL * kv_delta;
+        } else {
+            size_t kv_full = (size_t)len * kv_tok_sz;
+            memcpy(dst->mtp_K_cache, e->b_mtp_K_cache.contents, kv_full);
+            memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_full);
+            copied_kv += 2ULL * kv_full;
+        }
+        if (sc_tok_sz) {
+            size_t sc_off   = (size_t)old_len * sc_tok_sz;
+            size_t sc_delta = (size_t)delta_len * sc_tok_sz;
+            const uint8_t *srcKs = (const uint8_t *)e->b_K_scales.contents;
+            const uint8_t *srcVs = (const uint8_t *)e->b_V_scales.contents;
+            for (uint32_t l = 0; l < 10u; ++l) {
+                memcpy((uint8_t *)dst->K_scales[l] + sc_off, srcKs + (size_t)l * sc_stride + sc_off, sc_delta);
+                memcpy((uint8_t *)dst->V_scales[l] + sc_off, srcVs + (size_t)l * sc_stride + sc_off, sc_delta);
+            }
+            copied_kv += 20ULL * sc_delta;
+            if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
+                memcpy((uint8_t *)dst->mtp_K_scales + sc_off, (const uint8_t *)e->b_mtp_K_scales.contents + sc_off, sc_delta);
+                memcpy((uint8_t *)dst->mtp_V_scales + sc_off, (const uint8_t *)e->b_mtp_V_scales.contents + sc_off, sc_delta);
+                copied_kv += 2ULL * sc_delta;
+            } else {
+                size_t sc_full = (size_t)len * sc_tok_sz;
+                memcpy(dst->mtp_K_scales, e->b_mtp_K_scales.contents, sc_full);
+                memcpy(dst->mtp_V_scales, e->b_mtp_V_scales.contents, sc_full);
+                copied_kv += 2ULL * sc_full;
+            }
+        }
+
+        if (has_idx && raw_rem > 0u) {
+            size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
+            size_t tail_off   = (size_t)((len - raw_rem) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
+            const uint8_t *srcR = (const uint8_t *)e->b_idx_k_raw_cache.contents;
+            for (uint32_t l = 0; l < 11u; ++l) {
+                memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * raw_slot_s,
+                       srcR + (size_t)l * raw_stride + tail_off,
+                       idx_raw_1l);
+            }
+            copied_kv += 11ULL * idx_raw_1l;
+        }
+        if (has_idx) {
+            uint32_t old_pool = old_len >> 2;
+            uint32_t new_pool = len >> 2;
+            if (new_pool > old_pool) {
+                size_t pl_off   = (size_t)old_pool * 128ULL * sizeof(float);
+                size_t pl_delta = (size_t)(new_pool - old_pool) * 128ULL * sizeof(float);
+                const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
+                for (uint32_t l = 0; l < 11u; ++l) {
+                    memcpy((uint8_t *)dst->idx_k_pool[l] + pl_off,
+                           srcP + (size_t)l * pl_stride + pl_off,
+                           pl_delta);
+                }
+                copied_kv += 11ULL * pl_delta;
+            }
+        }
+
+        dst->len       = len;
+        dst->mtp_ready = e->mtp_ready;
+        dst->last_used = ++e->prefix_lru_tick;
+        e->prefix_delta_saves++;
+        e->prefix_kv_bytes_copied += copied_kv;
+        return;
+    }
+
+    // 3B. New slot / anchor / unrelated conversation: allocate with 256-token rounded capacity.
+    uint32_t new_cap = prefix_round_cap(len);
+    size_t need_bytes = prefix_slot_bytes_for_cap(e, new_cap);
+    if (need_bytes + prot_bytes > max_bytes) return;
+
+    target = find_lru_victim_slot(e, 1u, protected_slot);
     if (target < 0) target = find_lru_victim_slot(e, 0u, protected_slot);
     if (target < 0) return;
 
-    // Evict target first, then enforce total pageable CPU budget without touching `protected_slot`.
     evict_slot(e, (uint32_t)target);
-    while (e->prefix_cache_bytes + need_bytes > max_bytes) {
-        int32_t vic = -1;
-        uint64_t oldest = UINT64_MAX;
-        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
-            MalmPrefixSlot *s = &e->prefix_slots[i];
-            if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
-            if (!is_sys_anchor && s->is_sys_anchor) continue;
-            if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
-        }
-        if (vic < 0) {
-            for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
-                MalmPrefixSlot *s = &e->prefix_slots[i];
-                if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
-                if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
-            }
-        }
-        if (vic < 0) return; // Cannot fit within budget without evicting protected_slot
-        evict_slot(e, (uint32_t)vic);
+    if (!prefix_evict_until_fits(e, need_bytes, max_bytes, is_sys_anchor, target, protected_slot)) {
+        return;
     }
 
     MalmPrefixSlot *dst = &e->prefix_slots[target];
-    dst->tokens        = (uint32_t *)malloc(tok_bytes);
+    size_t tok_cap_bytes = (size_t)new_cap * sizeof(uint32_t);
+    size_t kv_cap_1l     = (size_t)new_cap * kv_tok_sz;
+    size_t sc_cap_1l     = (size_t)new_cap * sc_tok_sz;
+    size_t idx_pl_cap_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+
+    int ok = 1;
+    dst->tokens        = (uint32_t *)malloc(tok_cap_bytes);
     dst->gdn_S         = malloc(S_bytes);
     dst->gdn_cstate    = malloc(cs_bytes);
     dst->ple_hist      = malloc(ple_bytes);
     dst->mtp_h_pending = malloc(mtp_bytes);
-    dst->K_cache       = malloc(10ULL * kv_1l);
-    dst->V_cache       = malloc(10ULL * kv_1l);
-    dst->mtp_K_cache   = malloc(kv_1l);
-    dst->mtp_V_cache   = malloc(kv_1l);
-    dst->idx_k_raw     = idx_raw_1l ? malloc(11ULL * idx_raw_1l) : NULL;
-    dst->idx_k_pool    = idx_pl_1l  ? malloc(11ULL * idx_pl_1l)  : NULL;
+    dst->mtp_K_cache   = malloc(kv_cap_1l);
+    dst->mtp_V_cache   = malloc(kv_cap_1l);
+    if (sc_cap_1l) {
+        dst->mtp_K_scales = malloc(sc_cap_1l);
+        dst->mtp_V_scales = malloc(sc_cap_1l);
+    }
     if (!dst->tokens || !dst->gdn_S || !dst->gdn_cstate || !dst->ple_hist || !dst->mtp_h_pending ||
-        !dst->K_cache || !dst->V_cache || !dst->mtp_K_cache || !dst->mtp_V_cache ||
-        (idx_raw_1l && !dst->idx_k_raw) || (idx_pl_1l && !dst->idx_k_pool)) {
+        !dst->mtp_K_cache || !dst->mtp_V_cache || (sc_cap_1l && (!dst->mtp_K_scales || !dst->mtp_V_scales))) {
+        ok = 0;
+    }
+    for (uint32_t l = 0; ok && l < 10u; ++l) {
+        dst->K_cache[l] = malloc(kv_cap_1l);
+        dst->V_cache[l] = malloc(kv_cap_1l);
+        if (!dst->K_cache[l] || !dst->V_cache[l]) ok = 0;
+        if (ok && sc_cap_1l) {
+            dst->K_scales[l] = malloc(sc_cap_1l);
+            dst->V_scales[l] = malloc(sc_cap_1l);
+            if (!dst->K_scales[l] || !dst->V_scales[l]) ok = 0;
+        }
+    }
+    if (ok && has_idx) {
+        dst->idx_k_raw = malloc(11ULL * raw_slot_s);
+        if (!dst->idx_k_raw) ok = 0;
+        for (uint32_t l = 0; ok && l < 11u; ++l) {
+            dst->idx_k_pool[l] = malloc(idx_pl_cap_1l);
+            if (!dst->idx_k_pool[l]) ok = 0;
+        }
+    }
+    if (!ok) {
         free_prefix_slot(dst);
         return;
     }
 
-    memcpy(dst->tokens, e->live_tokens, tok_bytes);
-    memcpy(dst->gdn_S, e->b_gdn_S[e->cur_s_buf].contents, S_bytes);
+    size_t kv_1l = (size_t)len * kv_tok_sz;
+    memcpy(dst->tokens, e->live_tokens, (size_t)len * sizeof(uint32_t));
+    memcpy(dst->gdn_S, e->b_gdn_S.contents, S_bytes);
     memcpy(dst->gdn_cstate, e->b_gdn_cstate.contents, cs_bytes);
     memcpy(dst->ple_hist, e->b_ple_hist.contents, ple_bytes);
     memcpy(dst->mtp_h_pending, e->b_mtp_h_pending.contents, mtp_bytes);
-    malm_engram_save_state(e->engram, dst->engram);
+    if (e->engram) malm_engram_save_state(e->engram, dst->engram);
 
-    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
     const uint8_t *srcK = (const uint8_t *)e->b_K_cache.contents;
     const uint8_t *srcV = (const uint8_t *)e->b_V_cache.contents;
     for (uint32_t l = 0; l < 10u; ++l) {
-        memcpy((uint8_t *)dst->K_cache + (size_t)l * kv_1l, srcK + (size_t)l * kv_stride, kv_1l);
-        memcpy((uint8_t *)dst->V_cache + (size_t)l * kv_1l, srcV + (size_t)l * kv_stride, kv_1l);
+        memcpy(dst->K_cache[l], srcK + (size_t)l * kv_stride, kv_1l);
+        memcpy(dst->V_cache[l], srcV + (size_t)l * kv_stride, kv_1l);
     }
     memcpy(dst->mtp_K_cache, e->b_mtp_K_cache.contents, kv_1l);
     memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_1l);
+    size_t copied_kv = 22ULL * kv_1l;
 
-    if (idx_raw_1l) {
-        size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+    if (sc_tok_sz) {
+        size_t sc_1l = (size_t)len * sc_tok_sz;
+        const uint8_t *srcKs = (const uint8_t *)e->b_K_scales.contents;
+        const uint8_t *srcVs = (const uint8_t *)e->b_V_scales.contents;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            memcpy(dst->K_scales[l], srcKs + (size_t)l * sc_stride, sc_1l);
+            memcpy(dst->V_scales[l], srcVs + (size_t)l * sc_stride, sc_1l);
+        }
+        memcpy(dst->mtp_K_scales, e->b_mtp_K_scales.contents, sc_1l);
+        memcpy(dst->mtp_V_scales, e->b_mtp_V_scales.contents, sc_1l);
+        copied_kv += 22ULL * sc_1l;
+    }
+
+    if (has_idx && raw_rem > 0u) {
+        size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
         size_t tail_off   = (size_t)((len - raw_rem) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
         const uint8_t *srcR = (const uint8_t *)e->b_idx_k_raw_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
-            memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * idx_raw_1l,
+            memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * raw_slot_s,
                    srcR + (size_t)l * raw_stride + tail_off,
                    idx_raw_1l);
         }
+        copied_kv += 11ULL * idx_raw_1l;
     }
-    if (idx_pl_1l) {
-        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+    if (has_idx && (len >> 2) > 0u) {
+        size_t idx_pl_1l = (size_t)(len >> 2) * 128ULL * sizeof(float);
         const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
-            memcpy((uint8_t *)dst->idx_k_pool + (size_t)l * idx_pl_1l, srcP + (size_t)l * pl_stride, idx_pl_1l);
+            memcpy(dst->idx_k_pool[l], srcP + (size_t)l * pl_stride, idx_pl_1l);
         }
+        copied_kv += 11ULL * idx_pl_1l;
     }
 
     dst->len           = len;
+    dst->cap           = new_cap;
     dst->mtp_ready     = e->mtp_ready;
     dst->is_sys_anchor = is_sys_anchor;
     dst->last_used     = ++e->prefix_lru_tick;
     dst->bytes_used    = need_bytes;
     e->prefix_cache_bytes += need_bytes;
+    e->prefix_kv_bytes_copied += copied_kv;
 }
 
 static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     MalmPrefixSlot *src = &e->prefix_slots[slot_idx];
     uint32_t len = src->len;
-    size_t kv_1l = (size_t)len * 2ULL * 256ULL * sizeof(uint16_t);
-    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
+    size_t kv_1l = (size_t)len * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
 
-    memcpy(e->b_gdn_S[0].contents, src->gdn_S, e->b_gdn_S[0].length);
+    memcpy(e->b_gdn_S.contents, src->gdn_S, e->b_gdn_S.length);
     memcpy(e->b_gdn_cstate.contents, src->gdn_cstate, e->b_gdn_cstate.length);
     memcpy(e->b_ple_hist.contents, src->ple_hist, e->b_ple_hist.length);
     memcpy(e->b_mtp_h_pending.contents, src->mtp_h_pending, e->b_mtp_h_pending.length);
-    malm_engram_restore_state(e->engram, src->engram);
+    if (e->engram) malm_engram_restore_state(e->engram, src->engram);
 
     uint8_t *dstK = (uint8_t *)e->b_K_cache.contents;
     uint8_t *dstV = (uint8_t *)e->b_V_cache.contents;
     for (uint32_t l = 0; l < 10u; ++l) {
-        memcpy(dstK + (size_t)l * kv_stride, (const uint8_t *)src->K_cache + (size_t)l * kv_1l, kv_1l);
-        memcpy(dstV + (size_t)l * kv_stride, (const uint8_t *)src->V_cache + (size_t)l * kv_1l, kv_1l);
+        memcpy(dstK + (size_t)l * kv_stride, src->K_cache[l], kv_1l);
+        memcpy(dstV + (size_t)l * kv_stride, src->V_cache[l], kv_1l);
     }
     memcpy(e->b_mtp_K_cache.contents, src->mtp_K_cache, kv_1l);
     memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
+    if (e->kv_q8 && src->K_scales[0] && src->V_scales[0] && src->mtp_K_scales && src->mtp_V_scales) {
+        size_t sc_1l = (size_t)len * 2ULL * 8ULL * sizeof(uint16_t);
+        size_t sc_stride = (size_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+        uint8_t *dstKs = (uint8_t *)e->b_K_scales.contents;
+        uint8_t *dstVs = (uint8_t *)e->b_V_scales.contents;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            memcpy(dstKs + (size_t)l * sc_stride, src->K_scales[l], sc_1l);
+            memcpy(dstVs + (size_t)l * sc_stride, src->V_scales[l], sc_1l);
+        }
+        memcpy(e->b_mtp_K_scales.contents, src->mtp_K_scales, sc_1l);
+        memcpy(e->b_mtp_V_scales.contents, src->mtp_V_scales, sc_1l);
+    }
 
     uint32_t raw_rem = len & 3u;
     if (src->idx_k_raw && raw_rem > 0u) {
         size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
+        size_t raw_slot_s = 3ULL * 128ULL * sizeof(float);
         size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
         size_t tail_off   = (size_t)((len - raw_rem) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
         uint8_t *dstR = (uint8_t *)e->b_idx_k_raw_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
             memcpy(dstR + (size_t)l * raw_stride + tail_off,
-                   (const uint8_t *)src->idx_k_raw + (size_t)l * idx_raw_1l,
+                   (const uint8_t *)src->idx_k_raw + (size_t)l * raw_slot_s,
                    idx_raw_1l);
         }
     }
-    if (src->idx_k_pool) {
-        size_t idx_pl_1l = (size_t)(len >> 2) * 128ULL * sizeof(float);
+    uint32_t n_pool = len >> 2;
+    if (src->idx_k_pool[0] && n_pool > 0u) {
+        size_t idx_pl_1l = (size_t)n_pool * 128ULL * sizeof(float);
         size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
         uint8_t *dstP = (uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
-            memcpy(dstP + (size_t)l * pl_stride, (const uint8_t *)src->idx_k_pool + (size_t)l * idx_pl_1l, idx_pl_1l);
+            memcpy(dstP + (size_t)l * pl_stride, src->idx_k_pool[l], idx_pl_1l);
         }
     }
 
-    e->cur_s_buf = 0u;
     e->mtp_ready = src->mtp_ready;
     e->last_cb_error = 0u;
     memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
     e->live_len = len;
+    sync_draft_history_rebuild(e);
     src->last_used = ++e->prefix_lru_tick;
 }
 
@@ -2928,44 +4476,65 @@ uint32_t malm_qwen4_spec_step(
         verify_toks[0] = last_token;
 
         uint32_t K = 0u;
-        uint32_t used_pld = 0u;
+        uint32_t used_fast_draft = 0u; // 0 = blk.40 MTP, 1 = Tool-Call Jump, 2 = O(1) SAM
+        uint32_t sam_match_len = 0u;
+        uint32_t engram_prefetched = 0u;
+        uint32_t recycle_added = 0u;
         float margin0 = 0.0f;
+        float last_margin = 0.0f;
 
-        // 2a. Zero-cost 8-gram Prompt Lookup Drafting (PLD, <10 us CPU!) for greedy RAG/code-edit/quote spans!
-        const char *env_no_pld = getenv("MALM_NO_PLD");
-        if (!do_sample && !(env_no_pld && atoi(env_no_pld) != 0) &&
-            e->live_tokens && e->live_len == pos && pos >= 64u) {
-            uint32_t w7 = last_token;
-            uint32_t w6 = e->live_tokens[pos - 1u];
-            uint32_t w5 = e->live_tokens[pos - 2u];
-            uint32_t w4 = e->live_tokens[pos - 3u];
-            uint32_t w3 = e->live_tokens[pos - 4u];
-            uint32_t w2 = e->live_tokens[pos - 5u];
-            uint32_t w1 = e->live_tokens[pos - 6u];
-            uint32_t w0 = e->live_tokens[pos - 7u];
-            for (int32_t idx = (int32_t)pos - 3; idx >= 7; --idx) {
-                if (e->live_tokens[idx] == w7 && e->live_tokens[idx - 1] == w6 &&
-                    e->live_tokens[idx - 2] == w5 && e->live_tokens[idx - 3] == w4 &&
-                    e->live_tokens[idx - 4] == w3 && e->live_tokens[idx - 5] == w2 &&
-                    e->live_tokens[idx - 6] == w1 && e->live_tokens[idx - 7] == w0) {
-                    uint32_t avail = pos - 1u - (uint32_t)idx;
-                    if (avail >= 2u) {
-                        uint32_t take = (avail > K_max) ? K_max : avail;
-                        for (uint32_t j = 0u; j < take; ++j) {
-                            verify_toks[j + 1u] = e->live_tokens[(uint32_t)idx + 1u + j];
-                        }
-                        K = take;
-                        used_pld = 1u;
-                        margin0 = 99.0f;
-                        break;
+        // 2a-1. Zero-cost Qwen4 <tool_call> Structural Jump-Forward Drafter (<1 us CPU, greedy & sampled!)
+        const char *env_no_tj = getenv("MALM_NO_TOOL_JUMP");
+        if (!(env_no_tj && atoi(env_no_tj) != 0)) {
+            const uint32_t *tj_hist = (e->live_tokens && e->live_len == pos) ? e->live_tokens : NULL;
+            uint32_t tj_hist_len = tj_hist ? pos : 0u;
+            uint32_t tj_k = propose_qwen4_tool_jump(
+                tj_hist, tj_hist_len, last_token, K_max, &e->tool_hints, verify_toks + 1u
+            );
+            if (tj_k > 0u) {
+                K = tj_k;
+                used_fast_draft = 1u;
+                margin0 = 99.0f;
+                if (do_sample) {
+                    for (uint32_t j = 0u; j < K; ++j) {
+                        draft_q_keep[j] = 1u;
+                        draft_q_ids[j][0] = verify_toks[j + 1u];
+                        draft_q_probs[j][0] = 1.0f;
+                        draft_q_chosen_p[j] = 1.0f;
                     }
                 }
             }
         }
 
+        // 2a-2. Zero-cost O(1) Dynamic Suffix Automaton (SAM-Decoding) for greedy RAG/code-edit/quote spans!
+        const char *env_no_pld = getenv("MALM_NO_PLD");
+        uint32_t sam_min_len = 8u;
+        const char *env_sam_min = getenv("MALM_SAM_MIN_LEN");
+        if (env_sam_min) {
+            int mv = atoi(env_sam_min);
+            sam_min_len = (mv >= 2) ? (uint32_t)mv : 2u;
+        }
+        if (!used_fast_draft && !do_sample && !(env_no_pld && atoi(env_no_pld) != 0) &&
+            e->live_tokens && e->live_len == pos && pos >= sam_min_len) {
+            uint32_t mlen = 0u, end_pos = 0u;
+            if (malm_sam_match_suffix(&e->sam, last_token, e->live_tokens, pos, &mlen, &end_pos) &&
+                mlen >= sam_min_len && end_pos + 2u < pos) {
+                uint32_t avail = pos - 1u - end_pos;
+                uint32_t take = (avail > K_max) ? K_max : avail;
+                for (uint32_t j = 0u; j < take; ++j) {
+                    verify_toks[j + 1u] = e->live_tokens[end_pos + 1u + j];
+                }
+                K = take;
+                used_fast_draft = 2u;
+                sam_match_len = mlen;
+                margin0 = 99.0f;
+                e->sam_hits++;
+            }
+        }
+
         // 2b. Otherwise draft K = 1..K_max tokens via blk.40 WHILE overlapping Engram NVMe reads!
         uint32_t draft_vocab = e->use_draft_shortlist ? MALM_DRAFT_VOCAB : 248320u;
-        for (uint32_t i = 0u; !used_pld && i < K_max; ++i) {
+        for (uint32_t i = 0u; !used_fast_draft && i < K_max; ++i) {
             // Overlap NVMe Engram prefetch for verify_toks[i] with blk.40 GPU draft i (~1.15ms >> ~0.35ms)!
             malm_engram_fetch_async(
                 e->engram,
@@ -2974,6 +4543,7 @@ uint32_t malm_qwen4_spec_step(
                 NULL,
                 NULL
             );
+            engram_prefetched = i + 1u;
 
             id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -3006,6 +4576,7 @@ uint32_t malm_qwen4_spec_step(
                 float margin = 0.0f;
                 memcpy(&margin, &out_u[1], sizeof(float));
                 if (i == 0u) margin0 = margin;
+                last_margin = margin;
 
                 if (margin_thresh > 0.0f && i + 1u < K_max) {
                     float req_margin = margin_thresh + 0.30f * (float)i;
@@ -3024,12 +4595,39 @@ uint32_t malm_qwen4_spec_step(
                 if (margin_thresh > 0.0f && i + 1u < K_max && qp < 0.72f) break;
             }
         }
+
+        // 2c. Zero-cost Token Recycling continuation for idle M <= 7 wave lanes when blk.40 stopped early!
+        const char *env_recycle = getenv("MALM_TOKEN_RECYCLE");
+        uint32_t allow_recycle = (!env_recycle || atoi(env_recycle) != 0) ? 1u : 0u;
+        if (!do_sample && !used_fast_draft && allow_recycle && K >= 1u && K < K_max && last_margin >= 0.5f) {
+            uint32_t min_hits = 2u;
+            const char *env_rh = getenv("MALM_RECYCLE_MIN_HITS");
+            if (env_rh && atoi(env_rh) >= 1) min_hits = (uint32_t)atoi(env_rh);
+            uint32_t max_rec = 2u;
+            const char *env_rm = getenv("MALM_RECYCLE_MAX");
+            if (env_rm && atoi(env_rm) >= 0) max_rec = (uint32_t)atoi(env_rm);
+
+            for (uint32_t r = 0u; r < max_rec && K < K_max; ++r) {
+                uint32_t prev1 = verify_toks[K];
+                if (prev1 == 248046u || prev1 == 248044u) break;
+                uint32_t prev2 = verify_toks[K - 1u];
+                uint32_t rec_tok = 0u;
+                uint16_t hits = 0u;
+                if (!malm_recycle_lookup(&e->recycle, prev2, prev1, &rec_tok, &hits) ||
+                    hits < min_hits || rec_tok == 248046u || rec_tok == 248044u) {
+                    break;
+                }
+                verify_toks[K + 1u] = rec_tok;
+                K++;
+                recycle_added++;
+            }
+        }
         double t_s1 = CFAbsoluteTimeGetCurrent();
 
-        // 3. Verify all M = K + 1 tokens in ONE batched 40-layer pass (first K Engram rows ALREADY fetched if !used_pld!)
+        // 3. Verify all M = K + 1 tokens in ONE batched 40-layer pass (first `engram_prefetched` rows ALREADY fetched!)
         uint32_t M = K + 1u;
         e->last_cb_error = 0u;
-        run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, used_pld ? 0u : K);
+        run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, engram_prefetched);
         if (e->last_cb_error) {
             malm_engram_restore_state(e->engram, engram_ckpt);
             memcpy(e->b_ple_hist.contents, e->b_ple_hist_ckpt.contents, e->b_ple_hist.length);
@@ -3098,12 +4696,22 @@ uint32_t malm_qwen4_spec_step(
 
         e->mtp_drafted  += (uint64_t)K;
         e->mtp_accepted += (uint64_t)m;
+        if (used_fast_draft == 1u) {
+            e->tool_jump_rounds   += 1u;
+            e->tool_jump_drafted  += (uint64_t)K;
+            e->tool_jump_accepted += (uint64_t)m;
+        }
+        if (recycle_added > 0u) {
+            uint32_t k_mtp = K - recycle_added;
+            e->recycle_drafted += (uint64_t)recycle_added;
+            if (m > k_mtp) e->recycle_accepted += (uint64_t)(m - k_mtp);
+        }
 
         stage_mtp_row(e, m);
 
-        // 5+6. Commit/Rollback GDN+PLE+Engram AND refresh blk.40 KV cache in ONE single command buffer!
+        // 5+6. Commit GDN S in-place (ReplaySSM), rollback PLE/cstate if m < K, AND refresh blk.40 KV cache in ONE CB!
         uint32_t need_rollback = (m < K) ? 1u : 0u;
-        uint32_t need_mtp_kv   = (used_pld || m >= 1u) ? 1u : 0u;
+        uint32_t need_mtp_kv   = (used_fast_draft || m >= 1u) ? 1u : 0u;
         if (need_rollback) {
             int32_t cur_prev[2] = { engram_ckpt[0], engram_ckpt[1] };
             for (uint32_t t = 0u; t < n_emitted; ++t) {
@@ -3115,12 +4723,12 @@ uint32_t malm_qwen4_spec_step(
             memcpy(e->b_gdn_cstate.contents, e->b_gdn_cstate_ckpt.contents, e->b_gdn_cstate.length);
         }
 
-        if (need_rollback || need_mtp_kv) {
+        {
             id<MTLCommandBuffer> pcb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            uint32_t replay_p[2] = { n_emitted, 1u };
 
             if (need_rollback) {
-                uint32_t replay_p[2] = { n_emitted, 1u };
                 [penc setComputePipelineState:e->p_ple_conv_inj_b];
                 [penc setBuffer:e->b_R        offset:0 atIndex:0];
                 [penc setBuffer:e->b_ple_G    offset:0 atIndex:1];
@@ -3129,44 +4737,46 @@ uint32_t malm_qwen4_spec_step(
                 [penc setBuffer:e->slabs[e->refs[10].slab_idx] offset:e->refs[10].offset atIndex:4];
                 [penc setBytes:replay_p length:sizeof(replay_p) atIndex:5];
                 [penc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
-                uint32_t gdn_idx = 0u;
-                for (uint32_t il = 0u; il < MALM_NUM_LAYERS; ++il) {
-                    if (((il + 1u) % 4u) == 0u) continue;
-                    const MalmTensorRef *L = &e->refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
-                    uint64_t qkvz_off   = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 12288ULL * sizeof(float);
-                    uint64_t conv_off   = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 8192ULL  * sizeof(float);
-                    uint64_t ba_off     = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 64ULL    * sizeof(float);
-                    uint64_t cstate_off = (uint64_t)gdn_idx * 3ULL * 8192ULL * sizeof(float);
-                    uint64_t S_off      = (uint64_t)gdn_idx * 32ULL * 128ULL * 128ULL * sizeof(float);
+            // Always commit exact n_emitted tokens in-place on single b_gdn_S (concurrent across all 30 layers!)
+            uint32_t gdn_idx = 0u;
+            for (uint32_t il = 0u; il < MALM_NUM_LAYERS; ++il) {
+                if (((il + 1u) % 4u) == 0u) continue;
+                const MalmTensorRef *L = &e->refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
+                uint64_t qkvz_off   = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 12288ULL * sizeof(float);
+                uint64_t conv_off   = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 8192ULL  * sizeof(float);
+                uint64_t ba_off     = (uint64_t)gdn_idx * MALM_MAX_SPEC_M * 64ULL    * sizeof(float);
+                uint64_t cstate_off = (uint64_t)gdn_idx * 3ULL * 8192ULL * sizeof(float);
+                uint64_t S_off      = (uint64_t)gdn_idx * 32ULL * 128ULL * 128ULL * sizeof(float);
 
+                if (need_rollback) {
                     [penc setComputePipelineState:e->p_gdn_conv1d_b];
                     [penc setBuffer:e->b_spec_qkvz   offset:qkvz_off atIndex:0];
                     [penc setBuffer:e->b_gdn_cstate  offset:cstate_off atIndex:1];
                     [penc setBuffer:e->slabs[L[15].slab_idx] offset:L[15].offset atIndex:2];
                     [penc setBuffer:e->b_qkv_conv    offset:0 atIndex:3];
                     [penc setBytes:replay_p length:sizeof(replay_p) atIndex:4];
-                    [penc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    [penc setComputePipelineState:e->p_gdn_recur_b];
-                    [penc setBuffer:e->b_spec_qkv_conv   offset:conv_off atIndex:0];
-                    [penc setBuffer:e->b_spec_beta_alpha offset:ba_off   atIndex:1];
-                    [penc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:2];
-                    [penc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:3];
-                    [penc setBuffer:e->b_gdn_S[e->cur_s_buf]      offset:S_off atIndex:4];
-                    [penc setBuffer:e->b_gdn_S[1u - e->cur_s_buf] offset:S_off atIndex:5];
-                    [penc setBuffer:e->b_gdn_o offset:0 atIndex:6];
-                    [penc setBytes:replay_p length:sizeof(replay_p) atIndex:7];
-                    [penc dispatchThreadgroups:MTLSizeMake(32, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    gdn_idx++;
+                    [penc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
+
+                [penc setComputePipelineState:e->p_gdn_recur_b];
+                [penc setBuffer:e->b_spec_qkv_conv   offset:conv_off atIndex:0];
+                [penc setBuffer:e->b_spec_beta_alpha offset:ba_off   atIndex:1];
+                [penc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:2];
+                [penc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:3];
+                [penc setBuffer:e->b_gdn_S offset:S_off atIndex:4];
+                [penc setBuffer:e->b_gdn_o offset:0 atIndex:5];
+                [penc setBytes:replay_p length:sizeof(replay_p) atIndex:6];
+                [penc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                gdn_idx++;
             }
 
             // Refresh blk.40 KV cache for accepted positions using EXACT trunk residuals!
-            // (Concurrent with GDN/PLE replay above — touches completely disjoint buffers!)
+            // (Concurrent with GDN/PLE commit/replay above — touches completely disjoint buffers!)
             if (need_mtp_kv) {
-                if (used_pld) {
-                    // PLD skipped blk.40 draft for pos, so refresh all n_emitted = m+1 positions [pos .. pos+m]!
+                if (used_fast_draft) {
+                    // Fast drafter (Tool-Jump or SAM) skipped blk.40 draft for pos, so refresh all n_emitted = m+1 positions [pos .. pos+m]!
                     if (n_emitted >= 2u && e->p_mtp_embed_hnorm_b != nil) {
                         memcpy(e->b_tokens_in.contents, verify_toks, (size_t)n_emitted * sizeof(uint32_t));
                         encode_mtp_kv_catchup_batch_in_cb(
@@ -3196,25 +4806,28 @@ uint32_t malm_qwen4_spec_step(
             [pcb commit];
             [pcb waitUntilCompleted];
             if (pcb.error) {
-                fprintf(stderr, "malm_qwen4: post-verify rollback CB error: %s\n", pcb.error.localizedDescription.UTF8String);
+                fprintf(stderr, "malm_qwen4: post-verify commit CB error: %s\n", pcb.error.localizedDescription.UTF8String);
                 e->live_len = 0u;
+                sync_draft_history_reset(e);
                 return 0u;
             }
         }
         commit_mtp_row(e);
-        e->cur_s_buf ^= 1u;
 
         if (e->live_tokens && pos == e->live_len && pos + n_emitted <= e->max_ctx) {
             memcpy(e->live_tokens + pos, verify_toks, (size_t)n_emitted * sizeof(uint32_t));
             e->live_len = pos + n_emitted;
+            sync_draft_history_append(e, pos, n_emitted);
         } else {
             e->live_len = 0u;
+            sync_draft_history_reset(e);
         }
 
         double t_s3 = CFAbsoluteTimeGetCurrent();
         if (getenv("MALM_SPEC_PROFILE")) {
-            fprintf(stderr, "[SPEC pos=%u K=%u m0=%.2f acc=%u/%u] draft=%.2fms verify=%.2fms post=%.2fms total=%.2fms (%.1f tok/s)\n",
-                    pos, K, margin0, m, K, (t_s1 - t_s0)*1e3, (t_s2 - t_s1)*1e3, (t_s3 - t_s2)*1e3, (t_s3 - t_s0)*1e3,
+            const char *src_tag = (used_fast_draft == 1u) ? "TOOL_JUMP" : ((used_fast_draft == 2u) ? "SAM" : "MTP");
+            fprintf(stderr, "[SPEC pos=%u src=%s K=%u m0=%.2f acc=%u/%u samL=%u rec=%u] draft=%.2fms verify=%.2fms post=%.2fms total=%.2fms (%.1f tok/s)\n",
+                    pos, src_tag, K, margin0, m, K, sam_match_len, recycle_added, (t_s1 - t_s0)*1e3, (t_s2 - t_s1)*1e3, (t_s3 - t_s2)*1e3, (t_s3 - t_s0)*1e3,
                     (double)n_emitted / (t_s3 - t_s0));
         }
 
@@ -3240,5 +4853,20 @@ void malm_qwen4_mtp_stats(uint64_t eng_handle, uint64_t *drafted_out, uint64_t *
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         if (drafted_out) *drafted_out = e->mtp_drafted;
         if (accepted_out) *accepted_out = e->mtp_accepted;
+    }
+}
+
+void malm_qwen4_tool_jump_stats(uint64_t eng_handle, uint64_t *rounds_out, uint64_t *drafted_out, uint64_t *accepted_out) {
+    if (!eng_handle) {
+        if (rounds_out) *rounds_out = 0;
+        if (drafted_out) *drafted_out = 0;
+        if (accepted_out) *accepted_out = 0;
+        return;
+    }
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (rounds_out) *rounds_out = e->tool_jump_rounds;
+        if (drafted_out) *drafted_out = e->tool_jump_drafted;
+        if (accepted_out) *accepted_out = e->tool_jump_accepted;
     }
 }

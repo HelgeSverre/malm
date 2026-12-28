@@ -443,6 +443,175 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
     })
 }
 
+priv fn vec_starts_with_u32(v: Vec<u32>, pref: Vec<u32>) -> bool {
+    if v.len() < pref.len() {
+        return false
+    }
+    for i in 0..pref.len() {
+        if v[i] != pref[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vec_ends_with_u32(v: Vec<u32>, suf: Vec<u32>) -> bool {
+    if v.len() < suf.len() {
+        return false
+    }
+    let off = v.len() - suf.len()
+    for i in 0..suf.len() {
+        if v[off + i] != suf[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+// Build flat packed Qwen4 XML structural jump-forward hints from OpenAI `tools` JSON schemas.
+// Uses Blood's exact BPE tokenizer so merged tokens like `=read`, `=path`, `=file` match 100%.
+pub fn build_qwen4_tool_jump_hints(tok: Tokenizer, tools: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if tools.len() == 0 {
+        return out
+    }
+    let fn_pref = tokenizer_encode(tok, "\n<function", false)
+    let pm_pref = tokenizer_encode(tok, "<parameter", false)
+    let gt_suf = tokenizer_encode(tok, ">", false)
+    if fn_pref.len() == 0 || pm_pref.len() == 0 || gt_suf.len() == 0 {
+        return out
+    }
+
+    let body: Vec<u32> = []
+    let n_tools: u32 = 0u32
+
+    for t_raw in tools {
+        let tbs: [u8] = t_raw
+        let tc = std.json.Cursor.new(tbs)
+        let fn_name = ""
+        let req_names: Vec<str> = []
+        let all_names: Vec<str> = []
+
+        let parsed_ok = try {
+            let fn_c = if tc.opt_field("function")? is .Some(fc) { fc } else { tc }
+            fn_name = fn_c.str_or("name", "")?
+            if !fn_name.is_empty() {
+                if fn_c.opt_field("parameters")? is .Some(pc) {
+                    if pc.opt_field("required")? is .Some(req_val) {
+                        let rarr = req_val
+                        if rarr.kind()? is .Array {
+                            while rarr.next_elem()? is .Some(ritem) {
+                                if ritem.kind()? is .Str {
+                                    let rn = ritem.as_str()?
+                                    if !rn.is_empty() && !vec_contains_str(req_names, rn) {
+                                        req_names.push(rn.clone())
+                                        all_names.push(rn)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if pc.opt_field("properties")? is .Some(props_val) {
+                        let props = props_val
+                        if props.kind()? is .Object {
+                            loop {
+                                let opt_f = props.next_field() catch { std.json.Bad => break }
+                                let .Some(f) = opt_f else { break }
+                                if slice_to_str(f.key_raw) is .Some(pk) {
+                                    if !pk.is_empty() && !vec_contains_str(all_names, pk) {
+                                        all_names.push(pk)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } catch { std.json.Bad => false }
+
+        if !parsed_ok {
+            continue
+        }
+        let full_fn = tokenizer_encode(tok, "\n<function=$fn_name>", false)
+        if !vec_starts_with_u32(full_fn, fn_pref) || !vec_ends_with_u32(full_fn, gt_suf) {
+            continue
+        }
+        if full_fn.len() <= fn_pref.len() + gt_suf.len() {
+            continue
+        }
+        let fn_tok_len = full_fn.len() - fn_pref.len() - gt_suf.len()
+        if fn_tok_len > 12 {
+            continue
+        }
+
+        let param_tok_lists: Vec<Vec<u32>> = []
+        let n_req_kept: u32 = 0u32
+        for idx in 0..all_names.len() {
+            if param_tok_lists.len() >= 16 {
+                break
+            }
+            let pname = all_names[idx]
+            let full_pm = tokenizer_encode(tok, "<parameter=$pname>", false)
+            if !vec_starts_with_u32(full_pm, pm_pref) || !vec_ends_with_u32(full_pm, gt_suf) {
+                continue
+            }
+            if full_pm.len() <= pm_pref.len() + gt_suf.len() {
+                continue
+            }
+            let p_tok_len = full_pm.len() - pm_pref.len() - gt_suf.len()
+            if p_tok_len > 12 {
+                continue
+            }
+            let pslice: Vec<u32> = []
+            for j in pm_pref.len()..(full_pm.len() - gt_suf.len()) {
+                pslice.push(full_pm[j])
+            }
+            if idx < req_names.len() && param_tok_lists.len().to_u32() == n_req_kept {
+                n_req_kept += 1u32
+            }
+            param_tok_lists.push(pslice)
+        }
+
+        body.push(fn_tok_len.to_u32())
+        for j in fn_pref.len()..(full_fn.len() - gt_suf.len()) {
+            body.push(full_fn[j])
+        }
+        body.push(param_tok_lists.len().to_u32())
+        body.push(n_req_kept)
+        for pt in param_tok_lists {
+            body.push(pt.len().to_u32())
+            for tid in pt {
+                body.push(tid)
+            }
+        }
+        n_tools += 1u32
+        if n_tools >= 32u32 {
+            break
+        }
+    }
+
+    if n_tools == 0u32 {
+        return out
+    }
+    out.push(n_tools)
+    for w in body {
+        out.push(w)
+    }
+    out
+}
+
 priv fn find_last_user_index(messages: Vec<ChatMessage>) -> (bool, u64) {
     let found = false
     let idx: u64 = 0
@@ -957,6 +1126,8 @@ priv fn serve_qwen4_chat(
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
+    let tool_hints = build_qwen4_tool_jump_hints(tok, parsed.tools)
+    qwen4_engine_set_tool_hints(eng, tool_hints)
     let (prompt_ids, sys_prefix_len) = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
     if prompt_ids.len() >= 32768 {
         let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 32768 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)

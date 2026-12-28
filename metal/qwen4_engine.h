@@ -108,8 +108,19 @@ uint32_t malm_qwen4_spec_step(
 // Sampling helper: same as step/spec_step, plus temperature/top_p/top_k config (0 = exact greedy).
 void     malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p, uint32_t top_k, uint64_t seed);
 
+// Optional per-request Qwen4 XML tool-call schema hints for zero-cost structural jump-forward drafting.
+// Packed wire format:
+//   [n_tools]
+//   for each tool:
+//     [fn_tok_len, fn_tok_0..fn_tok_{k-1}, n_params, n_required]
+//     for each param (required params first):
+//       [p_tok_len, p_tok_0..p_tok_{m-1}]
+// Passing n_u32 == 0 clears schema hints (universal zero-config XML jump-forward remains active).
+void     malm_qwen4_set_tool_hints(uint64_t eng_handle, const uint32_t *packed, uint64_t n_u32);
+
 void     malm_qwen4_engram_stats(uint64_t eng_handle, uint64_t *hits_out, uint64_t *misses_out);
 void     malm_qwen4_mtp_stats(uint64_t eng_handle, uint64_t *drafted_out, uint64_t *accepted_out);
+void     malm_qwen4_tool_jump_stats(uint64_t eng_handle, uint64_t *rounds_out, uint64_t *drafted_out, uint64_t *accepted_out);
 
 #ifdef __cplusplus
 }

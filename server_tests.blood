@@ -238,6 +238,40 @@ test "qwen4 tool calling parses schemas, formats history, and decodes XML tool c
     assert stop.contains("\"total_tokens\":120")
 }
 
+test "qwen4 tool jump hint packer encodes required-first schemas and handles empty tools" {
+    let tok = make_test_qwen4_tokenizer()
+    assert build_qwen4_tool_jump_hints(tok, []).len() == 0
+
+    let req_body = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"timeout":{"type":"integer"},"cmd":{"type":"string"}},"required":["cmd"]}}},{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}],"messages":[{"role":"user","content":"hi"}]}"#
+    let req = parse_chat_completion_request(req_body) catch {
+        std.json.Bad => {
+            assert false
+            return
+        }
+    }
+    let packed = build_qwen4_tool_jump_hints(tok, req.tools)
+    // Header: 2 tools
+    assert packed.len() > 10
+    assert packed[0] == 2u32
+    // Tool 0 ("exec"): fn_toks = "=exec" (5 single-byte tokens in byte-level test tokenizer)
+    let fn0_len = packed[1].to_u64()
+    assert fn0_len == 5
+    let p_hdr = 2 + fn0_len
+    assert packed[p_hdr] == 2u32       // n_params = 2 (cmd, timeout)
+    assert packed[p_hdr + 1] == 1u32   // n_required = 1 ("cmd" ordered BEFORE optional "timeout"!)
+    // Param 0 must be "=cmd" (4 bytes), Param 1 must be "=timeout" (8 bytes)
+    let p0_len = packed[p_hdr + 2].to_u64()
+    assert p0_len == 4
+    let p1_hdr = p_hdr + 3 + p0_len
+    assert packed[p1_hdr] == 8u32
+    // Tool 1 ("ping"): 0 params, 0 required
+    let t1_hdr = p1_hdr + 1 + 8
+    let fn1_len = packed[t1_hdr].to_u64()
+    assert fn1_len == 5
+    assert packed[t1_hdr + 1 + fn1_len] == 0u32
+    assert packed[t1_hdr + 2 + fn1_len] == 0u32
+}
+
 test "streaming utf8 decoder reassembles split multi-byte emojis and norwegian chars" {
     let dec = stream_utf8_new()
     // 4-byte waving hand emoji 👋 = F0 9F 91 8B split across 2 tokens after "Hey! "

@@ -90,17 +90,124 @@ static void test_ring(MalmQwen4Engine *e) {
     }
 }
 
-static void test_attention(MalmQwen4Engine *e, uint32_t seq, uint32_t B) {
+static void quantize_fp16_to_q8(
+    const __fp16 *src, int8_t *dst_q, __fp16 *dst_sc, size_t n_heads_total
+) {
+    for (size_t h = 0; h < n_heads_total; h++) {
+        for (size_t blk = 0; blk < 8; blk++) {
+            const __fp16 *in = src + h * 256 + blk * 32;
+            int8_t *out = dst_q + h * 256 + blk * 32;
+            float amax = 0.f;
+            for (size_t i = 0; i < 32; i++) {
+                float a = fabsf((float)in[i]);
+                if (a > amax) amax = a;
+            }
+            __fp16 hsc = (__fp16)(amax * (1.f / 127.f));
+            float fsc = (float)hsc;
+            float inv = fsc > 0.f ? (1.f / fsc) : 0.f;
+            dst_sc[h * 8 + blk] = hsc;
+            for (size_t i = 0; i < 32; i++) {
+                float v = (float)in[i] * inv;
+                if (v > 127.f) v = 127.f;
+                if (v < -127.f) v = -127.f;
+                out[i] = (int8_t)lrintf(v);
+            }
+        }
+    }
+}
+
+static void test_kvstore_q8(MalmQwen4Engine *e) {
+    MalmTensorRef layer[MALM_LAYER_STRIDE] = {0};
+    layer[17].slab_idx = 0; layer[17].offset = 0;
+    layer[18].slab_idx = 0; layer[18].offset = 256 * sizeof(float);
+    e->slabs[0] = alloc_shared(e->device, 512 * sizeof(float));
+    float *w = e->slabs[0].contents;
+    for (int i = 0; i < 512; i++) w[i] = 0.5f + 0.5f * ((float)(i % 31) / 31.f);
+
+    const uint32_t Bmax = 8;
+    e->b_Q_full = alloc_shared(e->device, Bmax * 8192 * sizeof(float));
+    e->b_K_raw  = alloc_shared(e->device, Bmax * 512 * sizeof(float));
+    e->b_V_raw  = alloc_shared(e->device, Bmax * 512 * sizeof(float));
+    srand(123);
+    for (size_t i = 0; i < Bmax * 8192; i++) ((float *)e->b_Q_full.contents)[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+    for (size_t i = 0; i < Bmax * 512; i++) {
+        ((float *)e->b_K_raw.contents)[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+        ((float *)e->b_V_raw.contents)[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+    }
+    // Zero out one 32-element block in V to test amax == 0 edge case.
+    for (size_t i = 64; i < 96; i++) ((float *)e->b_V_raw.contents)[i] = 0.f;
+
+    id<MTLBuffer> k_fp16 = alloc_shared(e->device, 256 * 512 * sizeof(__fp16));
+    id<MTLBuffer> v_fp16 = alloc_shared(e->device, 256 * 512 * sizeof(__fp16));
+    id<MTLBuffer> k_q8   = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
+    id<MTLBuffer> v_q8   = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
+    id<MTLBuffer> k_sc   = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
+    id<MTLBuffer> v_sc   = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
+    float *q_ref = malloc(Bmax * 4096 * sizeof(float));
+    float *g_ref = malloc(Bmax * 4096 * sizeof(float));
+    assert(q_ref && g_ref);
+
+    const uint32_t cases[][3] = { {0, 1, 0}, {17, 1, 0}, {100, 7, 1} };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        uint32_t pos0 = cases[c][0], B = cases[c][1], is_batch = cases[c][2];
+        e->kv_q8 = 0;
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_qsa_qknorm_rope_kvstore(e, enc, layer, k_fp16, v_fp16, nil, nil, 0, 0, pos0, B, is_batch);
+        finish(cb, enc);
+        memcpy(q_ref, e->b_Q_rot.contents, B * 4096 * sizeof(float));
+        memcpy(g_ref, e->b_G_attn.contents, B * 4096 * sizeof(float));
+
+        e->kv_q8 = 1;
+        cb = [e->queue commandBuffer];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        encode_qsa_qknorm_rope_kvstore(e, enc, layer, k_q8, v_q8, k_sc, v_sc, 0, 0, pos0, B, is_batch);
+        finish(cb, enc);
+
+        assert(!memcmp(q_ref, e->b_Q_rot.contents, B * 4096 * sizeof(float)));
+        assert(!memcmp(g_ref, e->b_G_attn.contents, B * 4096 * sizeof(float)));
+
+        const __fp16 *kf = k_fp16.contents, *vf = v_fp16.contents;
+        const int8_t *kq = k_q8.contents, *vq = v_q8.contents;
+        const __fp16 *ks = k_sc.contents, *vs = v_sc.contents;
+        for (uint32_t bi = 0; bi < B; bi++) {
+            uint32_t p = pos0 + bi;
+            for (uint32_t hk = 0; hk < 2; hk++) {
+                for (uint32_t d = 0; d < 256; d++) {
+                    size_t idx = (p * 2u + hk) * 256u + d;
+                    size_t sidx = (p * 2u + hk) * 8u + (d >> 5);
+                    float kd = (float)kq[idx] * (float)ks[sidx];
+                    float vd = (float)vq[idx] * (float)vs[sidx];
+                    float ke = fabsf(kd - (float)kf[idx]);
+                    float ve = fabsf(vd - (float)vf[idx]);
+                    assert(isfinite(ke) && ke < 1e-2f);
+                    assert(isfinite(ve) && ve < 1e-2f);
+                }
+            }
+        }
+    }
+    e->kv_q8 = 0;
+    free(q_ref);
+    free(g_ref);
+}
+
+static void test_attention(MalmQwen4Engine *e, id<MTLBuffer> k_q8, id<MTLBuffer> v_q8,
+                           id<MTLBuffer> k_sc, id<MTLBuffer> v_sc, uint32_t seq, uint32_t B) {
     const bool sparse = seq > 2051;
     const size_t bytes = B * 4096 * sizeof(float);
     float *reference = malloc(bytes);
+    float *q8_ref = malloc(bytes);
     uint32_t *positions = malloc(B * MALM_QSA_MAX_SEL * sizeof(uint32_t));
-    assert(reference && positions);
+    assert(reference && q8_ref && positions);
     id topk = e->p_qsa_idx_topk512;
     id batch = e->p_qsa_attn_causal_gqa8_b;
     id split = e->p_qsa_attn_causal_gqa8_sk;
+    id batch_q8 = e->p_qsa_attn_causal_gqa8_b_q8;
+    id split_q8 = e->p_qsa_attn_causal_gqa8_sk_q8;
+
+    // 1. FP16 exact path (reference vs fast GQA-8)
+    e->kv_q8 = 0;
     for (int fast = 0; fast <= 1; fast++) {
-        // Reference uses the original per-head kernels and CPU top-512 heap.
         e->p_qsa_idx_topk512 = fast ? topk : nil;
         e->p_qsa_attn_causal_gqa8_b = fast ? batch : nil;
         e->p_qsa_attn_causal_gqa8_sk = fast ? split : nil;
@@ -124,12 +231,926 @@ static void test_attention(MalmQwen4Engine *e, uint32_t seq, uint32_t B) {
     for (size_t i = 0; i < bytes / sizeof(float); i++) {
         float d = fabsf(actual[i] - reference[i]);
         if (!isfinite(d) || d > 1e-5f) {
-            fprintf(stderr, "QSA seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d);
+            fprintf(stderr, "QSA FP16 seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d);
             exit(1);
         }
     }
+
+    // 2. Q8_0 path (per-head Q8_0 reference vs GQA-8 Q8_0 fast path AND vs FP16 reference)
+    e->kv_q8 = 1;
+    for (int fast = 0; fast <= 1; fast++) {
+        e->p_qsa_idx_topk512 = fast ? topk : nil;
+        e->p_qsa_attn_causal_gqa8_b_q8 = fast ? batch_q8 : nil;
+        e->p_qsa_attn_causal_gqa8_sk_q8 = fast ? split_q8 : nil;
+        memset(e->b_attn_o.contents, 0xff, bytes);
+        memset(e->b_idx_sel_pos.contents, 0xff, e->b_idx_sel_pos.length);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (sparse) {
+            run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, k_q8, v_q8, k_sc, v_sc, 0, 0, seq-B, B);
+        } else {
+            encode_qsa_dense_attn_ex(e, enc, k_q8, v_q8, k_sc, v_sc, 0, 0, seq-B, B);
+        }
+        finish(cb, enc);
+        if (!fast) memcpy(q8_ref, e->b_attn_o.contents, bytes);
+    }
+    if (sparse) assert(!memcmp(positions, e->b_idx_sel_pos.contents, B * MALM_QSA_MAX_SEL * sizeof(uint32_t)));
+    const float *q8_actual = e->b_attn_o.contents;
+    for (size_t i = 0; i < bytes / sizeof(float); i++) {
+        float d_self = fabsf(q8_actual[i] - q8_ref[i]);
+        if (!isfinite(d_self) || d_self > 1e-5f) {
+            fprintf(stderr, "QSA Q8_0 self-check seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d_self);
+            exit(1);
+        }
+        float d_fp16 = fabsf(q8_actual[i] - reference[i]);
+        if (!isfinite(d_fp16) || d_fp16 > 1e-2f) {
+            fprintf(stderr, "QSA Q8_0 vs FP16 seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d_fp16);
+            exit(1);
+        }
+    }
+
+    e->kv_q8 = 0;
+    e->p_qsa_idx_topk512 = topk;
+    e->p_qsa_attn_causal_gqa8_b = batch;
+    e->p_qsa_attn_causal_gqa8_sk = split;
+    e->p_qsa_attn_causal_gqa8_b_q8 = batch_q8;
+    e->p_qsa_attn_causal_gqa8_sk_q8 = split_q8;
     free(reference);
+    free(q8_ref);
     free(positions);
+}
+
+static void test_prefix_cache_q8(id<MTLDevice> dev) {
+    MalmQwen4Engine *p = [MalmQwen4Engine new];
+    p->device = dev;
+    p->max_ctx = 128;
+    p->kv_q8 = 1;
+    p->has_indexer = 0;
+    p->b_gdn_S = alloc_shared(dev, 4096);
+    p->b_gdn_cstate = alloc_shared(dev, 1024);
+    p->b_ple_hist = alloc_shared(dev, 1024);
+    p->b_mtp_h_pending = alloc_shared(dev, 1024);
+    size_t kv_1l = (size_t)p->max_ctx * 512;
+    size_t sc_1l = (size_t)p->max_ctx * 32;
+    p->b_K_cache = alloc_shared(dev, 10 * kv_1l);
+    p->b_V_cache = alloc_shared(dev, 10 * kv_1l);
+    p->b_K_scales = alloc_shared(dev, 10 * sc_1l);
+    p->b_V_scales = alloc_shared(dev, 10 * sc_1l);
+    p->b_mtp_K_cache = alloc_shared(dev, kv_1l);
+    p->b_mtp_V_cache = alloc_shared(dev, kv_1l);
+    p->b_mtp_K_scales = alloc_shared(dev, sc_1l);
+    p->b_mtp_V_scales = alloc_shared(dev, sc_1l);
+    p->live_tokens = calloc(p->max_ctx, sizeof(uint32_t));
+    p->live_len = 80;
+    for (uint32_t i = 0; i < p->live_len; i++) p->live_tokens[i] = 1000u + i;
+    for (size_t i = 0; i < 10 * kv_1l; i++) {
+        ((uint8_t *)p->b_K_cache.contents)[i] = (uint8_t)(i * 13 + 7);
+        ((uint8_t *)p->b_V_cache.contents)[i] = (uint8_t)(i * 29 + 3);
+    }
+    for (size_t i = 0; i < 10 * sc_1l; i++) {
+        ((uint8_t *)p->b_K_scales.contents)[i] = (uint8_t)(i * 7 + 11);
+        ((uint8_t *)p->b_V_scales.contents)[i] = (uint8_t)(i * 19 + 5);
+    }
+    for (size_t i = 0; i < kv_1l; i++) {
+        ((uint8_t *)p->b_mtp_K_cache.contents)[i] = (uint8_t)(i * 31 + 1);
+        ((uint8_t *)p->b_mtp_V_cache.contents)[i] = (uint8_t)(i * 37 + 2);
+    }
+    for (size_t i = 0; i < sc_1l; i++) {
+        ((uint8_t *)p->b_mtp_K_scales.contents)[i] = (uint8_t)(i * 41 + 3);
+        ((uint8_t *)p->b_mtp_V_scales.contents)[i] = (uint8_t)(i * 43 + 4);
+    }
+
+    save_live_to_prefix_cache(p, 0u, -1);
+    assert(p->prefix_slots[0].len == 80u);
+    assert(p->prefix_slots[0].cap == 256u);
+    assert(p->prefix_slots[0].K_scales[0] != NULL && p->prefix_slots[0].mtp_V_scales != NULL);
+    // Verify exact 46.875% KV snapshot reduction on rounded cap=256 (22 * 256 * 544 vs 22 * 256 * 1024).
+    size_t expected_kv = 22ULL * 256ULL * (512ULL + 32ULL);
+    size_t expected_total = 256 * sizeof(uint32_t) + 4096 + 1024 + 1024 + 1024 + expected_kv;
+    assert(p->prefix_slots[0].bytes_used == expected_total);
+
+    // Also test incremental delta-copy 80 -> 100 with poisoned [0..79] in live buffers!
+    for (uint32_t i = 80; i < 100; i++) p->live_tokens[i] = 1000u + i;
+    p->live_len = 100;
+    for (uint32_t l = 0; l < 10u; l++) {
+        memset((uint8_t *)p->b_K_cache.contents + (size_t)l * kv_1l, 0x55, 80 * 512);
+        memset((uint8_t *)p->b_K_scales.contents + (size_t)l * sc_1l, 0x55, 80 * 32);
+    }
+    save_live_to_prefix_cache(p, 0u, -1);
+    assert(p->prefix_slots[0].len == 100u && p->prefix_slots[0].cap == 256u && p->prefix_delta_saves == 1u);
+
+    memset(p->b_K_cache.contents, 0xaa, p->b_K_cache.length);
+    memset(p->b_V_cache.contents, 0xaa, p->b_V_cache.length);
+    memset(p->b_K_scales.contents, 0xaa, p->b_K_scales.length);
+    memset(p->b_V_scales.contents, 0xaa, p->b_V_scales.length);
+    memset(p->b_mtp_K_cache.contents, 0xaa, p->b_mtp_K_cache.length);
+    memset(p->b_mtp_V_cache.contents, 0xaa, p->b_mtp_V_cache.length);
+    memset(p->b_mtp_K_scales.contents, 0xaa, p->b_mtp_K_scales.length);
+    memset(p->b_mtp_V_scales.contents, 0xaa, p->b_mtp_V_scales.length);
+
+    restore_prefix_slot(p, 0u);
+    for (uint32_t l = 0; l < 10u; l++) {
+        for (size_t i = 0; i < 100 * 512; i++) {
+            size_t off = (size_t)l * kv_1l + i;
+            assert(((uint8_t *)p->b_K_cache.contents)[off] == (uint8_t)(off * 13 + 7));
+            assert(((uint8_t *)p->b_V_cache.contents)[off] == (uint8_t)(off * 29 + 3));
+        }
+        for (size_t i = 0; i < 100 * 32; i++) {
+            size_t off = (size_t)l * sc_1l + i;
+            assert(((uint8_t *)p->b_K_scales.contents)[off] == (uint8_t)(off * 7 + 11));
+            assert(((uint8_t *)p->b_V_scales.contents)[off] == (uint8_t)(off * 19 + 5));
+        }
+    }
+    for (size_t i = 0; i < 100 * 512; i++) {
+        assert(((uint8_t *)p->b_mtp_K_cache.contents)[i] == (uint8_t)(i * 31 + 1));
+        assert(((uint8_t *)p->b_mtp_V_cache.contents)[i] == (uint8_t)(i * 37 + 2));
+    }
+    for (size_t i = 0; i < 100 * 32; i++) {
+        assert(((uint8_t *)p->b_mtp_K_scales.contents)[i] == (uint8_t)(i * 41 + 3));
+        assert(((uint8_t *)p->b_mtp_V_scales.contents)[i] == (uint8_t)(i * 43 + 4));
+    }
+}
+
+static void test_pso_binary_archive(id<MTLDevice> dev, id<MTLLibrary> lib, uint64_t lib_hash) {
+    assert(lib_hash != 0ULL);
+    NSString *tmpDir = [NSString stringWithFormat:@"/tmp/malm_pso_test_%d", (int)getpid()];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:tmpDir error:nil];
+    setenv("MALM_PSO_CACHE_DIR", tmpDir.UTF8String, 1);
+
+    NSArray<NSString *> *names = @[
+        @"qsa_qknorm_rope_kvstore_q8", @"qsa_qknorm_rope_kvstore_batch_q8",
+        @"qsa_attn_decode_dense_q8", @"qsa_attn_batch_causal_q8", @"qsa_attn_sparse_batch_q8",
+        @"qsa_attn_sparse_gqa8_batch_q8", @"qsa_attn_sparse_gqa8_splitk_q8",
+        @"qsa_attn_causal_gqa8_batch_q8", @"qsa_attn_causal_gqa8_splitk_q8",
+        @"qsa_attn_splitk_reduce"
+    ];
+
+    uint32_t hits = 0, misses = 0;
+    NSArray *cold = malm_build_psos_with_archive(dev, lib, lib_hash, names, &hits, &misses);
+    assert(hits == 0u && misses == names.count);
+    for (id p in cold) assert(p != [NSNull null]);
+
+    NSArray *warm = malm_build_psos_with_archive(dev, lib, lib_hash, names, &hits, &misses);
+    assert(hits == names.count && misses == 0u);
+    for (id p in warm) assert(p != [NSNull null]);
+
+    // Corrupt archive file and confirm clean recovery + rebuild.
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:tmpDir error:nil];
+    assert(files.count == 1);
+    NSString *archFile = [tmpDir stringByAppendingPathComponent:files[0]];
+    [@"CORRUPT_MALM_BINARY_ARCHIVE" writeToFile:archFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    NSArray *recov = malm_build_psos_with_archive(dev, lib, lib_hash, names, &hits, &misses);
+    assert(hits == 0u && misses == names.count);
+    for (id p in recov) assert(p != [NSNull null]);
+
+    NSArray *warm2 = malm_build_psos_with_archive(dev, lib, lib_hash, names, &hits, &misses);
+    assert(hits == names.count && misses == 0u);
+    for (id p in warm2) assert(p != [NSNull null]);
+
+    unsetenv("MALM_PSO_CACHE_DIR");
+    [fm removeItemAtPath:tmpDir error:nil];
+}
+
+static void gdn_cpu_step(
+    const float *qkvz, const float *ba, const float *w_conv,
+    const float *ssm_a, const float *dt_bias, const float *ssm_norm,
+    float *cstate, float *S, float *y_out
+) {
+    float qkv[8192];
+    for (uint32_t c = 0; c < 8192; ++c) {
+        float s0 = cstate[0 * 8192 + c];
+        float s1 = cstate[1 * 8192 + c];
+        float s2 = cstate[2 * 8192 + c];
+        float cur = qkvz[c];
+        const float *wc = w_conv + c * 4;
+        float y = wc[0] * s0 + wc[1] * s1 + wc[2] * s2 + wc[3] * cur;
+        qkv[c] = y / (1.0f + expf(-y));
+        cstate[0 * 8192 + c] = s1;
+        cstate[1 * 8192 + c] = s2;
+        cstate[2 * 8192 + c] = cur;
+    }
+    for (uint32_t h = 0; h < 32; ++h) {
+        float *v = qkv + h * 128;
+        float ss = 0.0f;
+        for (uint32_t i = 0; i < 128; ++i) ss += v[i] * v[i];
+        float inv = 1.0f / sqrtf(ss + 1e-6f);
+        for (uint32_t i = 0; i < 128; ++i) v[i] *= inv;
+    }
+    float o[4096];
+    float inv_sqrt_d = 1.0f / sqrtf(128.0f);
+    for (uint32_t hv = 0; hv < 32; ++hv) {
+        uint32_t hk = hv & 15u;
+        const float *q = qkv + hk * 128;
+        const float *k = qkv + 2048 + hk * 128;
+        float beta = 1.0f / (1.0f + expf(-ba[hv]));
+        float x = ba[32 + hv] + dt_bias[hv];
+        float sp = (x > 20.0f) ? x : logf(1.0f + expf(x));
+        float decay = expf(ssm_a[hv] * sp);
+        for (uint32_t dv = 0; dv < 128; ++dv) {
+            float *s_row = S + (hv * 128 + dv) * 128;
+            float m = 0.0f;
+            for (uint32_t dk = 0; dk < 128; ++dk) {
+                s_row[dk] *= decay;
+                m += s_row[dk] * k[dk];
+            }
+            float delta = beta * (qkv[4096 + hv * 128 + dv] - m);
+            float ov = 0.0f;
+            for (uint32_t dk = 0; dk < 128; ++dk) {
+                s_row[dk] += delta * k[dk];
+                ov += s_row[dk] * q[dk];
+            }
+            o[hv * 128 + dv] = ov * inv_sqrt_d;
+        }
+        float ss = 0.0f;
+        for (uint32_t dv = 0; dv < 128; ++dv) ss += o[hv * 128 + dv] * o[hv * 128 + dv];
+        float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+        for (uint32_t dv = 0; dv < 128; ++dv) {
+            float z = qkvz[8192 + hv * 128 + dv];
+            float g = 1.0f / (1.0f + expf(-z));
+            y_out[hv * 128 + dv] = (o[hv * 128 + dv] * inv * ssm_norm[dv]) * g;
+        }
+    }
+}
+
+static void assert_close(const char *tag, const float *a, const float *b, size_t n, float tol) {
+    float md = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        float d = fabsf(a[i] - b[i]);
+        if (!isfinite(d) || d > md) md = d;
+    }
+    if (!isfinite(md) || md > tol) {
+        fprintf(stderr, "GDN check FAILED (%s): max_diff=%g > %g\n", tag, md, tol);
+        exit(1);
+    }
+}
+
+static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
+    const uint32_t maxB = 32; // Tests B=1, B=7 (seq), B=24 (par_batch >= 16)
+    id<MTLBuffer> b_qkvz = alloc_shared(e->device, maxB * 12288 * sizeof(float));
+    id<MTLBuffer> b_conv = alloc_shared(e->device, maxB * 8192 * sizeof(float));
+    id<MTLBuffer> b_ba   = alloc_shared(e->device, maxB * 64 * sizeof(float));
+    id<MTLBuffer> b_o    = alloc_shared(e->device, maxB * 4096 * sizeof(float));
+    id<MTLBuffer> b_y    = alloc_shared(e->device, maxB * 4096 * sizeof(float));
+    id<MTLBuffer> b_S    = alloc_shared(e->device, 32 * 128 * 128 * sizeof(float));
+    id<MTLBuffer> b_cs   = alloc_shared(e->device, 3 * 8192 * sizeof(float));
+    id<MTLBuffer> b_wc   = alloc_shared(e->device, 4 * 8192 * sizeof(float));
+    id<MTLBuffer> b_a    = alloc_shared(e->device, 32 * sizeof(float));
+    id<MTLBuffer> b_dt   = alloc_shared(e->device, 32 * sizeof(float));
+    id<MTLBuffer> b_norm = alloc_shared(e->device, 128 * sizeof(float));
+
+    srand(1337);
+    void (^fill_r)(id<MTLBuffer>, float, float) = ^(id<MTLBuffer> buf, float scale, float bias) {
+        float *p = (float *)buf.contents;
+        for (size_t i = 0; i < buf.length / sizeof(float); ++i)
+            p[i] = bias + scale * (2.f * rand() / (float)RAND_MAX - 1.f);
+    };
+    fill_r(b_qkvz, 0.5f, 0.0f);
+    fill_r(b_ba,   0.5f, 0.0f);
+    fill_r(b_wc,   0.3f, 0.0f);
+    for (uint32_t i = 0; i < 32; ++i)
+        ((float *)b_a.contents)[i] = -expf(-1.0f + 0.5f * (2.f * rand() / (float)RAND_MAX - 1.f));
+    fill_r(b_dt,   0.2f, 0.0f);
+    fill_r(b_norm, 0.1f, 1.0f);
+
+    float *S_init = malloc(b_S.length);
+    float *cs_init = malloc(b_cs.length);
+    float *ref_S = malloc(b_S.length);
+    float *ref_cs = malloc(b_cs.length);
+    float *ref_y = malloc(maxB * 4096 * sizeof(float));
+    assert(S_init && cs_init && ref_S && ref_cs && ref_y);
+    for (size_t i = 0; i < b_S.length / 4; ++i) S_init[i] = 0.05f * (2.f * rand() / (float)RAND_MAX - 1.f);
+    for (size_t i = 0; i < b_cs.length / 4; ++i) cs_init[i] = 0.25f * (2.f * rand() / (float)RAND_MAX - 1.f);
+
+    // 1. Test B=1, B=7 (sequential conv+l2), B=24 (parallel conv+l2 + concurrent cstate tail) vs exact CPU ref
+    const uint32_t test_Bs[] = { 1, 7, 24 };
+    for (size_t bi = 0; bi < 3; ++bi) {
+        uint32_t B = test_Bs[bi];
+        memcpy(ref_S, S_init, b_S.length);
+        memcpy(ref_cs, cs_init, b_cs.length);
+        for (uint32_t t = 0; t < B; ++t) {
+            gdn_cpu_step((const float *)b_qkvz.contents + t * 12288,
+                         (const float *)b_ba.contents + t * 64,
+                         (const float *)b_wc.contents, (const float *)b_a.contents,
+                         (const float *)b_dt.contents, (const float *)b_norm.contents,
+                         ref_cs, ref_S, ref_y + t * 4096);
+        }
+
+        memcpy(b_S.contents, S_init, b_S.length);
+        memcpy(b_cs.contents, cs_init, b_cs.length);
+        memset(b_y.contents, 0, b_y.length);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (B == 1) {
+            [enc setComputePipelineState:e->p_gdn_conv1d];
+            [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+            [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            enc_barrier(enc);
+            [enc setComputePipelineState:e->p_gdn_recur];
+            [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
+            [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
+            [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(32,32,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            enc_barrier(enc);
+            [enc setComputePipelineState:e->p_gdn_gate_norm];
+            [enc setBuffer:b_o offset:0 atIndex:0];    [enc setBuffer:b_qkvz offset:0 atIndex:1];
+            [enc setBuffer:b_norm offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        } else {
+            if (B >= 16u) {
+                [enc setComputePipelineState:e->p_gdn_conv1d_par_b];
+                [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+                [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+                [enc setBytes:&B length:sizeof(B) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(64, (B+7u)/8u, 1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                enc_barrier(enc);
+                uint32_t tail_p[2] = { B, 1u };
+                [enc setComputePipelineState:e->p_gdn_conv1d_b];
+                [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+                [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+                [enc setBytes:tail_p length:sizeof(tail_p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            } else {
+                uint32_t cp[2] = { B, 0u };
+                [enc setComputePipelineState:e->p_gdn_conv1d_b];
+                [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+                [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+                [enc setBytes:cp length:sizeof(cp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                enc_barrier(enc);
+            }
+            uint32_t rp[2] = { B, 0u };
+            [enc setComputePipelineState:e->p_gdn_recur_b];
+            [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
+            [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
+            [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
+            [enc setBytes:rp length:sizeof(rp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            enc_barrier(enc);
+            [enc setComputePipelineState:e->p_gdn_gate_norm_b];
+            [enc setBuffer:b_o offset:0 atIndex:0];    [enc setBuffer:b_qkvz offset:0 atIndex:1];
+            [enc setBuffer:b_norm offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(8,B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        }
+        finish(cb, enc);
+        assert_close("y_out", ref_y, (const float *)b_y.contents, (size_t)B * 4096, 1e-5f);
+        assert_close("S",     ref_S, (const float *)b_S.contents, 32 * 128 * 128, 1e-5f);
+        assert_close("cstate",ref_cs,(const float *)b_cs.contents, 3 * 8192, 0.0f);
+    }
+
+    // 2. Test ReplaySSM non-mutating verify (M=7, mode=2) + commit (mode=1) for EVERY m=0..6!
+    const uint32_t K = 6, M = K + 1;
+    for (uint32_t m = 0; m <= K; ++m) {
+        uint32_t n_emit = m + 1u;
+        memcpy(b_S.contents, S_init, b_S.length);
+        memcpy(b_cs.contents, cs_init, b_cs.length);
+        memset(b_y.contents, 0, b_y.length);
+
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        uint32_t cp[2] = { M, 0u };
+        [enc setComputePipelineState:e->p_gdn_conv1d_b];
+        [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+        [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+        [enc setBytes:cp length:sizeof(cp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        enc_barrier(enc);
+        uint32_t rp_ro[2] = { M, 2u };
+        [enc setComputePipelineState:e->p_gdn_recur_b];
+        [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
+        [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
+        [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
+        [enc setBytes:rp_ro length:sizeof(rp_ro) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:e->p_gdn_gate_norm_b];
+        [enc setBuffer:b_o offset:0 atIndex:0];    [enc setBuffer:b_qkvz offset:0 atIndex:1];
+        [enc setBuffer:b_norm offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(8,M,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        finish(cb, enc);
+
+        // S MUST remain BIT-IDENTICAL to S_init!
+        assert(memcmp(b_S.contents, S_init, b_S.length) == 0);
+
+        // Post-verify commit (concurrent cstate rollback if m < K + unconditional in-place S commit!)
+        uint32_t need_rollback = (m < K) ? 1u : 0u;
+        if (need_rollback) memcpy(b_cs.contents, cs_init, b_cs.length);
+        cb = [e->queue commandBuffer];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        uint32_t rp_cm[2] = { n_emit, 1u };
+        if (need_rollback) {
+            [enc setComputePipelineState:e->p_gdn_conv1d_b];
+            [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+            [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
+            [enc setBytes:rp_cm length:sizeof(rp_cm) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        }
+        [enc setComputePipelineState:e->p_gdn_recur_b];
+        [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
+        [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
+        [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
+        [enc setBytes:rp_cm length:sizeof(rp_cm) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        finish(cb, enc);
+
+        memcpy(ref_S, S_init, b_S.length);
+        memcpy(ref_cs, cs_init, b_cs.length);
+        for (uint32_t t = 0; t < n_emit; ++t) {
+            gdn_cpu_step((const float *)b_qkvz.contents + t * 12288,
+                         (const float *)b_ba.contents + t * 64,
+                         (const float *)b_wc.contents, (const float *)b_a.contents,
+                         (const float *)b_dt.contents, (const float *)b_norm.contents,
+                         ref_cs, ref_S, ref_y + t * 4096);
+        }
+        assert_close("replay_y", ref_y, (const float *)b_y.contents, (size_t)n_emit * 4096, 1e-5f);
+        assert_close("replay_S", ref_S, (const float *)b_S.contents, 32 * 128 * 128, 1e-5f);
+        assert(memcmp(b_cs.contents, ref_cs, b_cs.length) == 0);
+
+        // Follow-up B=1 step at n_emit to prove committed state continuity!
+        gdn_cpu_step((const float *)b_qkvz.contents + n_emit * 12288,
+                     (const float *)b_ba.contents + n_emit * 64,
+                     (const float *)b_wc.contents, (const float *)b_a.contents,
+                     (const float *)b_dt.contents, (const float *)b_norm.contents,
+                     ref_cs, ref_S, ref_y);
+        cb = [e->queue commandBuffer];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:e->p_gdn_conv1d];
+        [enc setBuffer:b_qkvz offset:(size_t)n_emit * 12288 * 4 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
+        [enc setBuffer:b_wc offset:0 atIndex:2]; [enc setBuffer:b_conv offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:e->p_gdn_recur];
+        [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:(size_t)n_emit * 64 * 4 atIndex:1];
+        [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
+        [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(32,32,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:e->p_gdn_gate_norm];
+        [enc setBuffer:b_o offset:0 atIndex:0];    [enc setBuffer:b_qkvz offset:(size_t)n_emit * 12288 * 4 atIndex:1];
+        [enc setBuffer:b_norm offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        finish(cb, enc);
+        assert_close("followup_y", ref_y, (const float *)b_y.contents, 4096, 1e-5f);
+    }
+
+    free(S_init); free(cs_init); free(ref_S); free(ref_cs); free(ref_y);
+}
+
+typedef struct {
+    uint8_t  ql[128];
+    uint8_t  qh[64];
+    int8_t   scales[16];
+    uint16_t d;
+} TestBlockQ6K;
+
+static void fill_q6k_row(TestBlockQ6K *dst, uint32_t seed) {
+    uint32_t s = seed ? seed : 1u;
+    for (uint32_t ib = 0; ib < 8u; ++ib) {
+        TestBlockQ6K *b = &dst[ib];
+        __fp16 dh = (__fp16)(0.00025f * (1.0f + (float)((s >> 16) & 15u) * 0.08f));
+        memcpy(&b->d, &dh, 2);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            s = s * 1664525u + 1013904223u;
+            b->scales[j] = (int8_t)(20 + (int)((s >> 24) & 63u));
+        }
+        for (uint32_t j = 0; j < 128u; ++j) {
+            s = s * 1664525u + 1013904223u;
+            b->ql[j] = (uint8_t)(s >> 24);
+        }
+        for (uint32_t j = 0; j < 64u; ++j) {
+            s = s * 1664525u + 1013904223u;
+            b->qh[j] = (uint8_t)(s >> 24);
+        }
+    }
+}
+
+static void dequant_q6k_row(const TestBlockQ6K *src, float *dst) {
+    for (uint32_t ib = 0; ib < 8u; ++ib) {
+        const TestBlockQ6K *b = &src[ib];
+        __fp16 dh; memcpy(&dh, &b->d, 2);
+        float d = (float)dh;
+        float *out = dst + ib * 256u;
+        for (uint32_t half_i = 0; half_i < 2u; ++half_i) {
+            const uint8_t *ql = b->ql + half_i * 64u, *qh = b->qh + half_i * 32u;
+            const int8_t *sc = b->scales + half_i * 8u;
+            float *oh = out + half_i * 128u;
+            for (uint32_t l = 0; l < 32u; ++l) {
+                uint32_t is = l >> 4;
+                oh[l +  0] = d * sc[is + 0] * (float)((int)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
+                oh[l + 32] = d * sc[is + 2] * (float)((int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
+                oh[l + 64] = d * sc[is + 4] * (float)((int)((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32);
+                oh[l + 96] = d * sc[is + 6] * (float)((int)((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32);
+            }
+        }
+    }
+}
+
+static void test_certified_lm_head(MalmQwen4Engine *e) {
+    @autoreleasepool {
+        const uint32_t M = MALM_FULL_VOCAB;
+        const uint32_t K = 2048u;
+#define PIPE(field, name) e->field = make_pso(e->device, e->lib, @#name); assert(e->field)
+        PIPE(p_gemv_q6_k, gemv_q6_k);
+        PIPE(p_gemm_q6_k_b5, gemm_q6_k_b5);
+        PIPE(p_gemm_q6_k_sg8, gemm_q6_k_sg8);
+        PIPE(p_argmax1_b, argmax_vocab_stage1_batch);
+        PIPE(p_argmax2_b, argmax_vocab_stage2_batch);
+        PIPE(p_repack_q4_0_full, repack_q6k_to_q4_0_full);
+        PIPE(p_gemv_q4_0_soa, gemv_q4_0_soa);
+        PIPE(p_gemm_q4_0_b3, gemm_q4_0_soa_b3);
+        PIPE(p_gemm_q4_0_sg8, gemm_q4_0_soa_sg8);
+        PIPE(p_cert_xnorm, cert_lm_xnorm_reset);
+        PIPE(p_cert_lb_top4, cert_lm_lb_top4_exact);
+        PIPE(p_cert_collect, cert_lm_collect_survivors);
+        PIPE(p_cert_prep_ind, cert_lm_prep_indirect);
+        PIPE(p_cert_q6k_surv, cert_lm_q6k_survivors);
+        PIPE(p_cert_q6k_fall, cert_lm_q6k_fallback);
+        PIPE(p_cert_final_arg, cert_lm_final_argmax);
+#undef PIPE
+
+        id<MTLBuffer> w_q6k = alloc_shared(e->device, (size_t)M * 8ULL * sizeof(TestBlockQ6K));
+        assert(w_q6k);
+        e->slabs[2] = w_q6k;
+        e->refs[4] = (MalmTensorRef){ .slab_idx = 2u, .elem_type = 14u, .offset = 0ULL };
+
+        const uint32_t N_PROTO = 256u;
+        TestBlockQ6K *protos = (TestBlockQ6K *)malloc((size_t)N_PROTO * 8u * sizeof(TestBlockQ6K));
+        assert(protos);
+        for (uint32_t r = 0; r < N_PROTO; ++r) fill_q6k_row(protos + r * 8u, 1009u + r * 7919u);
+        TestBlockQ6K *wp = (TestBlockQ6K *)w_q6k.contents;
+        uint32_t st = 0xDEADBEEFu;
+        for (uint32_t r = 0; r < M; ++r) {
+            if (r < N_PROTO) {
+                memcpy(wp + r * 8u, protos + r * 8u, 8u * sizeof(TestBlockQ6K));
+            } else {
+                for (uint32_t ib = 0; ib < 8u; ++ib) {
+                    st = st * 1664525u + 1013904223u;
+                    wp[r * 8u + ib] = protos[((st >> 24) & (N_PROTO - 1u)) * 8u + ib];
+                }
+            }
+        }
+        // Exact tie rows (12345 == 54321) + all-zero edge row
+        memcpy(wp + 54321u * 8u, wp + 12345u * 8u, 8u * sizeof(TestBlockQ6K));
+        memset(wp + (M - 1u) * 8u, 0, 8u * sizeof(TestBlockQ6K));
+        free(protos);
+
+        e->b_draft_lm_qs   = alloc_shared(e->device, (size_t)M * 64ULL * 16ULL);
+        e->b_draft_lm_sc   = alloc_shared(e->device, (size_t)M * 64ULL * sizeof(uint16_t));
+        e->b_lm_sketch_err = alloc_shared(e->device, (size_t)M * sizeof(float));
+        e->b_logits        = alloc_shared(e->device, MALM_MAX_SPEC_M * (size_t)M * sizeof(float));
+        e->b_arg_val       = alloc_shared(e->device, MALM_MAX_SPEC_M * 256ULL * sizeof(float));
+        e->b_arg_idx       = alloc_shared(e->device, MALM_MAX_SPEC_M * 256ULL * sizeof(uint32_t));
+        e->b_out_tok       = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+        e->b_cert_xnorm    = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+        e->b_cert_lb_val   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+        e->b_cert_lb_idx   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+        e->b_cert_surv_cnt = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+        e->b_cert_surv_ids = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
+        e->b_cert_surv_val = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
+        e->b_cert_indirect = alloc_shared(e->device, 8ULL * sizeof(uint32_t));
+        assert(e->b_draft_lm_qs && e->b_draft_lm_sc && e->b_lm_sketch_err && e->b_logits);
+
+        // 1. Run full-248K GPU repack
+        {
+            uint32_t cfg[4] = { M, 0u, 0u, 0u };
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:e->p_repack_q4_0_full];
+            [enc setBuffer:w_q6k              offset:0 atIndex:0];
+            [enc setBuffer:e->b_draft_lm_qs   offset:0 atIndex:1];
+            [enc setBuffer:e->b_draft_lm_sc   offset:0 atIndex:2];
+            [enc setBuffer:e->b_lm_sketch_err offset:0 atIndex:3];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            finish(cb, enc);
+        }
+
+        // 2. Build 7 diverse test inputs: confident, tight, exact-tie (12345==54321), flat-noise (overflow!)
+        float *xp = (float *)e->b_cur.contents;
+        const uint32_t targets[7] = { 77u, 81919u, 248050u, 12345u, 200000u, 500u, 0u };
+        float wtmp[2048];
+        for (uint32_t t = 0; t < 7u; ++t) {
+            if (t == 6u) {
+                // Pure random noise -> triggers overflow fallback (>4096 survivors)!
+                for (uint32_t k = 0; k < K; ++k) {
+                    st = st * 1664525u + 1013904223u;
+                    xp[t * K + k] = ((float)(int32_t)st) * (1.0f / 2147483648.0f);
+                }
+            } else {
+                dequant_q6k_row(wp + targets[t] * 8u, wtmp);
+                double n2 = 0.0;
+                for (uint32_t k = 0; k < K; ++k) n2 += (double)wtmp[k] * wtmp[k];
+                float inv_n = 1.0f / (float)sqrt(n2);
+                for (uint32_t k = 0; k < K; ++k) {
+                    st = st * 1664525u + 1013904223u;
+                    float noise = ((float)(int32_t)st) * (1.0f / 2147483648.0f) * 0.6f;
+                    xp[t * K + k] = 14.0f * wtmp[k] * inv_n + noise;
+                }
+            }
+        }
+
+        // 3. Test exact argmax parity across B = 1, 2, 3, 4, 7 (plus non-zero offset for B=1!)
+        const uint32_t test_Bs[] = { 1u, 2u, 3u, 4u, 7u };
+        for (size_t bi = 0; bi < sizeof(test_Bs)/sizeof(test_Bs[0]); ++bi) {
+            uint32_t B = test_Bs[bi];
+            uint32_t ref_toks[7] = {0};
+
+            // Reference: exact Q6_K GEMV/GEMM + argmax
+            {
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_gemm_batch(e, enc, e->refs[4], e->b_cur, 0ULL, e->b_logits, 0ULL, K, M, B);
+                enc_barrier(enc);
+                uint32_t vocab = M;
+                [enc setComputePipelineState:e->p_argmax1_b];
+                [enc setBuffer:e->b_logits  offset:0 atIndex:0];
+                [enc setBuffer:e->b_arg_val offset:0 atIndex:1];
+                [enc setBuffer:e->b_arg_idx offset:0 atIndex:2];
+                [enc setBytes:&vocab length:sizeof(vocab) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc_barrier(enc);
+                [enc setComputePipelineState:e->p_argmax2_b];
+                [enc setBuffer:e->b_arg_val offset:0 atIndex:0];
+                [enc setBuffer:e->b_arg_idx offset:0 atIndex:1];
+                [enc setBuffer:e->b_out_tok offset:0 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                finish(cb, enc);
+                memcpy(ref_toks, e->b_out_tok.contents, B * sizeof(uint32_t));
+            }
+
+            // Certified two-stage exact LM head
+            memset(e->b_out_tok.contents, 0xff, B * sizeof(uint32_t));
+            {
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_certified_lm_head(e, enc, e->b_cur, 0ULL, B);
+                finish(cb, enc);
+            }
+            const uint32_t *cert_toks = (const uint32_t *)e->b_out_tok.contents;
+            const uint32_t *scnt = (const uint32_t *)e->b_cert_surv_cnt.contents;
+            for (uint32_t t = 0; t < B; ++t) {
+                if (cert_toks[t] != ref_toks[t]) {
+                    fprintf(stderr, "Certified LM mismatch B=%u t=%u: cert=%u ref=%u surv=%u\n",
+                            B, t, cert_toks[t], ref_toks[t], scnt[t]);
+                    exit(1);
+                }
+            }
+            if (B == 7u) {
+                // Verify exact tie broke to lower index (12345, not 54321) and noise token triggered fallback!
+                assert(cert_toks[3] == 12345u);
+                assert(scnt[0] <= 32u);
+                assert(scnt[6] > MALM_CERT_SURV_CAP);
+            }
+        }
+
+        // 4. Verify non-zero x_off (logits_mode == 1u last-token prefill path) on token index 2 (row 248050)
+        {
+            uint64_t off2 = 2ULL * K * sizeof(float);
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            encode_certified_lm_head(e, enc, e->b_cur, off2, 1u);
+            finish(cb, enc);
+            assert(((const uint32_t *)e->b_out_tok.contents)[0] == 248050u);
+        }
+
+        // 5. Verify blk.40 shortlist reuse directly on the 248K sketch (rows 0..81919 + 248040..248167)
+        {
+            uint64_t off2 = 2ULL * K * sizeof(float); // targets row 248050 -> shortlist slot 81920 + 10 = 81930!
+            uint32_t dims[4] = { K, MALM_DRAFT_VOCAB, MALM_DRAFT_VOCAB_BASE, MALM_DRAFT_VOCAB_SPEC_BASE };
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:e->p_gemv_q4_0_soa];
+            [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+            [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+            [enc setBuffer:e->b_cur         offset:off2 atIndex:2];
+            [enc setBuffer:e->b_logits      offset:0 atIndex:3];
+            [enc setBytes:dims length:sizeof(dims) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((MALM_DRAFT_VOCAB + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            finish(cb, enc);
+            const float *yl = (const float *)e->b_logits.contents;
+            uint32_t best_i = 0; float best_v = -INFINITY;
+            for (uint32_t i = 0; i < MALM_DRAFT_VOCAB; ++i) {
+                if (yl[i] > best_v) { best_v = yl[i]; best_i = i; }
+            }
+            uint32_t mapped = (best_i >= MALM_DRAFT_VOCAB_BASE)
+                ? (MALM_DRAFT_VOCAB_SPEC_BASE + (best_i - MALM_DRAFT_VOCAB_BASE)) : best_i;
+            assert(mapped == 248050u);
+        }
+
+        // Release large test buffers immediately
+        e->slabs[2] = nil;
+        e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
+        e->b_logits = nil; e->b_cert_surv_ids = nil; e->b_cert_surv_val = nil;
+    }
+}
+
+static void assert_toks(const uint32_t *got, uint32_t n, const uint32_t *exp, uint32_t exp_n) {
+    assert(n == exp_n);
+    for (uint32_t i = 0; i < exp_n; ++i) assert(got[i] == exp[i]);
+}
+
+static void test_tool_jump_drafter(void) {
+    // Exact verified Qwen4-35B-A3B token IDs from tiktoken.model:
+    const uint32_t NL   = 198u;    // "\n"
+    const uint32_t LT   = 27u;     // "<"
+    const uint32_t EQ   = 28u;     // "="
+    const uint32_t GT   = 29u;     // ">"
+    const uint32_t CLOS = 510u;    // "</"
+    const uint32_t FN   = 1628u;   // "function"
+    const uint32_t PM   = 15704u;  // "parameter"
+    const uint32_t TCS  = 248058u; // "<tool_call>"
+    const uint32_t TCE  = 248059u; // "</tool_call>"
+    const uint32_t THKS = 248068u; // "<think>"
+    const uint32_t THKE = 248069u; // "</think>"
+    const uint32_t T_EXECUTE  = 9951u;  // "execute"
+    const uint32_t T_CMD      = 8445u;  // "cmd"
+    const uint32_t T_TIMEOUT  = 13745u; // "timeout"
+    const uint32_t T_EQ_READ  = 86779u; // "=read" (merged BPE token!)
+    const uint32_t T_FILE     = 2378u;  // "_file"
+    const uint32_t T_EQ_PATH  = 79114u; // "=path" (merged BPE token!)
+    const uint32_t T_EDIT     = 3468u;  // "edit"
+    const uint32_t T_OLD      = 787u;   // "old"
+    const uint32_t T_STR      = 3773u;  // "_string"
+    const uint32_t T_EQ_NEW   = 8083u;  // "=new" (merged BPE token!)
+    const uint32_t T_PING     = 17597u; // "ping"
+    const uint32_t T_LS       = 4577u;  // "ls"
+
+    MalmToolJumpSchema empty = {0};
+    uint32_t out[8] = {0};
+
+    // 1. Outside <tool_call> and inside <think>: must NEVER fire (0 false triggers)
+    const uint32_t h_think[] = { THKS, LT, FN, GT, NL, CLOS, PM, GT };
+    assert(propose_qwen4_tool_jump(h_think, 8, GT, 6, &empty, out) == 0u);
+    assert(propose_qwen4_tool_jump(h_think, 8, CLOS, 6, &empty, out) == 0u);
+    assert(propose_qwen4_tool_jump(h_think, 8, NL, 6, &empty, out) == 0u);
+    const uint32_t h_closed[] = { THKS, THKE, TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, CLOS, FN, GT, NL, TCE };
+    assert(propose_qwen4_tool_jump(h_closed, 15, GT, 6, &empty, out) == 0u);
+    assert(propose_qwen4_tool_jump(h_closed, 15, TCE, 6, &empty, out) == 0u);
+
+    // 2. Zero-config universal transitions (works even with no schema registered)
+    // 2a. <tool_call> -> \n<function (3 canonical tokens, avoids '=' BPE merge clash)
+    {
+        const uint32_t exp[] = { NL, LT, FN };
+        uint32_t k = propose_qwen4_tool_jump(NULL, 0, TCS, 6, &empty, out);
+        assert_toks(out, k, exp, 3);
+    }
+    // 2b. <tool_call>\n -> <function (2 canonical tokens)
+    {
+        const uint32_t h[] = { TCS };
+        const uint32_t exp[] = { LT, FN };
+        uint32_t k = propose_qwen4_tool_jump(h, 1, NL, 6, &empty, out);
+        assert_toks(out, k, exp, 2);
+    }
+    // 2c. <tool_call>\n<function=read_file> -> \n<parameter (3 canonical tokens)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, T_EQ_READ, T_FILE };
+        const uint32_t exp[] = { NL, LT, PM };
+        uint32_t k = propose_qwen4_tool_jump(h, 6, GT, 6, &empty, out);
+        assert_toks(out, k, exp, 3);
+    }
+    // 2d. Inside parameter open '>' -> must return 0 (do NOT undercut blk.40 for 1-token '\n')
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD };
+        assert(propose_qwen4_tool_jump(h, 12, GT, 6, &empty, out) == 0u);
+    }
+    // 2e. Inside parameter value after HTML </div> then real '</' -> parameter>\n</function> (6 tokens!)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD, GT, NL, CLOS, 999u, GT, T_LS, NL };
+        const uint32_t exp[] = { PM, GT, NL, CLOS, FN, GT };
+        uint32_t k = propose_qwen4_tool_jump(h, 19, CLOS, 6, &empty, out);
+        assert_toks(out, k, exp, 6);
+    }
+    // 2f. After </parameter> ('>') -> \n</function>\n</tool_call> (6 tokens!)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD, GT, NL, T_LS, NL, CLOS, PM };
+        const uint32_t exp[] = { NL, CLOS, FN, GT, NL, TCE };
+        uint32_t k = propose_qwen4_tool_jump(h, 18, GT, 6, &empty, out);
+        assert_toks(out, k, exp, 6);
+    }
+    // 2g. After </parameter>\n -> </function>\n</tool_call> (5 tokens!)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD, GT, NL, T_LS, NL, CLOS, PM, GT };
+        const uint32_t exp[] = { CLOS, FN, GT, NL, TCE };
+        uint32_t k = propose_qwen4_tool_jump(h, 19, NL, 6, &empty, out);
+        assert_toks(out, k, exp, 5);
+    }
+    // 2h. After </parameter>\n</ -> function>\n</tool_call> (4 tokens!)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD, GT, NL, T_LS, NL, CLOS, PM, GT, NL };
+        const uint32_t exp[] = { FN, GT, NL, TCE };
+        uint32_t k = propose_qwen4_tool_jump(h, 20, CLOS, 6, &empty, out);
+        assert_toks(out, k, exp, 4);
+    }
+    // 2i. After </function> ('>') -> \n</tool_call> (2 tokens!) and after </function>\n -> </tool_call> (1 terminal token!)
+    {
+        const uint32_t h[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, CLOS, FN };
+        const uint32_t exp[] = { NL, TCE };
+        uint32_t k = propose_qwen4_tool_jump(h, 10, GT, 6, &empty, out);
+        assert_toks(out, k, exp, 2);
+        const uint32_t h2[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, CLOS, FN, GT };
+        const uint32_t exp2[] = { TCE };
+        uint32_t k2 = propose_qwen4_tool_jump(h2, 11, NL, 6, &empty, out);
+        assert_toks(out, k2, exp2, 1);
+    }
+    // 2j. max_draft cap respected
+    {
+        const uint32_t exp[] = { NL, LT };
+        uint32_t k = propose_qwen4_tool_jump(NULL, 0, TCS, 2, &empty, out);
+        assert_toks(out, k, exp, 2);
+        assert(propose_qwen4_tool_jump(NULL, 0, TCS, 1, &empty, out) == 0u);
+    }
+
+    // 3. Single-tool schema hints: execute(required=[cmd], optional=[timeout])
+    {
+        const uint32_t packed[] = {
+            1u,                     // n_tools
+            2u, EQ, T_EXECUTE,      // fn_toks: "=execute"
+            2u, 1u,                 // n_params=2, n_required=1
+            2u, EQ, T_CMD,          // param 0 (required): "=cmd"
+            2u, EQ, T_TIMEOUT,      // param 1 (optional): "=timeout"
+        };
+        MalmToolJumpSchema sch = {0};
+        parse_tool_jump_hints(&sch, packed, sizeof(packed)/sizeof(packed[0]));
+        assert(sch.n_tools == 1u);
+        assert(sch.tools[0].n_params == 2u && sch.tools[0].n_required == 1u);
+
+        // <tool_call> -> \n<function=execute> (6 tokens in 1 pass!)
+        const uint32_t exp1[] = { NL, LT, FN, EQ, T_EXECUTE, GT };
+        assert_toks(out, propose_qwen4_tool_jump(NULL, 0, TCS, 6, &sch, out), exp1, 6);
+
+        // <function=execute> -> \n<parameter=cmd> (6 tokens in 1 pass!)
+        const uint32_t h2[] = { TCS, NL, LT, FN, EQ, T_EXECUTE };
+        const uint32_t exp2[] = { NL, LT, PM, EQ, T_CMD, GT };
+        assert_toks(out, propose_qwen4_tool_jump(h2, 6, GT, 6, &sch, out), exp2, 6);
+
+        // After required `cmd` closes with '</', optional `timeout` is NOT forced -> closes </function>!
+        const uint32_t h3[] = { TCS, NL, LT, FN, EQ, T_EXECUTE, GT, NL, LT, PM, EQ, T_CMD, GT, NL, T_LS, NL };
+        const uint32_t exp3[] = { PM, GT, NL, CLOS, FN, GT };
+        assert_toks(out, propose_qwen4_tool_jump(h3, 16, CLOS, 6, &sch, out), exp3, 6);
+    }
+
+    // 4. Multi-tool schema hints: [read_file(req=[path]), edit_file(req=[path, old_string, new_string]), ping(0 params)]
+    {
+        const uint32_t packed[] = {
+            3u,
+            // tool 0: read_file(path)
+            2u, T_EQ_READ, T_FILE,
+            1u, 1u,
+            1u, T_EQ_PATH,
+            // tool 1: edit_file(path, old_string, new_string)
+            3u, EQ, T_EDIT, T_FILE,
+            3u, 3u,
+            1u, T_EQ_PATH,
+            3u, EQ, T_OLD, T_STR,
+            2u, T_EQ_NEW, T_STR,
+            // tool 2: ping() (0 params)
+            2u, EQ, T_PING,
+            0u, 0u,
+        };
+        MalmToolJumpSchema sch = {0};
+        parse_tool_jump_hints(&sch, packed, sizeof(packed)/sizeof(packed[0]));
+        assert(sch.n_tools == 3u);
+
+        // Multi-tool <tool_call> stays universal: \n<function (3 tokens)
+        const uint32_t exp_open[] = { NL, LT, FN };
+        assert_toks(out, propose_qwen4_tool_jump(NULL, 0, TCS, 6, &sch, out), exp_open, 3);
+
+        // read_file matches merged BPE token '=read' + '_file' -> \n<parameter=path>\n (6 tokens!)
+        const uint32_t h_rf[] = { TCS, NL, LT, FN, T_EQ_READ, T_FILE };
+        const uint32_t exp_rf[] = { NL, LT, PM, T_EQ_PATH, GT, NL };
+        assert_toks(out, propose_qwen4_tool_jump(h_rf, 6, GT, 6, &sch, out), exp_rf, 6);
+
+        // edit_file after `path` closes with '</' -> jumps into `old_string`!
+        const uint32_t h_ef1[] = {
+            TCS, NL, LT, FN, EQ, T_EDIT, T_FILE, GT, NL,
+            LT, PM, T_EQ_PATH, GT, NL, T_LS, NL
+        };
+        const uint32_t exp_ef1[] = { PM, GT, NL, LT, PM, EQ };
+        assert_toks(out, propose_qwen4_tool_jump(h_ef1, 16, CLOS, 6, &sch, out), exp_ef1, 6);
+
+        // edit_file out-of-order: `old_string` emitted first, `path` still required -> jumps to `=path`!
+        const uint32_t h_ef_ooo[] = {
+            TCS, NL, LT, FN, EQ, T_EDIT, T_FILE, GT, NL,
+            LT, PM, EQ, T_OLD, T_STR, GT, NL, T_LS, NL, CLOS, PM
+        };
+        const uint32_t exp_ef_ooo[] = { NL, LT, PM, T_EQ_PATH, GT, NL };
+        assert_toks(out, propose_qwen4_tool_jump(h_ef_ooo, 20, GT, 6, &sch, out), exp_ef_ooo, 6);
+
+        // 0-arg tool ping() after <function=ping> -> \n</function>\n</tool_call> (6 tokens!)
+        const uint32_t h_ping[] = { TCS, NL, LT, FN, EQ, T_PING };
+        const uint32_t exp_ping[] = { NL, CLOS, FN, GT, NL, TCE };
+        assert_toks(out, propose_qwen4_tool_jump(h_ping, 6, GT, 6, &sch, out), exp_ping, 6);
+    }
+
+    // 5. Truncated/malformed packed hints fail safely without crashing
+    {
+        const uint32_t bad[] = { 2u, 5u, 1u, 2u };
+        MalmToolJumpSchema sch = {0};
+        parse_tool_jump_hints(&sch, bad, 4);
+        assert(sch.n_tools == 0u);
+    }
 }
 
 int main(void) {
@@ -137,7 +1158,8 @@ int main(void) {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
         e->device = MTLCreateSystemDefaultDevice();
         e->queue = [e->device newCommandQueue];
-        e->lib = load_kernels_library(e->device);
+        uint64_t lib_hash = 0ULL;
+        e->lib = load_kernels_library_ex(e->device, &lib_hash);
         assert(e->queue && e->lib);
         e->has_indexer = 1;
         e->max_ctx = 8192;
@@ -148,6 +1170,8 @@ int main(void) {
         PIPE(p_qsa_idx_pool, qsa_indexer_pool_blocks);
         PIPE(p_qsa_idx_score, qsa_indexer_score_blocks);
         PIPE(p_qsa_idx_topk512, qsa_indexer_topk512_select);
+        PIPE(p_qsa_qknorm_rope, qsa_qknorm_rope_kvstore);
+        PIPE(p_qsa_qknorm_rope_b, qsa_qknorm_rope_kvstore_batch);
         PIPE(p_qsa_attn_dense, qsa_attn_decode_dense);
         PIPE(p_qsa_attn_causal_b, qsa_attn_batch_causal);
         PIPE(p_qsa_attn_sparse_b, qsa_attn_sparse_batch);
@@ -156,6 +1180,22 @@ int main(void) {
         PIPE(p_qsa_attn_sparse_gqa8_b, qsa_attn_sparse_gqa8_batch);
         PIPE(p_qsa_attn_sparse_gqa8_sk, qsa_attn_sparse_gqa8_splitk);
         PIPE(p_qsa_attn_splitk_red, qsa_attn_splitk_reduce);
+        PIPE(p_qsa_qknorm_rope_q8, qsa_qknorm_rope_kvstore_q8);
+        PIPE(p_qsa_qknorm_rope_b_q8, qsa_qknorm_rope_kvstore_batch_q8);
+        PIPE(p_qsa_attn_dense_q8, qsa_attn_decode_dense_q8);
+        PIPE(p_qsa_attn_causal_b_q8, qsa_attn_batch_causal_q8);
+        PIPE(p_qsa_attn_sparse_b_q8, qsa_attn_sparse_batch_q8);
+        PIPE(p_qsa_attn_causal_gqa8_b_q8, qsa_attn_causal_gqa8_batch_q8);
+        PIPE(p_qsa_attn_causal_gqa8_sk_q8, qsa_attn_causal_gqa8_splitk_q8);
+        PIPE(p_qsa_attn_sparse_gqa8_b_q8, qsa_attn_sparse_gqa8_batch_q8);
+        PIPE(p_qsa_attn_sparse_gqa8_sk_q8, qsa_attn_sparse_gqa8_splitk_q8);
+        PIPE(p_gdn_conv1d, gdn_conv1d_silu);
+        PIPE(p_gdn_recur, gdn_recurrence_decode);
+        PIPE(p_gdn_gate_norm, gdn_rmsnorm_sigmoid_gate);
+        PIPE(p_gdn_conv1d_b, gdn_conv1d_silu_batch);
+        PIPE(p_gdn_conv1d_par_b, gdn_conv1d_silu_par_batch);
+        PIPE(p_gdn_recur_b, gdn_recurrence_batch);
+        PIPE(p_gdn_gate_norm_b, gdn_rmsnorm_sigmoid_gate_batch);
 #undef PIPE
         const size_t rows = MALM_MAX_BATCH, blocks = e->max_ctx / 4;
 #define BUF(field, floats) e->field = alloc_shared(e->device, (floats) * sizeof(float)); assert(e->field)
@@ -176,8 +1216,19 @@ int main(void) {
 #undef BUF
         e->b_K_cache = alloc_shared(e->device, e->max_ctx * 512 * sizeof(__fp16));
         e->b_V_cache = alloc_shared(e->device, e->max_ctx * 512 * sizeof(__fp16));
+        id<MTLBuffer> k_q8 = alloc_shared(e->device, e->max_ctx * 512 * sizeof(int8_t));
+        id<MTLBuffer> v_q8 = alloc_shared(e->device, e->max_ctx * 512 * sizeof(int8_t));
+        id<MTLBuffer> k_sc = alloc_shared(e->device, e->max_ctx * 16 * sizeof(__fp16));
+        id<MTLBuffer> v_sc = alloc_shared(e->device, e->max_ctx * 16 * sizeof(__fp16));
+
         test_mtp_pending_row(e);
         test_ring(e);
+        test_kvstore_q8(e);
+        test_prefix_cache_q8(e->device);
+        test_pso_binary_archive(e->device, e->lib, lib_hash);
+        test_gdn_replay_and_fusions(e);
+        test_tool_jump_drafter();
+        test_certified_lm_head(e);
 
         srand(42);
         for (size_t i = 0; i < rows * 4096; i++) {
@@ -188,6 +1239,9 @@ int main(void) {
             ((__fp16 *)e->b_K_cache.contents)[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
             ((__fp16 *)e->b_V_cache.contents)[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
         }
+        quantize_fp16_to_q8(e->b_K_cache.contents, k_q8.contents, k_sc.contents, (size_t)e->max_ctx * 2);
+        quantize_fp16_to_q8(e->b_V_cache.contents, v_q8.contents, v_sc.contents, (size_t)e->max_ctx * 2);
+
         // At 513 visible blocks exactly one of two equal minima must be dropped.
         for (size_t i = 0; i < rows * 512; i++) ((float *)e->b_idx_q_rot.contents)[i] = 1.f;
         for (size_t i = 0; i < blocks * 128; i++) ((float *)e->b_idx_k_pool_cache.contents)[i] = i < 256 ? 0.f : 1.f;
@@ -200,17 +1254,17 @@ int main(void) {
         const uint32_t batches[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 14, 17, 23, 24,
             32, 33, 35, 40, 41, 56, 57, 70, 71, 128, 129, 256};
         for (size_t i = 0; i < sizeof(batches)/sizeof(batches[0]); i++) {
-            test_attention(e, 2047, batches[i]);
-            test_attention(e, 8192, batches[i]);
+            test_attention(e, k_q8, v_q8, k_sc, v_sc, 2047, batches[i]);
+            test_attention(e, k_q8, v_q8, k_sc, v_sc, 8192, batches[i]);
         }
-        test_attention(e, 255, 40);
-        test_attention(e, 255, 33);
-        test_attention(e, 256, 2);
-        test_attention(e, 511, 7);
-        test_attention(e, 768, 5);
-        test_attention(e, 256, 40);
-        test_attention(e, 2055, 7);
-        puts("MTP pending row and QSA ring, selection, scratch bounds and attention checks passed");
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 255, 40);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 255, 33);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 256, 2);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 511, 7);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 768, 5);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 256, 40);
+        test_attention(e, k_q8, v_q8, k_sc, v_sc, 2055, 7);
+        puts("MTP pending row, QSA FP16+Q8_0 (kvstore, prefix cache, ring, selection, attention) and MTLBinaryArchive checks passed");
     }
     return 0;
 }

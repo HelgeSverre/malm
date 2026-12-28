@@ -33,7 +33,7 @@ Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4e
 | Brand-new 18K OpenCode session TTFT | **871 ms** | `46.5×` faster than 40.5 s cold start via `is_sys_anchor` |
 | Metal allocation (`--ctx 32768`) | **20,703 MiB** | Reported by `/v1/stats` after loading the model |
 
-See the [QSA and MTP comparison](docs/benchmarks/2026-12-28-malm-qsa-mtp.md) and [earlier benchmarks](docs/benchmarks/).
+See the [Sprint M parallel A/B report](docs/benchmarks/2026-12-28-malm-sprint-m-parallel-techniques-ab.md), [QSA and MTP comparison](docs/benchmarks/2026-12-28-malm-qsa-mtp.md), and [earlier benchmarks](docs/benchmarks/).
 
 ---
 
@@ -43,20 +43,22 @@ See the [QSA and MTP comparison](docs/benchmarks/2026-12-28-malm-qsa-mtp.md) and
 | --- | --- | --- | --- |
 | **Memory & Startup** | Read-only `PROT_READ, MAP_SHARED` zero-copy `mmap` (`newBufferWithBytesNoCopy`) | `metal/bridge.m` | Eliminates 18.2 GiB `vm_map_wire` COW storm (`11.5 s → 0.33 s` warm, `3.95 s` cold) |
 | **Memory & Startup** | 5× parallel per-slab `MTLResidencySet` via `dispatch_apply` | `metal/bridge.m` | Saturates M2 Max NVMe (~5.2 GB/s) and drops warm residency to ~230 ms |
-| **Memory & Startup** | Parallel 98-PSO build + zero-free ZFOD `MTLBuffer` allocation | `metal/qwen4_engine.m` | Cuts PSO creation (`13.6 → 0.2 ms`) and skips redundant ~105 ms CPU `memset` |
+| **Memory & Startup** | Persistent `MTLBinaryArchive` PSO disk cache + parallel build + ZFOD scratch | `metal/qwen4_engine.m` | Caches all 119 Metal PSOs in `~/Library/Caches/malm/` (`~9 ms` warm load, auto-recovers corrupt caches) |
 | **Memory & Startup** | 512-slot GPU ring buffer for `b_idx_k_raw_cache` | `metal/kernels.metal`, `metal/qwen4_engine.m` | Frees **173.25 MiB** of permanent wired Metal GPU RAM (`176 → 2.75 MiB`) |
-| **Quantized Compute** | Vectorized `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` GEMV kernels | `metal/kernels.metal` | Multi-row-per-SIMDgroup coalesced `uint4`/`ushort` loads + fused RMSNorm/HC/SwiGLU |
+| **Quantized Compute** | FMA-rearranged `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` GEMV & MoE kernels | `metal/kernels.metal` | Shiftless `0xF0` nibbles, `uint2`/`uint4`/`packed_ushort2` loads, hoisted `-32·Σx` (`+9.7%–26.3%` isolated) |
+| **Quantized Compute** | 64-TG cooperative single-dispatch fused MoE router GEMV + Top-8 softmax | `metal/kernels.metal`, `metal/qwen4_engine.m` | Eliminates 41 router dispatches & barriers per pass with bit-exact top-8 weights (`F32`/`BF16`/`Q8_0`) |
 | **Quantized Compute** | `BM=64, BN=64` `simdgroup_half8x8` (FP32 accum) prefill GEMMs (`sg64`) | `metal/kernels.metal` | `1.29×` faster `Q5_K`/`Q6_K`/`Q8_0`/`Q4_K` prefill with `2.1e-4` max rel diff |
 | **Quantized Compute** | `BM=32, BN=8` exact FP32 `simdgroup_float8x8` verify GEMMs (`sg8`) | `metal/kernels.metal` | Runs `M=2..7` speculative verify & `blk.40` `eh_proj` in 1 tensor-core wave |
+| **LM Head** | 100% GPU-resident Certified Two-Stage Exact 248K LM Head | `metal/kernels.metal`, `metal/qwen4_engine.m` | Unified 248K mid-riser `Q4_0` SoA sketch + Cauchy–Schwarz pruning + indirect `Q6_K` (`1.62×–2.34×`, 0-mismatch exact greedy, reused by `blk.40`) |
 | **MoE Prefill** | Zero-atomic `B=256` grouped `sg8`/`sg16` `half8x8` MoE kernels | `metal/kernels.metal` | `1.40×–1.69×` faster MoE prefill by reading each active expert once per chunk |
+| **GDN Mixer** | ReplaySSM non-mutating single-`S` GDN verify + fused Conv1D+SiLU+L2Norm + 8-row ILP | `metal/kernels.metal`, `metal/qwen4_engine.m` | Frees **60 MiB** wired GPU RAM, `1.84×` faster `B=256` GDN prefill (`-11.4 ms`/chunk), `+9–12%` sparse decode |
 | **Speculative Decode** | Native embedded `blk.40` MTP drafting (`K=1..6`, adaptive margin gate) | `metal/qwen4_engine.m` | Emits up to **7 exact tokens per trunk pass**; lossless Leviathan rejection sampling for `temp > 0` |
-| **Speculative Decode** | `Q4_0` SoA shortlist draft LM head (`82,048` tokens, `94.5 MiB`) | `metal/kernels.metal` | ~5× faster `blk.40` draft logits (`~0.7 ms` startup GPU repack from `Q6_K`) |
-| **Speculative Decode** | Ping-pong GDN state `S[2]` + batched post-verify `blk.40` KV catch-up | `metal/qwen4_engine.m` | 0 ms MTP commit, ~0.35 ms rollback, ~4.5× faster `acc=6/6` KV refresh |
-| **Speculative Decode** | 8-gram Prompt Lookup Drafting (PLD, `pos >= 64`) | `metal/qwen4_engine.m` | `<10 µs` CPU draft (`122×` faster than GPU draft) on copied/quoted/code spans |
+| **Speculative Decode** | Zero-dependency 14-state Qwen4 `<tool_call>` XML structural jump-forward drafter | `metal/qwen4_engine.m`, `server.blood` | `49 ns` `K=6` schema-aware tool jumps (`+10–14%` tool-call decode, `100%` lossless greedy & sampled) |
+| **Speculative Decode** | $O(1)$ Dynamic Suffix Automaton (`SAM-Decoding`) + Bigram Token Recycling | `metal/sam_draft.h`, `metal/qwen4_engine.m` | `11.6 ns` exact suffix lookup at 32K (`892×` faster than linear PLD) + zero-cost idle verify wave fill |
 | **Long Context (QSA)** | 100% GPU-resident 4-pass 8-bit radix Top-512 selector (`<=32K`) | `metal/kernels.metal` | Kills 10–16 GPU→CPU drains per decode round & ~700 drains on 18K prefill |
-| **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with unrolled 8-token tiles and adaptive Split-K | `metal/kernels.metal`, `metal/qsa_splitk.h` | Dense and sparse attention share a masked softmax loop. Split-K reuses Q/K projection buffers. |
-| **Engram Paging** | Async 8-thread P-core QoS `F_NOCACHE` NVMe pager + 128 MiB 4-way LRU cache | `metal/engram.c` | Streams 2.52 GiB Shard 2 behind Layer 0 via `MTLSharedEvent`, LBA-sorted + batch-deduped |
-| **Multi-Session Cache** | 6-slot LRU pageable CPU prefix cache + automatic `is_sys_anchor` snapshots | `metal/qwen4_engine.m` | Instant interleaved `pi`/`opencode` switching, `<think>`-strip preservation, compact `len & 3` indexer snapshots |
+| **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with unrolled tiles, Split-K & opt-in `Q8_0` KV | `metal/kernels.metal`, `metal/qsa_splitk.h` | Lossless FP16 default (`MALM_KV_Q8=1` saves **330 MiB** GPU RAM + `-46.9%` prefix snapshots, `+11%` sparse decode) |
+| **Engram Paging** | Async 8-thread P-core QoS `F_NOCACHE` NVMe pager + NEON `vqtbl1q_s8` + LFU-LRU cache | `metal/engram.c` | `3.27×` faster NEON dequant; `0% → 85.4%` hot n-gram survival across 18K cold prefill scans |
+| **Multi-Session Cache** | 6-slot LRU pageable CPU prefix cache + incremental delta-copy + `is_sys_anchor` | `metal/qwen4_engine.m` | `6.6×–8.0×` faster turn saves (`80×–247×` less memcpy), instant interleaved `pi`/`opencode` switching |
 | **Streaming & API** | Stateful `StreamUtf8Decoder` + native Qwen4 XML tool-call parser | `tokenizer.blood`, `server.blood` | Zero split-emoji UTF-8 corruption; schema-typed OpenAI `delta.tool_calls` streaming |
 
 ---
@@ -96,7 +98,7 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `just fetch-model [quant]` | Download split GGUF model files from Hugging Face into `models/` |
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` + `blood lint` |
-| `just test` | Run the Blood test suite (`15` tests) |
+| `just test` | Run the Blood test suite (`16` tests) |
 | `just test-qsa` | Check MTP state, Metal attention, ring writes and top-512 ties without model files |
 | `just bench-qsa <baseline.metallib>` | Compare 108 attention workloads against the shader library from `0492a78` |
 | `tools/bench-qsa.sh <baseline-dir> target` | Compare two release builds on identical prompts and verify generated text |
@@ -129,9 +131,15 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `MALM_CACHE_MAX_MB` | `1024` | Max pageable CPU host RAM (MiB) for the 6-slot LRU prefix cache |
 | `MALM_MTP_K` | `6` | Cap speculative draft horizon (`0` disables MTP drafting) |
 | `MALM_MTP_MARGIN` | `2.0` | Logit margin gate for adaptive `K=1..6` (`0.0` = fixed `K`) |
-| `MALM_NO_PLD` | `0` | Set `1` to disable 8-gram Prompt Lookup Drafting |
+| `MALM_NO_PLD` | `0` | Set `1` to disable $O(1)$ SAM-Decoding suffix lookup drafting |
+| `MALM_TOKEN_RECYCLE` | `1` | Set `0` to disable Bigram Token Recycling idle verify lane fill |
+| `MALM_NO_TOOL_JUMP` | `0` | Set `1` to disable Qwen4 `<tool_call>` XML structural jump-forward drafting |
+| `MALM_NO_CERTIFIED_LM` | `0` | Set `1` to disable Certified Two-Stage Exact 248K LM Head |
+| `MALM_KV_Q8` | `0` | Set `1` to enable `Q8_0` QSA KV cache (`-330 MiB` GPU RAM, `-46.9%` prefix snapshots) |
+| `MALM_NO_PSO_CACHE` | `0` | Set `1` to bypass the `MTLBinaryArchive` PSO disk cache |
 | `MALM_NO_PREFIX_CACHE` | `0` | Set `1` to bypass multi-session prefix cache |
 | `MALM_DRAFT_FULL_VOCAB` | `0` | Set `1` to use full 248K `Q6_K` LM head for drafting instead of `Q4_0` shortlist |
+| `MALM_ENGRAM_CACHED` | `0` | Set `1` to let Engram `pread` use macOS page cache instead of `F_NOCACHE` |
 | `MALM_USE_MMAP` | `1` | Set `0` to fall back to `F_NOCACHE pread` into anonymous Metal slabs |
 | `MALM_GPU_TIME` / `MALM_SPEC_PROFILE` / `MALM_PREFIX_DEBUG` | unset | Per-CB GPU timing, per-round MTP breakdown, and prefix cache hit logs |
 

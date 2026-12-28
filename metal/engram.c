@@ -34,9 +34,14 @@ static const uint64_t kHeadOffsets[16] = {
     120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL
 };
 
-static const float kIq4NlF[16] = {
-    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
-       1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+#define ENGRAM_EMPTY_ROW   0xFFFFFFFFu
+#define ENGRAM_FREQ_SHIFT  28u
+#define ENGRAM_FREQ_MAX    15u
+#define ENGRAM_TOUCH_MASK  0x0FFFFFFFu
+
+static const int8_t kIq4NlI8[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
 };
 
 static inline float fp16_bits_to_f32(uint16_t h) {
@@ -46,6 +51,37 @@ static inline float fp16_bits_to_f32(uint16_t h) {
 }
 
 static inline void dequant_iq4_nl_row(const uint8_t *raw72, float *dst128) {
+#if defined(__aarch64__)
+    const int8x16_t lut = vld1q_s8(kIq4NlI8);
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    for (int blk = 0; blk < 4; ++blk) {
+        const uint8_t *b = raw72 + blk * 18;
+        uint16_t dh;
+        memcpy(&dh, b, 2);
+        const float32x4_t vd = vdupq_n_f32(fp16_bits_to_f32(dh));
+        const uint8x16_t q  = vld1q_u8(b + 2);
+        const uint8x16_t lo = vandq_u8(q, mask_lo);
+        const uint8x16_t hi = vshrq_n_u8(q, 4);
+
+        const int8x16_t qlo = vqtbl1q_s8(lut, lo);
+        const int8x16_t qhi = vqtbl1q_s8(lut, hi);
+
+        const int16x8_t lo01 = vmovl_s8(vget_low_s8(qlo));
+        const int16x8_t lo23 = vmovl_s8(vget_high_s8(qlo));
+        const int16x8_t hi01 = vmovl_s8(vget_low_s8(qhi));
+        const int16x8_t hi23 = vmovl_s8(vget_high_s8(qhi));
+
+        float *y = dst128 + blk * 32;
+        vst1q_f32(y +  0, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo01)))));
+        vst1q_f32(y +  4, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo01)))));
+        vst1q_f32(y +  8, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo23)))));
+        vst1q_f32(y + 12, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo23)))));
+        vst1q_f32(y + 16, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi01)))));
+        vst1q_f32(y + 20, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi01)))));
+        vst1q_f32(y + 24, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi23)))));
+        vst1q_f32(y + 28, vmulq_f32(vd, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi23)))));
+    }
+#else
     for (int blk = 0; blk < 4; ++blk) {
         const uint8_t *b = raw72 + blk * 18;
         uint16_t dh;
@@ -55,16 +91,17 @@ static inline void dequant_iq4_nl_row(const uint8_t *raw72, float *dst128) {
         float *y = dst128 + blk * 32;
         for (int j = 0; j < 16; ++j) {
             uint8_t q = qs[j];
-            y[j]      = d * kIq4NlF[q & 0x0Fu];
-            y[j + 16] = d * kIq4NlF[q >> 4];
+            y[j]      = d * (float)kIq4NlI8[q & 0x0Fu];
+            y[j + 16] = d * (float)kIq4NlI8[q >> 4];
         }
     }
+#endif
 }
 
 // 4-way set-associative quantized IQ4_NL cache entry (80 bytes/slot: 4B tag + 4B freq/lru + 72B row)
 typedef struct {
     uint32_t row_id;   // 0xFFFFFFFF = empty
-    uint32_t touch;    // monotonic access stamp for LRU replacement within 4-way set
+    uint32_t meta;     // [31:28] 4-bit saturating freq (0..15), [27:0] 28-bit LRU touch stamp
     uint8_t  data[72];
 } EngramSlot;
 
@@ -87,12 +124,14 @@ typedef struct {
 
 struct MalmEngramPager {
     int fd;
+    int use_os_cache;
     uint64_t data_offset;
 
     // 4-way set-associative cache (num_sets is power of 2)
     EngramSlot *slots;
     uint64_t num_sets;
     uint32_t clock_tick;
+    uint32_t decay_shift;
 
     // 2-token sequence history for n-gram window
     int32_t prev_tok[2]; // prev_tok[0] = t_{i-2}, prev_tok[1] = t_{i-1}
@@ -135,13 +174,24 @@ static inline uint64_t hash_row_set(uint32_t row_id, uint64_t mask) {
     return x & mask;
 }
 
+static inline uint32_t slot_aged_freq(uint32_t meta, uint32_t now, uint32_t decay_shift, uint32_t *age_out) {
+    uint32_t age = (now - (meta & ENGRAM_TOUCH_MASK)) & ENGRAM_TOUCH_MASK;
+    if (age_out) *age_out = age;
+    uint32_t shifts = age >> decay_shift;
+    if (shifts >= 4u) return 0u;
+    return (meta >> ENGRAM_FREQ_SHIFT) >> shifts;
+}
+
 static int cache_lookup(MalmEngramPager *p, uint32_t row_id, float *dst128) {
     if (!p->slots) return 0;
     uint64_t set = hash_row_set(row_id, p->num_sets - 1);
     EngramSlot *way = p->slots + set * 4;
     for (int w = 0; w < 4; ++w) {
         if (way[w].row_id == row_id) {
-            way[w].touch = ++p->clock_tick;
+            uint32_t tick = ++p->clock_tick & ENGRAM_TOUCH_MASK;
+            uint32_t freq = slot_aged_freq(way[w].meta, tick, p->decay_shift, NULL);
+            if (freq < ENGRAM_FREQ_MAX) freq++;
+            way[w].meta = (freq << ENGRAM_FREQ_SHIFT) | tick;
             dequant_iq4_nl_row(way[w].data, dst128);
             return 1;
         }
@@ -153,25 +203,49 @@ static void cache_insert(MalmEngramPager *p, uint32_t row_id, const uint8_t *raw
     if (!p->slots) return;
     uint64_t set = hash_row_set(row_id, p->num_sets - 1);
     EngramSlot *way = p->slots + set * 4;
+    uint32_t tick = ++p->clock_tick & ENGRAM_TOUCH_MASK;
     int victim = 0;
-    uint32_t oldest = 0xFFFFFFFFu;
+    uint32_t best_freq = ENGRAM_FREQ_MAX + 1u;
+    uint32_t best_age  = 0u;
+    uint32_t init_freq = 0u;
     for (int w = 0; w < 4; ++w) {
-        if (way[w].row_id == row_id || way[w].row_id == 0xFFFFFFFFu) {
+        if (way[w].row_id == row_id) {
             victim = w;
+            init_freq = slot_aged_freq(way[w].meta, tick, p->decay_shift, NULL);
+            if (init_freq < ENGRAM_FREQ_MAX) init_freq++;
             break;
         }
-        if (way[w].touch < oldest) {
-            oldest = way[w].touch;
+        if (way[w].row_id == ENGRAM_EMPTY_ROW) {
             victim = w;
+            init_freq = 0u;
+            break;
+        }
+        uint32_t age = 0u;
+        uint32_t eff_freq = slot_aged_freq(way[w].meta, tick, p->decay_shift, &age);
+        if (eff_freq < best_freq || (eff_freq == best_freq && age >= best_age)) {
+            best_freq = eff_freq;
+            best_age  = age;
+            victim    = w;
         }
     }
     way[victim].row_id = row_id;
-    way[victim].touch = ++p->clock_tick;
+    way[victim].meta   = (init_freq << ENGRAM_FREQ_SHIFT) | tick;
     memcpy(way[victim].data, raw72, 72);
 }
 
-static void read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
+static void read_row_direct(int fd, uint64_t data_offset, int use_os_cache, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
     uint64_t byte_off = data_offset + (uint64_t)row_id * ENGRAM_ROW_BYTES;
+    if (use_os_cache) {
+        ssize_t n = pread(fd, dst72, ENGRAM_ROW_BYTES, (off_t)byte_off);
+        if (n < (ssize_t)ENGRAM_ROW_BYTES) {
+            memset(dst72, 0, ENGRAM_ROW_BYTES);
+        }
+        return;
+    }
+    if (!scratch) {
+        memset(dst72, 0, ENGRAM_ROW_BYTES);
+        return;
+    }
     uint64_t aligned = byte_off & ~4095ULL;
     uint64_t lead = byte_off - aligned;
     size_t read_len = (lead + ENGRAM_ROW_BYTES <= 4096ULL) ? 4096ULL : 8192ULL;
@@ -208,7 +282,7 @@ static void *engram_worker_fn(void *arg) {
             int end   = (ucount * (wa->worker_id + 1)) / nworkers;
             for (int u = start; u < end; ++u) {
                 EngramUniqJob job = p->uniq_jobs[u];
-                read_row_direct(p->fd, p->data_offset, job.row_id, wa->scratch, p->uniq_raw[u]);
+                read_row_direct(p->fd, p->data_offset, p->use_os_cache, job.row_id, wa->scratch, p->uniq_raw[u]);
                 float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
                 dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
                 for (int k = 1; k < job.count; ++k) {
@@ -240,15 +314,20 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
         fprintf(stderr, "malm_engram: failed to open %s\n", shard2_path);
         return NULL;
     }
-    (void)fcntl(fd, F_NOCACHE, 1);
+    const char *env_cached = getenv("MALM_ENGRAM_CACHED");
+    int use_os_cache = (env_cached && atoi(env_cached) != 0) ? 1 : 0;
+    if (!use_os_cache) {
+        (void)fcntl(fd, F_NOCACHE, 1);
 #ifdef F_GLOBAL_NOCACHE
-    (void)fcntl(fd, F_GLOBAL_NOCACHE, 1);
+        (void)fcntl(fd, F_GLOBAL_NOCACHE, 1);
 #endif
+    }
     (void)fcntl(fd, F_RDAHEAD, 0);
 
     MalmEngramPager *p = (MalmEngramPager *)calloc(1, sizeof(MalmEngramPager));
     if (!p) { close(fd); return NULL; }
     p->fd = fd;
+    p->use_os_cache = use_os_cache;
     p->data_offset = data_offset;
     p->prev_tok[0] = -1;
     p->prev_tok[1] = -1;
@@ -262,9 +341,14 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
         p->slots = (EngramSlot *)malloc((size_t)(sets * 4ULL * sizeof(EngramSlot)));
         if (p->slots) {
             p->num_sets = sets;
+            uint64_t half_life = sets * 16ULL;
+            if (half_life < 524288ULL) half_life = 524288ULL; // >= 32K tokens so 18K prefill scan never ages hot items
+            uint32_t shift = 0u;
+            while (shift < 25u && (1ULL << shift) < half_life) shift++;
+            p->decay_shift = shift;
             for (uint64_t i = 0; i < sets * 4ULL; ++i) {
-                p->slots[i].row_id = 0xFFFFFFFFu;
-                p->slots[i].touch = 0;
+                p->slots[i].row_id = ENGRAM_EMPTY_ROW;
+                p->slots[i].meta = 0u;
             }
         }
     }
