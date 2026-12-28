@@ -31,9 +31,9 @@ Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4e
 | Long-context cold prefill (`B=256`, exact Engram) | **561.6 tok/s** | `simdgroup_half8x8` `64×64` GEMMs + zero-atomic grouped MoE |
 | Multi-turn / `<think>`-stripped follow-up TTFT | **183–279 ms** | `13,500–14,900 tok/s` eff. prefill via 6-slot LRU prefix cache |
 | Brand-new 18K OpenCode session TTFT | **871 ms** | `46.5×` faster than 40.5 s cold start via `is_sys_anchor` |
-| Metal wired working set (`--ctx 32768`) | **20,712 / 21,845 MiB** | `1.1 GiB` GPU headroom + 1 GiB capped pageable CPU prefix cache |
+| Metal allocation (`--ctx 32768`) | **20,703 MiB** | Reported by `/v1/stats` after loading the model |
 
-See full benchmark logs in [`docs/benchmarks/`](docs/benchmarks/).
+See the [QSA and MTP comparison](docs/benchmarks/2026-12-28-malm-qsa-mtp.md) and [earlier benchmarks](docs/benchmarks/).
 
 ---
 
@@ -97,7 +97,7 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` + `blood lint` |
 | `just test` | Run the Blood test suite (`15` tests) |
-| `just test-qsa` | Check Metal attention, indexer ring writes, and top-512 ties without model files |
+| `just test-qsa` | Check MTP state, Metal attention, ring writes and top-512 ties without model files |
 | `just bench-qsa <baseline.metallib>` | Compare 108 attention workloads against the shader library from `0492a78` |
 | `tools/bench-qsa.sh <baseline-dir> target` | Compare two release builds on identical prompts and verify generated text |
 | `just package` / `just release` | Sign (and optionally notarize) `Malm.app` with Developer ID |
