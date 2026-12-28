@@ -114,13 +114,13 @@ priv fn push_recent_request(mut state: ServerState, move rec: RequestStat) {
 
 pub fn normalize_reasoning_effort(raw: str) -> str {
     let lower = ascii_lower(raw.trim())
-    if lower == "low" {
+    if lower == "low" || lower == "minimal" {
         return "low"
     }
-    if lower == "high" {
+    if lower == "high" || lower == "medium" {
         return "high"
     }
-    if lower == "xhigh" {
+    if lower == "xhigh" || lower == "max" {
         return "xhigh"
     }
     "off"
@@ -132,7 +132,10 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
     let _ = c.raw()?
     let model = c.str_or("model", "qwen4-35b-a3b")?
     let stream = c.bool_or("stream", false)?
-    let max_tokens = c.u64_or("max_tokens", 512u64)?
+    let max_tokens = c.u64_or("max_completion_tokens", 0u64)?
+    if max_tokens == 0u64 {
+        max_tokens = c.u64_or("max_tokens", 2048u64)?
+    }
     let temperature = c.f64_or("temperature", 0.0)?
     let top_p = c.f64_or("top_p", 1.0)?
     let top_k = c.u64_or("top_k", 40u64)?
@@ -486,6 +489,12 @@ pub fn sse_reasoning_chunk_line(req_id: u64, model: str, delta_reasoning: str) -
     "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"$r\"},\"finish_reason\":null}]}\n\n"
 }
 
+pub fn sse_stop_line_with_usage(req_id: u64, model: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+    let m = json_escape(model)
+    let total = prompt_tokens + completion_tokens
+    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}\n\ndata: [DONE]\n\n"
+}
+
 pub fn sse_stop_line(req_id: u64, model: str) -> str {
     let m = json_escape(model)
     "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
@@ -517,7 +526,7 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
     if req.method == "OPTIONS" {
         return http_cors_preflight()
     }
-    if req.method == "GET" && req.path == "/health" {
+    if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
         return http_json_response("200 OK", health_json(state))
     }
     if req.method == "GET" && req.path == "/v1/models" {
@@ -611,13 +620,30 @@ priv fn serve_qwen4_chat(
     state.stats.status = "generating"
     state.stats.total_requests += 1
     let req_id = state.stats.total_requests
-    let max_new = if parsed.max_tokens > 0 && parsed.max_tokens <= 4096 { parsed.max_tokens } else { 512u64 }
+    let max_new = if parsed.max_tokens == 0 {
+        2048u64
+    } else if parsed.max_tokens > 8192 {
+        8192u64
+    } else {
+        parsed.max_tokens
+    }
     let effort = normalize_reasoning_effort(parsed.reasoning_effort)
     let in_think = effort != "off"
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
     let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, effort)
+    if prompt_ids.len() >= 32768 {
+        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 32768 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)
+        send_str(conn, err_resp) catch {
+            std.sys.IoError => {
+                state.stats.status = "ready"
+                return
+            }
+        }
+        state.stats.status = "ready"
+        return
+    }
 
     let t0 = std.perf.now_ns()
     let next_tok = qwen4_engine_prefill_cached(eng, prompt_ids, true)
@@ -754,7 +780,7 @@ priv fn serve_qwen4_chat(
                 }
             }
         }
-        let stop = sse_stop_line(req_id, parsed.model)
+        let stop = sse_stop_line_with_usage(req_id, parsed.model, prompt_ids.len(), sent)
         send_str(conn, stop) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"

@@ -12,6 +12,18 @@ priv fn parse_port_arg(args: Vec<str>) -> u16 {
     7420u16
 }
 
+priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
+    for i in 0..args.len() {
+        if args[i] == "--ctx" && i + 1 < args.len() {
+            let v = parse_u64_digits(args[i + 1])
+            if v >= 2048 && v <= 65536 {
+                return v.to_u32()
+            }
+        }
+    }
+    32768u32
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
     provide { MetalSys } {
         let dev = metal_init() catch {
@@ -36,6 +48,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
         let args = std.os.args()
         if args.len() > 0 && args[0] == "serve" {
             let port = parse_port_arg(args)
+            let ctx_len = parse_ctx_arg(args)
             let force_stub = false
             for a in args {
                 if a == "--stub" {
@@ -76,8 +89,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                         return
                     }
                 }
-                let cache_bytes: u64 = 256u64 * 1024u64 * 1024u64
-                let eng = qwen4_engine_create(dev, weights, s2, s2_info.data_offset, 8192u32, cache_bytes) catch {
+                let cache_bytes: u64 = 128u64 * 1024u64 * 1024u64
+                let eng = qwen4_engine_create(dev, weights, s2, s2_info.data_offset, ctx_len, cache_bytes) catch {
                     EngineError.MissingTensor | EngineError.EngineInitFailed => {
                         loaded_weights_free(dev, move weights)
                         run_server_stub(port, name, ws_mb, max_buf_mb)?

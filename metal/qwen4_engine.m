@@ -2218,6 +2218,12 @@ uint32_t malm_qwen4_prefill_batch(
     if (!eng_handle || !tokens || n_tokens == 0) return 0u;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if ((uint64_t)pos0 + n_tokens > (uint64_t)e->max_ctx) {
+            fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
+                    pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
+            e->live_len = 0u;
+            return 0xFFFFFFFFu;
+        }
         uint32_t mtp_env_disable = (getenv("MALM_MTP_K") && atoi(getenv("MALM_MTP_K")) == 0) ? 1u : 0u;
         uint32_t do_mtp = (e->has_mtp && !mtp_env_disable) ? 1u : 0u;
 
