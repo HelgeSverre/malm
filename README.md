@@ -1,15 +1,15 @@
-![malm](assets/banner.png)
+<p align="center">
+  <img src="assets/banner.png" alt="malm — Apple M2 Max Qwen4-35B-A3B Metal 3 LLM inference engine" width="100%" />
+</p>
 
-# malm
-
-[![Blood 0.0.25](assets/badge-blood.svg)](https://github.com/anomalyco/blood)
-[![Qwen4-35B-A3B](https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white)](https://huggingface.co/Qwen)
-[![Metal 3.1](https://img.shields.io/badge/Metal-3.1%20%C2%B7%2098%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white)](metal/kernels.metal)
-[![Swift Malm.app](https://img.shields.io/badge/Swift-Malm.app-F05138?style=flat-square&labelColor=18181B&logo=swift&logoColor=white)](app/)
-[![macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-27272A?style=flat-square&labelColor=18181B&logo=apple&logoColor=white)](#)
-[![Decode 120 tok/s](https://img.shields.io/badge/decode-120%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B)](docs/benchmarks/2026-12-28-malm-sprint-l-qsa-gpu-engram256-prefix.md)
-[![Prefill 560+ tok/s](https://img.shields.io/badge/prefill-560%2B%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B)](docs/benchmarks/2026-12-28-malm-sprint-l-qsa-gpu-engram256-prefix.md)
-[![Context 32K QSA](https://img.shields.io/badge/context-32K%20QSA-0284C7?style=flat-square&labelColor=18181B)](#techniques)
+<p align="center">
+  <a href="https://github.com/anomalyco/blood"><img src="assets/badge-blood.svg" alt="Blood 0.0.25" /></a>
+  <a href="https://huggingface.co/Qwen"><img src="https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white" alt="Qwen4-35B-A3B" /></a>
+  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%2098%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 98 kernels" /></a>
+  <a href="docs/benchmarks/2026-12-28-malm-sprint-l-qsa-gpu-engram256-prefix.md"><img src="https://img.shields.io/badge/decode-120%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode 120 tok/s" /></a>
+  <a href="docs/benchmarks/2026-12-28-malm-sprint-l-qsa-gpu-engram256-prefix.md"><img src="https://img.shields.io/badge/prefill-560%2B%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 560+ tok/s" /></a>
+  <a href="#techniques"><img src="https://img.shields.io/badge/context-32K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 32K QSA" /></a>
+</p>
 
 Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard split GGUF), built specifically around the unified memory hierarchy, NVMe SSD, and Metal 3 GPU of an **Apple M2 Max (38-core GPU, 32 GB LPDDR5 @ 400 GB/s)**.
 
