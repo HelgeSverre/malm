@@ -7,8 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MALM_MAX_BATCH  64u
-#define MALM_MAX_SPEC_M 5u
+#define MALM_MAX_BATCH  256u
+#define MALM_MAX_SPEC_M 7u
 #define MALM_QSA_TOP_BLOCKS 512u
 #define MALM_QSA_MAX_SEL 2056u
 #define MALM_DRAFT_VOCAB_BASE      81920u
@@ -102,6 +102,10 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_gemm_q4_k_sg32;
     id<MTLComputePipelineState> p_gemm_q5_k_sg32;
     id<MTLComputePipelineState> p_gemm_q6_k_sg32;
+    id<MTLComputePipelineState> p_gemm_q8_0_sg64;
+    id<MTLComputePipelineState> p_gemm_q4_k_sg64;
+    id<MTLComputePipelineState> p_gemm_q5_k_sg64;
+    id<MTLComputePipelineState> p_gemm_q6_k_sg64;
     id<MTLComputePipelineState> p_gemm_q8_0_sg8;
     id<MTLComputePipelineState> p_gemm_q5_k_sg8;
     id<MTLComputePipelineState> p_gemm_q6_k_sg8;
@@ -127,6 +131,10 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_moe_group_exp;
     id<MTLComputePipelineState> p_moe_gate_up_iq4xs_g;
     id<MTLComputePipelineState> p_moe_down_q4k_g;
+    id<MTLComputePipelineState> p_moe_group_b256;
+    id<MTLComputePipelineState> p_moe_gate_up_iq4xs_sg8_g;
+    id<MTLComputePipelineState> p_moe_down_q4k_noat_g;
+    id<MTLComputePipelineState> p_moe_reduce_top8_b;
     id<MTLComputePipelineState> p_zero_f32;
     id<MTLComputePipelineState> p_argmax1_b;
     id<MTLComputePipelineState> p_argmax2_b;
@@ -215,6 +223,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_moe_active_exps;
     id<MTLBuffer> b_moe_active_cnt;
     id<MTLBuffer> b_moe_h;
+    id<MTLBuffer> b_moe_h_down;
     id<MTLBuffer> b_shexp_g;
     id<MTLBuffer> b_shexp_u;
     id<MTLBuffer> b_shexp_h;
@@ -431,7 +440,7 @@ static inline void encode_gemm_batch(
         [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 4u) / 5u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (wref.elem_type == 14u && B >= 3u && B < 8u && M >= 4096u && e->p_gemm_q6_k_sg8) {
+    if (wref.elem_type == 14u && ((B >= 3u && B <= 5u && M >= 65536u) || (B >= 6u && B < 8u && M >= 2048u)) && e->p_gemm_q6_k_sg8) {
         uint32_t dims[4] = { K, M, B, 0u };
         [enc setComputePipelineState:e->p_gemm_q6_k_sg8];
         [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
@@ -441,7 +450,28 @@ static inline void encode_gemm_batch(
         [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (B >= 8u && M >= 2048u) {
+    // Sprint I: BN=64 sg64 prefill GEMMs (2x weight reuse over sg32, maxT=1024, exact FP32!)
+    if (B >= 32u && (M >= 2048u || (B >= 64u && M >= 256u))) {
+        id<MTLComputePipelineState> sg64_pso = nil;
+        switch (wref.elem_type) {
+            case 8:  sg64_pso = e->p_gemm_q8_0_sg64; break;
+            case 12: sg64_pso = e->p_gemm_q4_k_sg64; break;
+            case 13: sg64_pso = e->p_gemm_q5_k_sg64; break;
+            case 14: sg64_pso = e->p_gemm_q6_k_sg64; break;
+            default: break;
+        }
+        if (sg64_pso) {
+            uint32_t dims[4] = { K, M, B, 0u };
+            [enc setComputePipelineState:sg64_pso];
+            [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
+            [enc setBuffer:x offset:x_off atIndex:1];
+            [enc setBuffer:y offset:y_off atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+    }
+    if (B >= 8u && (M >= 2048u || (B >= 32u && M >= 256u))) {
         id<MTLComputePipelineState> sg_pso = nil;
         switch (wref.elem_type) {
             case 0:  sg_pso = e->p_gemm_f32_sg32;  break;
@@ -465,12 +495,12 @@ static inline void encode_gemm_batch(
     id<MTLComputePipelineState> pso = nil;
     uint32_t rows_per_tg = 2u, tg_threads = 64u, b_tile = 4u;
     switch (wref.elem_type) {
-        case 0:  pso = e->p_gemm_f32_b;  rows_per_tg = 2u; tg_threads = 64u;  b_tile = 5u; break;
+        case 0:  pso = e->p_gemm_f32_b;  rows_per_tg = 2u; tg_threads = 64u;  b_tile = 7u; break;
         case 8:  pso = e->p_gemm_q8_0_b; rows_per_tg = 4u; tg_threads = 64u;  break;
         case 12: pso = e->p_gemm_q4_k_b; rows_per_tg = 4u; tg_threads = 64u;  break;
         case 13: pso = e->p_gemm_q5_k_b; rows_per_tg = 4u; tg_threads = 64u;  break;
         case 14: pso = e->p_gemm_q6_k_b; rows_per_tg = 8u; tg_threads = 128u; break;
-        case 30: pso = e->p_gemm_bf16_b; rows_per_tg = 4u; tg_threads = 128u; b_tile = 5u; break;
+        case 30: pso = e->p_gemm_bf16_b; rows_per_tg = 4u; tg_threads = 128u; b_tile = 7u; break;
         default:
             fprintf(stderr, "malm_qwen4: unsupported GEMM elem_type %u\n", wref.elem_type);
             return;
@@ -566,7 +596,7 @@ static inline void encode_hc_mix_batch_after_norm(
         return;
     }
     uint32_t out_m = has_inj ? 260u : 256u;
-    if (r_down_inj.elem_type == 8u && e->p_hc_down_silu_q8_b) {
+    if (B < 32u && r_down_inj.elem_type == 8u && e->p_hc_down_silu_q8_b) {
         uint32_t params[2] = { out_m, B };
         [enc setComputePipelineState:e->p_hc_down_silu_q8_b];
         [enc setBuffer:e->slabs[r_down_inj.slab_idx] offset:r_down_inj.offset atIndex:0];
@@ -574,7 +604,7 @@ static inline void encode_hc_mix_batch_after_norm(
         [enc setBuffer:e->b_hc_lo  offset:0 atIndex:2];
         [enc setBuffer:e->b_hc_inj offset:0 atIndex:3];
         [enc setBytes:params length:sizeof(params) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(out_m, (B + 4u) / 5u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(out_m, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         enc_barrier(enc);
     } else {
         encode_gemm_batch(e, enc, r_down_inj, e->b_xhat, 0, e->b_hc_u, 0, 8192u, out_m, B);
@@ -604,7 +634,7 @@ static inline void encode_hc_mix_batch_after_norm(
         [enc setBuffer:e->b_xhat  offset:0 atIndex:2];
         [enc setBuffer:e->b_cur   offset:0 atIndex:3];
         [enc setBytes:&B length:sizeof(B) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, (B + 4u) / 5u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         enc_barrier(enc);
     }
 }
@@ -963,6 +993,10 @@ uint64_t malm_qwen4_create(
         e->p_gemm_q4_k_sg32        = make_pso(e->device, lib, @"gemm_q4_k_sg32");
         e->p_gemm_q5_k_sg32        = make_pso(e->device, lib, @"gemm_q5_k_sg32");
         e->p_gemm_q6_k_sg32        = make_pso(e->device, lib, @"gemm_q6_k_sg32");
+        e->p_gemm_q8_0_sg64        = make_pso(e->device, lib, @"gemm_q8_0_sg64");
+        e->p_gemm_q4_k_sg64        = make_pso(e->device, lib, @"gemm_q4_k_sg64");
+        e->p_gemm_q5_k_sg64        = make_pso(e->device, lib, @"gemm_q5_k_sg64");
+        e->p_gemm_q6_k_sg64        = make_pso(e->device, lib, @"gemm_q6_k_sg64");
         e->p_gemm_q8_0_sg8         = make_pso(e->device, lib, @"gemm_q8_0_sg8");
         e->p_gemm_q5_k_sg8         = make_pso(e->device, lib, @"gemm_q5_k_sg8");
         e->p_gemm_q6_k_sg8         = make_pso(e->device, lib, @"gemm_q6_k_sg8");
@@ -988,6 +1022,10 @@ uint64_t malm_qwen4_create(
         e->p_moe_group_exp         = make_pso(e->device, lib, @"moe_group_tokens_by_expert");
         e->p_moe_gate_up_iq4xs_g   = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_iq4_xs_grouped");
         e->p_moe_down_q4k_g        = make_pso(e->device, lib, @"moe_down_sum_q4_k_grouped");
+        e->p_moe_group_b256        = make_pso(e->device, lib, @"moe_group_b256");
+        e->p_moe_gate_up_iq4xs_sg8_g = make_pso(e->device, lib, @"moe_gate_up_iq4_xs_sg8_grouped");
+        e->p_moe_down_q4k_noat_g   = make_pso(e->device, lib, @"moe_down_q4_k_noatomic_grouped");
+        e->p_moe_reduce_top8_b     = make_pso(e->device, lib, @"moe_reduce_top8_batch");
         e->p_zero_f32              = make_pso(e->device, lib, @"zero_f32_buf");
         e->p_argmax1_b             = make_pso(e->device, lib, @"argmax_vocab_stage1_batch");
         e->p_argmax2_b             = make_pso(e->device, lib, @"argmax_vocab_stage2_batch");
@@ -1062,11 +1100,12 @@ uint64_t malm_qwen4_create(
         e->b_router_logits = alloc_shared(e->device, MB * 256 * sizeof(float));
         e->b_top_ids       = alloc_shared(e->device, MB * 8 * sizeof(uint32_t));
         e->b_top_w         = alloc_shared(e->device, MB * 8 * sizeof(float));
-        e->b_moe_exp_pairs   = alloc_shared(e->device, 256ULL * 64ULL * sizeof(uint32_t));
+        e->b_moe_exp_pairs   = alloc_shared(e->device, 256ULL * 256ULL * sizeof(uint32_t));
         e->b_moe_exp_cnt     = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
         e->b_moe_active_exps = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
         e->b_moe_active_cnt  = alloc_shared(e->device, sizeof(uint32_t));
         e->b_moe_h         = alloc_shared(e->device, MB * 8 * 512 * sizeof(float));
+        e->b_moe_h_down    = alloc_shared(e->device, MB * 8 * 2048 * sizeof(float));
         e->b_shexp_g       = alloc_shared(e->device, MB * 512 * sizeof(float));
         e->b_shexp_u       = alloc_shared(e->device, MB * 512 * sizeof(float));
         e->b_shexp_h       = alloc_shared(e->device, MB * 512 * sizeof(float));
@@ -1510,41 +1549,106 @@ static void encode_layer_body_batch(
 
     // Concurrent: MoE router GEMM AND Shared Expert gate+up+SwiGLU!
     encode_gemm_batch(e, enc, L[6], e->b_cur, 0, e->b_router_logits, 0, 2048u, 256u, B);
-    [enc setComputePipelineState:e->p_shexp_gate_up_q8_b];
-    [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
-    [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
-    [enc setBytes:&B length:sizeof(B) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, (B + 4u) / 5u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    enc_barrier(enc);
+    if (B >= 32u) {
+        encode_gemm_batch(e, enc, L[11], e->b_cur, 0, e->b_shexp_g, 0, 2048u, 512u, B);
+        encode_gemm_batch(e, enc, L[12], e->b_cur, 0, e->b_shexp_u, 0, 2048u, 512u, B);
+        enc_barrier(enc);
+        uint32_t shexp_n = 512u * B;
+        [enc setComputePipelineState:e->p_swiglu];
+        [enc setBuffer:e->b_shexp_g offset:0 atIndex:0];
+        [enc setBuffer:e->b_shexp_u offset:0 atIndex:1];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:2];
+        [enc setBytes:&shexp_n length:sizeof(shexp_n) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(shexp_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:e->p_moe_router_b];
+        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        enc_barrier(enc);
+        encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
+    } else {
+        [enc setComputePipelineState:e->p_shexp_gate_up_q8_b];
+        [enc setBuffer:e->slabs[L[11].slab_idx] offset:L[11].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[12].slab_idx] offset:L[12].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_shexp_h offset:0 atIndex:3];
+        [enc setBytes:&B length:sizeof(B) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
 
-    [enc setComputePipelineState:e->p_moe_router_b];
-    [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
-    [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
-    [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
-    enc_barrier(enc);
+        [enc setComputePipelineState:e->p_moe_router_b];
+        [enc setBuffer:e->b_router_logits offset:0 atIndex:0];
+        [enc setBuffer:e->b_top_ids       offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_w         offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_gemm_batch(e, enc, L[13], e->b_shexp_h, 0, e->b_shexp_y, 0, 512u, 2048u, B);
+        enc_barrier(enc);
+    }
 
-    // Batched IQ4_XS + Q4_K MoE (sustains 360 GB/s across B=2..64 on M2 Max!)
-    [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
-    [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
-    [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
-    [enc setBuffer:e->b_cur     offset:0 atIndex:2];
-    [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
-    [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_barrier(enc);
+    if (B >= 64u && e->p_moe_group_b256 && e->p_moe_gate_up_iq4xs_sg8_g &&
+        e->p_moe_down_q4k_noat_g && e->p_moe_reduce_top8_b && e->b_moe_h_down) {
+        // Sprint I: Zero-Atomic sg8 Grouped MoE Prefill (1.25x-1.40x faster at B=64..256!)
+        uint32_t n_pairs = B * 8u;
+        [enc setComputePipelineState:e->p_moe_group_b256];
+        [enc setBuffer:e->b_top_ids         offset:0 atIndex:0];
+        [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:1];
+        [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:2];
+        [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:4];
+        [enc setBytes:&n_pairs length:sizeof(n_pairs) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
 
-    [enc setComputePipelineState:e->p_moe_down_q4k_b];
-    [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
-    [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
-    [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
-    [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
-    [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_barrier(enc);
+        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_sg8_g];
+        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur             offset:0 atIndex:2];
+        [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:4];
+        [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:5];
+        [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:6];
+        [enc setBuffer:e->b_moe_h           offset:0 atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 32u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_moe_down_q4k_noat_g];
+        [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+        [enc setBuffer:e->b_moe_h           offset:0 atIndex:1];
+        [enc setBuffer:e->b_moe_exp_pairs   offset:0 atIndex:2];
+        [enc setBuffer:e->b_moe_exp_cnt     offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_active_exps offset:0 atIndex:4];
+        [enc setBuffer:e->b_moe_active_cnt  offset:0 atIndex:5];
+        [enc setBuffer:e->b_moe_h_down      offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, 256u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_moe_reduce_top8_b];
+        [enc setBuffer:e->b_moe_h_down offset:0 atIndex:0];
+        [enc setBuffer:e->b_top_w      offset:0 atIndex:1];
+        [enc setBuffer:e->b_sub_out    offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+    } else {
+        // Batched IQ4_XS + Q4_K MoE (optimal for small B=2..63 where SLC deduplicates hot experts!)
+        [enc setComputePipelineState:e->p_moe_gate_up_iq4xs_b];
+        [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
+        [enc setBuffer:e->slabs[L[8].slab_idx] offset:L[8].offset atIndex:1];
+        [enc setBuffer:e->b_cur     offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:3];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_moe_down_q4k_b];
+        [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
+        [enc setBuffer:e->b_moe_h   offset:0 atIndex:1];
+        [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+        [enc setBuffer:e->b_top_w   offset:0 atIndex:3];
+        [enc setBuffer:e->b_sub_out offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        enc_barrier(enc);
+    }
 
     [enc setComputePipelineState:e->p_ffn_shexp_comb_norm_b];
     [enc setBuffer:e->b_R       offset:0 atIndex:0];
@@ -2035,15 +2139,19 @@ static void encode_mtp_kv_catchup_batch_in_cb(
     MalmQwen4Engine *e,
     id<MTLComputeCommandEncoder> enc,
     uint32_t B,
-    uint32_t pos0
+    uint32_t pos0,
+    id<MTLBuffer> h0_buf,
+    uint64_t h0_off,
+    id<MTLBuffer> hrest_buf,
+    uint64_t hrest_off
 ) {
     const MalmTensorRef *L40 = &e->refs[MALM_GLOBAL_SLOTS + 40u * MALM_LAYER_STRIDE];
 
-    // 1. Build eh_cat[B * 4, 4096] from (tokens[bi], bi==0 ? h_pending : saved_R[bi-1])
+    // 1. Build eh_cat[B * 4, 4096] from (tokens[bi], bi==0 ? h0 : hrest[bi-1])
     [enc setComputePipelineState:e->p_mtp_embed_hnorm_b];
     [enc setBuffer:e->slabs[e->refs[0].slab_idx]  offset:e->refs[0].offset  atIndex:0];
-    [enc setBuffer:e->b_mtp_h_pending             offset:0                  atIndex:1];
-    [enc setBuffer:e->b_mtp_saved_R               offset:0                  atIndex:2];
+    [enc setBuffer:h0_buf                         offset:h0_off             atIndex:1];
+    [enc setBuffer:hrest_buf                      offset:hrest_off          atIndex:2];
     [enc setBuffer:e->b_tokens_in                 offset:0                  atIndex:3];
     [enc setBuffer:e->slabs[e->refs[11].slab_idx] offset:e->refs[11].offset atIndex:4];
     [enc setBuffer:e->slabs[e->refs[12].slab_idx] offset:e->refs[12].offset atIndex:5];
@@ -2120,7 +2228,7 @@ uint32_t malm_qwen4_prefill_batch(
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (chunk > 1u && e->p_mtp_embed_hnorm_b != nil) {
-                    encode_mtp_kv_catchup_batch_in_cb(e, enc, chunk, p0);
+                    encode_mtp_kv_catchup_batch_in_cb(e, enc, chunk, p0, e->b_mtp_h_pending, 0ULL, e->b_mtp_saved_R, 0ULL);
                 } else {
                     for (uint32_t k = 0; k < chunk; ++k) {
                         id<MTLBuffer> h_buf = (k == 0u) ? e->b_mtp_h_pending : e->b_mtp_saved_R;
@@ -2341,7 +2449,7 @@ uint32_t malm_qwen4_spec_step(
                 if (i == 0u) margin0 = margin;
 
                 if (margin_thresh > 0.0f && i + 1u < K_max) {
-                    float req_margin = margin_thresh + 0.35f * (float)i;
+                    float req_margin = margin_thresh + 0.30f * (float)i;
                     if (margin < req_margin) break;
                 }
             } else {
@@ -2505,9 +2613,18 @@ uint32_t malm_qwen4_spec_step(
             // Refresh blk.40 KV cache for accepted positions pos+1 .. pos+m using EXACT trunk residuals!
             // (Concurrent with GDN/PLE replay above — touches completely disjoint buffers!)
             if (need_mtp_kv) {
-                for (uint32_t j = 0u; j < m; ++j) {
-                    uint64_t h_off = (uint64_t)j * 8192ULL * sizeof(float);
-                    encode_mtp_step_in_cb(e, &pcb, &penc, verify_toks[j + 1u], e->b_mtp_saved_R, h_off, e->b_mtp_R, 0ULL, pos + 1u + j, 0u);
+                if (m >= 2u && e->p_mtp_embed_hnorm_b != nil) {
+                    memcpy(e->b_tokens_in.contents, verify_toks + 1u, (size_t)m * sizeof(uint32_t));
+                    encode_mtp_kv_catchup_batch_in_cb(
+                        e, penc, m, pos + 1u,
+                        e->b_mtp_saved_R, 0ULL,
+                        e->b_mtp_saved_R, 8192ULL * sizeof(float)
+                    );
+                } else {
+                    for (uint32_t j = 0u; j < m; ++j) {
+                        uint64_t h_off = (uint64_t)j * 8192ULL * sizeof(float);
+                        encode_mtp_step_in_cb(e, &pcb, &penc, verify_toks[j + 1u], e->b_mtp_saved_R, h_off, e->b_mtp_R, 0ULL, pos + 1u + j, 0u);
+                    }
                 }
             }
 

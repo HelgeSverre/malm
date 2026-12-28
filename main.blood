@@ -217,7 +217,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
 
                 let gen_ids: Vec<u32> = []
-                let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32]
+                let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
                 let t_dec = std.perf.now_ns()
                 let done_gen = false
                 // Emit first token predicted from prompt
@@ -234,7 +234,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
                 while !done_gen && gen_ids.len() < max_new {
                     let rem = max_new - gen_ids.len()
-                    let want_draft: u32 = if rem > 4u64 { 4u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+                    let want_draft: u32 = if rem > 6u64 { 6u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
                     let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
                     if n_emit == 0u32 {
                         break
