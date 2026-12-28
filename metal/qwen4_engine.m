@@ -745,13 +745,13 @@ static void run_qsa_sparse_attention_sync(
     [cb commit];
     [cb waitUntilCompleted];
 
-    // CPU top-512 block selection + unconditional tail expansion (exact Qwen4 QSA!)
+    // Parallel CPU top-512 min-heap selection + unconditional tail expansion (exact Qwen4 QSA!)
     const float *scores = (const float *)e->b_idx_scores.contents;
     uint32_t *sel_pos = (uint32_t *)e->b_idx_sel_pos.contents;
     uint32_t *sel_len = (uint32_t *)e->b_idx_sel_len.contents;
-    ScoreIdx *tmp = (ScoreIdx *)malloc((size_t)max_b * sizeof(ScoreIdx));
 
-    for (uint32_t bi = 0; bi < B; ++bi) {
+    void (^select_one)(size_t) = ^(size_t bi_sz) {
+        uint32_t bi = (uint32_t)bi_sz;
         uint32_t pos = pos0 + bi;
         uint32_t n_vis = (pos + 1u) >> 2;
         uint32_t *dst = sel_pos + bi * MALM_QSA_MAX_SEL;
@@ -760,10 +760,45 @@ static void run_qsa_sparse_attention_sync(
             for (uint32_t p = 0; p <= pos; ++p) dst[out_n++] = p;
         } else {
             const float *sb = scores + bi * max_b;
-            for (uint32_t b = 0; b < n_vis; ++b) { tmp[b].score = sb[b]; tmp[b].blk = b; }
-            qsort(tmp, n_vis, sizeof(ScoreIdx), cmp_score_desc);
+            ScoreIdx heap[MALM_QSA_TOP_BLOCKS];
+            for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) {
+                heap[k].score = sb[k];
+                heap[k].blk = k;
+            }
+            // Build min-heap on score
+            for (int32_t start = (int32_t)(MALM_QSA_TOP_BLOCKS / 2u) - 1; start >= 0; --start) {
+                uint32_t idx = (uint32_t)start;
+                ScoreIdx v = heap[idx];
+                for (;;) {
+                    uint32_t lc = (idx << 1) + 1u;
+                    if (lc >= MALM_QSA_TOP_BLOCKS) break;
+                    uint32_t rc = lc + 1u;
+                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && heap[rc].score < heap[lc].score) ? rc : lc;
+                    if (v.score <= heap[sm].score) break;
+                    heap[idx] = heap[sm];
+                    idx = sm;
+                }
+                heap[idx] = v;
+            }
+            // Stream remaining blocks with 1-compare fast reject
+            for (uint32_t b = MALM_QSA_TOP_BLOCKS; b < n_vis; ++b) {
+                float sc = sb[b];
+                if (sc <= heap[0].score) continue;
+                ScoreIdx v = { sc, b };
+                uint32_t idx = 0u;
+                for (;;) {
+                    uint32_t lc = (idx << 1) + 1u;
+                    if (lc >= MALM_QSA_TOP_BLOCKS) break;
+                    uint32_t rc = lc + 1u;
+                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && heap[rc].score < heap[lc].score) ? rc : lc;
+                    if (v.score <= heap[sm].score) break;
+                    heap[idx] = heap[sm];
+                    idx = sm;
+                }
+                heap[idx] = v;
+            }
             uint32_t chosen[MALM_QSA_TOP_BLOCKS];
-            for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) chosen[k] = tmp[k].blk;
+            for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) chosen[k] = heap[k].blk;
             qsort(chosen, MALM_QSA_TOP_BLOCKS, sizeof(uint32_t), cmp_u32_asc);
             for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) {
                 uint32_t p0 = chosen[k] * 4u;
@@ -773,8 +808,13 @@ static void run_qsa_sparse_attention_sync(
             for (uint32_t p = n_vis * 4u; p <= pos; ++p) dst[out_n++] = p;
         }
         sel_len[bi] = out_n;
+    };
+
+    if (B >= 8u) {
+        dispatch_apply(B, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), select_one);
+    } else {
+        for (uint32_t bi = 0; bi < B; ++bi) select_one(bi);
     }
-    free(tmp);
 
     // Resume command buffer with sparse attention kernel!
     cb = [e->queue commandBufferWithUnretainedReferences];
