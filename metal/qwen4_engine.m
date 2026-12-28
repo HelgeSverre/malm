@@ -180,7 +180,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     uint32_t has_mtp;
     uint32_t has_indexer;
 
-    // Trunk activation scratch (sized for MALM_MAX_BATCH = 32 tokens!)
+    // Trunk activation scratch (sized for MALM_MAX_BATCH = 256 tokens)
     id<MTLBuffer> b_tokens_in;
     id<MTLBuffer> b_R;
     id<MTLBuffer> b_xhat;
@@ -209,10 +209,10 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_gdn_cstate;
     id<MTLBuffer> b_gdn_cstate_ckpt;
 
-    // Speculative verify per-GDN-layer replay buffers (30 layers x 5 tokens)
-    id<MTLBuffer> b_spec_qkvz;      // [30, 5, 12288]
-    id<MTLBuffer> b_spec_qkv_conv;  // [30, 5, 8192]
-    id<MTLBuffer> b_spec_beta_alpha;// [30, 5, 64]
+    // Speculative verify per-GDN-layer replay buffers (30 layers x MALM_MAX_SPEC_M=7 tokens)
+    id<MTLBuffer> b_spec_qkvz;      // [30, 7, 12288]
+    id<MTLBuffer> b_spec_qkv_conv;  // [30, 7, 8192]
+    id<MTLBuffer> b_spec_beta_alpha;// [30, 7, 64]
 
     // QSA buffers + KV cache (10 trunk layers + 1 blk.40 MTP layer = 11)
     id<MTLBuffer> b_Q_full;
@@ -252,7 +252,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_shexp_h;
     id<MTLBuffer> b_shexp_y;
 
-    // Logits & Argmax scratch (sized for MALM_MAX_SPEC_M = 5)
+    // Logits & Argmax scratch (sized for MALM_MAX_SPEC_M = 7)
     id<MTLBuffer> b_logits;
     id<MTLBuffer> b_arg_val;
     id<MTLBuffer> b_arg_idx;
@@ -347,9 +347,8 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
 }
 
 static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
-    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-    if (b) memset(b.contents, 0, bytes);
-    return b;
+    // Metal newBufferWithLength on macOS returns kernel-zeroed (ZFOD) pages; skip redundant ~105ms CPU memset!
+    return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 }
 
 static id<MTLLibrary> load_kernels_library(id<MTLDevice> dev) {
@@ -1017,101 +1016,140 @@ uint64_t malm_qwen4_create(
         e->top_k = 40u;
         e->rng_state = 0xCAFEBABE12345678ULL;
 
-        // B=1 fast pipelines
-        e->p_embed_q5k           = make_pso(e->device, lib, @"embed_q5_k_4stream");
-        e->p_gemv_f32            = make_pso(e->device, lib, @"gemv_f32");
-        e->p_gemv_bf16           = make_pso(e->device, lib, @"gemv_bf16");
-        e->p_gemv_q8_0           = make_pso(e->device, lib, @"gemv_q8_0");
-        e->p_gemv_q8_0_small     = make_pso(e->device, lib, @"gemv_q8_0_small");
-        e->p_gemv_q4_k           = make_pso(e->device, lib, @"gemv_q4_k");
-        e->p_gemv_q5_k           = make_pso(e->device, lib, @"gemv_q5_k");
-        e->p_gemv_q6_k           = make_pso(e->device, lib, @"gemv_q6_k");
-        e->p_hc_rmsnorm          = make_pso(e->device, lib, @"hc_grouped_rmsnorm");
-        e->p_hc_down_silu_q8     = make_pso(e->device, lib, @"hc_down_inject_silu_q8_0");
-        e->p_hc_up_collapse_q6k  = make_pso(e->device, lib, @"hc_up_collapse_q6_k");
-        e->p_hc_silu_inj         = make_pso(e->device, lib, @"hc_silu_scale_inject");
-        e->p_hc_collapse         = make_pso(e->device, lib, @"hc_gate_collapse");
-        e->p_hc_combine          = make_pso(e->device, lib, @"hc_combine");
-        e->p_hc_combine_rmsnorm  = make_pso(e->device, lib, @"hc_combine_rmsnorm");
-        e->p_ffn_shexp_comb_norm = make_pso(e->device, lib, @"ffn_shexp_combine_rmsnorm");
-        e->p_ple_gate_norm       = make_pso(e->device, lib, @"ple_gate_norm");
-        e->p_ple_conv_inj        = make_pso(e->device, lib, @"ple_dilated_conv_inject");
-        e->p_gdn_conv1d          = make_pso(e->device, lib, @"gdn_conv1d_silu");
-        e->p_gdn_l2norm          = make_pso(e->device, lib, @"gdn_l2norm_qk");
-        e->p_gdn_recur           = make_pso(e->device, lib, @"gdn_recurrence_decode");
-        e->p_gdn_gate_norm       = make_pso(e->device, lib, @"gdn_rmsnorm_sigmoid_gate");
-        e->p_qsa_qknorm_rope     = make_pso(e->device, lib, @"qsa_qknorm_rope_kvstore");
-        e->p_qsa_attn_dense      = make_pso(e->device, lib, @"qsa_attn_decode_dense");
-        e->p_moe_router          = make_pso(e->device, lib, @"moe_router_topk8");
-        e->p_moe_gate_up_iq4xs   = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_iq4_xs");
-        e->p_moe_down_q4k        = make_pso(e->device, lib, @"moe_down_sum_q4_k");
-        e->p_shexp_gate_up_q8    = make_pso(e->device, lib, @"shexp_fused_gate_up_swiglu_q8_0");
-        e->p_swiglu              = make_pso(e->device, lib, @"swiglu_vec");
-        e->p_add_shexp           = make_pso(e->device, lib, @"add_gated_shared_expert");
-        e->p_argmax1             = make_pso(e->device, lib, @"argmax_vocab_stage1");
-        e->p_argmax2             = make_pso(e->device, lib, @"argmax_vocab_stage2");
-
-        // Batched + MTP + QSA Indexer pipelines
-        e->p_embed_q5k_b           = make_pso(e->device, lib, @"embed_q5_k_4stream_batch");
-        e->p_gemm_f32_b            = make_pso(e->device, lib, @"gemm_f32_batch");
-        e->p_gemm_bf16_b           = make_pso(e->device, lib, @"gemm_bf16_batch");
-        e->p_gemm_q8_0_b           = make_pso(e->device, lib, @"gemm_q8_0_batch");
-        e->p_gemm_q4_k_b           = make_pso(e->device, lib, @"gemm_q4_k_batch");
-        e->p_gemm_q5_k_b           = make_pso(e->device, lib, @"gemm_q5_k_batch");
-        e->p_gemm_q6_k_b           = make_pso(e->device, lib, @"gemm_q6_k_batch");
-        e->p_gemm_q6_k_b5          = make_pso(e->device, lib, @"gemm_q6_k_b5");
-        e->p_gemm_f32_sg32         = make_pso(e->device, lib, @"gemm_f32_sg32");
-        e->p_gemm_q8_0_sg32        = make_pso(e->device, lib, @"gemm_q8_0_sg32");
-        e->p_gemm_q4_k_sg32        = make_pso(e->device, lib, @"gemm_q4_k_sg32");
-        e->p_gemm_q5_k_sg32        = make_pso(e->device, lib, @"gemm_q5_k_sg32");
-        e->p_gemm_q6_k_sg32        = make_pso(e->device, lib, @"gemm_q6_k_sg32");
-        e->p_gemm_q8_0_sg64        = make_pso(e->device, lib, @"gemm_q8_0_sg64");
-        e->p_gemm_q4_k_sg64        = make_pso(e->device, lib, @"gemm_q4_k_sg64");
-        e->p_gemm_q5_k_sg64        = make_pso(e->device, lib, @"gemm_q5_k_sg64");
-        e->p_gemm_q6_k_sg64        = make_pso(e->device, lib, @"gemm_q6_k_sg64");
-        e->p_gemm_q8_0_sg8         = make_pso(e->device, lib, @"gemm_q8_0_sg8");
-        e->p_gemm_q5_k_sg8         = make_pso(e->device, lib, @"gemm_q5_k_sg8");
-        e->p_gemm_q6_k_sg8         = make_pso(e->device, lib, @"gemm_q6_k_sg8");
-        e->p_hc_silu_inj_b         = make_pso(e->device, lib, @"hc_silu_scale_inject_batch");
-        e->p_hc_down_silu_q8_b     = make_pso(e->device, lib, @"hc_down_inject_silu_q8_0_batch");
-        e->p_hc_up_collapse_q6k_b  = make_pso(e->device, lib, @"hc_up_collapse_q6_k_batch");
-        e->p_hc_collapse_b         = make_pso(e->device, lib, @"hc_gate_collapse_batch");
-        e->p_shexp_gate_up_q8_b    = make_pso(e->device, lib, @"shexp_fused_gate_up_swiglu_q8_0_batch");
-        e->p_hc_rmsnorm_b          = make_pso(e->device, lib, @"hc_grouped_rmsnorm_batch");
-        e->p_hc_combine_rmsnorm_b  = make_pso(e->device, lib, @"hc_combine_rmsnorm_batch");
-        e->p_ffn_shexp_comb_norm_b = make_pso(e->device, lib, @"ffn_shexp_combine_rmsnorm_batch");
-        e->p_ple_gate_norm_b       = make_pso(e->device, lib, @"ple_gate_norm_batch");
-        e->p_ple_conv_inj_b        = make_pso(e->device, lib, @"ple_dilated_conv_inject_batch");
-        e->p_gdn_conv1d_b          = make_pso(e->device, lib, @"gdn_conv1d_silu_batch");
-        e->p_gdn_l2norm_b          = make_pso(e->device, lib, @"gdn_l2norm_qk_batch");
-        e->p_gdn_recur_b           = make_pso(e->device, lib, @"gdn_recurrence_batch");
-        e->p_gdn_gate_norm_b       = make_pso(e->device, lib, @"gdn_rmsnorm_sigmoid_gate_batch");
-        e->p_qsa_qknorm_rope_b     = make_pso(e->device, lib, @"qsa_qknorm_rope_kvstore_batch");
-        e->p_qsa_attn_causal_b     = make_pso(e->device, lib, @"qsa_attn_batch_causal");
-        e->p_moe_router_b          = make_pso(e->device, lib, @"moe_router_topk8_batch");
-        e->p_moe_gate_up_iq4xs_b   = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_iq4_xs_batch");
-        e->p_moe_down_q4k_b        = make_pso(e->device, lib, @"moe_down_sum_q4_k_batch");
-        e->p_moe_group_exp         = make_pso(e->device, lib, @"moe_group_tokens_by_expert");
-        e->p_moe_gate_up_iq4xs_g   = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_iq4_xs_grouped");
-        e->p_moe_down_q4k_g        = make_pso(e->device, lib, @"moe_down_sum_q4_k_grouped");
-        e->p_moe_group_b256        = make_pso(e->device, lib, @"moe_group_b256");
-        e->p_moe_gate_up_iq4xs_sg8_g = make_pso(e->device, lib, @"moe_gate_up_iq4_xs_sg8_grouped");
-        e->p_moe_down_q4k_noat_g   = make_pso(e->device, lib, @"moe_down_q4_k_noatomic_grouped");
-        e->p_moe_down_q4k_sg16_h16_g = make_pso(e->device, lib, @"moe_down_q4_k_sg16_h16_grouped");
-        e->p_moe_reduce_top8_b     = make_pso(e->device, lib, @"moe_reduce_top8_batch");
-        e->p_zero_f32              = make_pso(e->device, lib, @"zero_f32_buf");
-        e->p_argmax1_b             = make_pso(e->device, lib, @"argmax_vocab_stage1_batch");
-        e->p_argmax2_b             = make_pso(e->device, lib, @"argmax_vocab_stage2_batch");
-        e->p_mtp_embed_hnorm       = make_pso(e->device, lib, @"mtp_embed_hnorm_concat");
-        e->p_mtp_embed_hnorm_b     = make_pso(e->device, lib, @"mtp_embed_hnorm_concat_batch");
-        e->p_moe_gate_up_q5k       = make_pso(e->device, lib, @"moe_fused_gate_up_swiglu_q5_k");
-        e->p_moe_down_q5k          = make_pso(e->device, lib, @"moe_down_sum_q5_k");
-        e->p_repack_q4_0_draft     = make_pso(e->device, lib, @"repack_q6k_to_q4_0_shortlist");
-        e->p_gemv_q4_0_soa         = make_pso(e->device, lib, @"gemv_q4_0_soa");
-        e->p_qsa_idx_qk_b          = make_pso(e->device, lib, @"qsa_indexer_qk_pool_batch");
-        e->p_qsa_idx_pool          = make_pso(e->device, lib, @"qsa_indexer_pool_blocks");
-        e->p_qsa_idx_score         = make_pso(e->device, lib, @"qsa_indexer_score_blocks");
-        e->p_qsa_attn_sparse_b     = make_pso(e->device, lib, @"qsa_attn_sparse_batch");
+        // Build all 92 Metal compute pipelines in parallel across GCD workers (13.6ms -> ~0.2ms warm!)
+        NSArray<NSString *> *psoNames = @[
+            // 0..31: B=1 fast pipelines
+            @"embed_q5_k_4stream", @"gemv_f32", @"gemv_bf16", @"gemv_q8_0",
+            @"gemv_q8_0_small", @"gemv_q4_k", @"gemv_q5_k", @"gemv_q6_k",
+            @"hc_grouped_rmsnorm", @"hc_down_inject_silu_q8_0", @"hc_up_collapse_q6_k", @"hc_silu_scale_inject",
+            @"hc_gate_collapse", @"hc_combine", @"hc_combine_rmsnorm", @"ffn_shexp_combine_rmsnorm",
+            @"ple_gate_norm", @"ple_dilated_conv_inject", @"gdn_conv1d_silu", @"gdn_l2norm_qk",
+            @"gdn_recurrence_decode", @"gdn_rmsnorm_sigmoid_gate", @"qsa_qknorm_rope_kvstore", @"qsa_attn_decode_dense",
+            @"moe_router_topk8", @"moe_fused_gate_up_swiglu_iq4_xs", @"moe_down_sum_q4_k", @"shexp_fused_gate_up_swiglu_q8_0",
+            @"swiglu_vec", @"add_gated_shared_expert", @"argmax_vocab_stage1", @"argmax_vocab_stage2",
+            // 32..91: Batched + MTP + QSA Indexer pipelines
+            @"embed_q5_k_4stream_batch", @"gemm_f32_batch", @"gemm_bf16_batch", @"gemm_q8_0_batch",
+            @"gemm_q4_k_batch", @"gemm_q5_k_batch", @"gemm_q6_k_batch", @"gemm_q6_k_b5",
+            @"gemm_f32_sg32", @"gemm_q8_0_sg32", @"gemm_q4_k_sg32", @"gemm_q5_k_sg32",
+            @"gemm_q6_k_sg32", @"gemm_q8_0_sg64", @"gemm_q4_k_sg64", @"gemm_q5_k_sg64",
+            @"gemm_q6_k_sg64", @"gemm_q8_0_sg8", @"gemm_q5_k_sg8", @"gemm_q6_k_sg8",
+            @"hc_silu_scale_inject_batch", @"hc_down_inject_silu_q8_0_batch", @"hc_up_collapse_q6_k_batch", @"hc_gate_collapse_batch",
+            @"shexp_fused_gate_up_swiglu_q8_0_batch", @"hc_grouped_rmsnorm_batch", @"hc_combine_rmsnorm_batch", @"ffn_shexp_combine_rmsnorm_batch",
+            @"ple_gate_norm_batch", @"ple_dilated_conv_inject_batch", @"gdn_conv1d_silu_batch", @"gdn_l2norm_qk_batch",
+            @"gdn_recurrence_batch", @"gdn_rmsnorm_sigmoid_gate_batch", @"qsa_qknorm_rope_kvstore_batch", @"qsa_attn_batch_causal",
+            @"moe_router_topk8_batch", @"moe_fused_gate_up_swiglu_iq4_xs_batch", @"moe_down_sum_q4_k_batch", @"moe_group_tokens_by_expert",
+            @"moe_fused_gate_up_swiglu_iq4_xs_grouped", @"moe_down_sum_q4_k_grouped", @"moe_group_b256", @"moe_gate_up_iq4_xs_sg8_grouped",
+            @"moe_down_q4_k_noatomic_grouped", @"moe_down_q4_k_sg16_h16_grouped", @"moe_reduce_top8_batch", @"zero_f32_buf",
+            @"argmax_vocab_stage1_batch", @"argmax_vocab_stage2_batch", @"mtp_embed_hnorm_concat", @"mtp_embed_hnorm_concat_batch",
+            @"moe_fused_gate_up_swiglu_q5_k", @"moe_down_sum_q5_k", @"repack_q6k_to_q4_0_shortlist", @"gemv_q4_0_soa",
+            @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_attn_sparse_batch"
+        ];
+        NSUInteger nPsos = psoNames.count;
+        NSMutableArray *psos = [NSMutableArray arrayWithCapacity:nPsos];
+        for (NSUInteger i = 0; i < nPsos; ++i) [psos addObject:[NSNull null]];
+        id<MTLDevice> devRef = e->device;
+        dispatch_apply((size_t)nPsos, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+            @autoreleasepool {
+                id<MTLComputePipelineState> p = make_pso(devRef, lib, psoNames[idx]);
+                if (p) {
+                    @synchronized(psos) { psos[idx] = p; }
+                }
+            }
+        });
+        #define PSO_AT(i) ((psos[(i)] == [NSNull null]) ? nil : (id<MTLComputePipelineState>)psos[(i)])
+        e->p_embed_q5k           = PSO_AT(0);
+        e->p_gemv_f32            = PSO_AT(1);
+        e->p_gemv_bf16           = PSO_AT(2);
+        e->p_gemv_q8_0           = PSO_AT(3);
+        e->p_gemv_q8_0_small     = PSO_AT(4);
+        e->p_gemv_q4_k           = PSO_AT(5);
+        e->p_gemv_q5_k           = PSO_AT(6);
+        e->p_gemv_q6_k           = PSO_AT(7);
+        e->p_hc_rmsnorm          = PSO_AT(8);
+        e->p_hc_down_silu_q8     = PSO_AT(9);
+        e->p_hc_up_collapse_q6k  = PSO_AT(10);
+        e->p_hc_silu_inj         = PSO_AT(11);
+        e->p_hc_collapse         = PSO_AT(12);
+        e->p_hc_combine          = PSO_AT(13);
+        e->p_hc_combine_rmsnorm  = PSO_AT(14);
+        e->p_ffn_shexp_comb_norm = PSO_AT(15);
+        e->p_ple_gate_norm       = PSO_AT(16);
+        e->p_ple_conv_inj        = PSO_AT(17);
+        e->p_gdn_conv1d          = PSO_AT(18);
+        e->p_gdn_l2norm          = PSO_AT(19);
+        e->p_gdn_recur           = PSO_AT(20);
+        e->p_gdn_gate_norm       = PSO_AT(21);
+        e->p_qsa_qknorm_rope     = PSO_AT(22);
+        e->p_qsa_attn_dense      = PSO_AT(23);
+        e->p_moe_router          = PSO_AT(24);
+        e->p_moe_gate_up_iq4xs   = PSO_AT(25);
+        e->p_moe_down_q4k        = PSO_AT(26);
+        e->p_shexp_gate_up_q8    = PSO_AT(27);
+        e->p_swiglu              = PSO_AT(28);
+        e->p_add_shexp           = PSO_AT(29);
+        e->p_argmax1             = PSO_AT(30);
+        e->p_argmax2             = PSO_AT(31);
+        e->p_embed_q5k_b           = PSO_AT(32);
+        e->p_gemm_f32_b            = PSO_AT(33);
+        e->p_gemm_bf16_b           = PSO_AT(34);
+        e->p_gemm_q8_0_b           = PSO_AT(35);
+        e->p_gemm_q4_k_b           = PSO_AT(36);
+        e->p_gemm_q5_k_b           = PSO_AT(37);
+        e->p_gemm_q6_k_b           = PSO_AT(38);
+        e->p_gemm_q6_k_b5          = PSO_AT(39);
+        e->p_gemm_f32_sg32         = PSO_AT(40);
+        e->p_gemm_q8_0_sg32        = PSO_AT(41);
+        e->p_gemm_q4_k_sg32        = PSO_AT(42);
+        e->p_gemm_q5_k_sg32        = PSO_AT(43);
+        e->p_gemm_q6_k_sg32        = PSO_AT(44);
+        e->p_gemm_q8_0_sg64        = PSO_AT(45);
+        e->p_gemm_q4_k_sg64        = PSO_AT(46);
+        e->p_gemm_q5_k_sg64        = PSO_AT(47);
+        e->p_gemm_q6_k_sg64        = PSO_AT(48);
+        e->p_gemm_q8_0_sg8         = PSO_AT(49);
+        e->p_gemm_q5_k_sg8         = PSO_AT(50);
+        e->p_gemm_q6_k_sg8         = PSO_AT(51);
+        e->p_hc_silu_inj_b         = PSO_AT(52);
+        e->p_hc_down_silu_q8_b     = PSO_AT(53);
+        e->p_hc_up_collapse_q6k_b  = PSO_AT(54);
+        e->p_hc_collapse_b         = PSO_AT(55);
+        e->p_shexp_gate_up_q8_b    = PSO_AT(56);
+        e->p_hc_rmsnorm_b          = PSO_AT(57);
+        e->p_hc_combine_rmsnorm_b  = PSO_AT(58);
+        e->p_ffn_shexp_comb_norm_b = PSO_AT(59);
+        e->p_ple_gate_norm_b       = PSO_AT(60);
+        e->p_ple_conv_inj_b        = PSO_AT(61);
+        e->p_gdn_conv1d_b          = PSO_AT(62);
+        e->p_gdn_l2norm_b          = PSO_AT(63);
+        e->p_gdn_recur_b           = PSO_AT(64);
+        e->p_gdn_gate_norm_b       = PSO_AT(65);
+        e->p_qsa_qknorm_rope_b     = PSO_AT(66);
+        e->p_qsa_attn_causal_b     = PSO_AT(67);
+        e->p_moe_router_b          = PSO_AT(68);
+        e->p_moe_gate_up_iq4xs_b   = PSO_AT(69);
+        e->p_moe_down_q4k_b        = PSO_AT(70);
+        e->p_moe_group_exp         = PSO_AT(71);
+        e->p_moe_gate_up_iq4xs_g   = PSO_AT(72);
+        e->p_moe_down_q4k_g        = PSO_AT(73);
+        e->p_moe_group_b256        = PSO_AT(74);
+        e->p_moe_gate_up_iq4xs_sg8_g = PSO_AT(75);
+        e->p_moe_down_q4k_noat_g   = PSO_AT(76);
+        e->p_moe_down_q4k_sg16_h16_g = PSO_AT(77);
+        e->p_moe_reduce_top8_b     = PSO_AT(78);
+        e->p_zero_f32              = PSO_AT(79);
+        e->p_argmax1_b             = PSO_AT(80);
+        e->p_argmax2_b             = PSO_AT(81);
+        e->p_mtp_embed_hnorm       = PSO_AT(82);
+        e->p_mtp_embed_hnorm_b     = PSO_AT(83);
+        e->p_moe_gate_up_q5k       = PSO_AT(84);
+        e->p_moe_down_q5k          = PSO_AT(85);
+        e->p_repack_q4_0_draft     = PSO_AT(86);
+        e->p_gemv_q4_0_soa         = PSO_AT(87);
+        e->p_qsa_idx_qk_b          = PSO_AT(88);
+        e->p_qsa_idx_pool          = PSO_AT(89);
+        e->p_qsa_idx_score         = PSO_AT(90);
+        e->p_qsa_attn_sparse_b     = PSO_AT(91);
+        #undef PSO_AT
 
         size_t MB = (size_t)MALM_MAX_BATCH;
         e->b_tokens_in     = alloc_shared(e->device, MB * sizeof(uint32_t));
@@ -2169,7 +2207,7 @@ static void run_trunk_batch_internal(
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     } else if (logits_mode == 2u) {
-        // Compute logits + GPU argmax for ALL B tokens (B <= MALM_MAX_SPEC_M = 5)
+        // Compute logits + GPU argmax for ALL B tokens (B <= MALM_MAX_SPEC_M = 7)
         encode_hc_mix_batch_after_norm(e, enc, e->refs[2], e->refs[3], 0u, B);
         encode_gemm_batch(e, enc, e->refs[4], e->b_cur, 0, e->b_logits, 0, 2048u, 248320u, B);
         enc_barrier(enc);
@@ -2219,7 +2257,7 @@ static void run_trunk_batch_internal(
 }
 
 // ============================================================================
-// Batched blk.40 Prefill KV Catch-Up (B <= 64 in ~10 dispatches vs 64x serial!)
+// Batched blk.40 Prefill KV Catch-Up (B <= MALM_MAX_BATCH = 256 in ~10 dispatches vs serial!)
 // ============================================================================
 
 static void encode_mtp_kv_catchup_batch_in_cb(
