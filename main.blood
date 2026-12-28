@@ -24,6 +24,59 @@ priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
     32768u32
 }
 
+priv const DEFAULT_DSPINE2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B-DSpine2/Qwen4-35B-A3B-DSpine2-b8-Q4_K.gguf"
+
+priv fn resolve_dspine2_path(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    for i in 0..args.len() {
+        if args[i] == "--dspine" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                return .Some(args[i + 1].clone())
+            }
+            return .Some(DEFAULT_DSPINE2_PATH)
+        }
+    }
+    if std.sys.Env.var_non_empty("MALM_DSPINE2_PATH") is .Some(p) {
+        return .Some(p)
+    }
+    if std.sys.Env.var_non_empty("MALM_DSPINE2") is .Some(v) {
+        if v == "1" || v == "true" {
+            return .Some(DEFAULT_DSPINE2_PATH)
+        }
+    }
+    .None
+}
+
+priv fn free_opt_weights(dev: MetalDevice, move w: Option<LoadedWeights>) needs { MetalSys } {
+    match move w {
+        .Some(lw) => loaded_weights_free(dev, move lw)
+        .None => {}
+    }
+}
+
+priv fn try_attach_dspine2(
+    dev: MetalDevice,
+    eng: Qwen4EngineHandle,
+    args: Vec<str>
+) -> (Option<LoadedWeights>, str) needs { IoSys, MetalSys, Qwen4Sys, std.sys.Env } {
+    let .Some(dp) = resolve_dspine2_path(args) else {
+        return (.None, "")
+    }
+    let dw = load_weights_to_metal(dev, dp) catch {
+        GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+            return (.None, "malm: warning: failed to load DSpine2 GGUF $dp (falling back to blk.40 MTP)\n")
+        }
+        MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+            return (.None, "malm: warning: Metal slab load failed for DSpine2 GGUF $dp (falling back to blk.40 MTP)\n")
+        }
+    }
+    if qwen4_engine_attach_dspine2(eng, dw) {
+        let mb = dw.total_bytes / (1024u64 * 1024u64)
+        return (.Some(move dw), "malm: attached DSpine2-b8 drafter (${mb} MiB, K=7) from $dp\n")
+    }
+    loaded_weights_free(dev, move dw)
+    (.None, "malm: DSpine2-b8 kernels unavailable or init failed for $dp (falling back to blk.40 MTP)\n")
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
     provide { MetalSys } {
         let dev = metal_init() catch {
@@ -98,7 +151,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     }
                 }
                 defer loaded_weights_free(dev, move weights)
+                let (dspine_weights, dspine_msg) = try_attach_dspine2(dev, eng, args)
+                defer free_opt_weights(dev, move dspine_weights)
                 defer qwen4_engine_destroy(move eng)
+                if !dspine_msg.is_empty() {
+                    std.sys.Stdio.write_out(dspine_msg)?
+                }
                 let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
                 let cache_mib = cache_bytes / (1024u64 * 1024u64)
                 run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, tok, eng)?
@@ -175,7 +233,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             let shard1 = args[1].clone()
             let shard2 = args[2].clone()
             let prompt = args[3].clone()
-            let max_new: u64 = if args.len() > 4 { parse_u64_digits(args[4]) } else { 24u64 }
+            let max_new: u64 = if args.len() > 4 && !args[4].starts_with("--") { parse_u64_digits(args[4]) } else { 24u64 }
             provide { IoSys, Qwen4Sys } {
                 let tok = load_tokenizer_from_gguf_file(shard1) catch {
                     GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
@@ -215,6 +273,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                         return
                     }
                 }
+                defer loaded_weights_free(dev, move weights)
+                let (dspine_weights, dspine_msg) = try_attach_dspine2(dev, eng, args)
+                defer free_opt_weights(dev, move dspine_weights)
+                defer qwen4_engine_destroy(move eng)
+                if !dspine_msg.is_empty() {
+                    std.sys.Stdio.write_out(dspine_msg)?
+                }
                 qwen4_engine_reset(eng)
 
                 let prompt_ids = tokenizer_encode(tok, prompt, true)
@@ -230,7 +295,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
 
                 let gen_ids: Vec<u32> = []
-                let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+                let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+                let max_draft_cap: u64 = if qwen4_engine_has_dspine2(eng) { 7u64 } else { 6u64 }
                 let utf8_dec = stream_utf8_new()
                 let t_dec = std.perf.now_ns()
                 let done_gen = false
@@ -250,7 +316,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
                 while !done_gen && gen_ids.len() < max_new {
                     let rem = max_new - gen_ids.len()
-                    let want_draft: u32 = if rem > 6u64 { 6u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+                    let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
                     let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
                     if n_emit == 0u32 {
                         break
@@ -295,9 +361,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 let ehit_pct = if etot > 0 { (ehits * 100u64) / etot } else { 0u64 }
                 let (mdraft, macc) = qwen4_engine_mtp_stats(eng)
                 let macc_pct = if mdraft > 0 { (macc * 100u64) / mdraft } else { 0u64 }
-
-                qwen4_engine_destroy(move eng)
-                loaded_weights_free(dev, move weights)
 
                 std.sys.Stdio.write_out(
                     "\n---\n[malm] load=${load_ms}ms | prefill=${prompt_ids.len()}tok (${pre_ms}ms, ~${pre_tps} tok/s) | decode=${gen_ids.len()}tok (${dec_ms}ms, ~${dec_tps} tok/s) | mtp=${macc_pct}% (${macc}/${mdraft}) | engram_hit=${ehit_pct}% (${ehits}/${etot})\n"

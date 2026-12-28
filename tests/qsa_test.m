@@ -827,11 +827,11 @@ static void test_certified_lm_head(MalmQwen4Engine *e) {
             finish(cb, enc);
         }
 
-        // 2. Build 7 diverse test inputs: confident, tight, exact-tie (12345==54321), flat-noise (overflow!)
+        // 2. Build 8 diverse test inputs: confident, tight, exact-tie (12345==54321), flat-noise (overflow!), + 8th slot
         float *xp = (float *)e->b_cur.contents;
-        const uint32_t targets[7] = { 77u, 81919u, 248050u, 12345u, 200000u, 500u, 0u };
+        const uint32_t targets[8] = { 77u, 81919u, 248050u, 12345u, 200000u, 500u, 0u, 163840u };
         float wtmp[2048];
-        for (uint32_t t = 0; t < 7u; ++t) {
+        for (uint32_t t = 0; t < 8u; ++t) {
             if (t == 6u) {
                 // Pure random noise -> triggers overflow fallback (>4096 survivors)!
                 for (uint32_t k = 0; k < K; ++k) {
@@ -851,11 +851,11 @@ static void test_certified_lm_head(MalmQwen4Engine *e) {
             }
         }
 
-        // 3. Test exact argmax parity across B = 1, 2, 3, 4, 7 (plus non-zero offset for B=1!)
-        const uint32_t test_Bs[] = { 1u, 2u, 3u, 4u, 7u };
+        // 3. Test exact argmax parity across B = 1, 2, 3, 4, 7, 8 (plus non-zero offset for B=1!)
+        const uint32_t test_Bs[] = { 1u, 2u, 3u, 4u, 7u, 8u };
         for (size_t bi = 0; bi < sizeof(test_Bs)/sizeof(test_Bs[0]); ++bi) {
             uint32_t B = test_Bs[bi];
-            uint32_t ref_toks[7] = {0};
+            uint32_t ref_toks[8] = {0};
 
             // Reference: exact Q6_K GEMV/GEMM + argmax
             {
@@ -897,11 +897,13 @@ static void test_certified_lm_head(MalmQwen4Engine *e) {
                     exit(1);
                 }
             }
-            if (B == 7u) {
-                // Verify exact tie broke to lower index (12345, not 54321) and noise token triggered fallback!
+            if (B == 8u) {
+                // Verify exact tie broke to lower index (12345, not 54321), noise triggered fallback, and 8th lane exact!
                 assert(cert_toks[3] == 12345u);
+                assert(cert_toks[7] == 163840u);
                 assert(scnt[0] <= 32u);
                 assert(scnt[6] > MALM_CERT_SURV_CAP);
+                assert(scnt[7] <= 32u);
             }
         }
 
@@ -1414,6 +1416,503 @@ static void test_fp16_indexer_and_prefix(MalmQwen4Engine *e) {
     }
 }
 
+static void test_dspine2_taps_and_prefix(MalmQwen4Engine *e) {
+    // 1. Verify MALM_MAX_SPEC_M == 8 and exact DSpine2 slot count constants
+    _Static_assert(MALM_MAX_SPEC_M == 8u, "MALM_MAX_SPEC_M must be 8 for DSpine2-b8");
+    _Static_assert(MALM_DSPINE_TOTAL_SLOTS == 216, "MALM_DSPINE_TOTAL_SLOTS must be 216");
+    assert(MALM_MAX_SPEC_M == 8u);
+
+    MalmQwen4Engine *p = [MalmQwen4Engine new];
+    p->device = e->device;
+    p->queue  = e->queue;
+    p->lib    = e->lib;
+    p->max_ctx = 4096u;
+    p->kv_q8 = 1u;
+    p->has_indexer = 1u;
+    p->b_cur = alloc_shared(e->device, MALM_MAX_BATCH * 2048ULL * sizeof(float));
+    p->b_idx_scores = alloc_shared(e->device, MALM_MAX_BATCH * (size_t)(p->max_ctx >> 2) * sizeof(float));
+    p->b_gdn_S = alloc_shared(e->device, 1024);
+    p->b_gdn_cstate = alloc_shared(e->device, 256);
+    p->b_ple_hist = alloc_shared(e->device, 256);
+    p->b_mtp_h_pending = alloc_shared(e->device, 256);
+    size_t kv_1l = (size_t)p->max_ctx * 512ULL;
+    size_t sc_1l = (size_t)p->max_ctx * 32ULL;
+    size_t pl_1l = (size_t)(p->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
+    size_t raw_1l = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+    p->b_K_cache = alloc_shared(e->device, 10 * kv_1l);
+    p->b_V_cache = alloc_shared(e->device, 10 * kv_1l);
+    p->b_K_scales = alloc_shared(e->device, 10 * sc_1l);
+    p->b_V_scales = alloc_shared(e->device, 10 * sc_1l);
+    p->b_mtp_K_cache = alloc_shared(e->device, kv_1l);
+    p->b_mtp_V_cache = alloc_shared(e->device, kv_1l);
+    p->b_mtp_K_scales = alloc_shared(e->device, sc_1l);
+    p->b_mtp_V_scales = alloc_shared(e->device, sc_1l);
+    p->b_idx_k_raw_cache = alloc_shared(e->device, 11 * raw_1l);
+    p->b_idx_k_pool_cache = alloc_shared(e->device, 11 * pl_1l);
+    p->live_tokens = calloc(p->max_ctx, sizeof(uint32_t));
+    assert(dspine2_alloc_tap_buffers(p));
+    p->dsp_taps_enabled = 1u;
+    dspine2_reset_live_taps(p);
+
+    // 2. Verify graceful attach returns 0 when DSpine2 kernels are not compiled into `lib`
+    {
+        id<MTLBuffer> dummy_slab = alloc_shared(e->device, 65536);
+        MalmTensorRef dummy_refs[MALM_DSPINE_TOTAL_SLOTS];
+        memset(dummy_refs, 0, sizeof(dummy_refs));
+        uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)p;
+        uint64_t sh = (uint64_t)(uintptr_t)(__bridge void *)dummy_slab;
+        uint32_t attached = malm_qwen4_attach_dspine2(h, sh, dummy_refs, MALM_DSPINE_TOTAL_SLOTS);
+        if (![e->lib newFunctionWithName:@"dspine_extract_core8k"]) {
+            assert(attached == 0u);
+            assert(malm_qwen4_has_dspine2(h) == 0u);
+        }
+        // Re-enable white-box tap capture for the tap & prefix-cache tests below
+        p->dsp_taps_enabled = 1u;
+        dspine2_reset_live_taps(p);
+    }
+
+    // 3. Test GPU blit tap staging + b_dsp_bnd_x 3-row rolling window across prefill + m=0..7 verify commits!
+    const float *bnd_x    = (const float *)p->b_dsp_bnd_x.contents;
+    const float *h_prev   = (const float *)p->b_dsp_h_prev.contents;
+    const float *aux_prev = (const float *)p->b_dsp_aux_prev.contents;
+    float *cur_ptr        = (float *)p->b_cur.contents;
+
+    // 3a. Prefill B = 1 (token id marker 101.0f) -> bnd_x[slot] = [0, 0, 101]
+    for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[d] = 101.0f + (float)d * 0.001f;
+    {
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
+        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
+            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 1u, 0u);
+        }
+        dspine2_maybe_capture_h_tap(p, cb, &enc, 1u, 0u);
+        finish(cb, enc);
+    }
+    dspine2_commit_taps_after_cb(p, 0u, 0u, 1u, 1u);
+    assert(p->dsp_taps_ready == 1u && p->dsp_bnd_valid == 1u);
+    assert(bnd_x[0 * 2048u] == 0.0f && bnd_x[1 * 2048u] == 0.0f && fabsf(bnd_x[2 * 2048u] - 101.0f) < 1e-6f);
+    assert(fabsf(bnd_x[(3 + 2) * 2048u] - 101.0f) < 1e-6f);
+    assert(fabsf(h_prev[0] - 101.0f) < 1e-6f);
+    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 101.0f) < 1e-6f);
+
+    // 3b. Verify pass M = 8, commit m = 1 (n_emitted = 2: markers 201, 202) -> bnd_x = [101, 201, 202], a = 3
+    for (uint32_t row = 0; row < 8u; ++row) {
+        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(201u + row) + (float)d * 0.001f;
+    }
+    {
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
+        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
+            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 8u, 1u);
+        }
+        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
+        finish(cb, enc);
+    }
+    dspine2_commit_taps_after_cb(p, 1u, 1u, 2u, 3u);
+    assert(p->dsp_bnd_valid == 3u);
+    assert(fabsf(bnd_x[0 * 2048u] - 101.0f) < 1e-6f);
+    assert(fabsf(bnd_x[1 * 2048u] - 201.0f) < 1e-6f);
+    assert(fabsf(bnd_x[2 * 2048u] - 202.0f) < 1e-6f);
+    assert(fabsf(h_prev[0] - 202.0f) < 1e-6f);
+    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 202.0f) < 1e-6f);
+
+    // 3c. Verify pass M = 8, commit m = 0 (n_emitted = 1: marker 301) -> bnd_x = [201, 202, 301], a = 4
+    for (uint32_t row = 0; row < 8u; ++row) {
+        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(301u + row);
+    }
+    {
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        dspine2_maybe_capture_layer_tap(p, cb, &enc, 34u, 8u, 1u);
+        dspine2_maybe_capture_layer_tap(p, cb, &enc, 38u, 8u, 1u);
+        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
+        finish(cb, enc);
+    }
+    dspine2_commit_taps_after_cb(p, 1u, 0u, 1u, 4u);
+    assert(p->dsp_bnd_valid == 4u);
+    assert(fabsf(bnd_x[0 * 2048u] - 201.0f) < 1e-6f);
+    assert(fabsf(bnd_x[1 * 2048u] - 202.0f) < 1e-6f);
+    assert(fabsf(bnd_x[2 * 2048u] - 301.0f) < 1e-6f);
+    assert(fabsf(h_prev[0] - 301.0f) < 1e-6f);
+
+    // 3d. Verify pass M = 8, commit ALL m = 7 (n_emitted = 8: markers 401..408) -> bnd_x = [406, 407, 408], a = 12
+    for (uint32_t row = 0; row < 8u; ++row) {
+        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(401u + row) + (float)d * 0.002f;
+    }
+    {
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
+        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
+            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 8u, 1u);
+        }
+        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
+        finish(cb, enc);
+    }
+    dspine2_commit_taps_after_cb(p, 1u, 7u, 8u, 12u);
+    assert(p->dsp_bnd_valid == 12u);
+    assert(fabsf(bnd_x[0 * 2048u] - 406.0f) < 1e-6f);
+    assert(fabsf(bnd_x[1 * 2048u] - 407.0f) < 1e-6f);
+    assert(fabsf(bnd_x[2 * 2048u] - 408.0f) < 1e-6f);
+    assert(fabsf(bnd_x[(3 + 0) * 2048u] - 406.0f) < 1e-6f);
+    assert(fabsf(bnd_x[(3 + 1) * 2048u] - 407.0f) < 1e-6f);
+    assert(fabsf(bnd_x[(3 + 2) * 2048u] - 408.0f) < 1e-6f);
+    assert(fabsf(h_prev[0] - 408.0f) < 1e-6f);
+    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 408.0f) < 1e-6f);
+
+    // 3e. Prefill B = 256 -> only last 3 rows [253, 254, 255] land in bnd_x
+    dspine2_reset_live_taps(p);
+    for (uint32_t row = 0; row < 256u; ++row) cur_ptr[row * 2048u] = (float)(1000u + row);
+    {
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        dspine2_maybe_capture_layer_tap(p, cb, &enc, 34u, 256u, 0u);
+        dspine2_maybe_capture_layer_tap(p, cb, &enc, 38u, 256u, 0u);
+        dspine2_maybe_capture_h_tap(p, cb, &enc, 256u, 0u);
+        finish(cb, enc);
+    }
+    dspine2_commit_taps_after_cb(p, 0u, 0u, 256u, 256u);
+    assert(p->dsp_bnd_valid == 256u);
+    assert(fabsf(bnd_x[0 * 2048u] - 1253.0f) < 1e-6f);
+    assert(fabsf(bnd_x[1 * 2048u] - 1254.0f) < 1e-6f);
+    assert(fabsf(bnd_x[2 * 2048u] - 1255.0f) < 1e-6f);
+    assert(fabsf(h_prev[0] - 1255.0f) < 1e-6f);
+
+    // 4. Verify exact w_loc = 512 QSA prefix selection (a <= 2048, a = 2050 edge, and a = 3000 sparse!)
+    {
+        uint32_t sel[MALM_DSPINE_K_SEL];
+        uint32_t slen = 0u;
+        dspine2_select_wloc_cpu(NULL, 128u, sel, &slen);
+        assert(slen == 128u && sel[0] == 0u && sel[127] == 127u);
+
+        dspine2_select_wloc_cpu(NULL, 2050u, sel, &slen);
+        assert(slen == 2048u && sel[0] == 0u && sel[1535] == 1535u && sel[1536] == 1538u && sel[2047] == 2049u);
+
+        float scores[1024];
+        for (uint32_t b = 0; b < 1024u; ++b) {
+            // Make blocks 622..750 (overlapping local tail [2488..2999]) huge to prove they are masked out!
+            scores[b] = (b >= 622u) ? 9999.0f : (float)b;
+        }
+        dspine2_select_wloc_cpu(scores, 3000u, sel, &slen);
+        assert(slen == 2048u);
+        // Highest 384 blocks in [0..621] are blocks [238..621] -> positions [952..2487], then tail [2488..2999]!
+        assert(sel[0] == 238u * 4u);
+        assert(sel[1535] == 621u * 4u + 3u);
+        assert(sel[1536] == 2488u);
+        assert(sel[2047] == 2999u);
+        for (uint32_t i = 1u; i < slen; ++i) assert(sel[i] > sel[i - 1u]);
+    }
+
+    // 5. Verify MalmPrefixSlot save/restore (new slot + incremental delta save) of all DSpine2 taps!
+    {
+        float *hp = (float *)p->b_dsp_h_prev.contents;
+        float *ap = (float *)p->b_dsp_aux_prev.contents;
+        float *bp = (float *)p->b_dsp_bnd_x.contents;
+        uint32_t *sp = (uint32_t *)p->b_dsp_sel_pos.contents;
+        uint32_t *sl = (uint32_t *)p->b_dsp_sel_len.contents;
+        for (uint32_t i = 0; i < 2048u; ++i) hp[i] = 1.5f + (float)i;
+        for (uint32_t i = 0; i < 5u * 2048u; ++i) ap[i] = 2.5f + (float)i;
+        for (uint32_t i = 0; i < 6u * 2048u; ++i) bp[i] = 3.5f + (float)i;
+        for (uint32_t l = 0; l < 5u; ++l) {
+            sl[l] = 300u + l;
+            for (uint32_t i = 0; i < 2048u; ++i) sp[l * 2048u + i] = l * 10000u + i;
+        }
+        p->dsp_bnd_valid  = 300u;
+        p->dsp_taps_ready = 1u;
+        p->live_len = 300u;
+        for (uint32_t i = 0; i < 300u; ++i) p->live_tokens[i] = 9000u + i;
+
+        save_live_to_prefix_cache(p, 0u, -1);
+        assert(p->prefix_slots[0].len == 300u);
+        assert(p->prefix_slots[0].dsp_taps_valid == 1u);
+        assert(p->prefix_slots[0].dsp_bnd_valid == 300u);
+
+        // Update taps and do incremental delta-save (300 -> 340)
+        hp[0] = 777.0f; ap[4 * 2048u + 7] = 888.0f; bp[5 * 2048u + 9] = 999.0f;
+        sl[4] = 340u; sp[4 * 2048u + 339] = 339u;
+        p->dsp_bnd_valid = 340u;
+        for (uint32_t i = 300u; i < 340u; ++i) p->live_tokens[i] = 9000u + i;
+        p->live_len = 340u;
+        save_live_to_prefix_cache(p, 0u, -1);
+        assert(p->prefix_delta_saves == 1u);
+        assert(p->prefix_slots[0].dsp_bnd_valid == 340u);
+
+        // Reset/poison live taps, restore slot 0, and verify exact bit-for-bit restoration!
+        dspine2_reset_live_taps(p);
+        assert(p->dsp_taps_ready == 0u && p->dsp_bnd_valid == 0u && hp[0] == 0.0f);
+        restore_prefix_slot(p, 0u);
+        assert(p->dsp_taps_ready == 1u && p->dsp_bnd_valid == 340u);
+        assert(hp[0] == 777.0f && hp[2047] == 1.5f + 2047.0f);
+        assert(ap[4 * 2048u + 7] == 888.0f);
+        assert(bp[5 * 2048u + 9] == 999.0f);
+        assert(sl[0] == 300u && sl[4] == 340u && sp[4 * 2048u + 339] == 339u);
+    }
+}
+
+// Lightweight unit tests for Wave 2 (Sprint O) DSpine2 Metal 3.1 kernels (0 model RAM!)
+static void test_dspine2_kernels(MalmQwen4Engine *e) {
+    id<MTLDevice> dev = e->device;
+    id<MTLLibrary> lib = e->lib;
+    id<MTLCommandQueue> q = e->queue;
+
+    // 1. gemm_q4_k_sg8 vs exact CPU dequant (K=256, M=40, B=7)
+    {
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"gemm_q4_k_sg8");
+        assert(pso);
+        const uint32_t K = 256, M = 40, B = 7;
+        id<MTLBuffer> bW = alloc_shared(dev, M * 144);
+        id<MTLBuffer> bX = alloc_shared(dev, B * K * sizeof(float));
+        id<MTLBuffer> bY = alloc_shared(dev, B * M * sizeof(float));
+        uint8_t *wp = bW.contents;
+        float *xp = bX.contents;
+        srand(701);
+        for (uint32_t m = 0; m < M; ++m) {
+            uint8_t *blk = wp + m * 144;
+            __fp16 d = (__fp16)(0.02f + 0.01f * (m & 3));
+            __fp16 dm = (__fp16)(0.01f + 0.005f * (m & 3));
+            memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2);
+            for (int i = 4; i < 144; ++i) blk[i] = (uint8_t)(rand() & 0xFF);
+        }
+        for (uint32_t i = 0; i < B * K; ++i) xp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+        uint32_t dims[4] = { K, M, B, 0 };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bW offset:0 atIndex:0];
+        [enc setBuffer:bX offset:0 atIndex:1];
+        [enc setBuffer:bY offset:0 atIndex:2];
+        [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+        const float *yp = bY.contents;
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t m = 0; m < M; ++m) {
+                const uint8_t *blk = wp + m * 144;
+                __fp16 dh, dmh; memcpy(&dh, blk, 2); memcpy(&dmh, blk + 2, 2);
+                float d = (float)dh, dm = (float)dmh;
+                const uint8_t *scb = blk + 4;
+                const uint8_t *qsb = blk + 16;
+                float ref = 0.f;
+                for (uint32_t sub = 0; sub < 8; ++sub) {
+                    uint8_t sc, mn;
+                    if (sub < 4) { sc = scb[sub] & 63; mn = scb[sub + 4] & 63; }
+                    else { sc = (scb[sub + 4] & 0xF) | ((scb[sub - 4] >> 6) << 4); mn = (scb[sub + 4] >> 4) | ((scb[sub] >> 6) << 4); }
+                    uint32_t pair = sub >> 1, hi = sub & 1;
+                    for (uint32_t l = 0; l < 32; ++l) {
+                        uint8_t qv = hi ? (qsb[pair * 32 + l] >> 4) : (qsb[pair * 32 + l] & 0xF);
+                        float wv = d * sc * qv - dm * mn;
+                        ref += wv * xp[b * K + sub * 32 + l];
+                    }
+                }
+                assert(fabsf(yp[b * M + m] - ref) < 1e-3f);
+            }
+        }
+    }
+
+    // 2. dspine_qsa_sel_wloc (a=512 <= 2048 and a=4096 > 2048)
+    {
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"dspine_qsa_sel_wloc");
+        assert(pso);
+        id<MTLBuffer> bSc = alloc_shared(dev, 5 * 1024 * sizeof(float));
+        id<MTLBuffer> bPos = alloc_shared(dev, 5 * 2048 * sizeof(uint32_t));
+        id<MTLBuffer> bLen = alloc_shared(dev, 5 * sizeof(uint32_t));
+        float *sc = bSc.contents;
+        for (int li = 0; li < 5; ++li) {
+            for (int b = 0; b < 1024; ++b) sc[li * 1024 + b] = sinf((float)(li * 1009 + b * 17));
+        }
+        {
+            uint32_t sp[4] = { 512, 1024, 2048, 512 };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bSc offset:0 atIndex:0];
+            [enc setBuffer:bPos offset:0 atIndex:1];
+            [enc setBuffer:bLen offset:0 atIndex:2];
+            [enc setBytes:sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            finish(cb, enc);
+            const uint32_t *lp = bLen.contents, *pp = bPos.contents;
+            for (int li = 0; li < 5; ++li) {
+                assert(lp[li] == 512u);
+                for (uint32_t i = 0; i < 512u; ++i) assert(pp[li * 2048 + i] == i);
+            }
+        }
+        {
+            uint32_t sp[4] = { 4096, 1024, 2048, 512 };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bSc offset:0 atIndex:0];
+            [enc setBuffer:bPos offset:0 atIndex:1];
+            [enc setBuffer:bLen offset:0 atIndex:2];
+            [enc setBytes:sp length:sizeof(sp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            finish(cb, enc);
+            const uint32_t *lp = bLen.contents, *pp = bPos.contents;
+            for (int li = 0; li < 5; ++li) {
+                assert(lp[li] == 2048u);
+                const uint32_t *row = pp + li * 2048;
+                for (uint32_t i = 1; i < 2048u; ++i) assert(row[i - 1] < row[i]);
+                for (uint32_t i = 0; i < 512u; ++i) assert(row[1536u + i] == 3584u + i);
+                uint8_t picked[896] = {0};
+                float min_picked = 1e30f, max_unpicked = -1e30f;
+                for (uint32_t i = 0; i < 384u; ++i) {
+                    uint32_t blk = row[i * 4u] / 4u;
+                    assert(blk < 896u);
+                    picked[blk] = 1;
+                    if (sc[li * 1024 + blk] < min_picked) min_picked = sc[li * 1024 + blk];
+                }
+                for (uint32_t b = 0; b < 896u; ++b) {
+                    if (!picked[b] && sc[li * 1024 + b] > max_unpicked) max_unpicked = sc[li * 1024 + b];
+                }
+                assert(min_picked >= max_unpicked);
+            }
+        }
+    }
+
+    // 3. dspine_gdn_wy7_gate_norm V-head remap & exact 7x7 WY inverse vs CPU
+    {
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"dspine_gdn_wy7_gate_norm");
+        assert(pso);
+        id<MTLBuffer> bQ = alloc_shared(dev, 7 * 2048 * sizeof(float));
+        id<MTLBuffer> bK = alloc_shared(dev, 7 * 2048 * sizeof(float));
+        id<MTLBuffer> bV = alloc_shared(dev, 7 * 4096 * sizeof(float));
+        id<MTLBuffer> bZ = alloc_shared(dev, 7 * 4096 * sizeof(float));
+        id<MTLBuffer> bG = alloc_shared(dev, 32 * 7 * sizeof(float));
+        id<MTLBuffer> bBeta = alloc_shared(dev, 32 * 7 * sizeof(float));
+        id<MTLBuffer> bS = alloc_shared(dev, 32 * 128 * 128 * sizeof(float));
+        id<MTLBuffer> bNorm = alloc_shared(dev, 128 * sizeof(float));
+        id<MTLBuffer> bOut = alloc_shared(dev, 7 * 4096 * sizeof(float));
+        float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents, *zp = bZ.contents;
+        float *gp = bG.contents, *bp = bBeta.contents, *Sp = bS.contents, *np = bNorm.contents;
+        srand(702);
+        for (int i = 0; i < 7 * 2048; ++i) { qp[i] = 0.08f * (2.f * rand() / (float)RAND_MAX - 1.f); kp[i] = 0.08f * (2.f * rand() / (float)RAND_MAX - 1.f); }
+        for (int i = 0; i < 7 * 4096; ++i) { vp[i] = 0.5f * (2.f * rand() / (float)RAND_MAX - 1.f); zp[i] = 2.f * rand() / (float)RAND_MAX - 1.f; }
+        for (int i = 0; i < 32 * 7; ++i) { gp[i] = -0.05f - 0.1f * (rand() / (float)RAND_MAX); bp[i] = 0.1f + 0.4f * (rand() / (float)RAND_MAX); }
+        for (int i = 0; i < 32 * 128 * 128; ++i) Sp[i] = 0.1f * (2.f * rand() / (float)RAND_MAX - 1.f);
+        for (int i = 0; i < 128; ++i) np[i] = 1.2f + 0.1f * sinf((float)i);
+
+        uint32_t cfg[4] = { 7, 1, 1, 0 };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bQ offset:0 atIndex:0]; [enc setBuffer:bK offset:0 atIndex:1];
+        [enc setBuffer:bV offset:0 atIndex:2]; [enc setBuffer:bZ offset:0 atIndex:3];
+        [enc setBuffer:bG offset:0 atIndex:4]; [enc setBuffer:bBeta offset:0 atIndex:5];
+        [enc setBuffer:bS offset:0 atIndex:6]; [enc setBuffer:bNorm offset:0 atIndex:7];
+        [enc setBuffer:bOut offset:0 atIndex:8];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+
+        const uint32_t hv_pt = 3u, hk = hv_pt >> 1, hv_t = ((hv_pt & 1u) << 4) | (hv_pt >> 1);
+        float S_cur[128][128];
+        for (int dv = 0; dv < 128; ++dv)
+            for (int dk = 0; dk < 128; ++dk)
+                S_cur[dv][dk] = Sp[(hv_t * 128 + dv) * 128 + dk];
+        const float scale = 1.0f / sqrtf(128.0f);
+        const float *op = bOut.contents;
+        for (int s = 0; s < 7; ++s) {
+            float dec = expf(gp[hv_pt * 7 + s]);
+            float bt  = bp[hv_pt * 7 + s];
+            float o_ref[128], ss = 0.f;
+            for (int dv = 0; dv < 128; ++dv) {
+                float sk = 0.f;
+                for (int dk = 0; dk < 128; ++dk) { S_cur[dv][dk] *= dec; sk += S_cur[dv][dk] * kp[s * 2048 + hk * 128 + dk]; }
+                float err = bt * (vp[s * 4096 + hv_pt * 128 + dv] - sk);
+                float oq = 0.f;
+                for (int dk = 0; dk < 128; ++dk) { S_cur[dv][dk] += err * kp[s * 2048 + hk * 128 + dk]; oq += S_cur[dv][dk] * qp[s * 2048 + hk * 128 + dk]; }
+                o_ref[dv] = oq * scale;
+                ss += o_ref[dv] * o_ref[dv];
+            }
+            float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+            for (int dv = 0; dv < 128; ++dv) {
+                float zv = zp[s * 4096 + hv_pt * 128 + dv];
+                float expected = (o_ref[dv] * inv * np[dv]) * (1.0f / (1.0f + expf(-zv)));
+                assert(fabsf(op[s * 4096 + hv_pt * 128 + dv] - expected) < 1e-4f);
+            }
+        }
+    }
+
+    // 4. dspine_bridge_alibi_spine + dspine_shortlist_stage1/2
+    {
+        id<MTLComputePipelineState> pAlibi = make_pso(dev, lib, @"dspine_bridge_alibi_spine");
+        id<MTLComputePipelineState> pS1    = make_pso(dev, lib, @"dspine_shortlist_stage1");
+        id<MTLComputePipelineState> pS2    = make_pso(dev, lib, @"dspine_shortlist_stage2");
+        assert(pAlibi && pS1 && pS2);
+        id<MTLBuffer> bQ = alloc_shared(dev, 7 * 512 * sizeof(float));
+        id<MTLBuffer> bK = alloc_shared(dev, 7 * 512 * sizeof(float));
+        id<MTLBuffer> bV = alloc_shared(dev, 7 * 512 * sizeof(float));
+        id<MTLBuffer> bU = alloc_shared(dev, 7 * 512 * sizeof(float));
+        float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents;
+        srand(703);
+        for (int i = 0; i < 7 * 512; ++i) {
+            qp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+            kp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+            vp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+        }
+        uint32_t acfg[4] = { 7, 0, 0, 0 };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pAlibi];
+        [enc setBuffer:bQ offset:0 atIndex:0]; [enc setBuffer:bK offset:0 atIndex:1];
+        [enc setBuffer:bV offset:0 atIndex:2]; [enc setBuffer:bU offset:0 atIndex:3];
+        [enc setBytes:acfg length:sizeof(acfg) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        finish(cb, enc);
+        const float *up = bU.contents;
+        for (int h = 0; h < 8; ++h) {
+            float slope = -0.25f * powf(2.0f, (float)h / 7.0f);
+            for (int s = 0; s < 7; ++s) {
+                float sc[7], mx = -1e30f;
+                for (int j = 0; j <= s; ++j) {
+                    float d = 0.f;
+                    for (int k = 0; k < 64; ++k) d += qp[s * 512 + h * 64 + k] * kp[j * 512 + h * 64 + k];
+                    sc[j] = d * 0.125f + slope * (float)(s - j);
+                    if (sc[j] > mx) mx = sc[j];
+                }
+                float sumw = 0.f, w[7];
+                for (int j = 0; j <= s; ++j) { w[j] = expf(sc[j] - mx); sumw += w[j]; }
+                for (int k = 0; k < 64; ++k) {
+                    float ref = 0.f;
+                    for (int j = 0; j <= s; ++j) ref += (w[j] / sumw) * vp[j * 512 + h * 64 + k];
+                    assert(fabsf(up[s * 512 + h * 64 + k] - ref) < 1e-5f);
+                }
+            }
+        }
+        const uint32_t V = 248320;
+        id<MTLBuffer> bLog = alloc_shared(dev, V * sizeof(float));
+        id<MTLBuffer> bS1v = alloc_shared(dev, 243 * 8 * sizeof(float));
+        id<MTLBuffer> bS1i = alloc_shared(dev, 243 * 8 * sizeof(uint32_t));
+        id<MTLBuffer> bCid = alloc_shared(dev, 1024 * sizeof(uint32_t));
+        float *lp = bLog.contents;
+        for (uint32_t i = 0; i < V; ++i) lp[i] = -10.f + (float)(i & 1023) * 0.001f;
+        for (uint32_t k = 0; k < 1024; ++k) lp[k * 241u + 7u] = 100.f + (float)k;
+        uint32_t s1c[4] = { V, 243, 0, 0 }, s2c[4] = { 243 * 8, 1024, 0, 0 };
+        cb = [q commandBuffer];
+        enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pS1];
+        [enc setBuffer:bLog offset:0 atIndex:0]; [enc setBuffer:bS1v offset:0 atIndex:1]; [enc setBuffer:bS1i offset:0 atIndex:2];
+        [enc setBytes:s1c length:sizeof(s1c) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(243, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:pS2];
+        [enc setBuffer:bS1v offset:0 atIndex:0]; [enc setBuffer:bS1i offset:0 atIndex:1]; [enc setBuffer:bCid offset:0 atIndex:2];
+        [enc setBytes:s2c length:sizeof(s2c) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        const uint32_t *cp = bCid.contents;
+        uint32_t hits = 0;
+        for (uint32_t k = 0; k < 1024; ++k) {
+            uint32_t id = cp[k];
+            assert(id < V);
+            if (lp[id] >= 100.f) hits++;
+        }
+        assert(hits == 1024u);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -1493,6 +1992,8 @@ int main(void) {
         test_gdn_replay_and_fusions(e);
         test_tool_jump_drafter();
         test_certified_lm_head(e);
+        test_dspine2_taps_and_prefix(e);
+        test_dspine2_kernels(e);
 
         srand(42);
         for (size_t i = 0; i < rows * 4096; i++) {

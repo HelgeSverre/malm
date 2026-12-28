@@ -2216,8 +2216,8 @@ kernel void gemm_q6_k_b5(
     }
 }
 
-// --- Batched Fused HC Down+Inject + SiLU (Q8_0, K=8192, M=256 or 260, B_TILE=7, 2 SGs/row = 16 blks!) ---
-// Launch: gridTG = (out_m, (B + 6) / 7, 1), tg = (64, 1, 1)
+// --- Batched Fused HC Down+Inject + SiLU (Q8_0, K=8192, M=256 or 260, B_TILE=8, 2 SGs/row = 16 blks!) ---
+// Launch: gridTG = (out_m, (B + 7) / 8, 1), tg = (64, 1, 1)
 kernel void hc_down_inject_silu_q8_0_batch(
     device const block_q8_0 *W      [[buffer(0)]],
     device const float      *x_hat  [[buffer(1)]], // [B, 8192]
@@ -2228,18 +2228,18 @@ kernel void hc_down_inject_silu_q8_0_batch(
     ushort simd_gid                 [[simdgroup_index_in_threadgroup]],
     ushort lane                     [[thread_index_in_simdgroup]])
 {
-    threadgroup float sh[7];
+    threadgroup float sh[8];
     uint out_m = params.x, B = params.y;
     uint row = tg_id.x;
-    uint t0  = tg_id.y * 7u;
+    uint t0  = tg_id.y * 8u;
     if (row >= out_m || t0 >= B) return;
-    uint bc = min(7u, B - t0);
+    uint bc = min(8u, B - t0);
 
     device const block_q8_0 *w = W + row * 256u;
     uint b_lane = (simd_gid * 8u) + (lane >> 2); // 0..15 (16 blocks in flight per row!)
     uint sub    = (lane & 3u) << 3;
     uint xb     = t0 * 8192u;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
 
     for (uint ib = b_lane; ib < 256u; ib += 16u) {
         device const block_q8_0 &b = w[ib];
@@ -2254,6 +2254,7 @@ kernel void hc_down_inject_silu_q8_0_batch(
         if (bc > 4u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 32768u); a4 += dot(q0, xp[0]) + dot(q1, xp[1]); }
         if (bc > 5u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 40960u); a5 += dot(q0, xp[0]) + dot(q1, xp[1]); }
         if (bc > 6u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 49152u); a6 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        if (bc > 7u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 57344u); a7 += dot(q0, xp[0]) + dot(q1, xp[1]); }
     }
     a0 = simd_sum(a0);
     if (bc > 1u) a1 = simd_sum(a1);
@@ -2262,8 +2263,9 @@ kernel void hc_down_inject_silu_q8_0_batch(
     if (bc > 4u) a4 = simd_sum(a4);
     if (bc > 5u) a5 = simd_sum(a5);
     if (bc > 6u) a6 = simd_sum(a6);
+    if (bc > 7u) a7 = simd_sum(a7);
     if (simd_gid == 1u && lane == 0u) {
-        sh[0] = a0; sh[1] = a1; sh[2] = a2; sh[3] = a3; sh[4] = a4; sh[5] = a5; sh[6] = a6;
+        sh[0] = a0; sh[1] = a1; sh[2] = a2; sh[3] = a3; sh[4] = a4; sh[5] = a5; sh[6] = a6; sh[7] = a7;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_gid == 0u && lane == 0u) {
@@ -2275,12 +2277,13 @@ kernel void hc_down_inject_silu_q8_0_batch(
         if (bc > 4u) WRITE_HC_DN(4u, a4)
         if (bc > 5u) WRITE_HC_DN(5u, a5)
         if (bc > 6u) WRITE_HC_DN(6u, a6)
+        if (bc > 7u) WRITE_HC_DN(7u, a7)
         #undef WRITE_HC_DN
     }
 }
 
-// --- Batched Fused HC Up (Q6_K) + Gate Collapse (B_TILE=7, scalar accumulators, maxT=1024!) ---
-// Launch: gridTG = (2048 / 4, (B + 6) / 7, 1), tg = (128, 1, 1)
+// --- Batched Fused HC Up (Q6_K) + Gate Collapse (B_TILE=8, scalar accumulators, maxT=1024!) ---
+// Launch: gridTG = (2048 / 4, (B + 7) / 8, 1), tg = (128, 1, 1)
 kernel void hc_up_collapse_q6_k_batch(
     device const block_q6_K *W_up  [[buffer(0)]],
     device const float      *lo    [[buffer(1)]], // [B, 256]
@@ -2292,13 +2295,13 @@ kernel void hc_up_collapse_q6_k_batch(
     ushort lane                    [[thread_index_in_simdgroup]])
 {
     uint d  = tg_id.x * 4u + simd_gid;
-    uint t0 = tg_id.y * 7u;
+    uint t0 = tg_id.y * 8u;
     if (d >= 2048u || t0 >= B) return;
-    uint bc = min(7u, B - t0);
+    uint bc = min(8u, B - t0);
 
     uint l = lane, is = l >> 4;
     uint lbase = t0 * 256u + l;
-    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
 
     #pragma unroll
     for (uint s = 0u; s < 4u; ++s) {
@@ -2328,6 +2331,7 @@ kernel void hc_up_collapse_q6_k_batch(
         if (bc > 4u) HCUP_STEP(4u, s4)
         if (bc > 5u) HCUP_STEP(5u, s5)
         if (bc > 6u) HCUP_STEP(6u, s6)
+        if (bc > 7u) HCUP_STEP(7u, s7)
         #undef HCUP_STEP
     }
     if (lane == 0u) {
@@ -2338,6 +2342,7 @@ kernel void hc_up_collapse_q6_k_batch(
         if (bc > 4u) mixed[(t0 + 4u) * 2048u + d] = 0.25f * s4;
         if (bc > 5u) mixed[(t0 + 5u) * 2048u + d] = 0.25f * s5;
         if (bc > 6u) mixed[(t0 + 6u) * 2048u + d] = 0.25f * s6;
+        if (bc > 7u) mixed[(t0 + 7u) * 2048u + d] = 0.25f * s7;
     }
 }
 
@@ -2361,8 +2366,8 @@ kernel void hc_gate_collapse_batch(
     mixed[bi * 2048u + d] = 0.25f * s;
 }
 
-// --- Batched Fused Shared Expert Gate+Up+SwiGLU (Q8_0, [2048, 512], B_TILE=7!) ---
-// Launch: gridTG = (512 / 4, (B + 6) / 7, 1), tg = (128, 1, 1) -> 4 rows/TG
+// --- Batched Fused Shared Expert Gate+Up+SwiGLU (Q8_0, [2048, 512], B_TILE=8!) ---
+// Launch: gridTG = (512 / 4, (B + 7) / 8, 1), tg = (128, 1, 1) -> 4 rows/TG
 kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
     device const block_q8_0 *W_gate [[buffer(0)]],
     device const block_q8_0 *W_up   [[buffer(1)]],
@@ -2374,16 +2379,16 @@ kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
     ushort lane                     [[thread_index_in_simdgroup]])
 {
     uint row = tg_id.x * 4u + simd_gid;
-    uint t0  = tg_id.y * 7u;
+    uint t0  = tg_id.y * 8u;
     if (row >= 512u || t0 >= B) return;
-    uint bc = min(7u, B - t0);
+    uint bc = min(8u, B - t0);
 
     device const block_q8_0 *wg = W_gate + row * 64u;
     device const block_q8_0 *wu = W_up   + row * 64u;
     uint b_lane = lane >> 2, sub = (lane & 3u) << 3;
     uint xb = t0 * 2048u;
-    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f, g4 = 0.f, g5 = 0.f, g6 = 0.f;
-    float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f, u5 = 0.f, u6 = 0.f;
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f, g4 = 0.f, g5 = 0.f, g6 = 0.f, g7 = 0.f;
+    float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f, u5 = 0.f, u6 = 0.f, u7 = 0.f;
 
     for (uint ib = b_lane; ib < 64u; ib += 8u) {
         device const block_q8_0 &bg = wg[ib];
@@ -2410,6 +2415,7 @@ kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
         if (bc > 4u) SHEXP_T(4u, g4, u4)
         if (bc > 5u) SHEXP_T(5u, g5, u5)
         if (bc > 6u) SHEXP_T(6u, g6, u6)
+        if (bc > 7u) SHEXP_T(7u, g7, u7)
         #undef SHEXP_T
     }
     #define SHEXP_W(IDX, GA, UA) { float g = simd_sum(GA), u = simd_sum(UA); if (lane == 0u) H[(t0 + (IDX)) * 512u + row] = silu_f(g) * u; }
@@ -2420,6 +2426,7 @@ kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
     if (bc > 4u) SHEXP_W(4u, g4, u4)
     if (bc > 5u) SHEXP_W(5u, g5, u5)
     if (bc > 6u) SHEXP_W(6u, g6, u6)
+    if (bc > 7u) SHEXP_W(7u, g7, u7)
     #undef SHEXP_W
 }
 
@@ -3118,20 +3125,20 @@ kernel void moe_router_topk8_batch(
     }
 }
 
-// --- Fused MoE Router GEMV ([2048, 256] F32) + Softmax + Top-8 Selection (B = 1..7) ---
+// --- Fused MoE Router GEMV ([2048, 256] F32) + Softmax + Top-8 Selection (B = 1..8) ---
 // Single dispatch across 128 TGs (exact gemv_f32 2-rows/TG geometry saturating all 38 M2 Max cores!):
-// Pass 1: 128 TGs x 2 SIMDgroups = 256 rows read W_router ONCE across B=1..7 tokens and store
+// Pass 1: 128 TGs x 2 SIMDgroups = 256 rows read W_router ONCE across B=1..8 tokens and store
 //         logits via L2-coherent atomic_store_explicit + device barrier.
-// Pass 2: The last completing TG (atomic counter == 127) resets the counter and runs exact
+// Pass 2: The last completing TG (atomic counter == n_tg - 1) resets the counter and runs exact
 //         softmax + Top-8 selection directly from L2-coherent logits -> ZERO extra dispatch/barrier!
 // Launch: gridTG = (N_TG, 1, 1), tg = (256 / N_TG * 32, 1, 1) — e.g. (128, 64), (64, 128), or (32, 256)
 kernel void moe_router_gemv_topk8_batch(
     device const float *W       [[buffer(0)]], // [256, 2048] F32
     device const float *X       [[buffer(1)]], // [B, 2048] F32
-    device atomic_uint *scratch [[buffer(2)]], // [7 * 256 + 1] u32 (logits[7*256], counter at [7*256])
+    device atomic_uint *scratch [[buffer(2)]], // [8 * 256 + 1] u32 (logits[8*256], counter at [8*256])
     device uint        *top_ids [[buffer(3)]], // [B, 8]
     device float       *top_w   [[buffer(4)]], // [B, 8]
-    constant uint      &B       [[buffer(5)]], // 1..7
+    constant uint      &B       [[buffer(5)]], // 1..8
     uint tg_id                  [[threadgroup_position_in_grid]],
     uint n_tg                   [[threadgroups_per_grid]],
     uint tid                    [[thread_index_in_threadgroup]],
@@ -3159,8 +3166,9 @@ kernel void moe_router_gemv_topk8_batch(
         device const float4 *x4 = (device const float4 *)(X + min(4u, B - 1u) * 2048u);
         device const float4 *x5 = (device const float4 *)(X + min(5u, B - 1u) * 2048u);
         device const float4 *x6 = (device const float4 *)(X + min(6u, B - 1u) * 2048u);
+        device const float4 *x7 = (device const float4 *)(X + min(7u, B - 1u) * 2048u);
 
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (uint i = lane; i < 512u; i += 32u) {
             float4 wv = w4[i];
             a0 += dot(wv, x0[i]);
@@ -3170,6 +3178,7 @@ kernel void moe_router_gemv_topk8_batch(
             if (B > 4u) a4 += dot(wv, x4[i]);
             if (B > 5u) a5 += dot(wv, x5[i]);
             if (B > 6u) a6 += dot(wv, x6[i]);
+            if (B > 7u) a7 += dot(wv, x7[i]);
         }
         a0 = simd_sum(a0);
         a1 = simd_sum(a1);
@@ -3178,6 +3187,7 @@ kernel void moe_router_gemv_topk8_batch(
         if (B > 4u) a4 = simd_sum(a4);
         if (B > 5u) a5 = simd_sum(a5);
         if (B > 6u) a6 = simd_sum(a6);
+        if (B > 7u) a7 = simd_sum(a7);
 
         if (lane == 0u) {
             atomic_store_explicit(&scratch[0u * 256u + row], as_type<uint>(a0), memory_order_relaxed);
@@ -3187,20 +3197,21 @@ kernel void moe_router_gemv_topk8_batch(
             if (B > 4u) atomic_store_explicit(&scratch[4u * 256u + row], as_type<uint>(a4), memory_order_relaxed);
             if (B > 5u) atomic_store_explicit(&scratch[5u * 256u + row], as_type<uint>(a5), memory_order_relaxed);
             if (B > 6u) atomic_store_explicit(&scratch[6u * 256u + row], as_type<uint>(a6), memory_order_relaxed);
+            if (B > 7u) atomic_store_explicit(&scratch[7u * 256u + row], as_type<uint>(a7), memory_order_relaxed);
         }
     }
 
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup uint is_last[1];
     if (tid == 0u) {
-        uint prev = atomic_fetch_add_explicit(&scratch[7u * 256u], 1u, memory_order_relaxed);
+        uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
         is_last[0] = (prev == n_tg - 1u) ? 1u : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (is_last[0] == 0u) return;
 
     if (tid == 0u) {
-        atomic_store_explicit(&scratch[7u * 256u], 0u, memory_order_relaxed);
+        atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_device);
 
@@ -3248,10 +3259,10 @@ kernel void moe_router_gemv_topk8_batch(
 kernel void moe_router_gemv_topk8_bf16_batch(
     device const ushort *W      [[buffer(0)]], // [256, 2048] BF16
     device const float  *X      [[buffer(1)]], // [B, 2048] F32
-    device atomic_uint *scratch [[buffer(2)]], // [7 * 256 + 1] u32
+    device atomic_uint *scratch [[buffer(2)]], // [8 * 256 + 1] u32
     device uint        *top_ids [[buffer(3)]], // [B, 8]
     device float       *top_w   [[buffer(4)]], // [B, 8]
-    constant uint      &B       [[buffer(5)]], // 1..7
+    constant uint      &B       [[buffer(5)]], // 1..8
     uint tg_id                  [[threadgroup_position_in_grid]],
     uint n_tg                   [[threadgroups_per_grid]],
     uint tid                    [[thread_index_in_threadgroup]],
@@ -3279,8 +3290,9 @@ kernel void moe_router_gemv_topk8_bf16_batch(
         device const float4 *x4 = (device const float4 *)(X + min(4u, B - 1u) * 2048u);
         device const float4 *x5 = (device const float4 *)(X + min(5u, B - 1u) * 2048u);
         device const float4 *x6 = (device const float4 *)(X + min(6u, B - 1u) * 2048u);
+        device const float4 *x7 = (device const float4 *)(X + min(7u, B - 1u) * 2048u);
 
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (uint i = lane; i < 512u; i += 32u) {
             ushort4 u = w4[i];
             float4 wv = float4(bf16_to_f32(u.x), bf16_to_f32(u.y), bf16_to_f32(u.z), bf16_to_f32(u.w));
@@ -3291,6 +3303,7 @@ kernel void moe_router_gemv_topk8_bf16_batch(
             if (B > 4u) a4 += dot(wv, x4[i]);
             if (B > 5u) a5 += dot(wv, x5[i]);
             if (B > 6u) a6 += dot(wv, x6[i]);
+            if (B > 7u) a7 += dot(wv, x7[i]);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1);
         if (B > 2u) a2 = simd_sum(a2);
@@ -3298,6 +3311,7 @@ kernel void moe_router_gemv_topk8_bf16_batch(
         if (B > 4u) a4 = simd_sum(a4);
         if (B > 5u) a5 = simd_sum(a5);
         if (B > 6u) a6 = simd_sum(a6);
+        if (B > 7u) a7 = simd_sum(a7);
         if (lane == 0u) {
             atomic_store_explicit(&scratch[0u * 256u + row], as_type<uint>(a0), memory_order_relaxed);
             atomic_store_explicit(&scratch[1u * 256u + row], as_type<uint>(a1), memory_order_relaxed);
@@ -3306,19 +3320,20 @@ kernel void moe_router_gemv_topk8_bf16_batch(
             if (B > 4u) atomic_store_explicit(&scratch[4u * 256u + row], as_type<uint>(a4), memory_order_relaxed);
             if (B > 5u) atomic_store_explicit(&scratch[5u * 256u + row], as_type<uint>(a5), memory_order_relaxed);
             if (B > 6u) atomic_store_explicit(&scratch[6u * 256u + row], as_type<uint>(a6), memory_order_relaxed);
+            if (B > 7u) atomic_store_explicit(&scratch[7u * 256u + row], as_type<uint>(a7), memory_order_relaxed);
         }
     }
 
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup uint is_last[1];
     if (tid == 0u) {
-        uint prev = atomic_fetch_add_explicit(&scratch[7u * 256u], 1u, memory_order_relaxed);
+        uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
         is_last[0] = (prev == n_tg - 1u) ? 1u : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (is_last[0] == 0u) return;
 
-    if (tid == 0u) atomic_store_explicit(&scratch[7u * 256u], 0u, memory_order_relaxed);
+    if (tid == 0u) atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
@@ -3360,10 +3375,10 @@ kernel void moe_router_gemv_topk8_bf16_batch(
 kernel void moe_router_gemv_topk8_q8_0_batch(
     device const block_q8_0 *W  [[buffer(0)]], // [256, 64] Q8_0 (K=2048)
     device const float      *X  [[buffer(1)]], // [B, 2048] F32
-    device atomic_uint *scratch [[buffer(2)]], // [7 * 256 + 1] u32
+    device atomic_uint *scratch [[buffer(2)]], // [8 * 256 + 1] u32
     device uint        *top_ids [[buffer(3)]], // [B, 8]
     device float       *top_w   [[buffer(4)]], // [B, 8]
-    constant uint      &B       [[buffer(5)]], // 1..7
+    constant uint      &B       [[buffer(5)]], // 1..8
     uint tg_id                  [[threadgroup_position_in_grid]],
     uint n_tg                   [[threadgroups_per_grid]],
     uint tid                    [[thread_index_in_threadgroup]],
@@ -3388,7 +3403,7 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
         a0 = simd_sum(a0);
         if (lane == 0u) atomic_store_explicit(&scratch[row], as_type<uint>(a0), memory_order_relaxed);
     } else {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (uint ib = b_lane; ib < 64u; ib += 8u) {
             device const block_q8_0 &b = w0[ib];
             float bd = float(b.d);
@@ -3402,6 +3417,7 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
             if (B > 4u) { device const float4 *xp = (device const float4 *)(X + 8192u + xoff); a4 += dot(q0, xp[0]) + dot(q1, xp[1]); }
             if (B > 5u) { device const float4 *xp = (device const float4 *)(X + 10240u + xoff); a5 += dot(q0, xp[0]) + dot(q1, xp[1]); }
             if (B > 6u) { device const float4 *xp = (device const float4 *)(X + 12288u + xoff); a6 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+            if (B > 7u) { device const float4 *xp = (device const float4 *)(X + 14336u + xoff); a7 += dot(q0, xp[0]) + dot(q1, xp[1]); }
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1);
         if (B > 2u) a2 = simd_sum(a2);
@@ -3409,6 +3425,7 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
         if (B > 4u) a4 = simd_sum(a4);
         if (B > 5u) a5 = simd_sum(a5);
         if (B > 6u) a6 = simd_sum(a6);
+        if (B > 7u) a7 = simd_sum(a7);
         if (lane == 0u) {
             atomic_store_explicit(&scratch[0u * 256u + row], as_type<uint>(a0), memory_order_relaxed);
             atomic_store_explicit(&scratch[1u * 256u + row], as_type<uint>(a1), memory_order_relaxed);
@@ -3417,19 +3434,20 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
             if (B > 4u) atomic_store_explicit(&scratch[4u * 256u + row], as_type<uint>(a4), memory_order_relaxed);
             if (B > 5u) atomic_store_explicit(&scratch[5u * 256u + row], as_type<uint>(a5), memory_order_relaxed);
             if (B > 6u) atomic_store_explicit(&scratch[6u * 256u + row], as_type<uint>(a6), memory_order_relaxed);
+            if (B > 7u) atomic_store_explicit(&scratch[7u * 256u + row], as_type<uint>(a7), memory_order_relaxed);
         }
     }
 
     threadgroup_barrier(mem_flags::mem_device);
     threadgroup uint is_last[1];
     if (tid == 0u) {
-        uint prev = atomic_fetch_add_explicit(&scratch[7u * 256u], 1u, memory_order_relaxed);
+        uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
         is_last[0] = (prev == n_tg - 1u) ? 1u : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (is_last[0] == 0u) return;
 
-    if (tid == 0u) atomic_store_explicit(&scratch[7u * 256u], 0u, memory_order_relaxed);
+    if (tid == 0u) atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device);
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
@@ -7254,3 +7272,6 @@ kernel void cert_lm_final_argmax(
         if (lane == 0u) out_tok[bi] = fi;
     }
 }
+
+#include "dspine2_kernels.metal"
+

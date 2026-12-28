@@ -34,6 +34,8 @@ priv extern service Qwen4Sys {
     fn engram_stats(eng: u64, mut hits: u64, mut misses: u64) = "malm_qwen4_engram_stats"
     fn mtp_stats(eng: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_mtp_stats"
     fn tool_jump_stats(eng: u64, mut rounds: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_tool_jump_stats"
+    fn attach_dspine2(eng: u64, dspine_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dspine2"
+    fn has_dspine2(eng: u64) -> u32 = "malm_qwen4_has_dspine2"
 }
 
 pub linear struct Qwen4EngineHandle {
@@ -45,6 +47,11 @@ pub const LAYER_STRIDE: u64 = 24
 pub const NUM_LAYERS: u64 = 40
 pub const TOTAL_LAYERS: u64 = 41
 pub const TOTAL_TENSOR_SLOTS: u64 = 24 + 41 * 24
+
+pub const DSPINE_GLOBAL_SLOTS: u64 = 46
+pub const DSPINE_LAYER_STRIDE: u64 = 34
+pub const DSPINE_NUM_LAYERS: u64 = 5
+pub const DSPINE_TOTAL_SLOTS: u64 = 46 + 5 * 34
 
 priv fn lookup_ref(w: LoadedWeights, name: str) -> TensorRefC fails { EngineError } {
     let .Some(idx) = w.index.get_cloned(name) else {
@@ -164,6 +171,140 @@ pub fn build_qwen4_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { Eng
     table[b40 + 23] = lookup_ref_opt(w, "blk.40.indexer.k_norm.weight")
 
     table
+}
+
+priv fn lookup_dspine_ref(index: Map<str, u64>, tensors: [TensorLoc], name: str) -> TensorRefC fails { EngineError } {
+    let .Some(idx) = index.get_cloned(name) else {
+        fail EngineError.MissingTensor
+    }
+    let loc = tensors[idx]
+    TensorRefC {
+        slab_idx: 0u32,
+        elem_type: loc.elem_type,
+        offset: loc.slab_offset,
+    }
+}
+
+pub fn build_dspine2_tensor_table_from_index(index: Map<str, u64>, tensors: [TensorLoc]) -> Vec<TensorRefC> fails { EngineError } {
+    let empty = TensorRefC { slab_idx: 0u32, elem_type: 0u32, offset: 0u64 }
+    let table = Vec.with_capacity<TensorRefC>(DSPINE_TOTAL_SLOTS)
+    for _ in 0..DSPINE_TOTAL_SLOTS {
+        table.push(empty)
+    }
+
+    // Global slots 0..45 (46 tensors)
+    table[0]  = lookup_dspine_ref(index, tensors, "aux_fusion.norms.0.weight")?
+    table[1]  = lookup_dspine_ref(index, tensors, "aux_fusion.norms.1.weight")?
+    table[2]  = lookup_dspine_ref(index, tensors, "aux_fusion.norms.2.weight")?
+    table[3]  = lookup_dspine_ref(index, tensors, "aux_fusion.norms.3.weight")?
+    table[4]  = lookup_dspine_ref(index, tensors, "aux_fusion.norms.4.weight")?
+    table[5]  = lookup_dspine_ref(index, tensors, "aux_fusion.down.weight")?
+    table[6]  = lookup_dspine_ref(index, tensors, "aux_fusion.up.weight")?
+    table[7]  = lookup_dspine_ref(index, tensors, "mtp_slot0.enorm.weight")?
+    table[8]  = lookup_dspine_ref(index, tensors, "mtp_slot0.hnorm.weight")?
+    table[9]  = lookup_dspine_ref(index, tensors, "mtp_slot0.eh_proj.weight")?
+    table[10] = lookup_dspine_ref(index, tensors, "mtp_slot0.gate")?
+    table[11] = lookup_dspine_ref(index, tensors, "slot_init.enorm.weight")?
+    table[12] = lookup_dspine_ref(index, tensors, "slot_init.hnorm.weight")?
+    table[13] = lookup_dspine_ref(index, tensors, "slot_init.down.weight")?
+    table[14] = lookup_dspine_ref(index, tensors, "slot_init.up")?
+    table[15] = lookup_dspine_ref(index, tensors, "slot_init.slot_embed")?
+    table[16] = lookup_dspine_ref(index, tensors, "context_proj.weight")?
+    table[17] = lookup_dspine_ref(index, tensors, "context_norm.weight")?
+    table[18] = lookup_dspine_ref(index, tensors, "layer_fusion_weights")?
+    table[19] = lookup_dspine_ref(index, tensors, "norm.weight")?
+    table[20] = lookup_dspine_ref(index, tensors, "bridge.core_ids")?
+    table[21] = lookup_dspine_ref(index, tensors, "bridge.raw_inv_temp")?
+    table[22] = lookup_dspine_ref(index, tensors, "bridge.read_res_scales")?
+    table[23] = lookup_dspine_ref(index, tensors, "bridge.write_scales")?
+    table[24] = lookup_dspine_ref(index, tensors, "bridge.pfx_q.weight")?
+    table[25] = lookup_dspine_ref(index, tensors, "bridge.pfx_k.weight")?
+    table[26] = lookup_dspine_ref(index, tensors, "bridge.pfx_v.weight")?
+    table[27] = lookup_dspine_ref(index, tensors, "bridge.read_norms.0.weight")?
+    table[28] = lookup_dspine_ref(index, tensors, "bridge.read_gate.0.weight")?
+    table[29] = lookup_dspine_ref(index, tensors, "bridge.read_down.0.weight")?
+    table[30] = lookup_dspine_ref(index, tensors, "bridge.read_up.0.weight")?
+    table[31] = lookup_dspine_ref(index, tensors, "bridge.emb_norms.0.weight")?
+    table[32] = lookup_dspine_ref(index, tensors, "bridge.state_norms.0.weight")?
+    table[33] = lookup_dspine_ref(index, tensors, "bridge.write_projs.0.weight")?
+    table[34] = lookup_dspine_ref(index, tensors, "bridge.read_norms.1.weight")?
+    table[35] = lookup_dspine_ref(index, tensors, "bridge.read_gate.1.weight")?
+    table[36] = lookup_dspine_ref(index, tensors, "bridge.read_down.1.weight")?
+    table[37] = lookup_dspine_ref(index, tensors, "bridge.read_up.1.weight")?
+    table[38] = lookup_dspine_ref(index, tensors, "bridge.emb_norms.1.weight")?
+    table[39] = lookup_dspine_ref(index, tensors, "bridge.state_norms.1.weight")?
+    table[40] = lookup_dspine_ref(index, tensors, "bridge.write_projs.1.weight")?
+    table[41] = lookup_dspine_ref(index, tensors, "tail_corrector.h_norm.weight")?
+    table[42] = lookup_dspine_ref(index, tensors, "tail_corrector.embed_norm.weight")?
+    table[43] = lookup_dspine_ref(index, tensors, "tail_corrector.gate_proj.weight")?
+    table[44] = lookup_dspine_ref(index, tensors, "tail_corrector.up_proj.weight")?
+    table[45] = lookup_dspine_ref(index, tensors, "tail_corrector.down_proj.weight")?
+
+    // Per-layer slots (5 layers x 34 slots = 170 slots; 135 active + 35 unused/reserved zeroed)
+    for li in 0..DSPINE_NUM_LAYERS {
+        let base = DSPINE_GLOBAL_SLOTS + li * DSPINE_LAYER_STRIDE
+        table[base + 0]  = lookup_dspine_ref(index, tensors, "layers.$li.input_layernorm.weight")?
+        table[base + 1]  = lookup_dspine_ref(index, tensors, "layers.$li.post_attention_layernorm.weight")?
+        table[base + 2]  = lookup_dspine_ref(index, tensors, "layers.$li.ctx_inject_proj.weight")?
+        table[base + 3]  = lookup_dspine_ref(index, tensors, "layers.$li.ctx_inject_gate")?
+        table[base + 4]  = lookup_dspine_ref(index, tensors, "layers.$li.attn_conv.base_kernel")?
+        table[base + 5]  = lookup_dspine_ref(index, tensors, "layers.$li.attn_conv.kernel_projection.weight")?
+        table[base + 6]  = lookup_dspine_ref(index, tensors, "layers.$li.mlp_conv.base_kernel")?
+        table[base + 7]  = lookup_dspine_ref(index, tensors, "layers.$li.mlp_conv.kernel_projection.weight")?
+        table[base + 8]  = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.q_proj.weight")?
+        table[base + 9]  = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.k_proj.weight")?
+        table[base + 10] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.v_proj.weight")?
+        table[base + 11] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.o_proj.weight")?
+        table[base + 12] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.q_norm.weight")?
+        table[base + 13] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.k_norm.weight")?
+        table[base + 14] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.q_scale")?
+        table[base + 15] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.sink_logits")?
+        table[base + 16] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.o_adapt_down.weight")?
+        table[base + 17] = lookup_dspine_ref(index, tensors, "layers.$li.qsa_reader.o_adapt_up.weight")?
+        table[base + 18] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.gate_proj.weight")?
+        table[base + 19] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.up_proj.weight")?
+        table[base + 20] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.down_proj.weight")?
+
+        if li >= 2 {
+            table[base + 21] = lookup_dspine_ref(index, tensors, "layers.$li.clsm_gate.base_scale")?
+            table[base + 22] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.q_proj.weight")?
+            table[base + 23] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.in_proj_z.weight")?
+            table[base + 24] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.conv_q_weight")?
+            table[base + 25] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.norm.weight")?
+            table[base + 26] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.out_proj.weight")?
+        }
+        if li >= 3 {
+            table[base + 27] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.kv_proj.weight")?
+            table[base + 28] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.in_proj_a.weight")?
+            table[base + 29] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.in_proj_b.weight")?
+            table[base + 30] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.conv_kv_weight")?
+            table[base + 31] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.dt_bias")?
+            table[base + 32] = lookup_dspine_ref(index, tensors, "layers.$li.gdn_reader.A_log")?
+        }
+    }
+
+    table
+}
+
+pub fn build_dspine2_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { EngineError } {
+    build_dspine2_tensor_table_from_index(w.index, w.tensors)?
+}
+
+pub fn qwen4_engine_attach_dspine2(eng: Qwen4EngineHandle, weights: LoadedWeights) -> bool needs { Qwen4Sys } {
+    if weights.slabs.len() != 1 {
+        return false
+    }
+    let table = build_dspine2_tensor_table(weights) catch {
+        EngineError.MissingTensor | EngineError.EngineInitFailed => {
+            return false
+        }
+    }
+    let slab_h = metal_buf_handle(weights.slabs[0])
+    Qwen4Sys.attach_dspine2(eng.handle, slab_h, table) != 0u32
+}
+
+pub fn qwen4_engine_has_dspine2(eng: Qwen4EngineHandle) -> bool needs { Qwen4Sys } {
+    Qwen4Sys.has_dspine2(eng.handle) != 0u32
 }
 
 pub fn qwen4_engine_create(

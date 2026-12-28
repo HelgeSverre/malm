@@ -300,3 +300,150 @@ test "streaming utf8 decoder reassembles split multi-byte emojis and norwegian c
     assert stream_utf8_drain(mut dec, false) == "\u{FFFD}A"
     assert stream_utf8_flush(mut dec) == ""
 }
+
+priv fn add_dspine_test_tensor(
+    mut index: Map<str, u64>,
+    mut tensors: Vec<TensorLoc>,
+    name: str,
+    elem_type: u32
+) {
+    let idx = tensors.len()
+    index.insert(name.clone(), idx)
+    tensors.push(TensorLoc {
+        slab_idx: 0u32,
+        slab_offset: (idx + 1u64) * 256u64,
+        file_offset: 0u64,
+        byte_len: 256u64,
+        elem_type,
+        n_dims: 1u32,
+        dims: [2048u32, 0u32, 0u32, 0u32],
+    })
+}
+
+test "dspine2 tensor table maps all 181 tensors into exact 216-slot layout" {
+    let index: Map<str, u64> = Map.new()
+    let tensors: Vec<TensorLoc> = []
+
+    let globals: Vec<(str, u32)> = [
+        ("aux_fusion.norms.0.weight", 0u32), ("aux_fusion.norms.1.weight", 0u32),
+        ("aux_fusion.norms.2.weight", 0u32), ("aux_fusion.norms.3.weight", 0u32),
+        ("aux_fusion.norms.4.weight", 0u32), ("aux_fusion.down.weight", 12u32),
+        ("aux_fusion.up.weight", 8u32), ("mtp_slot0.enorm.weight", 0u32),
+        ("mtp_slot0.hnorm.weight", 0u32), ("mtp_slot0.eh_proj.weight", 12u32),
+        ("mtp_slot0.gate", 0u32), ("slot_init.enorm.weight", 0u32),
+        ("slot_init.hnorm.weight", 0u32), ("slot_init.down.weight", 12u32),
+        ("slot_init.up", 12u32), ("slot_init.slot_embed", 0u32),
+        ("context_proj.weight", 12u32), ("context_norm.weight", 0u32),
+        ("layer_fusion_weights", 0u32), ("norm.weight", 0u32),
+        ("bridge.core_ids", 26u32), ("bridge.raw_inv_temp", 0u32),
+        ("bridge.read_res_scales", 0u32), ("bridge.write_scales", 0u32),
+        ("bridge.pfx_q.weight", 8u32), ("bridge.pfx_k.weight", 8u32),
+        ("bridge.pfx_v.weight", 8u32), ("bridge.read_norms.0.weight", 0u32),
+        ("bridge.read_gate.0.weight", 8u32), ("bridge.read_down.0.weight", 8u32),
+        ("bridge.read_up.0.weight", 8u32), ("bridge.emb_norms.0.weight", 0u32),
+        ("bridge.state_norms.0.weight", 0u32), ("bridge.write_projs.0.weight", 8u32),
+        ("bridge.read_norms.1.weight", 0u32), ("bridge.read_gate.1.weight", 8u32),
+        ("bridge.read_down.1.weight", 8u32), ("bridge.read_up.1.weight", 8u32),
+        ("bridge.emb_norms.1.weight", 0u32), ("bridge.state_norms.1.weight", 0u32),
+        ("bridge.write_projs.1.weight", 8u32), ("tail_corrector.h_norm.weight", 0u32),
+        ("tail_corrector.embed_norm.weight", 0u32), ("tail_corrector.gate_proj.weight", 12u32),
+        ("tail_corrector.up_proj.weight", 12u32), ("tail_corrector.down_proj.weight", 12u32),
+    ]
+    for g in globals {
+        add_dspine_test_tensor(mut index, mut tensors, g.0, g.1)
+    }
+
+    for li in 0..5u64 {
+        let base_sufs: Vec<(str, u32)> = [
+            ("input_layernorm.weight", 0u32), ("post_attention_layernorm.weight", 0u32),
+            ("ctx_inject_proj.weight", 12u32), ("ctx_inject_gate", 0u32),
+            ("attn_conv.base_kernel", 0u32), ("attn_conv.kernel_projection.weight", 8u32),
+            ("mlp_conv.base_kernel", 0u32), ("mlp_conv.kernel_projection.weight", 8u32),
+            ("qsa_reader.q_proj.weight", 12u32), ("qsa_reader.k_proj.weight", 8u32),
+            ("qsa_reader.v_proj.weight", 8u32), ("qsa_reader.o_proj.weight", 12u32),
+            ("qsa_reader.q_norm.weight", 0u32), ("qsa_reader.k_norm.weight", 0u32),
+            ("qsa_reader.q_scale", 0u32), ("qsa_reader.sink_logits", 0u32),
+            ("qsa_reader.o_adapt_down.weight", 8u32), ("qsa_reader.o_adapt_up.weight", 8u32),
+            ("mlp.gate_proj.weight", 12u32), ("mlp.up_proj.weight", 12u32),
+            ("mlp.down_proj.weight", 12u32),
+        ]
+        for s in base_sufs {
+            add_dspine_test_tensor(mut index, mut tensors, "layers.$li.${s.0}", s.1)
+        }
+        if li >= 2 {
+            let ro_sufs: Vec<(str, u32)> = [
+                ("clsm_gate.base_scale", 0u32), ("gdn_reader.q_proj.weight", 12u32),
+                ("gdn_reader.in_proj_z.weight", 12u32), ("gdn_reader.conv_q_weight", 0u32),
+                ("gdn_reader.norm.weight", 0u32), ("gdn_reader.out_proj.weight", 12u32),
+            ]
+            for s in ro_sufs {
+                add_dspine_test_tensor(mut index, mut tensors, "layers.$li.${s.0}", s.1)
+            }
+        }
+        if li >= 3 {
+            let wy_sufs: Vec<(str, u32)> = [
+                ("gdn_reader.kv_proj.weight", 12u32), ("gdn_reader.in_proj_a.weight", 8u32),
+                ("gdn_reader.in_proj_b.weight", 8u32), ("gdn_reader.conv_kv_weight", 0u32),
+                ("gdn_reader.dt_bias", 0u32), ("gdn_reader.A_log", 0u32),
+            ]
+            for s in wy_sufs {
+                add_dspine_test_tensor(mut index, mut tensors, "layers.$li.${s.0}", s.1)
+            }
+        }
+    }
+
+    assert tensors.len() == 181
+
+    let table = build_dspine2_tensor_table_from_index(index, tensors) catch {
+        EngineError.MissingTensor | EngineError.EngineInitFailed => {
+            assert false
+            return
+        }
+    }
+    assert table.len() == DSPINE_TOTAL_SLOTS
+    assert DSPINE_TOTAL_SLOTS == 216
+
+    // Count non-zero (populated) vs zeroed (unused GDN/reserved) slots
+    let populated: u64 = 0
+    for i in 0..table.len() {
+        assert table[i].slab_idx == 0u32
+        if table[i].offset != 0u64 {
+            populated += 1
+        }
+    }
+    assert populated == 181
+
+    // Spot-check exact blueprint slot offsets
+    assert table[20].elem_type == 26u32 // bridge.core_ids (I32)
+    assert table[45].elem_type == 12u32 // tail_corrector.down_proj.weight (Q4_K)
+    // Layer 0 & 1: GDN slots +21..+33 must be zeroed
+    for li in 0..2u64 {
+        let base = DSPINE_GLOBAL_SLOTS + li * DSPINE_LAYER_STRIDE
+        assert table[base + 20].offset != 0u64
+        for k in 21..34u64 {
+            assert table[base + k].offset == 0u64
+        }
+    }
+    // Layer 2: readonly GDN (+21..+26) populated, wy (+27..+33) zeroed
+    let b2 = DSPINE_GLOBAL_SLOTS + 2u64 * DSPINE_LAYER_STRIDE
+    for k in 21..27u64 { assert table[b2 + k].offset != 0u64 }
+    for k in 27..34u64 { assert table[b2 + k].offset == 0u64 }
+    // Layers 3 & 4: full GDN (+21..+32) populated, reserved (+33) zeroed
+    for li in 3..5u64 {
+        let base = DSPINE_GLOBAL_SLOTS + li * DSPINE_LAYER_STRIDE
+        for k in 21..33u64 { assert table[base + k].offset != 0u64 }
+        assert table[base + 33].offset == 0u64
+    }
+
+    // Missing tensor must fail with EngineError.MissingTensor
+    let empty_idx: Map<str, u64> = Map.new()
+    let missing_failed = false
+    let _res: Vec<TensorRefC> = build_dspine2_tensor_table_from_index(empty_idx, tensors) catch {
+        EngineError.MissingTensor => {
+            missing_failed = true
+            []
+        }
+        EngineError.EngineInitFailed => []
+    }
+    assert missing_failed
+}

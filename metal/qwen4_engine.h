@@ -50,6 +50,12 @@ typedef struct {
 #define MALM_TOTAL_LAYERS 41
 #define MALM_TOTAL_TENSOR_SLOTS (MALM_GLOBAL_SLOTS + MALM_TOTAL_LAYERS * MALM_LAYER_STRIDE)
 
+// Sprint O: Native Metal 3.1 Qwen4-35B-A3B-DSpine2-b8 Drafter slot layout (181 tensors in 216 slots)
+#define MALM_DSPINE_GLOBAL_SLOTS 46
+#define MALM_DSPINE_LAYER_STRIDE 34
+#define MALM_DSPINE_NUM_LAYERS    5
+#define MALM_DSPINE_TOTAL_SLOTS  (MALM_DSPINE_GLOBAL_SLOTS + MALM_DSPINE_NUM_LAYERS * MALM_DSPINE_LAYER_STRIDE) // 216
+
 uint64_t malm_qwen4_create(
     uint64_t metal_ctx_handle,
     const uint64_t *slab_handles, uint64_t n_slabs,
@@ -92,8 +98,8 @@ uint32_t malm_qwen4_prefill_cached_ex(
     uint32_t compute_last_logits
 );
 
-// Embedded blk.40 MTP speculative decode round (greedy exact, bit-identical to malm_qwen4_step):
-// Drafts up to `max_draft` tokens (clamped to 1..4) via blk.40, verifies all K+1 tokens in one
+// Speculative decode round (blk.40 MTP or DSpine2-b8, exact greedy & lossless rejection sampling):
+// Drafts up to `max_draft` tokens (clamped to 1..7), verifies all K+1 tokens in one
 // batched 40-layer pass, rolls back GDN/PLE/Engram/QSA state on partial rejection, and writes
 // 1..(max_draft+1) exact accepted tokens into `out_tokens`. Returns count of emitted tokens.
 uint32_t malm_qwen4_spec_step(
@@ -104,6 +110,17 @@ uint32_t malm_qwen4_spec_step(
     uint32_t *out_tokens,
     uint64_t out_cap
 );
+
+// Attach a loaded 1-slab DSpine2-b8 GGUF (216-slot MalmTensorRef table) to the engine.
+// Returns 1 if DSpine2 kernels and core-8192 tables initialized cleanly, 0 if unavailable
+// (engine gracefully continues with blk.40 MTP fallback).
+uint32_t malm_qwen4_attach_dspine2(
+    uint64_t eng_handle,
+    uint64_t dspine_slab_handle,
+    const MalmTensorRef *refs,
+    uint64_t n_refs
+);
+uint32_t malm_qwen4_has_dspine2(uint64_t eng_handle);
 
 // Sampling helper: same as step/spec_step, plus temperature/top_p/top_k config (0 = exact greedy).
 void     malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p, uint32_t top_k, uint64_t seed);

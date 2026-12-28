@@ -1152,7 +1152,8 @@ priv fn serve_qwen4_chat(
         state.stats.prefill_tok_s = (prompt_ids.len().to_f64() * 1000000000.0) / pre_ns.to_f64()
     }
 
-    let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let max_draft_cap: u64 = if qwen4_engine_has_dspine2(eng) { 7u64 } else { 6u64 }
     let total_sent: u64 = 0
 
     if parsed.stream {
@@ -1268,7 +1269,7 @@ priv fn serve_qwen4_chat(
                 continue
             }
             let rem = max_new - sent
-            let want_draft: u32 = if rem > 6u64 { 6u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
@@ -1473,7 +1474,7 @@ priv fn serve_qwen4_chat(
                 continue
             }
             let rem = max_new - sent
-            let want_draft: u32 = if rem > 6u64 { 6u32 } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+            let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
