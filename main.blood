@@ -231,15 +231,18 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
 
                 let gen_ids: Vec<u32> = []
                 let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+                let utf8_dec = stream_utf8_new()
                 let t_dec = std.perf.now_ns()
                 let done_gen = false
                 // Emit first token predicted from prompt
                 if max_new > 0 && next_tok != 0xFFFFFFFFu32 && next_tok != tok.eos_id && next_tok != tok.pad_id {
                     gen_ids.push(next_tok)
-                    let piece0 = tokenizer_decode(tok, [next_tok])
-                    std.sys.Stdio.write_out(piece0) catch {
-                        std.sys.IoError => {
-                            done_gen = true
+                    let piece0 = stream_utf8_push_token(tok, mut utf8_dec, next_tok)
+                    if !piece0.is_empty() {
+                        std.sys.Stdio.write_out(piece0) catch {
+                            std.sys.IoError => {
+                                done_gen = true
+                            }
                         }
                     }
                 } else {
@@ -261,12 +264,22 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                         }
                         gen_ids.push(t_out)
                         next_tok = t_out
-                        let piece = tokenizer_decode(tok, [t_out])
-                        std.sys.Stdio.write_out(piece) catch {
-                            std.sys.IoError => {
-                                done_gen = true
-                                break
+                        let piece = stream_utf8_push_token(tok, mut utf8_dec, t_out)
+                        if !piece.is_empty() {
+                            std.sys.Stdio.write_out(piece) catch {
+                                std.sys.IoError => {
+                                    done_gen = true
+                                    break
+                                }
                             }
+                        }
+                    }
+                }
+                let tail = stream_utf8_flush(mut utf8_dec)
+                if !tail.is_empty() {
+                    std.sys.Stdio.write_out(tail) catch {
+                        std.sys.IoError => {
+                            done_gen = true
                         }
                     }
                 }

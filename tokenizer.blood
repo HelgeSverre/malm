@@ -509,29 +509,169 @@ pub fn tokenizer_encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u
     out
 }
 
-pub fn tokenizer_decode(tok: Tokenizer, ids: [u32]) -> str {
-    let out = std.bytes.Bytes.with_capacity(ids.len() * 4)
-    for i in 0..ids.len() {
-        let id = ids[i].to_u64()
-        if id >= tok.vocab.len() {
-            continue
+priv fn push_utf8_replacement(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+pub struct StreamUtf8Decoder {
+    pub pending: Vec<u8>
+}
+
+pub fn stream_utf8_new() -> StreamUtf8Decoder {
+    StreamUtf8Decoder { pending: Vec.with_capacity<u8>(16) }
+}
+
+pub fn tokenizer_decode_token_bytes(tok: Tokenizer, id_u32: u32, mut out: Vec<u8>) {
+    let id = id_u32.to_u64()
+    if id >= tok.vocab.len() {
+        return
+    }
+    let s = tok.vocab[id]
+    if id >= 248044u64 {
+        for j in 0..s.len() {
+            out.push(s.byte(j))
         }
-        let s = tok.vocab[id]
-        // Check if special token (preserve literal string for debugging/inspection)
-        if id >= 248044u64 {
-            out.push_str(s)
-            continue
-        }
-        let pos: u64 = 0
-        while pos < s.len() {
-            let dec = std.text.decode_char(s, pos)
-            if dec.c < 324u32 && tok.gpt2_cp_to_byte[dec.c.to_u64()] >= 0i32 {
-                out.push_byte(tok.gpt2_cp_to_byte[dec.c.to_u64()].to_u8())
-            } else {
-                out.push_str(s[pos..(pos + dec.len)])
+        return
+    }
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        if dec.c < 324u32 && tok.gpt2_cp_to_byte[dec.c.to_u64()] >= 0i32 {
+            out.push(tok.gpt2_cp_to_byte[dec.c.to_u64()].to_u8())
+        } else {
+            for j in pos..(pos + dec.len) {
+                out.push(s.byte(j))
             }
-            pos += dec.len
+        }
+        pos += dec.len
+    }
+}
+
+pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
+    let n = dec.pending.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = dec.pending[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 2 > n {
+                if flush_all {
+                    push_utf8_replacement(mut out)
+                    i = n
+                }
+                break
+            }
+            let b1 = dec.pending[i + 1]
+            if is_utf8_cont(b1) {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2
+            } else {
+                push_utf8_replacement(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 3 > n {
+                // Check whether already-present 2nd byte is valid; if invalid, don't stall waiting for a 3rd byte.
+                let partial_ok = true
+                if i + 1 < n {
+                    let b1 = dec.pending[i + 1]
+                    if !is_utf8_cont(b1) || (b0 == 0xE0u8 && b1 < 0xA0u8) || (b0 == 0xEDu8 && b1 >= 0xA0u8) {
+                        partial_ok = false
+                    }
+                }
+                if partial_ok && !flush_all {
+                    break
+                }
+                push_utf8_replacement(mut out)
+                i += 1
+            } else {
+                let b1 = dec.pending[i + 1]
+                let b2 = dec.pending[i + 2]
+                let ok1 = is_utf8_cont(b1) && !(b0 == 0xE0u8 && b1 < 0xA0u8) && !(b0 == 0xEDu8 && b1 >= 0xA0u8)
+                if ok1 && is_utf8_cont(b2) {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                    out.push_byte(b2)
+                    i += 3
+                } else {
+                    push_utf8_replacement(mut out)
+                    i += 1
+                }
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 4 > n {
+                let partial_ok = true
+                if i + 1 < n {
+                    let b1 = dec.pending[i + 1]
+                    if !is_utf8_cont(b1) || (b0 == 0xF0u8 && b1 < 0x90u8) || (b0 == 0xF4u8 && b1 >= 0x90u8) {
+                        partial_ok = false
+                    }
+                }
+                if partial_ok && i + 2 < n && !is_utf8_cont(dec.pending[i + 2]) {
+                    partial_ok = false
+                }
+                if partial_ok && !flush_all {
+                    break
+                }
+                push_utf8_replacement(mut out)
+                i += 1
+            } else {
+                let b1 = dec.pending[i + 1]
+                let b2 = dec.pending[i + 2]
+                let b3 = dec.pending[i + 3]
+                let ok1 = is_utf8_cont(b1) && !(b0 == 0xF0u8 && b1 < 0x90u8) && !(b0 == 0xF4u8 && b1 >= 0x90u8)
+                if ok1 && is_utf8_cont(b2) && is_utf8_cont(b3) {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                    out.push_byte(b2)
+                    out.push_byte(b3)
+                    i += 4
+                } else {
+                    push_utf8_replacement(mut out)
+                    i += 1
+                }
+            }
+        } else {
+            push_utf8_replacement(mut out)
+            i += 1
         }
     }
-    out.to_str() catch { std.Malformed => "<invalid-utf8>" }
+
+    let rem = Vec.with_capacity<u8>(4)
+    while i < n {
+        rem.push(dec.pending[i])
+        i += 1
+    }
+    dec.pending = rem
+    out.to_str() catch { std.Malformed => "\u{FFFD}" }
+}
+
+pub fn stream_utf8_push_token(tok: Tokenizer, mut dec: StreamUtf8Decoder, id_u32: u32) -> str {
+    tokenizer_decode_token_bytes(tok, id_u32, mut dec.pending)
+    stream_utf8_drain(mut dec, false)
+}
+
+pub fn stream_utf8_flush(mut dec: StreamUtf8Decoder) -> str {
+    stream_utf8_drain(mut dec, true)
+}
+
+pub fn tokenizer_decode(tok: Tokenizer, ids: [u32]) -> str {
+    let dec = stream_utf8_new()
+    for i in 0..ids.len() {
+        tokenizer_decode_token_bytes(tok, ids[i], mut dec.pending)
+    }
+    stream_utf8_drain(mut dec, true)
 }

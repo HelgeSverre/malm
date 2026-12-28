@@ -237,3 +237,32 @@ test "qwen4 tool calling parses schemas, formats history, and decodes XML tool c
     assert stop.contains("\"finish_reason\":\"tool_calls\"")
     assert stop.contains("\"total_tokens\":120")
 }
+
+test "streaming utf8 decoder reassembles split multi-byte emojis and norwegian chars" {
+    let dec = stream_utf8_new()
+    // 4-byte waving hand emoji 👋 = F0 9F 91 8B split across 2 tokens after "Hey! "
+    for b in [0x48u8, 0x65u8, 0x79u8, 0x21u8, 0x20u8, 0xF0u8, 0x9Fu8] { dec.pending.push(b) }
+    assert stream_utf8_drain(mut dec, false) == "Hey! "
+    for b in [0x91u8, 0x8Bu8, 0x20u8] { dec.pending.push(b) }
+    assert stream_utf8_drain(mut dec, false) == "👋 "
+
+    // 2-byte Norwegian ø = C3 B8 split across 2 tokens
+    dec.pending.push(0xC3u8)
+    assert stream_utf8_drain(mut dec, false) == ""
+    dec.pending.push(0xB8u8)
+    assert stream_utf8_drain(mut dec, false) == "ø"
+
+    // 3-byte em-dash — = E2 80 94 split across 3 tokens
+    dec.pending.push(0xE2u8)
+    assert stream_utf8_drain(mut dec, false) == ""
+    dec.pending.push(0x80u8)
+    assert stream_utf8_drain(mut dec, false) == ""
+    dec.pending.push(0x94u8)
+    assert stream_utf8_drain(mut dec, false) == "—"
+
+    // Stray invalid byte emits replacement without stalling subsequent ASCII
+    dec.pending.push(0xFFu8)
+    dec.pending.push(0x41u8)
+    assert stream_utf8_drain(mut dec, false) == "\u{FFFD}A"
+    assert stream_utf8_flush(mut dec) == ""
+}
