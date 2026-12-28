@@ -15,6 +15,28 @@
 #define MALM_DRAFT_VOCAB_SPEC_BASE 248040u
 #define MALM_DRAFT_VOCAB_SPEC_CNT  128u
 #define MALM_DRAFT_VOCAB           (MALM_DRAFT_VOCAB_BASE + MALM_DRAFT_VOCAB_SPEC_CNT)
+#define MALM_PREFIX_SLOTS          6u
+#define MALM_PREFIX_MAX_BYTES      (3ULL * 1024ULL * 1024ULL * 1024ULL)
+
+typedef struct {
+    uint32_t *tokens;
+    uint32_t  len;
+    uint32_t  mtp_ready;
+    uint32_t  is_sys_anchor;
+    uint64_t  last_used;
+    size_t    bytes_used;
+    int32_t   engram[2];
+    void     *gdn_S;
+    void     *gdn_cstate;
+    void     *ple_hist;
+    void     *mtp_h_pending;
+    void     *K_cache;     // 10 * len * 1024 B
+    void     *V_cache;     // 10 * len * 1024 B
+    void     *mtp_K_cache; // len * 1024 B
+    void     *mtp_V_cache; // len * 1024 B
+    void     *idx_k_raw;   // 11 * len * 512 B
+    void     *idx_k_pool;  // 11 * (len >> 2) * 512 B
+} MalmPrefixSlot;
 
 typedef struct {
     id<MTLDevice> __unsafe_unretained device;
@@ -251,19 +273,14 @@ static int cmp_u32_asc(const void *a, const void *b) {
     uint64_t      mtp_drafted;
     uint64_t      mtp_accepted;
 
-    // Prefix cache: exact token history reflected in live state + turn-boundary checkpoint (CPU RAM)
-    uint32_t     *live_tokens;      // [max_ctx]
-    uint32_t      live_len;
-    uint32_t     *ckpt_tokens;      // [max_ctx]
-    uint32_t      ckpt_len;
-    void         *ckpt_gdn_S;       // 60 MiB pageable CPU malloc (0 MiB Metal wired!)
-    void         *ckpt_gdn_cstate;  // 2.81 MiB CPU malloc
-    void         *ckpt_ple_hist;    // 288 KiB CPU malloc
-    void         *ckpt_mtp_h_pending; // 32 KiB CPU malloc
-    int32_t       ckpt_engram[2];
-    uint32_t      ckpt_mtp_ready;
-    uint64_t      prefix_hits;
-    uint64_t      prefix_tokens_saved;
+    // Multi-session LRU prefix cache (pageable CPU RAM, 0 MiB Metal GPU wired!)
+    uint32_t      *live_tokens;      // [max_ctx]
+    uint32_t       live_len;
+    MalmPrefixSlot prefix_slots[MALM_PREFIX_SLOTS];
+    uint64_t       prefix_lru_tick;
+    size_t         prefix_cache_bytes;
+    uint64_t       prefix_hits;
+    uint64_t       prefix_tokens_saved;
 
     // Sampling state (temperature <= 0 -> exact greedy argmax)
     float    temperature;
@@ -278,6 +295,22 @@ static int cmp_u32_asc(const void *a, const void *b) {
 }
 @end
 
+static void free_prefix_slot(MalmPrefixSlot *s) {
+    if (!s) return;
+    free(s->tokens);
+    free(s->gdn_S);
+    free(s->gdn_cstate);
+    free(s->ple_hist);
+    free(s->mtp_h_pending);
+    free(s->K_cache);
+    free(s->V_cache);
+    free(s->mtp_K_cache);
+    free(s->mtp_V_cache);
+    free(s->idx_k_raw);
+    free(s->idx_k_pool);
+    memset(s, 0, sizeof(*s));
+}
+
 @implementation MalmQwen4Engine
 - (void)dealloc {
     if (@available(macOS 15.0, *)) {
@@ -289,11 +322,9 @@ static int cmp_u32_asc(const void *a, const void *b) {
         }
     }
     free(live_tokens);
-    free(ckpt_tokens);
-    free(ckpt_gdn_S);
-    free(ckpt_gdn_cstate);
-    free(ckpt_ple_hist);
-    free(ckpt_mtp_h_pending);
+    for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+        free_prefix_slot(&prefix_slots[i]);
+    }
     if (engram) {
         malm_engram_destroy(engram);
         engram = NULL;
@@ -1164,15 +1195,11 @@ uint64_t malm_qwen4_create(
         e->b_mtp_R         = alloc_shared(e->device, 8192 * sizeof(float));
         e->b_mtp_saved_R   = alloc_shared(e->device, MB * 8192 * sizeof(float));
 
-        // Allocate pageable CPU buffers for turn-boundary prefix caching (0 MiB Metal wired!)
-        e->live_tokens       = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
-        e->ckpt_tokens       = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
-        e->ckpt_gdn_S        = malloc(S_bytes);
-        e->ckpt_gdn_cstate   = malloc(cs_bytes);
-        e->ckpt_ple_hist     = malloc(9 * 8192 * sizeof(float));
-        e->ckpt_mtp_h_pending = malloc(8192 * sizeof(float));
-        e->ckpt_engram[0]    = -1;
-        e->ckpt_engram[1]    = -1;
+        // Allocate live token mirror (multi-session LRU slots allocate lazily on demand in pageable CPU RAM!)
+        e->live_tokens = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
+        memset(e->prefix_slots, 0, sizeof(e->prefix_slots));
+        e->prefix_lru_tick = 0;
+        e->prefix_cache_bytes = 0;
 
         // Build Q4_0 SoA shortlist draft LM head (94.5 MiB, ~0.7 ms GPU repack) for 5x faster blk.40 drafting!
         const char *env_full_draft = getenv("MALM_DRAFT_FULL_VOCAB");
@@ -1255,22 +1282,28 @@ void malm_qwen4_destroy(uint64_t eng_handle) {
     }
 }
 
+static void reset_live_state(MalmQwen4Engine *e) {
+    malm_engram_reset(e->engram);
+    memset(e->b_ple_hist.contents, 0, e->b_ple_hist.length);
+    memset(e->b_gdn_S[0].contents, 0, e->b_gdn_S[0].length);
+    memset(e->b_gdn_S[1].contents, 0, e->b_gdn_S[1].length);
+    memset(e->b_gdn_cstate.contents, 0, e->b_gdn_cstate.length);
+    memset(e->b_mtp_h_pending.contents, 0, e->b_mtp_h_pending.length);
+    e->cur_s_buf = 0u;
+    e->mtp_ready = 0u;
+    e->last_cb_error = 0u;
+    e->live_len = 0u;
+}
+
 void malm_qwen4_reset(uint64_t eng_handle) {
     if (!eng_handle) return;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
-        malm_engram_reset(e->engram);
-        memset(e->b_ple_hist.contents, 0, e->b_ple_hist.length);
-        memset(e->b_gdn_S[0].contents, 0, e->b_gdn_S[0].length);
-        memset(e->b_gdn_S[1].contents, 0, e->b_gdn_S[1].length);
-        memset(e->b_gdn_cstate.contents, 0, e->b_gdn_cstate.length);
-        memset(e->b_mtp_h_pending.contents, 0, e->b_mtp_h_pending.length);
-        e->cur_s_buf = 0u;
-        e->mtp_ready = 0u;
-        e->last_cb_error = 0u;
-        e->live_len = 0u;
-        e->ckpt_len = 0u;
-        e->ckpt_mtp_ready = 0u;
+        reset_live_state(e);
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            free_prefix_slot(&e->prefix_slots[i]);
+        }
+        e->prefix_cache_bytes = 0;
         e->mtp_drafted = 0u;
         e->mtp_accepted = 0u;
     }
@@ -2328,9 +2361,207 @@ uint32_t malm_qwen4_prefill_batch(
     }
 }
 
-uint32_t malm_qwen4_prefill_cached(
+static int32_t find_lru_victim_slot(MalmQwen4Engine *e, uint32_t protect_anchors) {
+    int32_t best = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+        MalmPrefixSlot *s = &e->prefix_slots[i];
+        if (s->len == 0u) return (int32_t)i;
+        if (protect_anchors && s->is_sys_anchor) continue;
+        if (s->last_used < oldest) {
+            oldest = s->last_used;
+            best = (int32_t)i;
+        }
+    }
+    return best;
+}
+
+static void evict_slot(MalmQwen4Engine *e, uint32_t idx) {
+    MalmPrefixSlot *s = &e->prefix_slots[idx];
+    if (e->prefix_cache_bytes >= s->bytes_used) e->prefix_cache_bytes -= s->bytes_used;
+    else e->prefix_cache_bytes = 0;
+    free_prefix_slot(s);
+}
+
+static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor) {
+    if (!e->live_tokens || e->live_len < 64u || e->live_len > e->max_ctx || e->last_cb_error) return;
+    uint32_t len = e->live_len;
+
+    // 1. Exact dedup: if an existing slot already holds this exact token sequence, just bump LRU!
+    for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+        MalmPrefixSlot *s = &e->prefix_slots[i];
+        if (s->len == len && s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)len * sizeof(uint32_t)) == 0) {
+            s->last_used = ++e->prefix_lru_tick;
+            if (is_sys_anchor) s->is_sys_anchor = 1u;
+            return;
+        }
+    }
+
+    // 2. Choose target slot: if saving a non-anchor turn, update the longest non-anchor prefix of this same
+    //    conversation in-place so one conversation doesn't consume multiple LRU slots!
+    int32_t target = -1;
+    if (!is_sys_anchor) {
+        uint32_t best_len = 0u;
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            MalmPrefixSlot *s = &e->prefix_slots[i];
+            if (s->len > 0u && !s->is_sys_anchor && s->len < len && s->len > best_len &&
+                s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
+                best_len = s->len;
+                target = (int32_t)i;
+            }
+        }
+    }
+    if (target < 0) target = find_lru_victim_slot(e, 1u);
+    if (target < 0) target = find_lru_victim_slot(e, 0u);
+    if (target < 0) return;
+
+    // 3. Compute compact pageable CPU memory needed for `len` tokens
+    size_t tok_bytes  = (size_t)len * sizeof(uint32_t);
+    size_t S_bytes    = e->b_gdn_S[0].length;
+    size_t cs_bytes   = e->b_gdn_cstate.length;
+    size_t ple_bytes  = e->b_ple_hist.length;
+    size_t mtp_bytes  = e->b_mtp_h_pending.length;
+    size_t kv_1l      = (size_t)len * 2ULL * 256ULL * sizeof(uint16_t);
+    size_t idx_raw_1l = (e->has_indexer && e->max_ctx > 2051u) ? ((size_t)len * 128ULL * sizeof(float)) : 0ULL;
+    size_t n_pool     = (size_t)(len >> 2);
+    size_t idx_pl_1l  = (e->has_indexer && e->max_ctx > 2051u && n_pool > 0u) ? (n_pool * 128ULL * sizeof(float)) : 0ULL;
+    size_t need_bytes = tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
+                        22ULL * kv_1l + 11ULL * idx_raw_1l + 11ULL * idx_pl_1l;
+
+    // Evict target first, then enforce total pageable CPU budget (default 3 GiB)
+    evict_slot(e, (uint32_t)target);
+    size_t max_bytes = MALM_PREFIX_MAX_BYTES;
+    const char *env_mb = getenv("MALM_CACHE_MAX_MB");
+    if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
+    while (e->prefix_cache_bytes + need_bytes > max_bytes) {
+        int32_t vic = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            MalmPrefixSlot *s = &e->prefix_slots[i];
+            if (s->len == 0u || (int32_t)i == target) continue;
+            if (!is_sys_anchor && s->is_sys_anchor) continue;
+            if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
+        }
+        if (vic < 0) {
+            for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+                MalmPrefixSlot *s = &e->prefix_slots[i];
+                if (s->len == 0u || (int32_t)i == target) continue;
+                if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
+            }
+        }
+        if (vic < 0) break;
+        evict_slot(e, (uint32_t)vic);
+    }
+
+    MalmPrefixSlot *dst = &e->prefix_slots[target];
+    dst->tokens        = (uint32_t *)malloc(tok_bytes);
+    dst->gdn_S         = malloc(S_bytes);
+    dst->gdn_cstate    = malloc(cs_bytes);
+    dst->ple_hist      = malloc(ple_bytes);
+    dst->mtp_h_pending = malloc(mtp_bytes);
+    dst->K_cache       = malloc(10ULL * kv_1l);
+    dst->V_cache       = malloc(10ULL * kv_1l);
+    dst->mtp_K_cache   = malloc(kv_1l);
+    dst->mtp_V_cache   = malloc(kv_1l);
+    dst->idx_k_raw     = idx_raw_1l ? malloc(11ULL * idx_raw_1l) : NULL;
+    dst->idx_k_pool    = idx_pl_1l  ? malloc(11ULL * idx_pl_1l)  : NULL;
+    if (!dst->tokens || !dst->gdn_S || !dst->gdn_cstate || !dst->ple_hist || !dst->mtp_h_pending ||
+        !dst->K_cache || !dst->V_cache || !dst->mtp_K_cache || !dst->mtp_V_cache ||
+        (idx_raw_1l && !dst->idx_k_raw) || (idx_pl_1l && !dst->idx_k_pool)) {
+        free_prefix_slot(dst);
+        return;
+    }
+
+    memcpy(dst->tokens, e->live_tokens, tok_bytes);
+    memcpy(dst->gdn_S, e->b_gdn_S[e->cur_s_buf].contents, S_bytes);
+    memcpy(dst->gdn_cstate, e->b_gdn_cstate.contents, cs_bytes);
+    memcpy(dst->ple_hist, e->b_ple_hist.contents, ple_bytes);
+    memcpy(dst->mtp_h_pending, e->b_mtp_h_pending.contents, mtp_bytes);
+    malm_engram_save_state(e->engram, dst->engram);
+
+    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
+    const uint8_t *srcK = (const uint8_t *)e->b_K_cache.contents;
+    const uint8_t *srcV = (const uint8_t *)e->b_V_cache.contents;
+    for (uint32_t l = 0; l < 10u; ++l) {
+        memcpy((uint8_t *)dst->K_cache + (size_t)l * kv_1l, srcK + (size_t)l * kv_stride, kv_1l);
+        memcpy((uint8_t *)dst->V_cache + (size_t)l * kv_1l, srcV + (size_t)l * kv_stride, kv_1l);
+    }
+    memcpy(dst->mtp_K_cache, e->b_mtp_K_cache.contents, kv_1l);
+    memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_1l);
+
+    if (idx_raw_1l) {
+        size_t raw_stride = (size_t)e->max_ctx * 128ULL * sizeof(float);
+        const uint8_t *srcR = (const uint8_t *)e->b_idx_k_raw_cache.contents;
+        for (uint32_t l = 0; l < 11u; ++l) {
+            memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * idx_raw_1l, srcR + (size_t)l * raw_stride, idx_raw_1l);
+        }
+    }
+    if (idx_pl_1l) {
+        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+        const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
+        for (uint32_t l = 0; l < 11u; ++l) {
+            memcpy((uint8_t *)dst->idx_k_pool + (size_t)l * idx_pl_1l, srcP + (size_t)l * pl_stride, idx_pl_1l);
+        }
+    }
+
+    dst->len           = len;
+    dst->mtp_ready     = e->mtp_ready;
+    dst->is_sys_anchor = is_sys_anchor;
+    dst->last_used     = ++e->prefix_lru_tick;
+    dst->bytes_used    = need_bytes;
+    e->prefix_cache_bytes += need_bytes;
+}
+
+static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
+    MalmPrefixSlot *src = &e->prefix_slots[slot_idx];
+    uint32_t len = src->len;
+    size_t kv_1l = (size_t)len * 2ULL * 256ULL * sizeof(uint16_t);
+    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
+
+    memcpy(e->b_gdn_S[0].contents, src->gdn_S, e->b_gdn_S[0].length);
+    memcpy(e->b_gdn_cstate.contents, src->gdn_cstate, e->b_gdn_cstate.length);
+    memcpy(e->b_ple_hist.contents, src->ple_hist, e->b_ple_hist.length);
+    memcpy(e->b_mtp_h_pending.contents, src->mtp_h_pending, e->b_mtp_h_pending.length);
+    malm_engram_restore_state(e->engram, src->engram);
+
+    uint8_t *dstK = (uint8_t *)e->b_K_cache.contents;
+    uint8_t *dstV = (uint8_t *)e->b_V_cache.contents;
+    for (uint32_t l = 0; l < 10u; ++l) {
+        memcpy(dstK + (size_t)l * kv_stride, (const uint8_t *)src->K_cache + (size_t)l * kv_1l, kv_1l);
+        memcpy(dstV + (size_t)l * kv_stride, (const uint8_t *)src->V_cache + (size_t)l * kv_1l, kv_1l);
+    }
+    memcpy(e->b_mtp_K_cache.contents, src->mtp_K_cache, kv_1l);
+    memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
+
+    if (src->idx_k_raw) {
+        size_t idx_raw_1l = (size_t)len * 128ULL * sizeof(float);
+        size_t raw_stride = (size_t)e->max_ctx * 128ULL * sizeof(float);
+        uint8_t *dstR = (uint8_t *)e->b_idx_k_raw_cache.contents;
+        for (uint32_t l = 0; l < 11u; ++l) {
+            memcpy(dstR + (size_t)l * raw_stride, (const uint8_t *)src->idx_k_raw + (size_t)l * idx_raw_1l, idx_raw_1l);
+        }
+    }
+    if (src->idx_k_pool) {
+        size_t idx_pl_1l = (size_t)(len >> 2) * 128ULL * sizeof(float);
+        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+        uint8_t *dstP = (uint8_t *)e->b_idx_k_pool_cache.contents;
+        for (uint32_t l = 0; l < 11u; ++l) {
+            memcpy(dstP + (size_t)l * pl_stride, (const uint8_t *)src->idx_k_pool + (size_t)l * idx_pl_1l, idx_pl_1l);
+        }
+    }
+
+    e->cur_s_buf = 0u;
+    e->mtp_ready = src->mtp_ready;
+    e->last_cb_error = 0u;
+    memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
+    e->live_len = len;
+    src->last_used = ++e->prefix_lru_tick;
+}
+
+uint32_t malm_qwen4_prefill_cached_ex(
     uint64_t eng_handle,
     const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t sys_prefix_len,
     uint32_t compute_last_logits
 ) {
     if (!eng_handle || !tokens || n_tokens == 0) return 0u;
@@ -2340,6 +2571,7 @@ uint32_t malm_qwen4_prefill_cached(
         const char *env_nocache = getenv("MALM_NO_PREFIX_CACHE");
         uint32_t allow_cache = !(env_nocache && atoi(env_nocache) != 0);
 
+        // 1. Check live GPU state first (0 ms copy!)
         if (allow_cache &&
             e->live_len > 0u &&
             (uint64_t)e->live_len < n_tokens &&
@@ -2347,59 +2579,75 @@ uint32_t malm_qwen4_prefill_cached(
             (!e->has_mtp || e->mtp_ready) &&
             e->live_tokens &&
             memcmp(e->live_tokens, tokens, (size_t)e->live_len * sizeof(uint32_t)) == 0) {
-            // Exact live-state prefix hit (e.g. Thinking: Off follow-up turn — 0 prior tokens re-prefilled!)
             start_pos = e->live_len;
             e->prefix_hits++;
             e->prefix_tokens_saved += (uint64_t)start_pos;
-        } else if (allow_cache &&
-                   e->ckpt_len > 0u &&
-                   (uint64_t)e->ckpt_len < n_tokens &&
-                   e->ckpt_len < e->max_ctx &&
-                   e->ckpt_gdn_S && e->ckpt_tokens &&
-                   memcmp(e->ckpt_tokens, tokens, (size_t)e->ckpt_len * sizeof(uint32_t)) == 0) {
-            // Exact turn-boundary checkpoint hit (e.g. Thinking: High follow-up turn after <think> stripping!)
-            memcpy(e->b_gdn_S[0].contents, e->ckpt_gdn_S, e->b_gdn_S[0].length);
-            memcpy(e->b_gdn_cstate.contents, e->ckpt_gdn_cstate, e->b_gdn_cstate.length);
-            memcpy(e->b_ple_hist.contents, e->ckpt_ple_hist, e->b_ple_hist.length);
-            memcpy(e->b_mtp_h_pending.contents, e->ckpt_mtp_h_pending, e->b_mtp_h_pending.length);
-            malm_engram_restore_state(e->engram, e->ckpt_engram);
-            e->cur_s_buf = 0u;
-            e->mtp_ready = e->ckpt_mtp_ready;
-            e->last_cb_error = 0u;
-            memcpy(e->live_tokens, e->ckpt_tokens, (size_t)e->ckpt_len * sizeof(uint32_t));
-            e->live_len = e->ckpt_len;
-            start_pos = e->ckpt_len;
-            e->prefix_hits++;
-            e->prefix_tokens_saved += (uint64_t)start_pos;
         } else {
-            malm_qwen4_reset(eng_handle);
-            start_pos = 0u;
+            // 2. Save outgoing live session BEFORE switching/resetting so interleaved sessions survive!
+            if (allow_cache && e->live_len >= 64u && (!e->has_mtp || e->mtp_ready)) {
+                save_live_to_prefix_cache(e, 0u);
+            }
+            // 3. Search all LRU CPU slots for the LONGEST exact prefix match (< n_tokens)!
+            int32_t best_slot = -1;
+            uint32_t best_len = 0u;
+            if (allow_cache) {
+                for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+                    MalmPrefixSlot *s = &e->prefix_slots[i];
+                    if (s->len > best_len && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
+                        (!e->has_mtp || s->mtp_ready) && s->tokens &&
+                        memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
+                        best_len = s->len;
+                        best_slot = (int32_t)i;
+                    }
+                }
+            }
+            if (best_slot >= 0) {
+                restore_prefix_slot(e, (uint32_t)best_slot);
+                start_pos = best_len;
+                e->prefix_hits++;
+                e->prefix_tokens_saved += (uint64_t)start_pos;
+            } else {
+                reset_live_state(e);
+                start_pos = 0u;
+            }
         }
 
         if (getenv("MALM_PREFIX_DEBUG")) {
-            fprintf(stderr, "[PREFIX] total=%llu cached=%u new=%llu hits=%llu saved_tot=%llu\n",
+            fprintf(stderr, "[PREFIX] total=%llu cached=%u new=%llu sys=%u cache_mb=%.1f hits=%llu saved_tot=%llu\n",
                     (unsigned long long)n_tokens, start_pos, (unsigned long long)(n_tokens - start_pos),
+                    sys_prefix_len, (double)e->prefix_cache_bytes / (1024.0 * 1024.0),
                     (unsigned long long)e->prefix_hits, (unsigned long long)e->prefix_tokens_saved);
+        }
+
+        // 4. Optional system+tools anchor snapshot: split prefill at sys_prefix_len once so ANY future
+        //    new session with the same OpenCode/pi system prompt cold-starts in <1s!
+        if (allow_cache && sys_prefix_len >= 512u && (uint64_t)sys_prefix_len < n_tokens && start_pos < sys_prefix_len) {
+            uint32_t anchor_rc = malm_qwen4_prefill_batch(
+                eng_handle, tokens + start_pos, (uint64_t)(sys_prefix_len - start_pos), start_pos, 0u
+            );
+            if (anchor_rc == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+            save_live_to_prefix_cache(e, 1u);
+            start_pos = sys_prefix_len;
         }
 
         uint32_t next_tok = malm_qwen4_prefill_batch(
             eng_handle, tokens + start_pos, n_tokens - (uint64_t)start_pos, start_pos, compute_last_logits
         );
 
-        // Save turn-boundary checkpoint at the end of this prompt (~0.4ms CPU memcpy, 0 MiB Metal wired!)
-        if (next_tok != 0xFFFFFFFFu && e->ckpt_gdn_S && e->live_tokens && e->ckpt_tokens &&
-            e->live_len == (uint32_t)n_tokens && e->live_len <= e->max_ctx) {
-            memcpy(e->ckpt_gdn_S, e->b_gdn_S[e->cur_s_buf].contents, e->b_gdn_S[0].length);
-            memcpy(e->ckpt_gdn_cstate, e->b_gdn_cstate.contents, e->b_gdn_cstate.length);
-            memcpy(e->ckpt_ple_hist, e->b_ple_hist.contents, e->b_ple_hist.length);
-            memcpy(e->ckpt_mtp_h_pending, e->b_mtp_h_pending.contents, e->b_mtp_h_pending.length);
-            malm_engram_save_state(e->engram, e->ckpt_engram);
-            e->ckpt_mtp_ready = e->mtp_ready;
-            memcpy(e->ckpt_tokens, e->live_tokens, (size_t)e->live_len * sizeof(uint32_t));
-            e->ckpt_len = e->live_len;
+        // 5. Save turn-boundary checkpoint so Thinking: Low/High/Medium follow-ups survive <think> stripping!
+        if (allow_cache && next_tok != 0xFFFFFFFFu && e->live_len == (uint32_t)n_tokens) {
+            save_live_to_prefix_cache(e, 0u);
         }
         return next_tok;
     }
+}
+
+uint32_t malm_qwen4_prefill_cached(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t compute_last_logits
+) {
+    return malm_qwen4_prefill_cached_ex(eng_handle, tokens, n_tokens, 0u, compute_last_logits);
 }
 
 // ============================================================================

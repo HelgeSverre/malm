@@ -76,12 +76,19 @@ uint32_t malm_qwen4_prefill_batch(
     uint32_t compute_last_logits
 );
 
-// Prefix-cached multi-turn prompt prefill: reuses live state or turn-boundary checkpoint
-// when `tokens` extends the cached conversation prefix, prefills only the new suffix,
-// and saves an updated checkpoint at the end of the prompt.
+// Prefix-cached multi-turn / multi-session prompt prefill: reuses live state or the
+// longest matching LRU CPU session snapshot, optionally anchoring a system+tools prefix
+// at `sys_prefix_len` so new sessions with the same system prompt cold-start in <1s.
 uint32_t malm_qwen4_prefill_cached(
     uint64_t eng_handle,
     const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t compute_last_logits
+);
+
+uint32_t malm_qwen4_prefill_cached_ex(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t sys_prefix_len,
     uint32_t compute_last_logits
 );
 

@@ -513,10 +513,12 @@ priv fn append_encoded(tok: Tokenizer, text: str, allow_special: bool, mut out: 
 
 // Segment-level anti-injection encoding per Qwen4 encoding_qwen4.py (§7.3):
 // scaffolding delimiters use allow_special = true; all message/tool payloads use allow_special = false.
-pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tools: Vec<str>, reasoning_effort: str) -> Vec<u32> {
+pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tools: Vec<str>, reasoning_effort: str) -> (Vec<u32>, u32) {
     let effort = normalize_reasoning_effort(reasoning_effort)
     let (has_user, last_user_idx) = find_last_user_index(messages)
     let out: Vec<u32> = []
+    let sys_prefix_len: u32 = 0u32
+    let in_leading_sys = true
 
     append_encoded(tok, "<|im_start|>system\nReasoning effort is set to $effort.", true, mut out)
     if tools.len() > 0 {
@@ -531,6 +533,7 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tool
         append_encoded(tok, "</tool_call>", true, mut out)
     }
     append_encoded(tok, "<|im_end|>\n", true, mut out)
+    sys_prefix_len = out.len().to_u32()
 
     for i in 0..messages.len() {
         let m = messages[i]
@@ -538,11 +541,16 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tool
             append_encoded(tok, "<|im_start|>system\n", true, mut out)
             append_encoded(tok, m.content, false, mut out)
             append_encoded(tok, "<|im_end|>\n", true, mut out)
+            if in_leading_sys {
+                sys_prefix_len = out.len().to_u32()
+            }
         } else if m.role == "user" {
+            in_leading_sys = false
             append_encoded(tok, "<|im_start|>user\n", true, mut out)
             append_encoded(tok, m.content, false, mut out)
             append_encoded(tok, "<|im_end|>\n", true, mut out)
         } else if m.role == "assistant" {
+            in_leading_sys = false
             let keep_r = !has_user || i > last_user_idx
             append_encoded(tok, "<|im_start|>assistant\n<think>", true, mut out)
             if keep_r && !m.reasoning_content.is_empty() {
@@ -557,10 +565,12 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tool
             }
             append_encoded(tok, "<|im_end|>\n", true, mut out)
         } else if m.role == "tool" {
+            in_leading_sys = false
             append_encoded(tok, "<|im_start|>tool\n", true, mut out)
             append_encoded(tok, m.content, false, mut out)
             append_encoded(tok, "\n<|im_end|>\n", true, mut out)
         } else {
+            in_leading_sys = false
             append_encoded(tok, "<|im_start|>", true, mut out)
             append_encoded(tok, m.role, false, mut out)
             append_encoded(tok, "\n", false, mut out)
@@ -574,7 +584,7 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tool
     } else {
         append_encoded(tok, "<|im_start|>assistant\n<think></think>", true, mut out)
     }
-    out
+    (out, sys_prefix_len)
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
@@ -947,7 +957,7 @@ priv fn serve_qwen4_chat(
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
-    let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
+    let (prompt_ids, sys_prefix_len) = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
     if prompt_ids.len() >= 32768 {
         let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 32768 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)
         send_str(conn, err_resp) catch {
@@ -961,7 +971,7 @@ priv fn serve_qwen4_chat(
     }
 
     let t0 = std.perf.now_ns()
-    let next_tok = qwen4_engine_prefill_cached(eng, prompt_ids, true)
+    let next_tok = qwen4_engine_prefill_cached(eng, prompt_ids, sys_prefix_len, true)
     let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
     let pos: u32 = prompt_ids.len().to_u32()
     let t_first = std.perf.now_ns()
