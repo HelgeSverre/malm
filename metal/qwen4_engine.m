@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include "qwen4_engine.h"
 #include "engram.h"
+#include "qsa_splitk.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,8 +229,8 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_Q_rot;
     id<MTLBuffer> b_G_attn;
     id<MTLBuffer> b_attn_o;
-    id<MTLBuffer> b_attn_part_o;    // [64, 16, 256] Split-K GQA-8 partial outputs (1 MiB)
-    id<MTLBuffer> b_attn_part_ml;   // [64, 16] float2 partial (m, l) (8 KiB)
+    id<MTLBuffer> b_attn_part_o;    // [row * splits + split, 16, 256], aliases b_Q_full
+    id<MTLBuffer> b_attn_part_ml;   // [row * splits + split, 16] float2, aliases b_K_raw
     id<MTLBuffer> b_K_cache;        // 10 trunk QSA layers
     id<MTLBuffer> b_V_cache;
     id<MTLBuffer> b_mtp_K_cache;    // 1 blk.40 QSA layer
@@ -721,23 +722,33 @@ static void encode_qsa_indexer_update(
     if (need_q_rot) {
         encode_gemm_batch(e, enc, L[20], e->b_cur, 0, e->b_idx_q_raw, 0, 2048u, 512u, B);
     }
-    encode_gemm_batch(e, enc, L[21], e->b_cur, 0, e->b_idx_k_raw_tmp, 0, 2048u, 128u, B);
-    enc_barrier(enc);
-
     uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
     uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(e->max_ctx / 4u) * 128ULL * sizeof(float);
-
-    [enc setComputePipelineState:e->p_qsa_idx_qk_b];
-    [enc setBuffer:e->b_idx_q_raw       offset:0 atIndex:0];
-    [enc setBuffer:e->b_idx_k_raw_tmp   offset:0 atIndex:1];
-    [enc setBuffer:e->slabs[L[22].slab_idx] offset:L[22].offset atIndex:2];
-    [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:3];
-    [enc setBuffer:e->b_idx_q_rot       offset:0 atIndex:4];
-    [enc setBuffer:e->b_idx_k_raw_cache offset:k_raw_off atIndex:5];
-    [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:6];
-    [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    // Project directly into the ring unless the batch straddles its end.
+    const uint32_t first = pos0 & (MALM_IDX_RAW_RING - 1u);
+    const bool wraps = first + B > MALM_IDX_RAW_RING;
+    encode_gemm_batch(e, enc, L[21], e->b_cur, 0,
+                      wraps ? e->b_idx_k_raw_tmp : e->b_idx_k_raw_cache,
+                      wraps ? 0 : k_raw_off + (uint64_t)first * 128u * sizeof(float),
+                      2048u, 128u, B);
     enc_barrier(enc);
+
+    // Group 0 rotates Q. Group 1 scatters K for the wraparound case.
+    if (need_q_rot || wraps) {
+        [enc setComputePipelineState:e->p_qsa_idx_qk_b];
+        [enc setBuffer:e->b_idx_q_raw       offset:0 atIndex:0];
+        [enc setBuffer:e->b_idx_k_raw_tmp   offset:0 atIndex:1];
+        [enc setBuffer:e->slabs[L[22].slab_idx] offset:L[22].offset atIndex:2];
+        [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:3];
+        [enc setBuffer:e->b_idx_q_rot       offset:0 atIndex:4];
+        [enc setBuffer:e->b_idx_k_raw_cache offset:k_raw_off atIndex:5];
+        [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:6];
+        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(wraps ? 2 : 1, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // Only scattered K needs to finish before pooling. Otherwise Q
+        // rotation and K pooling can run concurrently on separate buffers.
+        if (wraps) enc_barrier(enc);
+    }
 
     // Pool any 4-token blocks that are complete and touch [pos0 .. pos0+B-1]
     uint32_t first_b = pos0 >> 2;
@@ -750,8 +761,8 @@ static void encode_qsa_indexer_update(
         [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:2];
         [enc setBytes:&first_b length:sizeof(first_b) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(n_pool, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        enc_barrier(enc);
     }
+    if (total_complete > first_b || (need_q_rot && !wraps)) enc_barrier(enc);
 }
 
 // Strict total order matching GPU qsa_indexer_topk512_select:
@@ -759,13 +770,6 @@ static void encode_qsa_indexer_update(
 static inline int score_idx_worse(ScoreIdx a, ScoreIdx b) {
     if (a.score != b.score) return a.score < b.score;
     return a.blk > b.blk;
-}
-
-static inline uint32_t qsa_gqa8_splitk_count(uint32_t B) {
-    if (B <= 2u)  return 16u;
-    if (B <= 7u)  return 8u;
-    if (B <= 16u) return 4u;
-    return 2u; // B = 17..32 (max B * n_splits = 64, fits 1 MiB scratch!)
 }
 
 static void encode_qsa_dense_attn(
@@ -778,7 +782,9 @@ static void encode_qsa_dense_attn(
     uint32_t B
 ) {
     uint32_t max_seq = pos0 + B;
-    if (B >= 33u && max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
+    uint32_t n_splits = qsa_gqa8_splitk_count(B, max_seq);
+    if (!n_splits && (B >= 48u || (B >= 32u && B <= 34u)) &&
+        max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
         [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_b];
         [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
         [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
@@ -790,8 +796,7 @@ static void encode_qsa_dense_attn(
         enc_barrier(enc);
         return;
     }
-    if (B <= 32u && max_seq >= 256u && e->p_qsa_attn_causal_gqa8_sk && e->p_qsa_attn_splitk_red) {
-        uint32_t n_splits = qsa_gqa8_splitk_count(B);
+    if (n_splits && e->p_qsa_attn_causal_gqa8_sk && e->p_qsa_attn_splitk_red) {
         uint32_t sp_params[2] = { pos0, n_splits };
         [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_sk];
         [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
@@ -875,8 +880,8 @@ static void run_qsa_sparse_attention_sync(
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_barrier(enc);
 
-        if (B <= 32u) {
-            uint32_t n_splits = qsa_gqa8_splitk_count(B);
+        uint32_t n_splits = qsa_gqa8_splitk_count(B, pos0 + B);
+        if (n_splits) {
             [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_sk];
             [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
             [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
@@ -1340,8 +1345,12 @@ uint64_t malm_qwen4_create(
         e->b_Q_rot         = alloc_shared(e->device, MB * 4096 * sizeof(float));
         e->b_G_attn        = alloc_shared(e->device, MB * 4096 * sizeof(float));
         e->b_attn_o        = alloc_shared(e->device, MB * 4096 * sizeof(float));
-        e->b_attn_part_o   = alloc_shared(e->device, 64ULL * 16ULL * 256ULL * sizeof(float));
-        e->b_attn_part_ml  = alloc_shared(e->device, 64ULL * 16ULL * 2ULL * sizeof(float));
+        // Q/K normalization has finished reading both projections at the barrier
+        // before attention. Reuse their storage until the reduction's final barrier.
+        _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 256u <= MALM_MAX_BATCH * 8192u, "Q scratch");
+        _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 2u <= MALM_MAX_BATCH * 512u, "K scratch");
+        e->b_attn_part_o   = e->b_Q_full;
+        e->b_attn_part_ml  = e->b_K_raw;
         size_t kv_1layer   = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
         e->b_K_cache       = alloc_shared(e->device, 10ULL * kv_1layer);
         e->b_V_cache       = alloc_shared(e->device, 10ULL * kv_1layer);

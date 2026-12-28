@@ -118,12 +118,24 @@ uninstall:
 @test *args:
     blood test "$@"
 
+# Compare Metal QSA paths with the per-head reference using synthetic weights.
+[group('test')]
+@test-qsa: metal
+    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c -framework Foundation -framework Metal -o target/test-qsa
+    ./target/test-qsa
+
 # ── bench ─────────────────────────────────────────────────────────────
 
 # Run Blood microbenchmarks; extra args pass through.
 [group('bench')]
 @bench *args:
     BLOOD_CPU=native blood bench "$@"
+
+# Compare attention GPU time against the 0492a78 metallib and split policy.
+[group('bench')]
+@bench-qsa baseline: metal
+    xcrun clang -O3 -fobjc-arc -Imetal tools/bench-qsa.m -framework Foundation -framework Metal -o target/bench-qsa
+    ./target/bench-qsa "$1" target/malm.metallib
 
 # Profile an entry point with Blood's profiler.
 [group('bench')]

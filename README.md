@@ -54,7 +54,7 @@ See full benchmark logs in [`docs/benchmarks/`](docs/benchmarks/).
 | **Speculative Decode** | Ping-pong GDN state `S[2]` + batched post-verify `blk.40` KV catch-up | `metal/qwen4_engine.m` | 0 ms MTP commit, ~0.35 ms rollback, ~4.5× faster `acc=6/6` KV refresh |
 | **Speculative Decode** | 8-gram Prompt Lookup Drafting (PLD, `pos >= 64`) | `metal/qwen4_engine.m` | `<10 µs` CPU draft (`122×` faster than GPU draft) on copied/quoted/code spans |
 | **Long Context (QSA)** | 100% GPU-resident 4-pass 8-bit radix Top-512 selector (`<=32K`) | `metal/kernels.metal` | Kills 10–16 GPU→CPU drains per decode round & ~700 drains on 18K prefill |
-| **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with 8-token block `fast::exp2` + Split-K (`B <= 32`) | `metal/kernels.metal` | **8× less KV cache traffic** (`7.44×` faster `B=1`, `2.43×` `B=7`, `1.52×–1.74×` prefill) |
+| **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with unrolled 8-token tiles and adaptive Split-K | `metal/kernels.metal`, `metal/qsa_splitk.h` | Dense and sparse attention share a masked softmax loop. Split-K reuses Q/K projection buffers. |
 | **Engram Paging** | Async 8-thread P-core QoS `F_NOCACHE` NVMe pager + 128 MiB 4-way LRU cache | `metal/engram.c` | Streams 2.52 GiB Shard 2 behind Layer 0 via `MTLSharedEvent`, LBA-sorted + batch-deduped |
 | **Multi-Session Cache** | 6-slot LRU pageable CPU prefix cache + automatic `is_sys_anchor` snapshots | `metal/qwen4_engine.m` | Instant interleaved `pi`/`opencode` switching, `<think>`-strip preservation, compact `len & 3` indexer snapshots |
 | **Streaming & API** | Stateful `StreamUtf8Decoder` + native Qwen4 XML tool-call parser | `tokenizer.blood`, `server.blood` | Zero split-emoji UTF-8 corruption; schema-typed OpenAI `delta.tool_calls` streaming |
@@ -97,6 +97,9 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` + `blood lint` |
 | `just test` | Run the Blood test suite (`15` tests) |
+| `just test-qsa` | Check Metal attention, indexer ring writes, and top-512 ties without model files |
+| `just bench-qsa <baseline.metallib>` | Compare 108 attention workloads against the shader library from `0492a78` |
+| `tools/bench-qsa.sh <baseline-dir> target` | Compare two release builds on identical prompts and verify generated text |
 | `just package` / `just release` | Sign (and optionally notarize) `Malm.app` with Developer ID |
 
 ### Engine CLI Subcommands (`./target/malm-release`)

@@ -3445,9 +3445,8 @@ kernel void moe_down_sum_q5_k(
 // 11. QSA Lightning Indexer (>2051 Context Sparse Attention, Exact Qwen4 Math)
 // ============================================================================
 
-// Computes indexer Q (RMSNorm + IMRoPE(64)) and stores raw K; whenever (pos+1)%4 == 0,
-// compresses block b = pos/4 via Mean(4 raw K) -> RMSNorm(w_k_norm) -> IMRoPE(64, 4*b)!
-// Launch: gridTG = (2, B, 1), tg = (128, 1, 1) -> 5 SIMDgroups (0..3 = Q heads, 4 = K raw+pool)
+// Group 0 rotates four indexer Q heads. Only batches wrapping the raw K
+// ring need group 1 to scatter K. Pooling runs in a separate dispatch.
 kernel void qsa_indexer_qk_pool_batch(
     device const float *Q_idx_raw  [[buffer(0)]], // [B, 512] (4 heads x 128)
     device const float *K_idx_raw  [[buffer(1)]], // [B, 128]
@@ -5149,8 +5148,81 @@ kernel void qsa_indexer_topk512_select(
     if (tid == 0u) sel_len[bi] = 2048u + tail_len;
 }
 
+// All eight query heads in a threadgroup share the K/V tile. Keep both loops
+// fixed-size so Metal can unroll them and keep scores in registers. Mask the
+// last partial tile before both max and sum, including non-aligned split ends.
+struct QsaPartial {
+    float4 lo, hi;
+    float max_log2, sum;
+};
+
+template <bool Sparse>
+inline QsaPartial qsa_gqa8_partial(
+    device const float4 *qp, device const half *K_cache, device const half *V_cache,
+    device const uint *sp, uint begin, uint end, uint hk, uint sg, uint lane,
+    threadgroup half4 (&shK)[8][64], threadgroup half4 (&shV)[8][64])
+{
+    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
+    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m_max = -INFINITY, l_sum = 0.0f;
+    uint l2 = lane * 2u;
+
+    for (uint base = begin; base < end; base += 8u) {
+        uint cnt = min(8u, end - base);
+        if (sg < cnt) {
+            uint t = Sparse ? sp[base + sg] : base + sg;
+            uint kv_off = (t * 2u + hk) * 256u + lane * 8u;
+            device const half4 *kt = (device const half4 *)(K_cache + kv_off);
+            device const half4 *vt = (device const half4 *)(V_cache + kv_off);
+            shK[sg][l2]      = kt[0];
+            shK[sg][l2 + 1u] = kt[1];
+            shV[sg][l2]      = vt[0];
+            shV[sg][l2 + 1u] = vt[1];
+        } else {
+            shK[sg][l2] = shK[sg][l2 + 1u] = half4(0.0h);
+            shV[sg][l2] = shV[sg][l2 + 1u] = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[8];
+        float tile_max = m_max;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
+            if (k >= cnt) s = -INFINITY;
+            sc[k] = s;
+            tile_max = max(tile_max, s);
+        }
+        float exp_old = (l_sum > 0.0f) ? fast::exp2(m_max - tile_max) : 0.0f;
+        l_sum *= exp_old;
+        o0 *= exp_old;
+        o1 *= exp_old;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            float w = k < cnt ? fast::exp2(sc[k] - tile_max) : 0.0f;
+            // Weights are nonnegative. Make each addition depend on the last
+            // sum so fast math cannot reassociate the unrolled denominator.
+            l_sum = max(l_sum, l_sum + w);
+            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
+            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
+        }
+        m_max = tile_max;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return {o0, o1, m_max, l_sum};
+}
+
+inline void qsa_gqa8_store(QsaPartial p, device const float *G_attn, device float *out, uint head_off) {
+    float inv_l = (p.sum > 0.0f) ? (1.0f / p.sum) : 0.0f;
+    device const float4 *gp = (device const float4 *)(G_attn + head_off);
+    float4 g0 = gp[0], g1 = gp[1];
+    device float4 *op = (device float4 *)(out + head_off);
+    op[0] = (p.lo * inv_l) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
+    op[1] = (p.hi * inv_l) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
+}
+
 // GQA-8 Shared-KV Sparse FlashAttention-2 (8-token block exp2 softmax, 1 TG = all 8 Q heads of KV head hk!)
-// Launch: gridTG = (2, B, 1), tg = (256, 1, 1) — optimal for B >= 16 (prefill)
+// Launch: gridTG = (2, B, 1), tg = (256, 1, 1)
 kernel void qsa_attn_sparse_gqa8_batch(
     device const float *Q_rot   [[buffer(0)]],
     device const float *G_attn  [[buffer(1)]],
@@ -5172,55 +5244,12 @@ kernel void qsa_attn_sparse_gqa8_batch(
     uint head_off = bi * 4096u + h * 256u + lane * 8u;
     device const float4 *qp = (device const float4 *)(Q_rot + head_off);
     device const uint   *sp = sel_pos + bi * 2056u;
-    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m_max = -INFINITY, l_sum = 0.0f;
-    uint l2 = lane * 2u;
-
-    for (uint base = 0u; base < n_sel; base += 8u) {
-        uint cnt = min(8u, n_sel - base);
-        if (sg < cnt) {
-            uint t = sp[base + sg];
-            uint kv_off = (t * 2u + hk) * 256u + lane * 8u;
-            device const half4 *kt = (device const half4 *)(K_cache + kv_off);
-            device const half4 *vt = (device const half4 *)(V_cache + kv_off);
-            shK[sg][l2]      = kt[0];
-            shK[sg][l2 + 1u] = kt[1];
-            shV[sg][l2]      = vt[0];
-            shV[sg][l2 + 1u] = vt[1];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc[8];
-        float tile_max = m_max;
-        for (uint k = 0u; k < cnt; ++k) {
-            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
-            sc[k] = s;
-            tile_max = max(tile_max, s);
-        }
-        float exp_old = (l_sum > 0.0f) ? fast::exp2(m_max - tile_max) : 0.0f;
-        l_sum *= exp_old;
-        o0 *= exp_old;
-        o1 *= exp_old;
-        for (uint k = 0u; k < cnt; ++k) {
-            float w = fast::exp2(sc[k] - tile_max);
-            l_sum += w;
-            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
-            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
-        }
-        m_max = tile_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    device const float4 *gp = (device const float4 *)(G_attn + head_off);
-    float4 g0 = gp[0], g1 = gp[1];
-    device float4 *op = (device float4 *)(out + head_off);
-    op[0] = (o0 * inv_l) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
-    op[1] = (o1 * inv_l) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
+    QsaPartial p = qsa_gqa8_partial<true>(
+        qp, K_cache, V_cache, sp, 0u, n_sel, hk, sg, lane, shK, shV);
+    qsa_gqa8_store(p, G_attn, out, head_off);
 }
 
-// Split-K GQA-8 Shared-KV Sparse FlashAttention-2 for small B (B=1..15: decode/MTP verify/draft)
+// Split-K GQA-8 Shared-KV Sparse FlashAttention-2 for small B
 // Launch: gridTG = (2, B, n_splits), tg = (256, 1, 1)
 kernel void qsa_attn_sparse_gqa8_splitk(
     device const float *Q_rot   [[buffer(0)]],
@@ -5247,53 +5276,15 @@ kernel void qsa_attn_sparse_gqa8_splitk(
     uint head_off = bi * 4096u + h * 256u + lane * 8u;
     device const float4 *qp = (device const float4 *)(Q_rot + head_off);
     device const uint   *sp = sel_pos + bi * 2056u;
-    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m_max = -INFINITY, l_sum = 0.0f;
-    uint l2 = lane * 2u;
-
-    for (uint base = s_lo; base < s_hi; base += 8u) {
-        uint cnt = min(8u, s_hi - base);
-        if (sg < cnt) {
-            uint t = sp[base + sg];
-            uint kv_off = (t * 2u + hk) * 256u + lane * 8u;
-            device const half4 *kt = (device const half4 *)(K_cache + kv_off);
-            device const half4 *vt = (device const half4 *)(V_cache + kv_off);
-            shK[sg][l2]      = kt[0];
-            shK[sg][l2 + 1u] = kt[1];
-            shV[sg][l2]      = vt[0];
-            shV[sg][l2 + 1u] = vt[1];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc[8];
-        float tile_max = m_max;
-        for (uint k = 0u; k < cnt; ++k) {
-            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
-            sc[k] = s;
-            tile_max = max(tile_max, s);
-        }
-        float exp_old = (l_sum > 0.0f) ? fast::exp2(m_max - tile_max) : 0.0f;
-        l_sum *= exp_old;
-        o0 *= exp_old;
-        o1 *= exp_old;
-        for (uint k = 0u; k < cnt; ++k) {
-            float w = fast::exp2(sc[k] - tile_max);
-            l_sum += w;
-            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
-            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
-        }
-        m_max = tile_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
+    QsaPartial p = qsa_gqa8_partial<true>(
+        qp, K_cache, V_cache, sp, s_lo, s_hi, hk, sg, lane, shK, shV);
     uint slot = (bi * n_splits + sp_id) * 16u + h;
     device float4 *po = (device float4 *)(part_o + slot * 256u + lane * 8u);
-    po[0] = o0; po[1] = o1;
-    if (lane == 0u) part_ml[slot] = float2(m_max, l_sum);
+    po[0] = p.lo; po[1] = p.hi;
+    if (lane == 0u) part_ml[slot] = float2(p.max_log2, p.sum);
 }
 
-// GQA-8 Shared-KV Dense Causal FlashAttention-2 (pos0 + B <= 2051, B >= 16)
+// GQA-8 Shared-KV Dense Causal FlashAttention-2 (pos0 + B <= 2051)
 // Launch: gridTG = (2, B, 1), tg = (256, 1, 1)
 kernel void qsa_attn_causal_gqa8_batch(
     device const float *Q_rot   [[buffer(0)]],
@@ -5314,55 +5305,12 @@ kernel void qsa_attn_causal_gqa8_batch(
     uint seq_len = pos0 + bi + 1u;
     uint head_off = bi * 4096u + h * 256u + lane * 8u;
     device const float4 *qp = (device const float4 *)(Q_rot + head_off);
-    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m_max = -INFINITY, l_sum = 0.0f;
-    uint l2 = lane * 2u;
-
-    for (uint base = 0u; base < seq_len; base += 8u) {
-        uint cnt = min(8u, seq_len - base);
-        if (sg < cnt) {
-            uint t = base + sg;
-            uint kv_off = (t * 2u + hk) * 256u + lane * 8u;
-            device const half4 *kt = (device const half4 *)(K_cache + kv_off);
-            device const half4 *vt = (device const half4 *)(V_cache + kv_off);
-            shK[sg][l2]      = kt[0];
-            shK[sg][l2 + 1u] = kt[1];
-            shV[sg][l2]      = vt[0];
-            shV[sg][l2 + 1u] = vt[1];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc[8];
-        float tile_max = m_max;
-        for (uint k = 0u; k < cnt; ++k) {
-            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
-            sc[k] = s;
-            tile_max = max(tile_max, s);
-        }
-        float exp_old = (l_sum > 0.0f) ? fast::exp2(m_max - tile_max) : 0.0f;
-        l_sum *= exp_old;
-        o0 *= exp_old;
-        o1 *= exp_old;
-        for (uint k = 0u; k < cnt; ++k) {
-            float w = fast::exp2(sc[k] - tile_max);
-            l_sum += w;
-            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
-            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
-        }
-        m_max = tile_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    device const float4 *gp = (device const float4 *)(G_attn + head_off);
-    float4 g0 = gp[0], g1 = gp[1];
-    device float4 *op = (device float4 *)(out + head_off);
-    op[0] = (o0 * inv_l) * float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
-    op[1] = (o1 * inv_l) * float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
+    QsaPartial p = qsa_gqa8_partial<false>(
+        qp, K_cache, V_cache, nullptr, 0u, seq_len, hk, sg, lane, shK, shV);
+    qsa_gqa8_store(p, G_attn, out, head_off);
 }
 
-// Split-K GQA-8 Shared-KV Dense Causal FlashAttention-2 for small B (B=1..15, seq_len >= 256)
+// Split-K GQA-8 Shared-KV Dense Causal FlashAttention-2 for small B (seq_len >= 256)
 // Launch: gridTG = (2, B, n_splits), tg = (256, 1, 1)
 kernel void qsa_attn_causal_gqa8_splitk(
     device const float *Q_rot   [[buffer(0)]],
@@ -5387,50 +5335,12 @@ kernel void qsa_attn_causal_gqa8_splitk(
     uint s_hi = (seq_len * (sp_id + 1u)) / n_splits;
     uint head_off = bi * 4096u + h * 256u + lane * 8u;
     device const float4 *qp = (device const float4 *)(Q_rot + head_off);
-    constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
-    float4 o0 = float4(0.0f), o1 = float4(0.0f);
-    float m_max = -INFINITY, l_sum = 0.0f;
-    uint l2 = lane * 2u;
-
-    for (uint base = s_lo; base < s_hi; base += 8u) {
-        uint cnt = min(8u, s_hi - base);
-        if (sg < cnt) {
-            uint t = base + sg;
-            uint kv_off = (t * 2u + hk) * 256u + lane * 8u;
-            device const half4 *kt = (device const half4 *)(K_cache + kv_off);
-            device const half4 *vt = (device const half4 *)(V_cache + kv_off);
-            shK[sg][l2]      = kt[0];
-            shK[sg][l2 + 1u] = kt[1];
-            shV[sg][l2]      = vt[0];
-            shV[sg][l2 + 1u] = vt[1];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc[8];
-        float tile_max = m_max;
-        for (uint k = 0u; k < cnt; ++k) {
-            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
-            sc[k] = s;
-            tile_max = max(tile_max, s);
-        }
-        float exp_old = (l_sum > 0.0f) ? fast::exp2(m_max - tile_max) : 0.0f;
-        l_sum *= exp_old;
-        o0 *= exp_old;
-        o1 *= exp_old;
-        for (uint k = 0u; k < cnt; ++k) {
-            float w = fast::exp2(sc[k] - tile_max);
-            l_sum += w;
-            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
-            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
-        }
-        m_max = tile_max;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
+    QsaPartial p = qsa_gqa8_partial<false>(
+        qp, K_cache, V_cache, nullptr, s_lo, s_hi, hk, sg, lane, shK, shV);
     uint slot = (bi * n_splits + sp_id) * 16u + h;
     device float4 *po = (device float4 *)(part_o + slot * 256u + lane * 8u);
-    po[0] = o0; po[1] = o1;
-    if (lane == 0u) part_ml[slot] = float2(m_max, l_sum);
+    po[0] = p.lo; po[1] = p.hi;
+    if (lane == 0u) part_ml[slot] = float2(p.max_log2, p.sum);
 }
 
 // Merge Split-K partial outputs (m in log2 space!) + apply G_attn sigmoid gate
