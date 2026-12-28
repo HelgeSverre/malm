@@ -24,7 +24,72 @@ priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
     32768u32
 }
 
+priv const DEFAULT_SHARD1_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+priv const DEFAULT_SHARD2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+priv const DEFAULT_MMPROJ_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/mmproj-F16.gguf"
 priv const DEFAULT_DSPINE2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B-DSpine2/Qwen4-35B-A3B-DSpine2-b8-Q4_K.gguf"
+
+priv fn parse_str_arg(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() && !args[i + 1].starts_with("--") {
+            return .Some(args[i + 1].clone())
+        }
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_model_shards(args: Vec<str>) -> (str, str) needs { std.sys.Env } {
+    let s1 = DEFAULT_SHARD1_PATH
+    let s2 = DEFAULT_SHARD2_PATH
+    let model_dir_opt = parse_str_arg(args, "--model-dir")
+    if model_dir_opt is .None {
+        model_dir_opt = std.sys.Env.var_non_empty("MALM_MODEL_DIR")
+    }
+    if model_dir_opt is .Some(dir) {
+        s1 = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        s2 = "$dir/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+    }
+    if std.sys.Env.var_non_empty("MALM_SHARD1") is .Some(p) {
+        s1 = p
+    }
+    if std.sys.Env.var_non_empty("MALM_SHARD2") is .Some(p) {
+        s2 = p
+    }
+    if parse_str_arg(args, "--shard1") is .Some(p) {
+        s1 = p
+    }
+    if parse_str_arg(args, "--shard2") is .Some(p) {
+        s2 = p
+    }
+    (s1, s2)
+}
+
+priv fn resolve_mmproj_path(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
+    if has_flag(args, "--no-vision") {
+        return .None
+    }
+    if std.sys.Env.var_non_empty("MALM_NO_VISION") is .Some(v) {
+        if v == "1" || v == "true" {
+            return .None
+        }
+    }
+    if parse_str_arg(args, "--mmproj") is .Some(p) {
+        return .Some(p)
+    }
+    if std.sys.Env.var_non_empty("MALM_MMPROJ") is .Some(p) {
+        return .Some(p)
+    }
+    .Some(DEFAULT_MMPROJ_PATH)
+}
 
 priv fn resolve_dspine2_path(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
     for i in 0..args.len() {
@@ -112,8 +177,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 run_server_stub(port, name, ws_mb, max_buf_mb)?
                 return
             }
-            let s1 = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
-            let s2 = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+            let (s1, s2) = resolve_model_shards(args)
             provide { IoSys, Qwen4Sys } {
                 let tok = load_tokenizer_from_gguf_file(s1) catch {
                     GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
@@ -156,6 +220,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 defer qwen4_engine_destroy(move eng)
                 if !dspine_msg.is_empty() {
                     std.sys.Stdio.write_out(dspine_msg)?
+                }
+                if resolve_mmproj_path(args) is .Some(mp) {
+                    if qwen4_engine_attach_vision(eng, mp) {
+                        std.sys.Stdio.write_out("malm: attached Qwen4 Vision Encoder (mmproj-F16, 3D IMROPE) from $mp\n")?
+                    }
                 }
                 let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
                 let cache_mib = cache_bytes / (1024u64 * 1024u64)

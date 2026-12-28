@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img src="assets/badge-blood.svg" alt="Blood 0.0.25" /></a>
   <a href="https://huggingface.co/Qwen"><img src="https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white" alt="Qwen4-35B-A3B" /></a>
-  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20146%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 146 kernels" /></a>
+  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20157%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 157 kernels" /></a>
   <a href="docs/benchmarks/2026-12-28-malm-sprint-n-o-fp16-indexer-and-dspine2.md"><img src="https://img.shields.io/badge/decode-140%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode up to 140 tok/s" /></a>
   <a href="docs/benchmarks/2026-12-28-malm-sprint-n-o-fp16-indexer-and-dspine2.md"><img src="https://img.shields.io/badge/prefill-600%2B%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 600+ tok/s" /></a>
   <a href="#techniques"><img src="https://img.shields.io/badge/context-32K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 32K QSA" /></a>
@@ -13,9 +13,9 @@
 
 Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard split GGUF), built specifically around the unified memory hierarchy, NVMe SSD, and Metal 3 GPU of an **Apple M2 Max (38-core GPU, 32 GB LPDDR5 @ 400 GB/s)**.
 
-- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **146 hand-written Metal 3.1 compute shaders** (`metal/`)
-- **Target architecture:** Qwen4-35B-A3B (40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention with Lightning Indexer, 256-expert MoE / 8+1 active, 4-stream Hyper-Connections, 20.5B NVMe-paged Engram PLE table, embedded `blk.40` native MTP head)
-- **Interfaces:** Local OpenAI-compatible HTTP/SSE API (`127.0.0.1:7420`), native Qwen4 XML tool calling, reasoning effort controls, and a native Swift macOS menubar & chat app (`Malm.app`)
+- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **157 hand-written Metal 3.1 compute shaders** (`metal/`)
+- **Target architecture:** Qwen4-35B-A3B (40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention with Lightning Indexer, 256-expert MoE / 8+1 active, 4-stream Hyper-Connections, 20.5B NVMe-paged Engram PLE table, embedded `blk.40` native MTP head, native Qwen3-VL ViT + 3D Interleaved M-RoPE vision)
+- **Interfaces:** Local OpenAI-compatible HTTP/SSE API (`127.0.0.1:7420`), native Qwen4 XML tool calling, multimodal image input (`mmproj-F16.gguf`), reasoning effort controls, and a native Swift macOS menubar & chat app (`Malm.app`)
 
 ---
 
@@ -60,6 +60,7 @@ See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-
 | **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with unrolled tiles, Split-K & opt-in `Q8_0` KV | `metal/kernels.metal`, `metal/qsa_splitk.h` | Lossless FP16 default (`MALM_KV_Q8=1` saves **330 MiB** GPU RAM + `-46.9%` prefix snapshots, `+11%` sparse decode) |
 | **Engram Paging** | Async 8-thread P-core QoS `F_NOCACHE` NVMe pager + NEON `vqtbl1q_s8` + LFU-LRU cache | `metal/engram.c` | `3.27×` faster NEON dequant; `0% → 85.4%` hot n-gram survival across 18K cold prefill scans |
 | **Multi-Session Cache** | 6-slot LRU pageable CPU prefix cache + incremental delta-copy + `is_sys_anchor` | `metal/qwen4_engine.m` | `6.6×–8.0×` faster turn saves (`80×–247×` less memcpy), instant interleaved `pi`/`opencode` switching |
+| **Multimodal Vision** | Native Metal 3.1 Qwen3-VL ViT + `qwen3vl_merger` + 3D Interleaved M-RoPE (`[11, 11, 10]`) | `metal/vision.m`, `metal/vision_kernels.metal` | Zero-copy `RO` `mmproj-F16.gguf` (0 MiB wired RAM when idle), `0.99999997` FP32 parity, 8-slot image embedding LRU cache + multimodal prefix cache |
 | **Streaming & API** | Stateful `StreamUtf8Decoder` + native Qwen4 XML tool-call parser | `tokenizer.blood`, `server.blood` | Zero split-emoji UTF-8 corruption; schema-typed OpenAI `delta.tool_calls` streaming |
 
 ---
@@ -67,6 +68,7 @@ See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-
 ## Features
 
 - **OpenAI-compatible HTTP & SSE server** (`127.0.0.1:7420`) with `stream: true/false`, `usage`, `temperature`, `top_p`, `top_k`, `seed`, `max_tokens` / `max_completion_tokens`.
+- **Native Vision (`mmproj-F16.gguf`)** — accepts OpenAI `image_url`, Responses `input_image`, and Anthropic `image.source` (`data:image/...;base64,...` or local `file://` paths) with dynamic resolution (`smart_resize`), exact 3D Interleaved M-RoPE, and cached multi-turn image follow-ups.
 - **Native Qwen4 Tool Calling** — injects OpenAI `tools` definitions into `<tools>`, formats prior assistant `tool_calls` in Qwen4 XML, and streams `<tool_call>` blocks as standard OpenAI `delta.tool_calls` with `finish_reason: "tool_calls"`.
 - **Thinking / Reasoning Controls** — maps `reasoning_effort` (`off`, `minimal`, `low`, `medium`, `high`, `max`) and separates `<think>...</think>` into `reasoning_content`.
 - **Multi-Session Prefix Reuse** — seamlessly alternates between multiple local coding agents (`pi`, `opencode`, `Malm.app`) without re-prefilling 18K system prompts.
@@ -80,6 +82,7 @@ See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-
 
 ```sh
 just fetch-model          # download Qwen4-35B-A3B UD-IQ4_XS (2 shards) + MTP into models/
+just fetch-mmproj         # download mmproj-F16.gguf (858 MiB) for native vision support
 just app-release-build    # compile Metal 3.1 shaders + opt-3 Blood binary + release Malm.app
 open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 ```
@@ -97,11 +100,12 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `just dev` | Build and open debug `dist/Malm.app` |
 | `just inspect <gguf...>` | Print GGUF metadata, quant breakdown, and M2 Max slab plan |
 | `just fetch-model [quant]` | Download split GGUF model files from Hugging Face into `models/` |
+| `just fetch-mmproj` | Download `mmproj-F16.gguf` (`858 MiB`) from Hugging Face for native vision |
 | `just fetch-dspine2` / `just convert-dspine2` | Download `tencent/Qwen4-35B-A3B-DSpine2-b8` and convert to `319.7 MiB` `Q4_K` GGUF v3 |
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` + `blood lint` |
-| `just test` | Run the Blood test suite (`17` tests) |
-| `just test-qsa` | Run white-box Metal tests (MTP, QSA FP16/Q8\_0, ReplaySSM GDN, Certified LM, DSpine2 kernels/taps, `MTLBinaryArchive`) without model files |
+| `just test` | Run the Blood test suite (`18` tests) |
+| `just test-qsa` | Run white-box Metal tests (MTP, QSA FP16/Q8\_0, ReplaySSM GDN, Certified LM, DSpine2 kernels/taps, Vision IMROPE, `MTLBinaryArchive`) without model files |
 | `just bench-qsa <baseline.metallib>` | Compare 108 attention workloads against the shader library from `0492a78` |
 | `tools/bench-qsa.sh <baseline-dir> target` | Compare two release builds on identical prompts and verify generated text |
 | `just package` / `just release` | Sign (and optionally notarize) `Malm.app` with Developer ID |
@@ -110,7 +114,7 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 
 ```sh
 ./target/malm-release                                  # Metal device info + compute self-check
-./target/malm-release serve --port 7420 --ctx 32768    # OpenAI HTTP/SSE server (add --stub or --dspine [path])
+./target/malm-release serve --port 7420 --ctx 32768    # OpenAI HTTP/SSE server (also --shard1/--shard2/--model-dir/--mmproj/--no-vision/--dspine/--stub)
 ./target/malm-release generate <shard1> <shard2> <prompt> [max_tokens] [--dspine [path]]
 ./target/malm-release load-check <shard1>              # measure zero-copy mmap + residency load time
 ./target/malm-release inspect <gguf...>                # inspect GGUF headers & slab layout
@@ -145,6 +149,9 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `MALM_DRAFT_FULL_VOCAB` | `0` | Set `1` to use full 248K `Q6_K` LM head for drafting instead of `Q4_0` shortlist |
 | `MALM_ENGRAM_CACHED` | `0` | Set `1` to let Engram `pread` use macOS page cache instead of `F_NOCACHE` |
 | `MALM_USE_MMAP` | `1` | Set `0` to fall back to `F_NOCACHE pread` into anonymous Metal slabs |
+| `MALM_MODEL_DIR` / `MALM_SHARD1` / `MALM_SHARD2` | default `models/` | Override split GGUF paths (e.g. swap in `Qwen4-35B-A3B-Uncensored` or another quant) |
+| `MALM_MMPROJ` / `MALM_NO_VISION` | default `mmproj-F16.gguf` | Override vision projector GGUF path, or set `MALM_NO_VISION=1` to disable vision |
+| `MALM_VISION_MAX_PIXELS` | `589824` (`768²`) | Max resized image pixels (`smart_resize` to multiples of 32; lower = faster ViT) |
 | `MALM_GPU_TIME` / `MALM_SPEC_PROFILE` / `MALM_PREFIX_DEBUG` | unset | Per-CB GPU timing, per-round MTP breakdown, and prefix cache hit logs |
 
 ---
@@ -174,7 +181,7 @@ Add `malm` as an `openai-completions` provider in `~/.pi/agent/models.json`:
           "id": "qwen4-35b-a3b",
           "contextWindow": 32768,
           "maxTokens": 8192,
-          "input": ["text"],
+          "input": ["text", "image"],
           "reasoning": true
         }
       ]
@@ -202,7 +209,12 @@ Add `malm` under `"provider"` in `~/.config/opencode/opencode.json`:
       "models": {
         "qwen4-35b-a3b": {
           "name": "Qwen4 35B-A3B (Malm)",
+          "attachment": true,
           "reasoning": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
           "limit": {
             "context": 65536,
             "output": 8192
@@ -237,7 +249,7 @@ Point any OpenAI-compatible tool (Cursor, Continue, Aider, Python `openai` SDK) 
 ## Layout
 
 - `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `weights.blood`, `engine.blood`, `metal.blood`, `io.blood` — Blood engine host, GGUF loader, BPE + streaming UTF-8 tokenizer, OpenAI HTTP/SSE server, and tool-call parser
-- `metal/` — 146 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
+- `metal/` — 157 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal` + `vision_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.m`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
 - `app/` — Native Swift macOS menubar monitor & chat app (`no.helgesverre.malm`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and standardized benchmarks (`docs/benchmarks/`)
 - `tools/` — App bundling, signing, notarization, benchmark runners, and `convert_dspine2.py` (`DSpine2-b8` → `Q4_K` GGUF converter)

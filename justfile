@@ -81,6 +81,14 @@ fetch-model quant="UD-IQ4_XS":
       --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" \
       --local-dir models/Qwen4-35B-A3B
 
+# Download Qwen4-35B-A3B vision projector (mmproj-F16.gguf, 858 MiB) into models/.
+[group('models')]
+fetch-mmproj:
+    mkdir -p models/Qwen4-35B-A3B
+    huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
+      --include "mmproj-F16.gguf" \
+      --local-dir models/Qwen4-35B-A3B
+
 # Download Tencent Qwen4-35B-A3B-DSpine2-b8 drafter (BF16 safetensors) into models/.
 [group('models')]
 fetch-dspine2:
@@ -136,7 +144,7 @@ uninstall:
 # Compare Metal QSA paths with the per-head reference using synthetic weights.
 [group('test')]
 @test-qsa: metal
-    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c -framework Foundation -framework Metal -o target/test-qsa
+    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -o target/test-qsa
     ./target/test-qsa
 
 # ── bench ─────────────────────────────────────────────────────────────

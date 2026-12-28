@@ -36,6 +36,17 @@ priv extern service Qwen4Sys {
     fn tool_jump_stats(eng: u64, mut rounds: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_tool_jump_stats"
     fn attach_dspine2(eng: u64, dspine_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dspine2"
     fn has_dspine2(eng: u64) -> u32 = "malm_qwen4_has_dspine2"
+    fn attach_vision(eng: u64, mmproj_path: [u8]) -> u32 = "malm_qwen4_attach_vision"
+    fn has_vision(eng: u64) -> u32 = "malm_qwen4_has_vision"
+    fn prefill_multimodal(
+        eng: u64,
+        tokens: [u32],
+        sys_prefix_len: u32,
+        img_urls_packed: [u8],
+        img_url_lens: [u32],
+        compute_last_logits: u32,
+        mut final_kv_len: u32
+    ) -> u32 = "malm_qwen4_prefill_multimodal"
 }
 
 pub linear struct Qwen4EngineHandle {
@@ -305,6 +316,46 @@ pub fn qwen4_engine_attach_dspine2(eng: Qwen4EngineHandle, weights: LoadedWeight
 
 pub fn qwen4_engine_has_dspine2(eng: Qwen4EngineHandle) -> bool needs { Qwen4Sys } {
     Qwen4Sys.has_dspine2(eng.handle) != 0u32
+}
+
+pub fn qwen4_engine_attach_vision(eng: Qwen4EngineHandle, mmproj_path: str) -> bool needs { Qwen4Sys } {
+    let pb: [u8] = mmproj_path
+    Qwen4Sys.attach_vision(eng.handle, pb) != 0u32
+}
+
+pub fn qwen4_engine_has_vision(eng: Qwen4EngineHandle) -> bool needs { Qwen4Sys } {
+    Qwen4Sys.has_vision(eng.handle) != 0u32
+}
+
+pub fn qwen4_engine_prefill_multimodal(
+    eng: Qwen4EngineHandle,
+    tokens: Vec<u32>,
+    sys_prefix_len: u32,
+    image_urls: Vec<str>,
+    compute_last_logits: bool
+) -> (u32, u32) needs { Qwen4Sys } {
+    let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
+    if image_urls.len() == 0 {
+        let next = Qwen4Sys.prefill_cached_ex(eng.handle, tokens, sys_prefix_len, flag)
+        return (next, tokens.len().to_u32())
+    }
+    let total_bytes: u64 = 0
+    for u in image_urls {
+        let ub: [u8] = u
+        total_bytes += ub.len()
+    }
+    let packed = Vec.with_capacity<u8>(total_bytes)
+    let lens = Vec.with_capacity<u32>(image_urls.len())
+    for u in image_urls {
+        let ub: [u8] = u
+        lens.push(ub.len().to_u32())
+        for i in 0..ub.len() {
+            packed.push(ub[i])
+        }
+    }
+    let final_kv_len: u32 = 0u32
+    let next = Qwen4Sys.prefill_multimodal(eng.handle, tokens, sys_prefix_len, packed, lens, flag, mut final_kv_len)
+    (next, final_kv_len)
 }
 
 pub fn qwen4_engine_create(

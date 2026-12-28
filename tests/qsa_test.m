@@ -1913,6 +1913,168 @@ static void test_dspine2_kernels(MalmQwen4Engine *e) {
     }
 }
 
+static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
+    id<MTLDevice> dev = e->device;
+    id<MTLLibrary> lib = e->lib;
+    id<MTLCommandQueue> q = e->queue;
+
+    // 1. embed_override_hc4_batch: overwrites all 4 HC streams ONLY for is_img[bi] != 0
+    {
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"embed_override_hc4_batch");
+        assert(pso);
+        const uint32_t B = 4u;
+        id<MTLBuffer> bR   = alloc_shared(dev, B * 8192u * sizeof(float));
+        id<MTLBuffer> bImg = alloc_shared(dev, B * 2048u * sizeof(float));
+        id<MTLBuffer> bFlg = alloc_shared(dev, B * sizeof(uint8_t));
+        float   *rp = bR.contents;
+        float   *ip = bImg.contents;
+        uint8_t *fp = bFlg.contents;
+        for (uint32_t i = 0; i < B * 8192u; ++i) rp[i] = 100.0f + (float)(i % 97u);
+        for (uint32_t bi = 0; bi < B; ++bi) {
+            fp[bi] = (bi == 1u || bi == 2u) ? 1u : 0u;
+            for (uint32_t d = 0; d < 2048u; ++d) ip[bi * 2048u + d] = -3.0f - (float)bi - (float)d * 0.001f;
+        }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bR   offset:0 atIndex:0];
+        [enc setBuffer:bImg offset:0 atIndex:1];
+        [enc setBuffer:bFlg offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        for (uint32_t bi = 0; bi < B; ++bi) {
+            for (uint32_t s = 0; s < 4u; ++s) {
+                for (uint32_t d = 0; d < 2048u; ++d) {
+                    float got = rp[bi * 8192u + s * 2048u + d];
+                    float exp = fp[bi] ? ip[bi * 2048u + d] : (100.0f + (float)((bi * 8192u + s * 2048u + d) % 97u));
+                    assert(fabsf(got - exp) < 1e-6f);
+                }
+            }
+        }
+    }
+
+    // 2. qsa_qknorm_rope_kvstore_mrope_batch: exact [11, 11, 10] IMROPE + shifted post-image RoPE
+    {
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"qsa_qknorm_rope_kvstore_mrope_batch");
+        assert(pso);
+        const uint32_t B = 4u;
+        const uint32_t max_ctx = 64u;
+        id<MTLBuffer> bQ  = alloc_shared(dev, B * 8192u * sizeof(float));
+        id<MTLBuffer> bK  = alloc_shared(dev, B * 512u  * sizeof(float));
+        id<MTLBuffer> bV  = alloc_shared(dev, B * 512u  * sizeof(float));
+        id<MTLBuffer> bWq = alloc_shared(dev, 256u * sizeof(float));
+        id<MTLBuffer> bWk = alloc_shared(dev, 256u * sizeof(float));
+        id<MTLBuffer> bQo = alloc_shared(dev, B * 4096u * sizeof(float));
+        id<MTLBuffer> bGo = alloc_shared(dev, B * 4096u * sizeof(float));
+        id<MTLBuffer> bKc = alloc_shared(dev, max_ctx * 512u * sizeof(__fp16));
+        id<MTLBuffer> bVc = alloc_shared(dev, max_ctx * 512u * sizeof(__fp16));
+        id<MTLBuffer> bMp = alloc_shared(dev, B * 4u * sizeof(int32_t));
+
+        srand(909);
+        float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents;
+        float *wqp = bWq.contents, *wkp = bWk.contents;
+        for (uint32_t i = 0; i < B * 8192u; ++i) qp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
+        for (uint32_t i = 0; i < B * 512u; ++i)  { kp[i] = 2.f * rand() / (float)RAND_MAX - 1.f; vp[i] = 2.f * rand() / (float)RAND_MAX - 1.f; }
+        for (uint32_t i = 0; i < 256u; ++i) { wqp[i] = 0.8f + 0.4f * (float)i / 256.f; wkp[i] = 1.1f - 0.3f * (float)i / 256.f; }
+
+        // Test 2x2 image starting at rope=5, kv=10..13 -> coords (5,5,5,10), (5,5,6,11), (5,6,5,12), (5,6,6,13)
+        int32_t coords[16] = {
+            5, 5, 5, 10,
+            5, 5, 6, 11,
+            5, 6, 5, 12,
+            5, 6, 6, 13
+        };
+        memcpy(bMp.contents, coords, sizeof(coords));
+        int32_t cfg[4] = { 1, 0, 0, 0 };
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bQ  offset:0 atIndex:0];
+        [enc setBuffer:bK  offset:0 atIndex:1];
+        [enc setBuffer:bV  offset:0 atIndex:2];
+        [enc setBuffer:bWq offset:0 atIndex:3];
+        [enc setBuffer:bWk offset:0 atIndex:4];
+        [enc setBuffer:bQo offset:0 atIndex:5];
+        [enc setBuffer:bGo offset:0 atIndex:6];
+        [enc setBuffer:bKc offset:0 atIndex:7];
+        [enc setBuffer:bVc offset:0 atIndex:8];
+        [enc setBuffer:bMp offset:0 atIndex:9];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+
+        const float *qout = bQo.contents;
+        const __fp16 *kcache = bKc.contents;
+        for (uint32_t bi = 0; bi < B; ++bi) {
+            int32_t pt = coords[bi * 4 + 0], ph = coords[bi * 4 + 1], pw = coords[bi * 4 + 2], kv = coords[bi * 4 + 3];
+            // Verify head 0 Q IMROPE [11, 11, 10]
+            const float *qh = qp + bi * 8192u;
+            float ss = 0.0f;
+            for (uint32_t i = 0; i < 256u; ++i) ss += qh[i] * qh[i];
+            float inv = 1.0f / sqrtf(ss / 256.0f + 1e-6f);
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                uint32_t m = lane % 3u;
+                int32_t rp = (m == 1u) ? ph : ((m == 2u && lane < 30u) ? pw : pt);
+                float freq = powf(10000000.0f, -((float)(2u * lane)) / 64.0f);
+                float th = (float)rp * freq;
+                float c = cosf(th), s = sinf(th);
+                float x0 = qh[lane] * inv * wqp[lane];
+                float x1 = qh[lane + 32u] * inv * wqp[lane + 32u];
+                assert(fabsf(qout[bi * 4096u + lane] - (x0 * c - x1 * s)) < 1e-5f);
+                assert(fabsf(qout[bi * 4096u + lane + 32u] - (x0 * s + x1 * c)) < 1e-5f);
+            }
+            // Verify K written to exact kv slot (10..13), NOT rope slot (5..6)!
+            const float *kh = kp + bi * 512u;
+            float kss = 0.0f;
+            for (uint32_t i = 0; i < 256u; ++i) kss += kh[i] * kh[i];
+            float kinv = 1.0f / sqrtf(kss / 256.0f + 1e-6f);
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                uint32_t m = lane % 3u;
+                int32_t rp = (m == 1u) ? ph : ((m == 2u && lane < 30u) ? pw : pt);
+                float freq = powf(10000000.0f, -((float)(2u * lane)) / 64.0f);
+                float th = (float)rp * freq;
+                float c = cosf(th), s = sinf(th);
+                float x0 = kh[lane] * kinv * wkp[lane];
+                float x1 = kh[lane + 32u] * kinv * wkp[lane + 32u];
+                assert(fabsf((float)kcache[kv * 512u + lane] - (x0 * c - x1 * s)) < 2e-3f);
+                assert(fabsf((float)kcache[kv * 512u + lane + 32u] - (x0 * s + x1 * c)) < 2e-3f);
+            }
+        }
+
+        // Test shifted 1D post-image mode: cfg=(0, rope0=7, kv0=14, 0) for B=1
+        int32_t cfg_post[4] = { 0, 7, 14, 0 };
+        cb = [q commandBuffer];
+        enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bQ  offset:0 atIndex:0];
+        [enc setBuffer:bK  offset:0 atIndex:1];
+        [enc setBuffer:bV  offset:0 atIndex:2];
+        [enc setBuffer:bWq offset:0 atIndex:3];
+        [enc setBuffer:bWk offset:0 atIndex:4];
+        [enc setBuffer:bQo offset:0 atIndex:5];
+        [enc setBuffer:bGo offset:0 atIndex:6];
+        [enc setBuffer:bKc offset:0 atIndex:7];
+        [enc setBuffer:bVc offset:0 atIndex:8];
+        [enc setBuffer:bMp offset:0 atIndex:9];
+        [enc setBytes:cfg_post length:sizeof(cfg_post) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+        const float *qh0 = qp;
+        float ss0 = 0.0f;
+        for (uint32_t i = 0; i < 256u; ++i) ss0 += qh0[i] * qh0[i];
+        float inv0 = 1.0f / sqrtf(ss0 / 256.0f + 1e-6f);
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            float th = 7.0f * powf(10000000.0f, -((float)(2u * lane)) / 64.0f);
+            float c = cosf(th), s = sinf(th);
+            float x0 = qh0[lane] * inv0 * wqp[lane];
+            float x1 = qh0[lane + 32u] * inv0 * wqp[lane + 32u];
+            assert(fabsf(qout[lane] - (x0 * c - x1 * s)) < 1e-5f);
+            assert(fabsf(qout[lane + 32u] - (x0 * s + x1 * c)) < 1e-5f);
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -1994,6 +2156,7 @@ int main(void) {
         test_certified_lm_head(e);
         test_dspine2_taps_and_prefix(e);
         test_dspine2_kernels(e);
+        test_vision_mrope_and_override(e);
 
         srand(42);
         for (size_t i = 0; i < rows * 4096; i++) {

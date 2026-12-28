@@ -4,6 +4,7 @@
 #include "engram.h"
 #include "qsa_splitk.h"
 #include "sam_draft.h"
+#include "vision.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,6 +70,8 @@ typedef struct {
     uint32_t  cap;             // Allocated token capacity (rounded up to 256-token chunks)
     uint32_t  mtp_ready;
     uint32_t  is_sys_anchor;
+    int32_t   rope_pos_delta;
+    uint64_t  img_sig;
     uint64_t  last_used;
     size_t    bytes_used;
     int32_t   engram[2];
@@ -390,6 +393,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     // Multi-session LRU prefix cache (pageable CPU RAM, 0 MiB Metal GPU wired!)
     uint32_t      *live_tokens;      // [max_ctx]
     uint32_t       live_len;
+    uint64_t       live_img_sig;     // 0 for text-only; FNV-1a of image spans for multimodal
     MalmPrefixSlot prefix_slots[MALM_PREFIX_SLOTS];
     uint64_t       prefix_lru_tick;
     size_t         prefix_cache_bytes;
@@ -537,6 +541,22 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_dsp_tail_q6k_gather_dot;
     id<MTLComputePipelineState> p_dsp_tail_argmax_conf;
     id<MTLComputePipelineState> p_dsp_copy_f32;
+
+    // Sprint P: Native Metal 3.1 Vision Encoder (mmproj-F16.gguf) + 3D IMROPE state
+    uint64_t       vision_handle;
+    int32_t        rope_pos_delta;       // current (rope_pos - kv_pos) after images (0 for text-only)
+    uint32_t       mrope_active;         // 1 during multimodal prefill chunk
+    uint32_t       img_override_active;  // 1 when current chunk contains >= 1 image token
+    id<MTLBuffer>  b_img_embd;           // [MALM_MAX_BATCH, 2048] FP32
+    id<MTLBuffer>  b_img_is_img;         // [MALM_MAX_BATCH] uint8_t
+    id<MTLBuffer>  b_mrope_pos;          // [MALM_MAX_BATCH] int4 (pos_t, pos_h, pos_w, kv_pos)
+    id<MTLBuffer>  b_mrope_blk_pos;      // [MALM_MAX_BATCH / 4 + 2] int4 for QSA indexer pooling
+    id<MTLComputePipelineState> p_embed_override_hc4_b;
+    id<MTLComputePipelineState> p_mtp_override_eh_cat_b;
+    id<MTLComputePipelineState> p_qsa_qknorm_rope_mrope_b;
+    id<MTLComputePipelineState> p_qsa_qknorm_rope_mrope_b_q8;
+    id<MTLComputePipelineState> p_qsa_idx_qk_mrope_b;
+    id<MTLComputePipelineState> p_qsa_idx_pool_mrope;
 }
 @end
 
@@ -588,6 +608,10 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
     if (engram) {
         malm_engram_destroy(engram);
         engram = NULL;
+    }
+    if (vision_handle) {
+        malm_vision_destroy(vision_handle);
+        vision_handle = 0u;
     }
 }
 @end
@@ -1234,16 +1258,32 @@ static void encode_qsa_indexer_update(
     enc_barrier(enc);
 
     // Group 0 rotates Q. Group 1 scatters K for the wraparound case.
+    const uint32_t use_mrope = ((e->mrope_active || e->rope_pos_delta != 0) &&
+                                e->p_qsa_idx_qk_mrope_b != nil) ? 1u : 0u;
     if (need_q_rot || wraps) {
-        [enc setComputePipelineState:e->p_qsa_idx_qk_b];
-        [enc setBuffer:e->b_idx_q_raw       offset:0 atIndex:0];
-        [enc setBuffer:e->b_idx_k_raw_tmp   offset:0 atIndex:1];
-        [enc setBuffer:e->slabs[L[22].slab_idx] offset:L[22].offset atIndex:2];
-        [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:3];
-        [enc setBuffer:e->b_idx_q_rot       offset:0 atIndex:4];
-        [enc setBuffer:e->b_idx_k_raw_cache offset:k_raw_off atIndex:5];
-        [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:6];
-        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
+        if (use_mrope) {
+            int32_t cfg[4] = { (int32_t)e->mrope_active, (int32_t)pos0 + e->rope_pos_delta, (int32_t)pos0, 0 };
+            [enc setComputePipelineState:e->p_qsa_idx_qk_mrope_b];
+            [enc setBuffer:e->b_idx_q_raw       offset:0 atIndex:0];
+            [enc setBuffer:e->b_idx_k_raw_tmp   offset:0 atIndex:1];
+            [enc setBuffer:e->slabs[L[22].slab_idx] offset:L[22].offset atIndex:2];
+            [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:3];
+            [enc setBuffer:e->b_idx_q_rot       offset:0 atIndex:4];
+            [enc setBuffer:e->b_idx_k_raw_cache offset:k_raw_off atIndex:5];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:6];
+            [enc setBuffer:e->b_mrope_pos       offset:0 atIndex:7];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:8];
+        } else {
+            [enc setComputePipelineState:e->p_qsa_idx_qk_b];
+            [enc setBuffer:e->b_idx_q_raw       offset:0 atIndex:0];
+            [enc setBuffer:e->b_idx_k_raw_tmp   offset:0 atIndex:1];
+            [enc setBuffer:e->slabs[L[22].slab_idx] offset:L[22].offset atIndex:2];
+            [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:3];
+            [enc setBuffer:e->b_idx_q_rot       offset:0 atIndex:4];
+            [enc setBuffer:e->b_idx_k_raw_cache offset:k_raw_off atIndex:5];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:6];
+            [enc setBytes:&pos0 length:sizeof(pos0) atIndex:7];
+        }
         [enc dispatchThreadgroups:MTLSizeMake(wraps ? 2 : 1, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         // Only scattered K needs to finish before pooling. Otherwise Q
         // rotation and K pooling can run concurrently on separate buffers.
@@ -1255,11 +1295,21 @@ static void encode_qsa_indexer_update(
     uint32_t total_complete = (pos0 + B) >> 2;
     if (total_complete > first_b) {
         uint32_t n_pool = total_complete - first_b;
-        [enc setComputePipelineState:e->p_qsa_idx_pool];
-        [enc setBuffer:e->b_idx_k_raw_cache  offset:k_raw_off atIndex:0];
-        [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:1];
-        [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:2];
-        [enc setBytes:&first_b length:sizeof(first_b) atIndex:3];
+        if (use_mrope && e->p_qsa_idx_pool_mrope != nil) {
+            int32_t pcfg[4] = { (int32_t)e->mrope_active, e->rope_pos_delta, (int32_t)first_b, 0 };
+            [enc setComputePipelineState:e->p_qsa_idx_pool_mrope];
+            [enc setBuffer:e->b_idx_k_raw_cache  offset:k_raw_off atIndex:0];
+            [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:1];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:2];
+            [enc setBuffer:e->b_mrope_blk_pos    offset:0 atIndex:3];
+            [enc setBytes:pcfg length:sizeof(pcfg) atIndex:4];
+        } else {
+            [enc setComputePipelineState:e->p_qsa_idx_pool];
+            [enc setBuffer:e->b_idx_k_raw_cache  offset:k_raw_off atIndex:0];
+            [enc setBuffer:e->slabs[L[23].slab_idx] offset:L[23].offset atIndex:1];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:2];
+            [enc setBytes:&first_b length:sizeof(first_b) atIndex:3];
+        }
         [enc dispatchThreadgroups:MTLSizeMake(n_pool, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (total_complete > first_b || (need_q_rot && !wraps)) enc_barrier(enc);
@@ -1286,7 +1336,41 @@ static void encode_qsa_qknorm_rope_kvstore(
     uint32_t B,
     uint32_t is_batch
 ) {
-    if (e->kv_q8) {
+    const uint32_t use_mrope = ((e->mrope_active || e->rope_pos_delta != 0) &&
+                                e->p_qsa_qknorm_rope_mrope_b != nil &&
+                                e->p_qsa_qknorm_rope_mrope_b_q8 != nil) ? 1u : 0u;
+    if (use_mrope) {
+        int32_t cfg[4] = { (int32_t)e->mrope_active, (int32_t)pos0 + e->rope_pos_delta, (int32_t)pos0, 0 };
+        if (e->kv_q8) {
+            [enc setComputePipelineState:e->p_qsa_qknorm_rope_mrope_b_q8];
+            [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+            [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+            [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+            [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+            [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:9];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:10];
+            [enc setBuffer:e->b_mrope_pos offset:0 atIndex:11];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:12];
+        } else {
+            [enc setComputePipelineState:e->p_qsa_qknorm_rope_mrope_b];
+            [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+            [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+            [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+            [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+            [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+            [enc setBuffer:e->b_mrope_pos offset:0 atIndex:9];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+        }
+    } else if (e->kv_q8) {
         [enc setComputePipelineState:is_batch ? e->p_qsa_qknorm_rope_b_q8 : e->p_qsa_qknorm_rope_q8];
         [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
         [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
@@ -2312,6 +2396,18 @@ uint64_t malm_qwen4_create(
             e->p_gemm_q4_k_sg8 = [e->device newComputePipelineStateWithFunction:fn_q4k_sg8 error:&q4err];
         }
 
+        // Sprint P: Opportunistically load multimodal / 3D IMROPE PSOs + tiny scratch buffers (~2 MiB)
+        e->p_embed_override_hc4_b       = make_pso(e->device, lib, @"embed_override_hc4_batch");
+        e->p_mtp_override_eh_cat_b      = make_pso(e->device, lib, @"mtp_override_eh_cat_batch");
+        e->p_qsa_qknorm_rope_mrope_b    = make_pso(e->device, lib, @"qsa_qknorm_rope_kvstore_mrope_batch");
+        e->p_qsa_qknorm_rope_mrope_b_q8 = make_pso(e->device, lib, @"qsa_qknorm_rope_kvstore_mrope_batch_q8");
+        e->p_qsa_idx_qk_mrope_b         = make_pso(e->device, lib, @"qsa_indexer_qk_pool_mrope_batch");
+        e->p_qsa_idx_pool_mrope         = make_pso(e->device, lib, @"qsa_indexer_pool_blocks_mrope");
+        e->b_img_embd      = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 2048ULL * sizeof(float));
+        e->b_img_is_img    = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * sizeof(uint8_t));
+        e->b_mrope_pos     = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 4ULL * sizeof(int32_t));
+        e->b_mrope_blk_pos = alloc_shared(e->device, (size_t)(MALM_MAX_BATCH / 4u + 2u) * 4ULL * sizeof(int32_t));
+
         return (uint64_t)(uintptr_t)(__bridge_retained void *)e;
     }
 }
@@ -2356,6 +2452,43 @@ uint32_t malm_qwen4_has_dspine2(uint64_t eng_handle) {
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         return e->has_dspine2 ? 1u : 0u;
+    }
+}
+
+uint32_t malm_qwen4_attach_vision(uint64_t eng_handle, const uint8_t *mmproj_path, uint64_t mmproj_path_len) {
+    if (!eng_handle || !mmproj_path || mmproj_path_len == 0) return 0u;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (!e->p_embed_override_hc4_b || !e->p_qsa_qknorm_rope_mrope_b || !e->p_qsa_qknorm_rope_mrope_b_q8) {
+            fprintf(stderr, "malm_qwen4: vision IMROPE Metal pipelines unavailable\n");
+            return 0u;
+        }
+        char path_buf[2048];
+        if (mmproj_path_len >= sizeof(path_buf)) return 0u;
+        memcpy(path_buf, mmproj_path, (size_t)mmproj_path_len);
+        path_buf[mmproj_path_len] = '\0';
+
+        if (e->vision_handle) {
+            malm_vision_destroy(e->vision_handle);
+            e->vision_handle = 0u;
+        }
+        uint64_t vh = malm_vision_create(
+            (uint64_t)(uintptr_t)(__bridge void *)e->device,
+            (__bridge void *)e->lib,
+            (__bridge void *)e->queue,
+            path_buf
+        );
+        if (!vh) return 0u;
+        e->vision_handle = vh;
+        return 1u;
+    }
+}
+
+uint32_t malm_qwen4_has_vision(uint64_t eng_handle) {
+    if (!eng_handle) return 0u;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        return e->vision_handle ? 1u : 0u;
     }
 }
 
@@ -2406,6 +2539,10 @@ static void reset_live_state(MalmQwen4Engine *e) {
     e->mtp_ready = 0u;
     e->last_cb_error = 0u;
     e->live_len = 0u;
+    e->live_img_sig = 0u;
+    e->rope_pos_delta = 0;
+    e->mrope_active = 0u;
+    e->img_override_active = 0u;
     dspine2_reset_live_taps(e);
     sync_draft_history_reset(e);
 }
@@ -3822,6 +3959,15 @@ static void run_trunk_batch_internal(
     [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     enc_barrier(enc);
 
+    if (e->img_override_active && e->p_embed_override_hc4_b != nil) {
+        [enc setComputePipelineState:e->p_embed_override_hc4_b];
+        [enc setBuffer:e->b_R          offset:0 atIndex:0];
+        [enc setBuffer:e->b_img_embd   offset:0 atIndex:1];
+        [enc setBuffer:e->b_img_is_img offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+    }
+
     encode_layer_body_batch(e, &cb, &enc, 0u, 0u, 0u, pos0, B, 0u, 0u, e->refs[1], save_spec_replay);
     [enc endEncoding];
 
@@ -3986,6 +4132,16 @@ static void encode_mtp_kv_catchup_batch_in_cb(
     [enc setBuffer:e->b_mtp_eh_cat                offset:0                  atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     enc_barrier(enc);
+
+    if (e->img_override_active && e->p_mtp_override_eh_cat_b != nil) {
+        [enc setComputePipelineState:e->p_mtp_override_eh_cat_b];
+        [enc setBuffer:e->b_mtp_eh_cat                offset:0                  atIndex:0];
+        [enc setBuffer:e->b_img_embd                  offset:0                  atIndex:1];
+        [enc setBuffer:e->b_img_is_img                offset:0                  atIndex:2];
+        [enc setBuffer:e->slabs[e->refs[11].slab_idx] offset:e->refs[11].offset atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+    }
 
     // 2. The barrier above finishes all reads of the trunk rows in b_R.
     // Only the last accepted row survives this projection, in b_mtp_h_next.
@@ -4230,7 +4386,8 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     // 1. Exact dedup: if an existing slot already holds this exact token sequence, just bump LRU!
     for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
         MalmPrefixSlot *s = &e->prefix_slots[i];
-        if (s->len == len && s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)len * sizeof(uint32_t)) == 0) {
+        if (s->len == len && s->img_sig == e->live_img_sig && s->rope_pos_delta == e->rope_pos_delta &&
+            s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)len * sizeof(uint32_t)) == 0) {
             s->last_used = ++e->prefix_lru_tick;
             if (is_sys_anchor) s->is_sys_anchor = 1u;
             return;
@@ -4267,6 +4424,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
             if ((int32_t)i == protected_slot) continue;
             MalmPrefixSlot *s = &e->prefix_slots[i];
             if (s->len > 0u && !s->is_sys_anchor && s->len < len && s->len > best_len &&
+                s->img_sig == e->live_img_sig && s->rope_pos_delta == e->rope_pos_delta &&
                 s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
                 uint32_t has_think_end = 0u;
                 for (uint32_t k = s->len; k < len; ++k) {
@@ -4500,9 +4658,11 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         copied_kv += 11ULL * idx_pl_1l;
     }
 
-    dst->len           = len;
-    dst->cap           = new_cap;
-    dst->mtp_ready     = e->mtp_ready;
+    dst->len            = len;
+    dst->cap            = new_cap;
+    dst->mtp_ready      = e->mtp_ready;
+    dst->rope_pos_delta = e->rope_pos_delta;
+    dst->img_sig        = e->live_img_sig;
     if (e->dsp_taps_enabled) dspine2_prefix_slot_save(e, dst);
     dst->is_sys_anchor = is_sys_anchor;
     dst->last_used     = ++e->prefix_lru_tick;
@@ -4567,7 +4727,9 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
         }
     }
 
-    e->mtp_ready = src->mtp_ready;
+    e->mtp_ready      = src->mtp_ready;
+    e->rope_pos_delta = src->rope_pos_delta;
+    e->live_img_sig   = src->img_sig;
     if (e->dsp_taps_enabled) dspine2_prefix_slot_restore(e, src);
     e->last_cb_error = 0u;
     memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
@@ -4593,6 +4755,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
         uint32_t live_draft_ok = e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready);
         if (allow_cache &&
             e->live_len > 0u &&
+            e->live_img_sig == 0u &&
             (uint64_t)e->live_len < n_tokens &&
             e->live_len < e->max_ctx &&
             live_draft_ok &&
@@ -4609,7 +4772,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
                 for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                     MalmPrefixSlot *s = &e->prefix_slots[i];
                     uint32_t slot_draft_ok = e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready);
-                    if (s->len > best_len && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
+                    if (s->len > best_len && s->img_sig == 0u && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
                         slot_draft_ok && s->tokens &&
                         memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
                         best_len = s->len;
@@ -4680,6 +4843,360 @@ uint32_t malm_qwen4_prefill_cached(
     uint32_t compute_last_logits
 ) {
     return malm_qwen4_prefill_cached_ex(eng_handle, tokens, n_tokens, 0u, compute_last_logits);
+}
+
+// ============================================================================
+// Sprint P: Multimodal Vision + 3D Interleaved M-RoPE Prefix-Cached Prefill
+// ============================================================================
+
+typedef struct {
+    uint32_t start_kv;
+    uint32_t n_toks;
+    uint32_t ph;
+    uint32_t pw;
+    uint64_t hash;
+    float   *embd;
+} MalmImgSpan;
+
+static uint64_t compute_img_sig_upto(const MalmImgSpan *spans, uint32_t n_spans, uint32_t limit_len, int *out_straddles) {
+    if (out_straddles) *out_straddles = 0;
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < n_spans; ++i) {
+        uint32_t s = spans[i].start_kv;
+        uint32_t e = s + spans[i].n_toks;
+        if (s >= limit_len) break;
+        if (e > limit_len) {
+            if (out_straddles) *out_straddles = 1;
+            return 0u;
+        }
+        uint64_t rec[3] = {
+            ((uint64_t)s << 32) | (uint64_t)spans[i].n_toks,
+            ((uint64_t)spans[i].ph << 32) | (uint64_t)spans[i].pw,
+            spans[i].hash
+        };
+        h = malm_fnv1a64_bytes(h, rec, sizeof(rec));
+        count++;
+    }
+    if (count == 0u) return 0u;
+    return (h == 0u) ? 1ULL : h;
+}
+
+uint32_t malm_qwen4_prefill_multimodal(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t sys_prefix_len,
+    const uint8_t *img_urls_packed, uint64_t img_urls_packed_len,
+    const uint32_t *img_url_lens, uint64_t n_images,
+    uint32_t compute_last_logits,
+    uint32_t *out_final_kv_len
+) {
+    if (!eng_handle || !tokens || n_tokens == 0) {
+        if (out_final_kv_len) *out_final_kv_len = 0u;
+        return 0u;
+    }
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (n_images == 0 || !img_urls_packed || !img_url_lens || !e->vision_handle) {
+            if (out_final_kv_len) *out_final_kv_len = (uint32_t)n_tokens;
+            return malm_qwen4_prefill_cached_ex(eng_handle, tokens, n_tokens, sys_prefix_len, compute_last_logits);
+        }
+
+        // 1. Encode each image URL/path via Metal 3.1 Qwen3-VL ViT + merger (with 8-slot LRU cache)
+        uint32_t n_img = (uint32_t)n_images;
+        MalmImgSpan *spans = (MalmImgSpan *)calloc(n_img, sizeof(MalmImgSpan));
+        if (!spans) {
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
+        }
+        uint64_t url_off = 0u;
+        uint32_t ok_encode = 1u;
+        for (uint32_t i = 0u; i < n_img; ++i) {
+            uint32_t ulen = img_url_lens[i];
+            if (url_off + ulen > img_urls_packed_len || ulen == 0u) {
+                ok_encode = 0u;
+                break;
+            }
+            const char *uptr = (const char *)(img_urls_packed + url_off);
+            url_off += ulen;
+            if (!malm_vision_encode_url(
+                    e->vision_handle, uptr, (size_t)ulen,
+                    &spans[i].embd, &spans[i].n_toks, &spans[i].ph, &spans[i].pw, &spans[i].hash)) {
+                fprintf(stderr, "malm_qwen4: vision encode failed for image %u (len=%u)\n", i, ulen);
+                ok_encode = 0u;
+                break;
+            }
+        }
+        if (!ok_encode) {
+            for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
+            free(spans);
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
+        }
+
+        // 2. Compute expanded token length & check context budget
+        const uint32_t kImagePadTok = 248056u; // <|image_pad|>
+        uint64_t exp_len = 0u;
+        uint32_t used_imgs = 0u;
+        for (uint64_t t = 0u; t < n_tokens; ++t) {
+            if (tokens[t] == kImagePadTok && used_imgs < n_img) {
+                exp_len += spans[used_imgs++].n_toks;
+            } else {
+                exp_len += 1u;
+            }
+        }
+        if (exp_len == 0u || exp_len > (uint64_t)e->max_ctx) {
+            fprintf(stderr, "malm_qwen4: multimodal prompt (%llu tokens) exceeds max_ctx=%u\n",
+                    (unsigned long long)exp_len, e->max_ctx);
+            for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
+            free(spans);
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
+        }
+
+        // 3. Expand tokens + exact 3D IMROPE coordinates (pos_t, pos_h, pos_w, kv_pos)
+        uint32_t *exp_tokens  = (uint32_t *)malloc((size_t)exp_len * sizeof(uint32_t));
+        int32_t  *exp_mrope   = (int32_t *)malloc((size_t)exp_len * 4ULL * sizeof(int32_t));
+        int32_t  *exp_img_idx = (int32_t *)malloc((size_t)exp_len * sizeof(int32_t));
+        uint32_t *exp_img_sub = (uint32_t *)malloc((size_t)exp_len * sizeof(uint32_t));
+        if (!exp_tokens || !exp_mrope || !exp_img_idx || !exp_img_sub) {
+            free(exp_tokens); free(exp_mrope); free(exp_img_idx); free(exp_img_sub);
+            for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
+            free(spans);
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
+        }
+
+        int32_t  cur_rope = 0;
+        uint32_t cur_kv   = 0u;
+        uint32_t icur     = 0u;
+        uint32_t eff_sys  = 0u;
+        for (uint64_t t = 0u; t < n_tokens; ++t) {
+            if (t == (uint64_t)sys_prefix_len) eff_sys = cur_kv;
+            if (tokens[t] == kImagePadTok && icur < n_img) {
+                uint32_t ii = icur++;
+                uint32_t ph = spans[ii].ph;
+                uint32_t pw = spans[ii].pw;
+                spans[ii].start_kv = cur_kv;
+                for (uint32_t ty = 0u; ty < ph; ++ty) {
+                    for (uint32_t tx = 0u; tx < pw; ++tx) {
+                        exp_tokens[cur_kv]         = kImagePadTok;
+                        exp_mrope[cur_kv * 4u + 0] = cur_rope;
+                        exp_mrope[cur_kv * 4u + 1] = cur_rope + (int32_t)ty;
+                        exp_mrope[cur_kv * 4u + 2] = cur_rope + (int32_t)tx;
+                        exp_mrope[cur_kv * 4u + 3] = (int32_t)cur_kv;
+                        exp_img_idx[cur_kv]        = (int32_t)ii;
+                        exp_img_sub[cur_kv]        = ty * pw + tx;
+                        cur_kv++;
+                    }
+                }
+                cur_rope += (int32_t)((ph > pw) ? ph : pw);
+            } else {
+                exp_tokens[cur_kv]         = tokens[t];
+                exp_mrope[cur_kv * 4u + 0] = cur_rope;
+                exp_mrope[cur_kv * 4u + 1] = cur_rope;
+                exp_mrope[cur_kv * 4u + 2] = cur_rope;
+                exp_mrope[cur_kv * 4u + 3] = (int32_t)cur_kv;
+                exp_img_idx[cur_kv]        = -1;
+                exp_img_sub[cur_kv]        = 0u;
+                cur_kv++;
+                cur_rope++;
+            }
+        }
+        int32_t final_rope_delta = cur_rope - (int32_t)cur_kv;
+        int dummy_straddle = 0;
+        uint64_t full_img_sig = compute_img_sig_upto(spans, icur, cur_kv, &dummy_straddle);
+
+        // 4. Multimodal-aware Prefix Cache lookup (reuses live GPU state, system anchor, OR prior image turn!)
+        uint32_t start_pos = 0u;
+        const char *env_nocache = getenv("MALM_NO_PREFIX_CACHE");
+        uint32_t allow_cache = !(env_nocache && atoi(env_nocache) != 0);
+        uint32_t live_draft_ok = e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready);
+        int live_strad = 0;
+        uint64_t live_want_sig = (allow_cache && e->live_len > 0u && e->live_len < cur_kv)
+            ? compute_img_sig_upto(spans, icur, e->live_len, &live_strad) : 0u;
+
+        if (allow_cache &&
+            e->live_len > 0u &&
+            e->live_len < cur_kv &&
+            e->live_len < e->max_ctx &&
+            !live_strad &&
+            e->live_img_sig == live_want_sig &&
+            live_draft_ok &&
+            e->live_tokens &&
+            memcmp(e->live_tokens, exp_tokens, (size_t)e->live_len * sizeof(uint32_t)) == 0) {
+            start_pos = e->live_len;
+            e->prefix_hits++;
+            e->prefix_tokens_saved += (uint64_t)start_pos;
+        } else {
+            int32_t best_slot = -1;
+            uint32_t best_len = 0u;
+            if (allow_cache) {
+                for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+                    MalmPrefixSlot *s = &e->prefix_slots[i];
+                    uint32_t slot_draft_ok = e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready);
+                    if (s->len > best_len && s->len < cur_kv && s->len < e->max_ctx &&
+                        slot_draft_ok && s->tokens &&
+                        memcmp(s->tokens, exp_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
+                        int strad = 0;
+                        uint64_t want_sig = compute_img_sig_upto(spans, icur, s->len, &strad);
+                        if (!strad && s->img_sig == want_sig) {
+                            best_len = s->len;
+                            best_slot = (int32_t)i;
+                        }
+                    }
+                }
+            }
+            if (allow_cache && e->live_len >= 64u && live_draft_ok) {
+                uint32_t is_same_conv_think_strip = 0u;
+                if (best_slot >= 0 && !e->prefix_slots[best_slot].is_sys_anchor &&
+                    e->live_tokens && e->live_len > best_len &&
+                    memcmp(e->live_tokens, e->prefix_slots[best_slot].tokens, (size_t)best_len * sizeof(uint32_t)) == 0) {
+                    for (uint32_t k = best_len; k < e->live_len; ++k) {
+                        if (e->live_tokens[k] == 248069u) { is_same_conv_think_strip = 1u; break; }
+                    }
+                }
+                if (!is_same_conv_think_strip) {
+                    save_live_to_prefix_cache(e, 0u, best_slot);
+                }
+            }
+            if (best_slot >= 0) {
+                restore_prefix_slot(e, (uint32_t)best_slot);
+                start_pos = best_len;
+                e->prefix_hits++;
+                e->prefix_tokens_saved += (uint64_t)start_pos;
+            } else {
+                reset_live_state(e);
+                start_pos = 0u;
+            }
+        }
+
+        // Optional system+tools anchor snapshot (strictly before first image)
+        if (allow_cache && eff_sys >= 512u && eff_sys < cur_kv && start_pos < eff_sys &&
+            (icur == 0u || eff_sys <= spans[0].start_kv)) {
+            uint32_t anchor_rc = malm_qwen4_prefill_batch(
+                eng_handle, exp_tokens + start_pos, (uint64_t)(eff_sys - start_pos), start_pos, 0u
+            );
+            if (anchor_rc != 0xFFFFFFFFu) {
+                save_live_to_prefix_cache(e, 1u, -1);
+                start_pos = eff_sys;
+            }
+        }
+
+        // 5. Stream remaining tokens [start_pos .. cur_kv) through batched trunk + blk.40 MTP with 3D IMROPE!
+        uint32_t mtp_env_disable = (getenv("MALM_MTP_K") && atoi(getenv("MALM_MTP_K")) == 0) ? 1u : 0u;
+        uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !mtp_env_disable) ? 1u : 0u;
+        uint32_t failed = 0u;
+
+        uint32_t pos = start_pos;
+        while (pos < cur_kv) {
+            uint32_t chunk = (cur_kv - pos > MALM_MAX_BATCH) ? MALM_MAX_BATCH : (cur_kv - pos);
+            uint32_t is_last_chunk = (pos + chunk == cur_kv) ? 1u : 0u;
+            uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u
+                                 : ((is_last_chunk && e->dsp_taps_enabled) ? 3u : 0u);
+
+            // Upload per-token 3D IMROPE coordinates & image embeddings for this chunk
+            memcpy(e->b_mrope_pos.contents, exp_mrope + (size_t)pos * 4ULL, (size_t)chunk * 4ULL * sizeof(int32_t));
+            uint32_t first_b = pos >> 2;
+            uint32_t total_complete = (pos + chunk) >> 2;
+            if (total_complete > first_b) {
+                int32_t *blk_dst = (int32_t *)e->b_mrope_blk_pos.contents;
+                for (uint32_t b = first_b; b < total_complete; ++b) {
+                    uint32_t bpos = b * 4u;
+                    memcpy(blk_dst + (size_t)(b - first_b) * 4ULL,
+                           exp_mrope + (size_t)bpos * 4ULL,
+                           4ULL * sizeof(int32_t));
+                }
+            }
+
+            uint8_t *is_img_dst = (uint8_t *)e->b_img_is_img.contents;
+            float   *emb_dst    = (float *)e->b_img_embd.contents;
+            uint32_t chunk_has_img = 0u;
+            for (uint32_t bi = 0u; bi < chunk; ++bi) {
+                int32_t ii = exp_img_idx[pos + bi];
+                if (ii >= 0) {
+                    is_img_dst[bi] = 1u;
+                    memcpy(emb_dst + (size_t)bi * 2048ULL,
+                           spans[ii].embd + (size_t)exp_img_sub[pos + bi] * 2048ULL,
+                           2048ULL * sizeof(float));
+                    chunk_has_img = 1u;
+                } else {
+                    is_img_dst[bi] = 0u;
+                }
+            }
+
+            e->mrope_active        = 1u;
+            e->img_override_active = chunk_has_img;
+            e->last_cb_error       = 0u;
+            run_trunk_batch_internal(e, exp_tokens + pos, chunk, pos, logits_mode, 0u, 0u);
+            if (e->last_cb_error) {
+                e->mrope_active        = 0u;
+                e->img_override_active = 0u;
+                e->live_len            = 0u;
+                e->live_img_sig        = 0u;
+                e->rope_pos_delta      = 0;
+                sync_draft_history_reset(e);
+                failed = 1u;
+                break;
+            }
+            if (e->dsp_taps_enabled) {
+                dspine2_commit_taps_after_cb(e, 0u, 0u, chunk, pos + chunk);
+            }
+
+            if (do_mtp) {
+                stage_mtp_row(e, chunk - 1u);
+                id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encode_mtp_kv_catchup_batch_in_cb(e, enc, chunk, pos, e->b_mtp_h_pending, 0ULL, e->b_R, 0ULL);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.error) {
+                    fprintf(stderr, "malm_qwen4: multimodal prefill MTP catch-up CB error: %s\n",
+                            cb.error.localizedDescription.UTF8String);
+                    e->mtp_ready = 0u;
+                    do_mtp = 0u;
+                } else {
+                    commit_mtp_row(e);
+                    e->mtp_ready = 1u;
+                }
+            }
+            pos += chunk;
+        }
+
+        e->mrope_active        = 0u;
+        e->img_override_active = 0u;
+
+        uint32_t next_tok = 0xFFFFFFFFu;
+        if (!failed) {
+            e->rope_pos_delta = final_rope_delta;
+            e->live_img_sig   = full_img_sig;
+            if (e->live_tokens && cur_kv <= e->max_ctx) {
+                memcpy(e->live_tokens + start_pos, exp_tokens + start_pos, (size_t)(cur_kv - start_pos) * sizeof(uint32_t));
+                e->live_len = cur_kv;
+                sync_draft_history_append(e, start_pos, cur_kv - start_pos);
+            }
+            if (compute_last_logits) {
+                if (e->temperature <= 0.0f) next_tok = *(const uint32_t *)e->b_out_tok.contents;
+                else next_tok = sample_from_logits(e, (const float *)e->b_logits.contents, 248320u);
+            } else {
+                next_tok = 0u;
+            }
+            if (allow_cache && next_tok != 0xFFFFFFFFu && e->live_len == cur_kv) {
+                save_live_to_prefix_cache(e, 0u, -1);
+            }
+        }
+
+        free(exp_tokens);
+        free(exp_mrope);
+        free(exp_img_idx);
+        free(exp_img_sub);
+        for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
+        free(spans);
+
+        if (out_final_kv_len) *out_final_kv_len = failed ? 0u : cur_kv;
+        return next_tok;
+    }
 }
 
 // ============================================================================

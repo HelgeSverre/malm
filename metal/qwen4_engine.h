@@ -122,6 +122,27 @@ uint32_t malm_qwen4_attach_dspine2(
 );
 uint32_t malm_qwen4_has_dspine2(uint64_t eng_handle);
 
+// Sprint P: Native Metal 3.1 Qwen4 Vision Encoder (mmproj-F16.gguf) + 3D Interleaved M-RoPE
+// Attach an mmproj GGUF file (zero-copy RO mmap, 0 wired RAM when idle). Returns 1 on success.
+uint32_t malm_qwen4_attach_vision(uint64_t eng_handle, const uint8_t *mmproj_path, uint64_t mmproj_path_len);
+uint32_t malm_qwen4_has_vision(uint64_t eng_handle);
+
+// Multimodal prefix-cached prefill:
+//   tokens[0..n_tokens-1] contains one placeholder <|image_pad|> (248056) per image.
+//   img_urls_packed contains `n_images` concatenated UTF-8 URL/path strings whose byte
+//   lengths are given by img_url_lens[0..n_images-1] (Blood-FFI-friendly flat layout).
+//   Expands each placeholder into ph*pw tokens with exact 3D IMROPE [11, 11, 10],
+//   writes the final KV length into *out_final_kv_len, and returns the next token ID.
+uint32_t malm_qwen4_prefill_multimodal(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t sys_prefix_len,
+    const uint8_t *img_urls_packed, uint64_t img_urls_packed_len,
+    const uint32_t *img_url_lens, uint64_t n_images,
+    uint32_t compute_last_logits,
+    uint32_t *out_final_kv_len
+);
+
 // Sampling helper: same as step/spec_step, plus temperature/top_p/top_k config (0 = exact greedy).
 void     malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p, uint32_t top_k, uint64_t seed);
 

@@ -1,0 +1,687 @@
+// ============================================================================
+// Sprint P: Native Metal 3.1 Qwen4-35B-A3B Vision Encoder (mmproj-F16.gguf)
+// Uses macOS ImageIO + CoreGraphics for zero-dependency image decode/resize,
+// zero-copy RO MAP_SHARED mmap (no wired RAM pinned when idle), and 5 Metal 3.1
+// compute kernels in metal/vision_kernels.metal.
+// ============================================================================
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include "vision.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#define VIS_N_LAYERS     27u
+#define VIS_EMBD         1152u
+#define VIS_FFN          4304u
+#define VIS_HEADS        16u
+#define VIS_HD           72u
+#define VIS_PATCH        16u
+#define VIS_MERGE        2u
+#define VIS_OUT_DIM      2048u
+#define VIS_DEFAULT_MAX_PIXELS (768u * 768u)
+#define VIS_CACHE_SLOTS  8u
+
+typedef struct {
+    uint64_t offset;
+    uint64_t nbytes;
+    uint32_t elem_type;
+    uint32_t present;
+} VisSlot;
+
+// 10 global + 27 * 12 per-layer = 334 tensors
+#define VIS_GLOBAL_SLOTS 10
+#define VIS_LAYER_STRIDE 12
+#define VIS_TOTAL_SLOTS  (VIS_GLOBAL_SLOTS + VIS_N_LAYERS * VIS_LAYER_STRIDE)
+
+typedef struct {
+    uint64_t hash;
+    uint64_t lru_tick;
+    uint32_t n_tokens;
+    uint32_t ph;
+    uint32_t pw;
+    float   *embd; // owned malloc([n_tokens * 2048])
+} VisCacheEntry;
+
+@interface MalmVisionEncoder : NSObject {
+@public
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> lib;
+
+    char  *mmproj_path;
+    size_t map_sz;
+    uint64_t data_off;
+    VisSlot slots[VIS_TOTAL_SLOTS];
+
+    id<MTLComputePipelineState> p_patch_pos;
+    id<MTLComputePipelineState> p_layernorm;
+    id<MTLComputePipelineState> p_gemm_f16;
+    id<MTLComputePipelineState> p_rope_2d;
+    id<MTLComputePipelineState> p_flash_attn;
+
+    uint64_t lru_clock;
+    VisCacheEntry cache[VIS_CACHE_SLOTS];
+}
+@end
+
+@implementation MalmVisionEncoder
+@end
+
+static int vis_map_slot(const char *name) {
+    static const char *globals[VIS_GLOBAL_SLOTS] = {
+        "v.patch_embd.weight",
+        "v.patch_embd.weight.1",
+        "v.patch_embd.bias",
+        "v.position_embd.weight",
+        "v.post_ln.weight",
+        "v.post_ln.bias",
+        "mm.0.weight",
+        "mm.0.bias",
+        "mm.2.weight",
+        "mm.2.bias",
+    };
+    for (int i = 0; i < VIS_GLOBAL_SLOTS; ++i) {
+        if (strcmp(name, globals[i]) == 0) return i;
+    }
+    if (strncmp(name, "v.blk.", 6) == 0) {
+        char *endp = NULL;
+        long li = strtol(name + 6, &endp, 10);
+        if (!endp || *endp != '.' || li < 0 || li >= (long)VIS_N_LAYERS) return -1;
+        const char *suf = endp + 1;
+        static const char *lsuf[VIS_LAYER_STRIDE] = {
+            "ln1.weight",
+            "ln1.bias",
+            "attn_qkv.weight",
+            "attn_qkv.bias",
+            "attn_out.weight",
+            "attn_out.bias",
+            "ln2.weight",
+            "ln2.bias",
+            "ffn_up.weight",
+            "ffn_up.bias",
+            "ffn_down.weight",
+            "ffn_down.bias",
+        };
+        for (int s = 0; s < VIS_LAYER_STRIDE; ++s) {
+            if (strcmp(suf, lsuf[s]) == 0) {
+                return VIS_GLOBAL_SLOTS + (int)li * VIS_LAYER_STRIDE + s;
+            }
+        }
+    }
+    return -1;
+}
+
+typedef struct { const uint8_t *p; const uint8_t *end; } VisReader;
+static inline int vr_need(VisReader *r, size_t n) { return (size_t)(r->end - r->p) >= n; }
+static uint32_t vr_u32(VisReader *r) { uint32_t v = 0; if (vr_need(r, 4)) { memcpy(&v, r->p, 4); r->p += 4; } return v; }
+static uint64_t vr_u64(VisReader *r) { uint64_t v = 0; if (vr_need(r, 8)) { memcpy(&v, r->p, 8); r->p += 8; } return v; }
+static int vr_skip_val(VisReader *r, uint32_t t) {
+    switch (t) {
+        case 0: case 1: case 7: if (!vr_need(r, 1)) return 0; r->p += 1; return 1;
+        case 2: case 3:         if (!vr_need(r, 2)) return 0; r->p += 2; return 1;
+        case 4: case 5: case 6: if (!vr_need(r, 4)) return 0; r->p += 4; return 1;
+        case 10: case 11: case 12: if (!vr_need(r, 8)) return 0; r->p += 8; return 1;
+        case 8: { uint64_t n = vr_u64(r); if (!vr_need(r, (size_t)n)) return 0; r->p += n; return 1; }
+        case 9: {
+            uint32_t et = vr_u32(r);
+            uint64_t cnt = vr_u64(r);
+            for (uint64_t i = 0; i < cnt; ++i) if (!vr_skip_val(r, et)) return 0;
+            return 1;
+        }
+        default: return 0;
+    }
+}
+
+static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_TOTAL_SLOTS], uint64_t *out_data_off) {
+    memset(slots, 0, sizeof(VisSlot) * VIS_TOTAL_SLOTS);
+    VisReader r = { base, base + fsize };
+    if (!vr_need(&r, 24)) return 0;
+    uint32_t magic = vr_u32(&r);
+    uint32_t ver   = vr_u32(&r);
+    uint64_t n_ten = vr_u64(&r);
+    uint64_t n_kv  = vr_u64(&r);
+    if (magic != 0x46554747u || ver < 2u || ver > 3u) return 0;
+
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        uint64_t klen = vr_u64(&r);
+        if (!vr_need(&r, (size_t)klen + 4)) return 0;
+        r.p += klen;
+        uint32_t vt = vr_u32(&r);
+        if (!vr_skip_val(&r, vt)) return 0;
+    }
+
+    int mapped = 0;
+    for (uint64_t i = 0; i < n_ten; ++i) {
+        uint64_t nlen = vr_u64(&r);
+        if (!vr_need(&r, (size_t)nlen + 4)) return 0;
+        char name[256];
+        size_t clen = nlen < 255 ? (size_t)nlen : 255;
+        memcpy(name, r.p, clen);
+        name[clen] = 0;
+        r.p += nlen;
+
+        uint32_t nd = vr_u32(&r);
+        if (!vr_need(&r, (size_t)nd * 8 + 12)) return 0;
+        uint64_t nelem = 1u;
+        for (uint32_t d = 0u; d < nd; ++d) {
+            nelem *= vr_u64(&r);
+        }
+        uint32_t ttype = vr_u32(&r);
+        uint64_t off   = vr_u64(&r);
+        int sl = vis_map_slot(name);
+        if (sl >= 0) {
+            uint64_t esz = (ttype == 0u) ? 4u : ((ttype == 1u) ? 2u : 4u);
+            slots[sl].offset    = off;
+            slots[sl].nbytes    = nelem * esz;
+            slots[sl].elem_type = ttype;
+            slots[sl].present   = 1;
+            mapped++;
+        }
+    }
+    uint64_t hdr_end = (uint64_t)(r.p - base);
+    *out_data_off = (hdr_end + 31ull) & ~31ull;
+    if (mapped != VIS_TOTAL_SLOTS) {
+        fprintf(stderr, "malm_vision: expected %d tensors, mapped %d\n", VIS_TOTAL_SLOTS, mapped);
+        return 0;
+    }
+    return 1;
+}
+
+static id<MTLComputePipelineState> vis_make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        fprintf(stderr, "malm_vision: missing Metal kernel %s\n", name.UTF8String);
+        return nil;
+    }
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "malm_vision: PSO build failed (%s): %s\n", name.UTF8String, err.localizedDescription.UTF8String);
+    }
+    return pso;
+}
+
+uint64_t malm_vision_create(
+    uint64_t dev_handle,
+    void    *mtl_library_ptr,
+    void    *mtl_queue_ptr,
+    const char *mmproj_path
+) {
+    if (!dev_handle || !mtl_library_ptr || !mtl_queue_ptr || !mmproj_path || !mmproj_path[0]) return 0ULL;
+    @autoreleasepool {
+        int fd = open(mmproj_path, O_RDONLY);
+        if (fd < 0) return 0ULL;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 1024) {
+            close(fd);
+            return 0ULL;
+        }
+        size_t fsize = (size_t)st.st_size;
+        size_t page = (size_t)getpagesize();
+        size_t map_sz = (fsize + page - 1u) & ~(page - 1u);
+        void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            close(fd);
+            return 0ULL;
+        }
+
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)dev_handle;
+        id<MTLLibrary> lib = (__bridge id<MTLLibrary>)mtl_library_ptr;
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)mtl_queue_ptr;
+
+        MalmVisionEncoder *v = [MalmVisionEncoder new];
+        v->device = dev;
+        v->lib = lib;
+        v->queue = queue;
+        v->mmproj_path = strdup(mmproj_path);
+        v->map_sz = map_sz;
+
+        int parsed_ok = vis_parse_gguf((const uint8_t *)mapped, fsize, v->slots, &v->data_off);
+        munmap(mapped, map_sz);
+        close(fd);
+        if (!parsed_ok || !v->mmproj_path) {
+            free(v->mmproj_path);
+            v->mmproj_path = NULL;
+            return 0ULL;
+        }
+
+        v->p_patch_pos  = vis_make_pso(dev, lib, @"vis_patch_pos_embed");
+        v->p_layernorm  = vis_make_pso(dev, lib, @"vis_layernorm");
+        v->p_gemm_f16   = vis_make_pso(dev, lib, @"vis_gemm_f16_bias");
+        v->p_rope_2d    = vis_make_pso(dev, lib, @"vis_rope_2d");
+        v->p_flash_attn = vis_make_pso(dev, lib, @"vis_flash_attn");
+        if (!v->p_patch_pos || !v->p_layernorm || !v->p_gemm_f16 || !v->p_rope_2d || !v->p_flash_attn) {
+            free(v->mmproj_path);
+            v->mmproj_path = NULL;
+            return 0ULL;
+        }
+
+        return (uint64_t)(uintptr_t)(__bridge_retained void *)v;
+    }
+}
+
+void malm_vision_destroy(uint64_t vis_handle) {
+    if (!vis_handle) return;
+    @autoreleasepool {
+        MalmVisionEncoder *v = (__bridge_transfer MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+        for (uint32_t i = 0; i < VIS_CACHE_SLOTS; ++i) {
+            free(v->cache[i].embd);
+            v->cache[i].embd = NULL;
+        }
+        free(v->mmproj_path);
+        v->mmproj_path = NULL;
+    }
+}
+
+static uint64_t vis_fnv1a64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static NSData *vis_load_image_data(const char *url, size_t url_len) {
+    if (!url || url_len == 0) return nil;
+    if (url_len > 5 && strncmp(url, "data:", 5) == 0) {
+        const char *comma = memchr(url, ',', url_len);
+        if (!comma) return nil;
+        size_t b64_off = (size_t)(comma - url) + 1u;
+        if (b64_off >= url_len) return nil;
+        NSString *b64 = [[NSString alloc] initWithBytes:url + b64_off
+                                                 length:url_len - b64_off
+                                               encoding:NSASCIIStringEncoding];
+        if (!b64) return nil;
+        return [[NSData alloc] initWithBase64EncodedString:b64
+                                                   options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    }
+    if (url_len > 7 && strncmp(url, "file://", 7) == 0) {
+        NSString *path = [[NSString alloc] initWithBytes:url + 7 length:url_len - 7 encoding:NSUTF8StringEncoding];
+        return path ? [NSData dataWithContentsOfFile:path] : nil;
+    }
+    if (url[0] == '/') {
+        NSString *path = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
+        return path ? [NSData dataWithContentsOfFile:path] : nil;
+    }
+    return nil;
+}
+
+// Decode & resize image via ImageIO/CoreGraphics to multiples of 32 <= max_pixels -> [3, H, W] FP32 in [-1, 1]
+static float *vis_decode_and_preprocess(NSData *imgData, uint32_t max_pixels, uint32_t *out_H, uint32_t *out_W) {
+    if (!imgData || imgData.length == 0) return NULL;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)imgData, NULL);
+    if (!src) return NULL;
+    CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!cgImg) return NULL;
+
+    size_t orig_w = CGImageGetWidth(cgImg);
+    size_t orig_h = CGImageGetHeight(cgImg);
+    if (orig_w == 0 || orig_h == 0) {
+        CGImageRelease(cgImg);
+        return NULL;
+    }
+
+    // Dynamic smart_resize (exact Qwen2.5-VL / Qwen3-VL / Qwen4 factor=32 rule!)
+    double factor = 32.0;
+    double w = (double)orig_w;
+    double h = (double)orig_h;
+    double min_pixels = 64.0 * 64.0;
+    double max_p = (double)max_pixels;
+    if (w * h > max_p) {
+        double beta = sqrt((w * h) / max_p);
+        h = floor(h / beta / factor) * factor;
+        w = floor(w / beta / factor) * factor;
+    } else if (w * h < min_pixels) {
+        double beta = sqrt(min_pixels / (w * h));
+        h = ceil(h * beta / factor) * factor;
+        w = ceil(w * beta / factor) * factor;
+    } else {
+        h = round(h / factor) * factor;
+        w = round(w / factor) * factor;
+    }
+    uint32_t tw = (w < 32.0) ? 32u : (uint32_t)w;
+    uint32_t th = (h < 32.0) ? 32u : (uint32_t)h;
+    // Clamp strictly <= max_pixels
+    while ((uint64_t)tw * (uint64_t)th > (uint64_t)max_pixels && (tw > 32u || th > 32u)) {
+        if (tw >= th && tw > 32u) tw -= 32u;
+        else if (th > 32u) th -= 32u;
+    }
+
+    uint8_t *rgba = (uint8_t *)calloc((size_t)tw * (size_t)th * 4u, 1);
+    if (!rgba) {
+        CGImageRelease(cgImg);
+        return NULL;
+    }
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba, tw, th, 8, (size_t)tw * 4u, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(rgba);
+        CGImageRelease(cgImg);
+        return NULL;
+    }
+    // White background so transparent PNGs render cleanly
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), cgImg);
+    CGContextRelease(ctx);
+    CGImageRelease(cgImg);
+
+    size_t npix = (size_t)tw * (size_t)th;
+    float *rgb_chw = (float *)malloc(3u * npix * sizeof(float));
+    if (!rgb_chw) {
+        free(rgba);
+        return NULL;
+    }
+    const float inv127_5 = 1.0f / 127.5f;
+    for (size_t i = 0; i < npix; ++i) {
+        rgb_chw[0 * npix + i] = (float)rgba[i * 4 + 0] * inv127_5 - 1.0f;
+        rgb_chw[1 * npix + i] = (float)rgba[i * 4 + 1] * inv127_5 - 1.0f;
+        rgb_chw[2 * npix + i] = (float)rgba[i * 4 + 2] * inv127_5 - 1.0f;
+    }
+    free(rgba);
+    *out_H = th;
+    *out_W = tw;
+    return rgb_chw;
+}
+
+static inline uint64_t vis_stage_tensor(
+    const uint8_t *mapped, uint64_t data_off, const VisSlot *sl,
+    uint8_t *dst_base, size_t *cursor, size_t cap
+) {
+    size_t off = (*cursor + 255u) & ~(size_t)255u;
+    if (off + (size_t)sl->nbytes > cap) return UINT64_MAX;
+    memcpy(dst_base + off, mapped + data_off + sl->offset, (size_t)sl->nbytes);
+    *cursor = off + (size_t)sl->nbytes;
+    return (uint64_t)off;
+}
+
+static void vis_enc_ln_staged(
+    MalmVisionEncoder *v, id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> x, id<MTLBuffer> stg, uint64_t w_off, uint64_t b_off,
+    id<MTLBuffer> out, uint32_t B, uint32_t D
+) {
+    [enc setComputePipelineState:v->p_layernorm];
+    [enc setBuffer:x   offset:0     atIndex:0];
+    [enc setBuffer:stg offset:w_off atIndex:1];
+    [enc setBuffer:stg offset:b_off atIndex:2];
+    [enc setBuffer:out offset:0     atIndex:3];
+    [enc setBytes:&D   length:sizeof(D) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void vis_enc_gemm_staged(
+    MalmVisionEncoder *v, id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> stg, uint64_t w_off, uint64_t b_off,
+    id<MTLBuffer> x, id<MTLBuffer> res, id<MTLBuffer> y,
+    uint32_t K, uint32_t M, uint32_t B, uint32_t flags
+) {
+    uint32_t cfg[4] = { K, M, B, flags };
+    [enc setComputePipelineState:v->p_gemm_f16];
+    [enc setBuffer:stg offset:w_off atIndex:0];
+    [enc setBuffer:x   offset:0     atIndex:1];
+    [enc setBuffer:stg offset:b_off atIndex:2];
+    [enc setBuffer:(res ? res : x) offset:0 atIndex:3];
+    [enc setBuffer:y   offset:0     atIndex:4];
+    [enc setBytes:cfg  length:sizeof(cfg) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 31u) / 32u, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+int malm_vision_encode_url(
+    uint64_t vis_handle,
+    const char *url,
+    size_t url_len,
+    float **out_embd,
+    uint32_t *out_n_tokens,
+    uint32_t *out_ph,
+    uint32_t *out_pw,
+    uint64_t *out_hash
+) {
+    if (!vis_handle || !url || url_len == 0 || !out_embd || !out_n_tokens || !out_ph || !out_pw) return 0;
+    @autoreleasepool {
+        MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+        uint64_t hash = vis_fnv1a64(url, url_len);
+        if (out_hash) *out_hash = hash;
+
+        // Check in-memory LRU encoded-image cache (instant multi-turn follow-ups!)
+        for (uint32_t i = 0; i < VIS_CACHE_SLOTS; ++i) {
+            if (v->cache[i].embd && v->cache[i].hash == hash) {
+                v->cache[i].lru_tick = ++v->lru_clock;
+                size_t bytes = (size_t)v->cache[i].n_tokens * VIS_OUT_DIM * sizeof(float);
+                float *copy = (float *)malloc(bytes);
+                if (!copy) return 0;
+                memcpy(copy, v->cache[i].embd, bytes);
+                *out_embd     = copy;
+                *out_n_tokens = v->cache[i].n_tokens;
+                *out_ph       = v->cache[i].ph;
+                *out_pw       = v->cache[i].pw;
+                return 1;
+            }
+        }
+
+        NSData *imgData = vis_load_image_data(url, url_len);
+        if (!imgData) {
+            fprintf(stderr, "malm_vision: failed to load image data (len=%zu)\n", url_len);
+            return 0;
+        }
+
+        uint32_t max_pixels = VIS_DEFAULT_MAX_PIXELS;
+        const char *env_mp = getenv("MALM_VISION_MAX_PIXELS");
+        if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
+
+        uint32_t H = 0, W = 0;
+        float *rgb_chw = vis_decode_and_preprocess(imgData, max_pixels, &H, &W);
+        if (!rgb_chw) {
+            fprintf(stderr, "malm_vision: failed to decode image via ImageIO\n");
+            return 0;
+        }
+
+        uint32_t grid_w    = W / VIS_PATCH;
+        uint32_t grid_h    = H / VIS_PATCH;
+        uint32_t pw        = grid_w / VIS_MERGE;
+        uint32_t ph        = grid_h / VIS_MERGE;
+        uint32_t n_patches = grid_w * grid_h;
+        uint32_t n_tokens  = pw * ph;
+
+        // CPU-only RO mmap (0 bytes Metal/IOGPU wired!) + 64 MiB streaming weight staging buffer!
+        // Peak Metal memory during ViT encode is only ~125 MiB (vs 963 MiB), so it NEVER OOMs
+        // even with 20.8 GiB of Qwen4 weights fully resident in GPU memory!
+        int mfd = open(v->mmproj_path, O_RDONLY);
+        if (mfd < 0) {
+            free(rgb_chw);
+            fprintf(stderr, "malm_vision: failed to open %s\n", v->mmproj_path);
+            return 0;
+        }
+        const uint8_t *mapped = (const uint8_t *)mmap(NULL, v->map_sz, PROT_READ, MAP_SHARED, mfd, 0);
+        if (mapped == MAP_FAILED) {
+            close(mfd);
+            free(rgb_chw);
+            return 0;
+        }
+
+        const size_t kStageCap = 64u * 1024u * 1024u;
+        size_t big_tmp_bytes = (size_t)n_patches * VIS_FFN * sizeof(float); // holds qkv (3456) OR ffn (4304) OR m0 (n_tokens*4608)
+        size_t m0_bytes      = (size_t)n_tokens * 4608u * sizeof(float);
+        if (m0_bytes > big_tmp_bytes) big_tmp_bytes = m0_bytes;
+
+        id<MTLBuffer> b_stg = [v->device newBufferWithLength:kStageCap options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_img = [v->device newBufferWithBytes:rgb_chw length:(size_t)3u * H * W * sizeof(float) options:MTLResourceStorageModeShared];
+        free(rgb_chw);
+        id<MTLBuffer> b_x   = [v->device newBufferWithLength:(size_t)n_patches * VIS_EMBD * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_act = [v->device newBufferWithLength:(size_t)n_patches * VIS_EMBD * sizeof(float) options:MTLResourceStorageModeShared]; // aliases ln & attn
+        id<MTLBuffer> b_tmp = [v->device newBufferWithLength:big_tmp_bytes options:MTLResourceStorageModeShared];                                // aliases qkv, ffn, m0
+        id<MTLBuffer> b_out = [v->device newBufferWithLength:(size_t)n_tokens * VIS_OUT_DIM * sizeof(float) options:MTLResourceStorageModeShared];
+        if (!b_stg || !b_img || !b_x || !b_act || !b_tmp || !b_out) {
+            munmap((void *)mapped, v->map_sz);
+            close(mfd);
+            return 0;
+        }
+
+        uint8_t *stg_ptr = (uint8_t *)b_stg.contents;
+        double t0 = CFAbsoluteTimeGetCurrent();
+        double gpu_ms_total = 0.0;
+
+        // 1. Patch embed + 2x2 merge order + bilinear 48x48 pos_embd (stage ~13.5 MiB)
+        {
+            size_t cur = 0;
+            uint64_t o_pw0 = vis_stage_tensor(mapped, v->data_off, &v->slots[0], stg_ptr, &cur, kStageCap);
+            uint64_t o_pw1 = vis_stage_tensor(mapped, v->data_off, &v->slots[1], stg_ptr, &cur, kStageCap);
+            uint64_t o_pb  = vis_stage_tensor(mapped, v->data_off, &v->slots[2], stg_ptr, &cur, kStageCap);
+            uint64_t o_pos = vis_stage_tensor(mapped, v->data_off, &v->slots[3], stg_ptr, &cur, kStageCap);
+            if (o_pw0 == UINT64_MAX || o_pw1 == UINT64_MAX || o_pb == UINT64_MAX || o_pos == UINT64_MAX) {
+                munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+            }
+            id<MTLCommandBuffer> cb = [v->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            uint32_t pcfg[4] = { grid_w, grid_h, H, W };
+            [enc setComputePipelineState:v->p_patch_pos];
+            [enc setBuffer:b_img offset:0     atIndex:0];
+            [enc setBuffer:b_stg offset:o_pw0 atIndex:1];
+            [enc setBuffer:b_stg offset:o_pw1 atIndex:2];
+            [enc setBuffer:b_stg offset:o_pb  atIndex:3];
+            [enc setBuffer:b_stg offset:o_pos atIndex:4];
+            [enc setBuffer:b_x   offset:0     atIndex:5];
+            [enc setBytes:pcfg   length:sizeof(pcfg) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(VIS_EMBD / 4u, n_patches, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) {
+                fprintf(stderr, "malm_vision: patch CB error: %s\n", cb.error.localizedDescription.UTF8String);
+                munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+            }
+            gpu_ms_total += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        }
+        b_img = nil; // free RGB image buffer before ViT layers
+
+        // 2. 27 ViT Blocks (each layer stages ~30.5 MiB into reusable 64 MiB b_stg)
+        uint32_t rcfg[4] = { grid_w, grid_h, 0u, 0u };
+        for (uint32_t il = 0u; il < VIS_N_LAYERS; ++il) {
+            int base = VIS_GLOBAL_SLOTS + (int)il * VIS_LAYER_STRIDE;
+            size_t cur = 0;
+            uint64_t o[VIS_LAYER_STRIDE];
+            for (int s = 0; s < VIS_LAYER_STRIDE; ++s) {
+                o[s] = vis_stage_tensor(mapped, v->data_off, &v->slots[base + s], stg_ptr, &cur, kStageCap);
+                if (o[s] == UINT64_MAX) {
+                    munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+                }
+            }
+
+            id<MTLCommandBuffer> cb = [v->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            vis_enc_ln_staged(v, enc, b_x, b_stg, o[0], o[1], b_act, n_patches, VIS_EMBD);
+            vis_enc_gemm_staged(v, enc, b_stg, o[2], o[3], b_act, nil, b_tmp, VIS_EMBD, 3456u, n_patches, 0u);
+
+            [enc setComputePipelineState:v->p_rope_2d];
+            [enc setBuffer:b_tmp offset:0 atIndex:0];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, n_patches, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:v->p_flash_attn];
+            [enc setBuffer:b_tmp offset:0 atIndex:0];
+            [enc setBuffer:b_act offset:0 atIndex:1];
+            [enc setBytes:&n_patches length:sizeof(n_patches) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, (n_patches + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            vis_enc_gemm_staged(v, enc, b_stg, o[4], o[5], b_act, b_x, b_x, VIS_EMBD, VIS_EMBD, n_patches, 2u);
+
+            vis_enc_ln_staged(v, enc, b_x, b_stg, o[6], o[7], b_act, n_patches, VIS_EMBD);
+            vis_enc_gemm_staged(v, enc, b_stg, o[8], o[9], b_act, nil, b_tmp, VIS_EMBD, VIS_FFN, n_patches, 1u);
+            vis_enc_gemm_staged(v, enc, b_stg, o[10], o[11], b_tmp, b_x, b_x, VIS_FFN, VIS_EMBD, n_patches, 2u);
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) {
+                fprintf(stderr, "malm_vision: ViT layer %u CB error: %s\n", il, cb.error.localizedDescription.UTF8String);
+                munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+            }
+            gpu_ms_total += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        }
+
+        // 3. Post-LN -> zero-copy 2x2 merge reshape [n_tokens, 4608] -> mm.0 + GELU -> mm.2 [n_tokens, 2048] (~58.6 MiB)
+        {
+            size_t cur = 0;
+            uint64_t o_pln_w = vis_stage_tensor(mapped, v->data_off, &v->slots[4], stg_ptr, &cur, kStageCap);
+            uint64_t o_pln_b = vis_stage_tensor(mapped, v->data_off, &v->slots[5], stg_ptr, &cur, kStageCap);
+            uint64_t o_m0_w  = vis_stage_tensor(mapped, v->data_off, &v->slots[6], stg_ptr, &cur, kStageCap);
+            uint64_t o_m0_b  = vis_stage_tensor(mapped, v->data_off, &v->slots[7], stg_ptr, &cur, kStageCap);
+            uint64_t o_m2_w  = vis_stage_tensor(mapped, v->data_off, &v->slots[8], stg_ptr, &cur, kStageCap);
+            uint64_t o_m2_b  = vis_stage_tensor(mapped, v->data_off, &v->slots[9], stg_ptr, &cur, kStageCap);
+            if (o_pln_w == UINT64_MAX || o_pln_b == UINT64_MAX || o_m0_w == UINT64_MAX ||
+                o_m0_b == UINT64_MAX || o_m2_w == UINT64_MAX || o_m2_b == UINT64_MAX) {
+                munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+            }
+            id<MTLCommandBuffer> cb = [v->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            vis_enc_ln_staged(v, enc, b_x, b_stg, o_pln_w, o_pln_b, b_act, n_patches, VIS_EMBD);
+            vis_enc_gemm_staged(v, enc, b_stg, o_m0_w, o_m0_b, b_act, nil, b_tmp, 4608u, 4608u,       n_tokens, 1u);
+            vis_enc_gemm_staged(v, enc, b_stg, o_m2_w, o_m2_b, b_tmp, nil, b_out, 4608u, VIS_OUT_DIM, n_tokens, 0u);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) {
+                fprintf(stderr, "malm_vision: merger CB error: %s\n", cb.error.localizedDescription.UTF8String);
+                munmap((void *)mapped, v->map_sz); close(mfd); return 0;
+            }
+            gpu_ms_total += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        }
+
+        munmap((void *)mapped, v->map_sz);
+        close(mfd);
+        double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+        if (getenv("MALM_VISION_DEBUG") || getenv("MALM_PREFIX_DEBUG")) {
+            fprintf(stderr, "[VISION] %ux%u -> grid %ux%u (%u tokens) encoded in %.1f ms (GPU %.1f ms)\n",
+                    W, H, pw, ph, n_tokens, ms, gpu_ms_total);
+        }
+
+        size_t out_bytes = (size_t)n_tokens * VIS_OUT_DIM * sizeof(float);
+        float *res = (float *)malloc(out_bytes);
+        if (!res) return 0;
+        memcpy(res, b_out.contents, out_bytes);
+
+        // Store in LRU cache
+        uint32_t victim = 0;
+        uint64_t min_tick = UINT64_MAX;
+        for (uint32_t i = 0; i < VIS_CACHE_SLOTS; ++i) {
+            if (!v->cache[i].embd) { victim = i; break; }
+            if (v->cache[i].lru_tick < min_tick) { min_tick = v->cache[i].lru_tick; victim = i; }
+        }
+        free(v->cache[victim].embd);
+        v->cache[victim].embd = (float *)malloc(out_bytes);
+        if (v->cache[victim].embd) {
+            memcpy(v->cache[victim].embd, res, out_bytes);
+            v->cache[victim].hash     = hash;
+            v->cache[victim].lru_tick = ++v->lru_clock;
+            v->cache[victim].n_tokens = n_tokens;
+            v->cache[victim].ph       = ph;
+            v->cache[victim].pw       = pw;
+        }
+
+        *out_embd     = res;
+        *out_n_tokens = n_tokens;
+        *out_ph       = ph;
+        *out_pw       = pw;
+        return 1;
+    }
+}

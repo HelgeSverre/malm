@@ -447,3 +447,24 @@ test "dspine2 tensor table maps all 181 tensors into exact 216-slot layout" {
     }
     assert missing_failed
 }
+
+test "multimodal request extracts image URLs across OpenAI, Responses, and Anthropic formats" {
+    let body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA="}},{"type":"input_image","image_url":"file:///tmp/b.png"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BBB="}},{"type":"text","text":"Compare these three"}]}]}"#
+    let req = parse_chat_completion_request(body) catch {
+        std.json.Bad => {
+            assert false
+            return
+        }
+    }
+    assert req.total_images == 3
+    assert req.messages.len() == 1
+    assert req.messages[0].image_count == 3
+    assert req.messages[0].image_urls.len() == 3
+    assert req.messages[0].image_urls[0] == "data:image/png;base64,AAA="
+    assert req.messages[0].image_urls[1] == "file:///tmp/b.png"
+    assert req.messages[0].image_urls[2] == "data:image/jpeg;base64,BBB="
+
+    let collected = collect_message_image_urls(req.messages)
+    assert collected.len() == 3
+    assert collected[2] == "data:image/jpeg;base64,BBB="
+}

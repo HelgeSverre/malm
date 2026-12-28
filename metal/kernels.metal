@@ -7274,4 +7274,5 @@ kernel void cert_lm_final_argmax(
 }
 
 #include "dspine2_kernels.metal"
+#include "vision_kernels.metal"
 

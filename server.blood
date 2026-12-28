@@ -19,6 +19,7 @@ pub struct ChatMessage {
     pub content: str
     pub reasoning_content: str = ""
     pub image_count: u64 = 0
+    pub image_urls: Vec<str> = []
     pub tool_calls: Vec<ToolCall> = []
 }
 
@@ -195,6 +196,7 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
             }
             let content = ""
             let image_count: u64 = 0
+            let image_urls: Vec<str> = []
             if m.opt_field("content")? is .Some(cv_val) {
                 let cv = cv_val
                 match cv.kind()? {
@@ -213,6 +215,35 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
                             } else if ptype == "image_url" || ptype == "input_image" || ptype == "image" {
                                 image_count += 1
                                 total_images += 1
+                                let url = ""
+                                if part.opt_field("image_url")? is .Some(iu) {
+                                    match iu.kind()? {
+                                        .Str => {
+                                            url = iu.as_str()?
+                                        }
+                                        .Object => {
+                                            url = iu.str_or("url", "")?
+                                        }
+                                        .Null | .Bool | .Number | .Array => {}
+                                    }
+                                }
+                                if url.is_empty() {
+                                    url = part.str_or("url", "")?
+                                }
+                                if url.is_empty() {
+                                    if part.opt_field("source")? is .Some(src) {
+                                        if src.kind()? is .Object {
+                                            let data = src.str_or("data", "")?
+                                            let mt = src.str_or("media_type", "image/png")?
+                                            if !data.is_empty() {
+                                                url = "data:$mt;base64,$data"
+                                            }
+                                        }
+                                    }
+                                }
+                                if !url.is_empty() {
+                                    image_urls.push(url)
+                                }
                             }
                         }
                         content = std.text.join(text_parts, "\n")
@@ -265,6 +296,7 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
                 content,
                 reasoning_content,
                 image_count,
+                image_urls,
                 tool_calls: msg_tool_calls,
             })
         }
@@ -716,6 +748,9 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tool
         } else if m.role == "user" {
             in_leading_sys = false
             append_encoded(tok, "<|im_start|>user\n", true, mut out)
+            for _ in 0..m.image_urls.len() {
+                append_encoded(tok, "<|vision_start|><|image_pad|><|vision_end|>", true, mut out)
+            }
             append_encoded(tok, m.content, false, mut out)
             append_encoded(tok, "<|im_end|>\n", true, mut out)
         } else if m.role == "assistant" {
@@ -1078,12 +1113,12 @@ priv fn read_full_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fai
         if iters > 4096 || buf.len() >= 32 * 1024 * 1024 {
             break
         }
-        let n = std.sys.Net.recv_upto(conn, mut buf, 16384)?
+        let n = std.sys.Net.recv_upto(conn, mut buf, 65536)?
         if n == 0 {
             break
         }
-        let s = buf.to_str()?
         if !headers_parsed {
+            let s = buf.to_str()?
             let hend = s.find("\r\n\r\n") catch { NotFound => 0 }
             if hend > 0 {
                 headers_parsed = true
@@ -1097,6 +1132,18 @@ priv fn read_full_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fai
         continue(iters + 1)
     }
     buf.to_str()?
+}
+
+pub fn collect_message_image_urls(messages: Vec<ChatMessage>) -> Vec<str> {
+    let urls: Vec<str> = []
+    for m in messages {
+        if m.role == "user" {
+            for u in m.image_urls {
+                urls.push(u.clone())
+            }
+        }
+    }
+    urls
 }
 
 priv fn send_str(conn: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -1141,15 +1188,36 @@ priv fn serve_qwen4_chat(
         return
     }
 
+    let img_urls = if state.stats.vision_ready {
+        collect_message_image_urls(parsed.messages)
+    } else {
+        []
+    }
     let t0 = std.perf.now_ns()
-    let next_tok = qwen4_engine_prefill_cached(eng, prompt_ids, sys_prefix_len, true)
+    let (next_tok, final_kv_len) = if img_urls.len() > 0 {
+        qwen4_engine_prefill_multimodal(eng, prompt_ids, sys_prefix_len, img_urls, true)
+    } else {
+        (qwen4_engine_prefill_cached(eng, prompt_ids, sys_prefix_len, true), prompt_ids.len().to_u32())
+    }
+    if next_tok == 0xFFFFFFFFu32 {
+        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
+        send_str(conn, err_resp) catch {
+            std.sys.IoError => {
+                state.stats.status = "ready"
+                return
+            }
+        }
+        state.stats.status = "ready"
+        return
+    }
     let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
-    let pos: u32 = prompt_ids.len().to_u32()
+    let pos: u32 = final_kv_len
+    let prompt_tok_count: u64 = final_kv_len.to_u64()
     let t_first = std.perf.now_ns()
     let pre_ns = t_first - t0
     state.stats.ttft_ms = pre_ns.to_f64() / 1000000.0
     if pre_ns > 0 {
-        state.stats.prefill_tok_s = (prompt_ids.len().to_f64() * 1000000000.0) / pre_ns.to_f64()
+        state.stats.prefill_tok_s = (prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
     }
 
     let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
@@ -1407,7 +1475,7 @@ priv fn serve_qwen4_chat(
             }
         }
         let finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" }
-        let stop = sse_stop_line_with_reason_and_usage(req_id, parsed.model, finish_reason, prompt_ids.len(), sent)
+        let stop = sse_stop_line_with_reason_and_usage(req_id, parsed.model, finish_reason, prompt_tok_count, sent)
         send_str(conn, stop) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"
@@ -1532,7 +1600,7 @@ priv fn serve_qwen4_chat(
         total_sent = sent
         let full_reasoning = stream_utf8_flush(mut reasoning_dec)
         let full_text = stream_utf8_flush(mut content_dec)
-        let body = completion_json_full(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, prompt_ids.len(), sent)
+        let body = completion_json_full(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, prompt_tok_count, sent)
         send_str(conn, http_json_response("200 OK", body)) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"
@@ -1561,7 +1629,7 @@ priv fn serve_qwen4_chat(
         mut state,
         RequestStat {
             id: req_id,
-            prompt_tokens: prompt_ids.len(),
+            prompt_tokens: prompt_tok_count,
             output_tokens: total_sent,
             ttft_ms: state.stats.ttft_ms,
             prefill_tok_s: state.stats.prefill_tok_s,
@@ -1717,7 +1785,9 @@ pub fn run_server_live(
     state.stats.backend = "qwen4-metal3"
     state.stats.allocated_mib = allocated_mib
     state.stats.engram_cache_mib = engram_cache_mib
-    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB)\n")?
+    state.stats.vision_ready = qwen4_engine_has_vision(eng)
+    let vis_label = if state.stats.vision_ready { "enabled" } else { "disabled" }
+    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
 
     loop (n: u64 = 0) {
         let conn = std.sys.Net.accept(listener)?

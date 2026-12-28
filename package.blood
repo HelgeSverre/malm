@@ -5,10 +5,10 @@ Package {
     ffi: Ffi {
         symbols: ["malm_metal_*", "malm_io_*", "malm_qwen4_*"]
         macos: Link {
-            c_sources: ["metal/bridge.m", "metal/engram.c", "metal/qwen4_engine.m"]
+            c_sources: ["metal/bridge.m", "metal/engram.c", "metal/vision.m", "metal/qwen4_engine.m"]
             include_dirs: ["metal"]
             c_flags: ["-O3", "-fobjc-arc"]
-            frameworks: ["Foundation", "Metal"]
+            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics"]
         }
     }
     deps: [Dep { name: "gguf", source: .Blood }]
