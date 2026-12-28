@@ -11,12 +11,13 @@
 #define MALM_MAX_SPEC_M 7u
 #define MALM_QSA_TOP_BLOCKS 512u
 #define MALM_QSA_MAX_SEL 2056u
+#define MALM_IDX_RAW_RING 512u
 #define MALM_DRAFT_VOCAB_BASE      81920u
 #define MALM_DRAFT_VOCAB_SPEC_BASE 248040u
 #define MALM_DRAFT_VOCAB_SPEC_CNT  128u
 #define MALM_DRAFT_VOCAB           (MALM_DRAFT_VOCAB_BASE + MALM_DRAFT_VOCAB_SPEC_CNT)
 #define MALM_PREFIX_SLOTS          6u
-#define MALM_PREFIX_MAX_BYTES      (3ULL * 1024ULL * 1024ULL * 1024ULL)
+#define MALM_PREFIX_MAX_BYTES      (1024ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     uint32_t *tokens;
@@ -34,7 +35,7 @@ typedef struct {
     void     *V_cache;     // 10 * len * 1024 B
     void     *mtp_K_cache; // len * 1024 B
     void     *mtp_V_cache; // len * 1024 B
-    void     *idx_k_raw;   // 11 * len * 512 B
+    void     *idx_k_raw;   // 11 * (len & 3) * 512 B (trailing unpooled block only!)
     void     *idx_k_pool;  // 11 * (len >> 2) * 512 B
 } MalmPrefixSlot;
 
@@ -172,7 +173,13 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_qsa_idx_qk_b;
     id<MTLComputePipelineState> p_qsa_idx_pool;
     id<MTLComputePipelineState> p_qsa_idx_score;
+    id<MTLComputePipelineState> p_qsa_idx_topk512;
     id<MTLComputePipelineState> p_qsa_attn_sparse_b;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_b;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_sk;
+    id<MTLComputePipelineState> p_qsa_attn_causal_gqa8_b;
+    id<MTLComputePipelineState> p_qsa_attn_causal_gqa8_sk;
+    id<MTLComputePipelineState> p_qsa_attn_splitk_red;
 
     id<MTLBuffer> slabs[16];
     uint64_t n_slabs;
@@ -221,6 +228,8 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLBuffer> b_Q_rot;
     id<MTLBuffer> b_G_attn;
     id<MTLBuffer> b_attn_o;
+    id<MTLBuffer> b_attn_part_o;    // [64, 16, 256] Split-K GQA-8 partial outputs (1 MiB)
+    id<MTLBuffer> b_attn_part_ml;   // [64, 16] float2 partial (m, l) (8 KiB)
     id<MTLBuffer> b_K_cache;        // 10 trunk QSA layers
     id<MTLBuffer> b_V_cache;
     id<MTLBuffer> b_mtp_K_cache;    // 1 blk.40 QSA layer
@@ -450,7 +459,7 @@ static inline void encode_gemm_batch(
         [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    if (wref.elem_type == 13u && B >= 3u && B < 8u && M >= 4096u && e->p_gemm_q5_k_sg8) {
+    if (wref.elem_type == 13u && B >= 3u && B < 8u && M >= 2048u && e->p_gemm_q5_k_sg8) {
         uint32_t dims[4] = { K, M, B, 0u };
         [enc setComputePipelineState:e->p_gemm_q5_k_sg8];
         [enc setBuffer:e->slabs[wref.slab_idx] offset:wref.offset atIndex:0];
@@ -715,7 +724,7 @@ static void encode_qsa_indexer_update(
     encode_gemm_batch(e, enc, L[21], e->b_cur, 0, e->b_idx_k_raw_tmp, 0, 2048u, 128u, B);
     enc_barrier(enc);
 
-    uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)e->max_ctx * 128ULL * sizeof(float);
+    uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
     uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(e->max_ctx / 4u) * 128ULL * sizeof(float);
 
     [enc setComputePipelineState:e->p_qsa_idx_qk_b];
@@ -746,6 +755,75 @@ static void encode_qsa_indexer_update(
 }
 
 // Sparse QSA attention when (pos0 + B) > 2051: scores blocks on GPU, selects top-512 + tail on CPU, runs sparse kernel!
+static void encode_qsa_dense_attn(
+    MalmQwen4Engine *e,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> K_cache,
+    id<MTLBuffer> V_cache,
+    uint64_t kv_layer_off,
+    uint32_t pos0,
+    uint32_t B
+) {
+    uint32_t max_seq = pos0 + B;
+    if (B >= 16u && max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
+        [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_b];
+        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+        [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+        [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
+        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+        return;
+    }
+    if (B < 16u && max_seq >= 256u && e->p_qsa_attn_causal_gqa8_sk && e->p_qsa_attn_splitk_red) {
+        uint32_t n_splits = (B <= 2u) ? 16u : (B <= 7u) ? 8u : 4u;
+        uint32_t sp_params[2] = { pos0, n_splits };
+        [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_sk];
+        [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
+        [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
+        [enc setBuffer:V_cache           offset:kv_layer_off atIndex:2];
+        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:3];
+        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:4];
+        [enc setBytes:sp_params length:sizeof(sp_params) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+
+        [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+        [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+        [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+        [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        enc_barrier(enc);
+        return;
+    }
+    if (B == 1u) {
+        uint32_t seq_len = pos0 + 1u;
+        [enc setComputePipelineState:e->p_qsa_attn_dense];
+        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+        [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+        [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
+        [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+    } else {
+        [enc setComputePipelineState:e->p_qsa_attn_causal_b];
+        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+        [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+        [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
+        [enc setBytes:&pos0 length:sizeof(pos0) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+    }
+}
+
 static void run_qsa_sparse_attention_sync(
     MalmQwen4Engine *e,
     id<MTLCommandBuffer> *cb_io,
@@ -771,6 +849,56 @@ static void run_qsa_sparse_attention_sync(
     [enc setBuffer:e->b_idx_scores       offset:0 atIndex:2];
     [enc setBytes:params length:sizeof(params) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_barrier(enc);
+
+    // Sprint L Fast Path: 100% GPU-resident Top-512 selection + GQA-8 Shared-KV FlashAttention (ZERO GPU->CPU drain!)
+    if (n_vis_max <= 8192u && e->p_qsa_idx_topk512 && e->p_qsa_attn_sparse_gqa8_b &&
+        e->p_qsa_attn_sparse_gqa8_sk && e->p_qsa_attn_splitk_red) {
+        [enc setComputePipelineState:e->p_qsa_idx_topk512];
+        [enc setBuffer:e->b_idx_scores  offset:0 atIndex:0];
+        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:1];
+        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:2];
+        [enc setBytes:params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+
+        if (B < 16u) {
+            uint32_t n_splits = (B <= 2u) ? 16u : (B <= 7u) ? 8u : 4u;
+            [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_sk];
+            [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
+            [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
+            [enc setBuffer:V_cache           offset:kv_layer_off atIndex:2];
+            [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:3];
+            [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:4];
+            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:5];
+            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
+            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+            [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+            [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
+        } else {
+            [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_b];
+            [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
+            [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
+            [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+            [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+            [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+        }
+        return;
+    }
+
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
@@ -1042,7 +1170,9 @@ uint64_t malm_qwen4_create(
             @"moe_down_q4_k_noatomic_grouped", @"moe_down_q4_k_sg16_h16_grouped", @"moe_reduce_top8_batch", @"zero_f32_buf",
             @"argmax_vocab_stage1_batch", @"argmax_vocab_stage2_batch", @"mtp_embed_hnorm_concat", @"mtp_embed_hnorm_concat_batch",
             @"moe_fused_gate_up_swiglu_q5_k", @"moe_down_sum_q5_k", @"repack_q6k_to_q4_0_shortlist", @"gemv_q4_0_soa",
-            @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_attn_sparse_batch"
+            @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_attn_sparse_batch",
+            @"qsa_indexer_topk512_select", @"qsa_attn_sparse_gqa8_batch", @"qsa_attn_sparse_gqa8_splitk",
+            @"qsa_attn_causal_gqa8_batch", @"qsa_attn_causal_gqa8_splitk", @"qsa_attn_splitk_reduce"
         ];
         NSUInteger nPsos = psoNames.count;
         NSMutableArray *psos = [NSMutableArray arrayWithCapacity:nPsos];
@@ -1149,6 +1279,12 @@ uint64_t malm_qwen4_create(
         e->p_qsa_idx_pool          = PSO_AT(89);
         e->p_qsa_idx_score         = PSO_AT(90);
         e->p_qsa_attn_sparse_b     = PSO_AT(91);
+        e->p_qsa_idx_topk512       = PSO_AT(92);
+        e->p_qsa_attn_sparse_gqa8_b  = PSO_AT(93);
+        e->p_qsa_attn_sparse_gqa8_sk = PSO_AT(94);
+        e->p_qsa_attn_causal_gqa8_b  = PSO_AT(95);
+        e->p_qsa_attn_causal_gqa8_sk = PSO_AT(96);
+        e->p_qsa_attn_splitk_red     = PSO_AT(97);
         #undef PSO_AT
 
         size_t MB = (size_t)MALM_MAX_BATCH;
@@ -1192,6 +1328,8 @@ uint64_t malm_qwen4_create(
         e->b_Q_rot         = alloc_shared(e->device, MB * 4096 * sizeof(float));
         e->b_G_attn        = alloc_shared(e->device, MB * 4096 * sizeof(float));
         e->b_attn_o        = alloc_shared(e->device, MB * 4096 * sizeof(float));
+        e->b_attn_part_o   = alloc_shared(e->device, 64ULL * 16ULL * 256ULL * sizeof(float));
+        e->b_attn_part_ml  = alloc_shared(e->device, 64ULL * 16ULL * 2ULL * sizeof(float));
         size_t kv_1layer   = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(uint16_t);
         e->b_K_cache       = alloc_shared(e->device, 10ULL * kv_1layer);
         e->b_V_cache       = alloc_shared(e->device, 10ULL * kv_1layer);
@@ -1202,7 +1340,7 @@ uint64_t malm_qwen4_create(
         e->b_idx_q_raw        = alloc_shared(e->device, MB * 512 * sizeof(float));
         e->b_idx_k_raw_tmp    = alloc_shared(e->device, MB * 128 * sizeof(float));
         e->b_idx_q_rot        = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_idx_k_raw_cache  = alloc_shared(e->device, 11ULL * (size_t)e->max_ctx * 128ULL * sizeof(float));
+        e->b_idx_k_raw_cache  = alloc_shared(e->device, 11ULL * (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float));
         e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)max_blocks * 128ULL * sizeof(float));
         e->b_idx_scores       = alloc_shared(e->device, MB * (size_t)max_blocks * sizeof(float));
         e->b_idx_sel_pos      = alloc_shared(e->device, MB * MALM_QSA_MAX_SEL * sizeof(uint32_t));
@@ -1450,16 +1588,7 @@ static void encode_layer_body_single(
             run_qsa_sparse_attention_sync(e, cb_io, enc_io, L, qsa_idx, e->b_K_cache, e->b_V_cache, kv_layer_off, pos, 1u);
             enc = *enc_io;
         } else {
-            uint32_t seq_len = pos + 1u;
-            [enc setComputePipelineState:e->p_qsa_attn_dense];
-            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
-            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
-            [enc setBuffer:e->b_K_cache offset:kv_layer_off atIndex:2];
-            [enc setBuffer:e->b_V_cache offset:kv_layer_off atIndex:3];
-            [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
-            [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            enc_barrier(enc);
+            encode_qsa_dense_attn(e, enc, e->b_K_cache, e->b_V_cache, kv_layer_off, pos, 1u);
         }
 
         encode_gemv(e, enc, L[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u);
@@ -1634,15 +1763,7 @@ static void encode_layer_body_batch(
             run_qsa_sparse_attention_sync(e, cb_io, enc_io, L, qsa_idx, e->b_K_cache, e->b_V_cache, kv_layer_off, pos0, B);
             enc = *enc_io;
         } else {
-            [enc setComputePipelineState:e->p_qsa_attn_causal_b];
-            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
-            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
-            [enc setBuffer:e->b_K_cache offset:kv_layer_off atIndex:2];
-            [enc setBuffer:e->b_V_cache offset:kv_layer_off atIndex:3];
-            [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
-            [enc setBytes:&pos0 length:sizeof(pos0) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            enc_barrier(enc);
+            encode_qsa_dense_attn(e, enc, e->b_K_cache, e->b_V_cache, kv_layer_off, pos0, B);
         }
 
         encode_gemm_batch(e, enc, L[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u, B);
@@ -1860,16 +1981,7 @@ static void encode_mtp_step_in_cb(
         run_qsa_sparse_attention_sync(e, cb_io, enc_io, L40, 10u, e->b_mtp_K_cache, e->b_mtp_V_cache, 0ULL, pos, 1u);
         enc = *enc_io;
     } else {
-        uint32_t seq_len = pos + 1u;
-        [enc setComputePipelineState:e->p_qsa_attn_dense];
-        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
-        [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
-        [enc setBuffer:e->b_mtp_K_cache offset:0 atIndex:2];
-        [enc setBuffer:e->b_mtp_V_cache offset:0 atIndex:3];
-        [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
-        [enc setBytes:&seq_len length:sizeof(seq_len) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
+        encode_qsa_dense_attn(e, enc, e->b_mtp_K_cache, e->b_mtp_V_cache, 0ULL, pos, 1u);
     }
 
     encode_gemv(e, enc, L40[19], e->b_attn_o, 0, e->b_sub_out, 0, 4096u, 2048u);
@@ -2399,10 +2511,11 @@ uint32_t malm_qwen4_prefill_batch(
     }
 }
 
-static int32_t find_lru_victim_slot(MalmQwen4Engine *e, uint32_t protect_anchors) {
+static int32_t find_lru_victim_slot(MalmQwen4Engine *e, uint32_t protect_anchors, int32_t protected_slot) {
     int32_t best = -1;
     uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+        if ((int32_t)i == protected_slot) continue;
         MalmPrefixSlot *s = &e->prefix_slots[i];
         if (s->len == 0u) return (int32_t)i;
         if (protect_anchors && s->is_sys_anchor) continue;
@@ -2421,7 +2534,7 @@ static void evict_slot(MalmQwen4Engine *e, uint32_t idx) {
     free_prefix_slot(s);
 }
 
-static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor) {
+static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor, int32_t protected_slot) {
     if (!e->live_tokens || e->live_len < 64u || e->live_len > e->max_ctx || e->last_cb_error) return;
     uint32_t len = e->live_len;
 
@@ -2435,59 +2548,73 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         }
     }
 
-    // 2. Choose target slot: if saving a non-anchor turn, update the longest non-anchor prefix of this same
-    //    conversation in-place so one conversation doesn't consume multiple LRU slots!
-    int32_t target = -1;
-    if (!is_sys_anchor) {
-        uint32_t best_len = 0u;
-        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
-            MalmPrefixSlot *s = &e->prefix_slots[i];
-            if (s->len > 0u && !s->is_sys_anchor && s->len < len && s->len > best_len &&
-                s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
-                best_len = s->len;
-                target = (int32_t)i;
-            }
-        }
-    }
-    if (target < 0) target = find_lru_victim_slot(e, 1u);
-    if (target < 0) target = find_lru_victim_slot(e, 0u);
-    if (target < 0) return;
-
-    // 3. Compute compact pageable CPU memory needed for `len` tokens
+    // 2. Compute compact pageable CPU memory needed for `len` tokens.
+    //    Only the trailing `len & 3u` unpooled raw indexer K tokens are needed (saves up to 176 MiB at 32K!).
     size_t tok_bytes  = (size_t)len * sizeof(uint32_t);
     size_t S_bytes    = e->b_gdn_S[0].length;
     size_t cs_bytes   = e->b_gdn_cstate.length;
     size_t ple_bytes  = e->b_ple_hist.length;
     size_t mtp_bytes  = e->b_mtp_h_pending.length;
     size_t kv_1l      = (size_t)len * 2ULL * 256ULL * sizeof(uint16_t);
-    size_t idx_raw_1l = (e->has_indexer && e->max_ctx > 2051u) ? ((size_t)len * 128ULL * sizeof(float)) : 0ULL;
+    uint32_t raw_rem  = (e->has_indexer && e->max_ctx > 2051u) ? (len & 3u) : 0u;
+    size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
     size_t n_pool     = (size_t)(len >> 2);
     size_t idx_pl_1l  = (e->has_indexer && e->max_ctx > 2051u && n_pool > 0u) ? (n_pool * 128ULL * sizeof(float)) : 0ULL;
     size_t need_bytes = tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
                         22ULL * kv_1l + 11ULL * idx_raw_1l + 11ULL * idx_pl_1l;
 
-    // Evict target first, then enforce total pageable CPU budget (default 3 GiB)
-    evict_slot(e, (uint32_t)target);
+    // Enforce total pageable CPU budget BEFORE evicting anything!
     size_t max_bytes = MALM_PREFIX_MAX_BYTES;
     const char *env_mb = getenv("MALM_CACHE_MAX_MB");
     if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
+    size_t prot_bytes = (protected_slot >= 0 && protected_slot < MALM_PREFIX_SLOTS)
+        ? e->prefix_slots[protected_slot].bytes_used : 0ULL;
+    if (need_bytes + prot_bytes > max_bytes) return;
+
+    // 3. Choose target slot: if saving a non-anchor turn, update the longest non-anchor prefix of this same
+    //    conversation in-place (never touching `protected_slot`, and never overwriting a pre-</think> turn
+    //    checkpoint with a post-</think> live tail that would miss on <think>-stripped follow-ups!).
+    int32_t target = -1;
+    if (!is_sys_anchor) {
+        uint32_t best_len = 0u;
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            if ((int32_t)i == protected_slot) continue;
+            MalmPrefixSlot *s = &e->prefix_slots[i];
+            if (s->len > 0u && !s->is_sys_anchor && s->len < len && s->len > best_len &&
+                s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
+                uint32_t has_think_end = 0u;
+                for (uint32_t k = s->len; k < len; ++k) {
+                    if (e->live_tokens[k] == 248069u) { has_think_end = 1u; break; }
+                }
+                if (has_think_end) continue;
+                best_len = s->len;
+                target = (int32_t)i;
+            }
+        }
+    }
+    if (target < 0) target = find_lru_victim_slot(e, 1u, protected_slot);
+    if (target < 0) target = find_lru_victim_slot(e, 0u, protected_slot);
+    if (target < 0) return;
+
+    // Evict target first, then enforce total pageable CPU budget without touching `protected_slot`.
+    evict_slot(e, (uint32_t)target);
     while (e->prefix_cache_bytes + need_bytes > max_bytes) {
         int32_t vic = -1;
         uint64_t oldest = UINT64_MAX;
         for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
             MalmPrefixSlot *s = &e->prefix_slots[i];
-            if (s->len == 0u || (int32_t)i == target) continue;
+            if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
             if (!is_sys_anchor && s->is_sys_anchor) continue;
             if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
         }
         if (vic < 0) {
             for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                 MalmPrefixSlot *s = &e->prefix_slots[i];
-                if (s->len == 0u || (int32_t)i == target) continue;
+                if (s->len == 0u || (int32_t)i == target || (int32_t)i == protected_slot) continue;
                 if (s->last_used < oldest) { oldest = s->last_used; vic = (int32_t)i; }
             }
         }
-        if (vic < 0) break;
+        if (vic < 0) return; // Cannot fit within budget without evicting protected_slot
         evict_slot(e, (uint32_t)vic);
     }
 
@@ -2528,10 +2655,13 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_1l);
 
     if (idx_raw_1l) {
-        size_t raw_stride = (size_t)e->max_ctx * 128ULL * sizeof(float);
+        size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+        size_t tail_off   = (size_t)((len - raw_rem) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
         const uint8_t *srcR = (const uint8_t *)e->b_idx_k_raw_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
-            memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * idx_raw_1l, srcR + (size_t)l * raw_stride, idx_raw_1l);
+            memcpy((uint8_t *)dst->idx_k_raw + (size_t)l * idx_raw_1l,
+                   srcR + (size_t)l * raw_stride + tail_off,
+                   idx_raw_1l);
         }
     }
     if (idx_pl_1l) {
@@ -2571,12 +2701,16 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     memcpy(e->b_mtp_K_cache.contents, src->mtp_K_cache, kv_1l);
     memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
 
-    if (src->idx_k_raw) {
-        size_t idx_raw_1l = (size_t)len * 128ULL * sizeof(float);
-        size_t raw_stride = (size_t)e->max_ctx * 128ULL * sizeof(float);
+    uint32_t raw_rem = len & 3u;
+    if (src->idx_k_raw && raw_rem > 0u) {
+        size_t idx_raw_1l = (size_t)raw_rem * 128ULL * sizeof(float);
+        size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+        size_t tail_off   = (size_t)((len - raw_rem) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
         uint8_t *dstR = (uint8_t *)e->b_idx_k_raw_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
-            memcpy(dstR + (size_t)l * raw_stride, (const uint8_t *)src->idx_k_raw + (size_t)l * idx_raw_1l, idx_raw_1l);
+            memcpy(dstR + (size_t)l * raw_stride + tail_off,
+                   (const uint8_t *)src->idx_k_raw + (size_t)l * idx_raw_1l,
+                   idx_raw_1l);
         }
     }
     if (src->idx_k_pool) {
@@ -2621,11 +2755,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             e->prefix_hits++;
             e->prefix_tokens_saved += (uint64_t)start_pos;
         } else {
-            // 2. Save outgoing live session BEFORE switching/resetting so interleaved sessions survive!
-            if (allow_cache && e->live_len >= 64u && (!e->has_mtp || e->mtp_ready)) {
-                save_live_to_prefix_cache(e, 0u);
-            }
-            // 3. Search all LRU CPU slots for the LONGEST exact prefix match (< n_tokens)!
+            // 2. Search all LRU CPU slots FIRST so we protect `best_slot` from overwrite/eviction!
             int32_t best_slot = -1;
             uint32_t best_len = 0u;
             if (allow_cache) {
@@ -2637,6 +2767,18 @@ uint32_t malm_qwen4_prefill_cached_ex(
                         best_len = s->len;
                         best_slot = (int32_t)i;
                     }
+                }
+            }
+            // 3. Save outgoing live session BEFORE switching/resetting (unless the incoming request is
+            //    continuing from a checkpoint that is already a prefix of `live_tokens`, e.g. <think>-strip!).
+            if (allow_cache && e->live_len >= 64u && (!e->has_mtp || e->mtp_ready)) {
+                uint32_t is_same_conv_think_strip = 0u;
+                if (best_slot >= 0 && e->live_tokens && e->live_len > best_len &&
+                    memcmp(e->live_tokens, e->prefix_slots[best_slot].tokens, (size_t)best_len * sizeof(uint32_t)) == 0) {
+                    is_same_conv_think_strip = 1u;
+                }
+                if (!is_same_conv_think_strip) {
+                    save_live_to_prefix_cache(e, 0u, best_slot);
                 }
             }
             if (best_slot >= 0) {
@@ -2664,7 +2806,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
                 eng_handle, tokens + start_pos, (uint64_t)(sys_prefix_len - start_pos), start_pos, 0u
             );
             if (anchor_rc == 0xFFFFFFFFu) return 0xFFFFFFFFu;
-            save_live_to_prefix_cache(e, 1u);
+            save_live_to_prefix_cache(e, 1u, -1);
             start_pos = sys_prefix_len;
         }
 
@@ -2674,7 +2816,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
 
         // 5. Save turn-boundary checkpoint so Thinking: Low/High/Medium follow-ups survive <think> stripping!
         if (allow_cache && next_tok != 0xFFFFFFFFu && e->live_len == (uint32_t)n_tokens) {
-            save_live_to_prefix_cache(e, 0u);
+            save_live_to_prefix_cache(e, 0u, -1);
         }
         return next_tok;
     }
