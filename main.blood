@@ -16,12 +16,12 @@ priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
     for i in 0..args.len() {
         if args[i] == "--ctx" && i + 1 < args.len() {
             let v = parse_u64_digits(args[i + 1])
-            if v >= 2048 && v <= 65536 {
+            if v >= 2048 && v <= 131072 {
                 return v.to_u32()
             }
         }
     }
-    32768u32
+    65536u32
 }
 
 priv const DEFAULT_SHARD1_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
@@ -291,7 +291,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
                 let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
                 let cache_mib = cache_bytes / (1024u64 * 1024u64)
-                run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, tok, eng)?
+                run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), tok, eng)?
             }
             return
         }

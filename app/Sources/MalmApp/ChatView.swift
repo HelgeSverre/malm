@@ -268,7 +268,7 @@ struct ChatView: View {
                     Text("~\(MalmTheme.formatInt(draftTotalEstimate)) tokens · ")
                         .foregroundStyle(MalmTheme.textFaint)
                     if isOverContext {
-                        Text("over 8,192 context. Remove a file or start a new chat.")
+                        Text("over \(MalmTheme.formatInt(store.contextLimit)) context. Remove a file or start a new chat.")
                             .foregroundStyle(MalmTheme.failedText)
                     } else if let waitSec = store.estimateWaitSeconds(draft: draft, files: attachedFiles) {
                         let waitLabel = waitSec < 0.1

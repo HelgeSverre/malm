@@ -37,6 +37,7 @@ test "openai endpoints return expected json and update stats" {
     assert r_stats.contains("\"reasoning_effort_default\":\"off\"")
     assert r_stats.contains("\"allocated_mib\":0")
     assert r_stats.contains("\"engram_cache_mib\":0")
+    assert r_stats.contains("\"max_ctx\":65536")
     assert r_stats.contains("\"recent_requests\":[")
     assert state.stats.recent_requests.len() == 1
     assert state.stats.recent_requests[0].id == 1
@@ -522,4 +523,28 @@ test "dflash2 tensor table maps all 81 tensors into exact 81-slot layout" {
         EngineError.EngineInitFailed => []
     }
     assert missing_failed
+}
+
+test "finish_reason emits length on max_tokens truncation and decode_tok_s ignores 1-token prefill-only responses" {
+    assert resolve_finish_reason(0, false) == "stop"
+    assert resolve_finish_reason(0, true) == "length"
+    assert resolve_finish_reason(1, false) == "tool_calls"
+    assert resolve_finish_reason(1, true) == "tool_calls"
+
+    let sse_len = sse_stop_line_with_reason_and_usage(13, "qwen4-35b-a3b", resolve_finish_reason(0, true), 28855, 1)
+    assert sse_len.contains("\"finish_reason\":\"length\"")
+    assert sse_len.contains("\"completion_tokens\":1")
+
+    let buf_len = completion_json_with_finish_reason(13, "qwen4-35b-a3b", "", "Interesting", [], resolve_finish_reason(0, true), 28855, 1)
+    assert buf_len.contains("\"finish_reason\":\"length\"")
+    assert buf_len.contains("\"reasoning_content\":\"Interesting\"")
+
+    let buf_stop = completion_json_with_finish_reason(14, "qwen4-35b-a3b", "Done", "", [], resolve_finish_reason(0, false), 100, 1)
+    assert buf_stop.contains("\"finish_reason\":\"stop\"")
+
+    // Zero post-prefill decode tokens (e.g. max_tokens=1) must yield 0.0, never a bogus socket-write spike
+    assert compute_decode_tok_s(0, 280000) == 0.0
+    assert compute_decode_tok_s(10, 0) == 0.0
+    let rate = compute_decode_tok_s(100, 1000000000)
+    assert rate > 99.9 && rate < 100.1
 }

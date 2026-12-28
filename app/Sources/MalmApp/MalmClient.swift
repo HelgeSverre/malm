@@ -348,6 +348,7 @@ struct EngineStats: Codable, Sendable {
     var maxBufferMib: UInt64
     var allocatedMib: UInt64?
     var engramCacheMib: UInt64?
+    var maxCtx: UInt64?
     var decodeTokS: Double
     var prefillTokS: Double
     var ttftMs: Double
@@ -366,6 +367,7 @@ struct EngineStats: Codable, Sendable {
         case maxBufferMib = "max_buffer_mib"
         case allocatedMib = "allocated_mib"
         case engramCacheMib = "engram_cache_mib"
+        case maxCtx = "max_ctx"
         case decodeTokS = "decode_tok_s"
         case prefillTokS = "prefill_tok_s"
         case ttftMs = "ttft_ms"
@@ -390,6 +392,7 @@ struct EngineStats: Codable, Sendable {
         maxBufferMib = try c.decode(UInt64.self, forKey: .maxBufferMib)
         allocatedMib = try c.decodeIfPresent(UInt64.self, forKey: .allocatedMib)
         engramCacheMib = try c.decodeIfPresent(UInt64.self, forKey: .engramCacheMib)
+        maxCtx = try c.decodeIfPresent(UInt64.self, forKey: .maxCtx)
         decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
         prefillTokS = try c.decode(Double.self, forKey: .prefillTokS)
         ttftMs = try c.decode(Double.self, forKey: .ttftMs)
@@ -599,7 +602,12 @@ private struct InlineThinkParser {
 final class MalmStore {
     let baseURL = URL(string: "http://127.0.0.1:7420")!
     let apiURLString = "http://127.0.0.1:7420/v1"
-    let contextLimit = 8192
+    var contextLimit: Int {
+        if let ctx = stats?.maxCtx, ctx > 0 {
+            return Int(ctx)
+        }
+        return 65536
+    }
 
     // Navigation & toast
     var selectedTab: AppTab = .monitor
