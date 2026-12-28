@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #include "bridge.h"
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -28,6 +29,14 @@ uint64_t malm_metal_init(void) {
         if (!dev) return 0;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (!q) return 0;
+        // High GPU priority (AGXG14XFamilyCommandQueue SPI, no entitlements needed on macOS 15.6):
+        // cuts desktop WindowServer/Chrome preemption (-3% decode, 3x faster cold TTFT).
+        // Escape hatch: MALM_GPU_PRIORITY=-1 disables, or set explicit integer priority.
+        const char *env_prio = getenv("MALM_GPU_PRIORITY");
+        int prio = env_prio ? atoi(env_prio) : 0;
+        if (prio >= 0 && [q respondsToSelector:NSSelectorFromString(@"setGPUPriority:")]) {
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, NSSelectorFromString(@"setGPUPriority:"), (NSUInteger)prio);
+        }
         MalmMetalCtx *ctx = (MalmMetalCtx *)calloc(1, sizeof(MalmMetalCtx));
         if (!ctx) return 0;
         ctx->device = dev;

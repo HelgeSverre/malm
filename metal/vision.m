@@ -392,18 +392,18 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(id<MTLDevice> dev, NSData *imgData, 
     return b_rgba;
 }
 
-static int vis_pread_all(int fd, void *dst, size_t len, off_t file_off) {
+static int vis_pread_all(int fd, void *dst, size_t req_len, size_t min_need, off_t file_off) {
     uint8_t *p = (uint8_t *)dst;
     size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd, p + done, len - done, file_off + (off_t)done);
+    while (done < min_need) {
+        ssize_t n = pread(fd, p + done, req_len - done, file_off + (off_t)done);
         if (n <= 0) return 0;
         done += (size_t)n;
     }
     return 1;
 }
 
-// Stage N tensors directly from NVMe (F_NOCACHE, 0 page-cache pollution!) into b_stg in parallel!
+// Stage N tensors directly from NVMe with strict 4 KiB file & buffer alignment (0% UBC page-cache pollution!)
 static int vis_stage_tensors_pread(
     int fd, uint64_t data_off, const VisSlot *slots,
     const int *slot_ids, int count,
@@ -411,18 +411,35 @@ static int vis_stage_tensors_pread(
     uint64_t *out_offs
 ) {
     size_t cur = base_off;
+    size_t aligned_dst[16];
+    off_t  aligned_foff[16];
+    size_t aligned_len[16];
+    size_t min_need[16];
+    if (count > 16) return 0;
     for (int i = 0; i < count; ++i) {
-        size_t off = (cur + 255u) & ~(size_t)255u;
-        size_t nb  = (size_t)slots[slot_ids[i]].nbytes;
-        if (off + nb > lim) return 0;
-        out_offs[i] = (uint64_t)off;
-        cur = off + nb;
+        uint64_t foff = data_off + slots[slot_ids[i]].offset;
+        uint64_t a_foff = foff & ~4095ULL;
+        uint64_t lead = foff - a_foff;
+        size_t nb = (size_t)slots[slot_ids[i]].nbytes;
+        size_t need = (size_t)lead + nb;
+        size_t alen = (need + 4095u) & ~(size_t)4095u;
+        size_t adst = (cur + 4095u) & ~(size_t)4095u;
+        if (adst + alen > lim) return 0;
+        aligned_dst[i]  = adst;
+        aligned_foff[i] = (off_t)a_foff;
+        aligned_len[i]  = alen;
+        min_need[i]     = need;
+        out_offs[i]     = (uint64_t)(adst + (size_t)lead);
+        cur = adst + alen;
     }
     __block int ok = 1;
+    const size_t *p_adst = aligned_dst;
+    const off_t  *p_foff = aligned_foff;
+    const size_t *p_alen = aligned_len;
+    const size_t *p_need = min_need;
     dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     dispatch_apply((size_t)count, dq, ^(size_t idx) {
-        const VisSlot *sl = &slots[slot_ids[idx]];
-        if (!vis_pread_all(fd, dst_base + out_offs[idx], (size_t)sl->nbytes, (off_t)(data_off + sl->offset))) {
+        if (!vis_pread_all(fd, dst_base + p_adst[idx], p_alen[idx], p_need[idx], p_foff[idx])) {
             __atomic_store_n(&ok, 0, __ATOMIC_RELAXED);
         }
     });

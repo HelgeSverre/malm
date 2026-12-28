@@ -8,12 +8,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ENGRAM_THREADS 8
+#define ENGRAM_THREADS 12
 #define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
 #define ENGRAM_BLOCK_BYTES 18ULL // half d + 16 nibble bytes
 #define ENGRAM_HEADS 16
-#define ENGRAM_MAX_BATCH 256
+#define ENGRAM_MAX_BATCH 512
 #define ENGRAM_MAX_MISSES (ENGRAM_HEADS * ENGRAM_MAX_BATCH)
+#define ENGRAM_RUN_SCRATCH 65536ULL // 64 KiB aligned scratch for coalesced prefill pread runs
 #define ENGRAM_PLE_EOS 248044U
 
 static const uint64_t kMultipliers[3] = {
@@ -277,10 +278,48 @@ static void *engram_worker_fn(void *arg) {
         pthread_mutex_unlock(&p->mu);
 
         if (wa->worker_id < nworkers) {
-            // Contiguous LBA range per worker for NVMe locality on large batches, strided on tiny batches
+            // Contiguous LBA range per worker for NVMe locality + 64 KiB coalesced pread runs!
             int start = (ucount * wa->worker_id) / nworkers;
             int end   = (ucount * (wa->worker_id + 1)) / nworkers;
-            for (int u = start; u < end; ++u) {
+            for (int u = start; u < end; ) {
+                if (!p->use_os_cache && wa->scratch && (u + 1 < end)) {
+                    uint64_t off0 = p->data_offset + (uint64_t)p->uniq_jobs[u].row_id * ENGRAM_ROW_BYTES;
+                    uint64_t a_start = off0 & ~4095ULL;
+                    uint64_t a_end   = (off0 + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
+                    int run_end = u + 1;
+                    while (run_end < end) {
+                        uint64_t noff = p->data_offset + (uint64_t)p->uniq_jobs[run_end].row_id * ENGRAM_ROW_BYTES;
+                        uint64_t n_end = (noff + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
+                        // Coalesce if gap <= 16 KiB and total aligned run <= 64 KiB
+                        if (noff <= a_end + 16384ULL && (n_end - a_start) <= ENGRAM_RUN_SCRATCH) {
+                            if (n_end > a_end) a_end = n_end;
+                            run_end++;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (run_end > u + 1) {
+                        size_t read_len = (size_t)(a_end - a_start);
+                        ssize_t nr = pread(p->fd, wa->scratch, read_len, (off_t)a_start);
+                        for (int r = u; r < run_end; ++r) {
+                            EngramUniqJob job = p->uniq_jobs[r];
+                            uint64_t roff = p->data_offset + (uint64_t)job.row_id * ENGRAM_ROW_BYTES;
+                            uint64_t rel = roff - a_start;
+                            if (nr >= (ssize_t)(rel + ENGRAM_ROW_BYTES)) {
+                                memcpy(p->uniq_raw[r], wa->scratch + rel, ENGRAM_ROW_BYTES);
+                            } else {
+                                memset(p->uniq_raw[r], 0, ENGRAM_ROW_BYTES);
+                            }
+                            float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
+                            dequant_iq4_nl_row(p->uniq_raw[r], first_dst);
+                            for (int k = 1; k < job.count; ++k) {
+                                memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
+                            }
+                        }
+                        u = run_end;
+                        continue;
+                    }
+                }
                 EngramUniqJob job = p->uniq_jobs[u];
                 read_row_direct(p->fd, p->data_offset, p->use_os_cache, job.row_id, wa->scratch, p->uniq_raw[u]);
                 float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
@@ -288,15 +327,16 @@ static void *engram_worker_fn(void *arg) {
                 for (int k = 1; k < job.count; ++k) {
                     memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
                 }
+                u++;
             }
 
             if (atomic_fetch_sub_explicit(&p->remaining_workers, 1, memory_order_acq_rel) == 1) {
-                // Last worker inserts unique rows into cache and signals completion (including Metal SharedEvent!)
-                for (int u = 0; u < ucount; ++u) {
-                    cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
-                }
+                // Signal GPU MTLSharedEvent BEFORE cache_insert so Layer 1 compute overlaps LFU-LRU cache updates!
                 if (p->on_done) {
                     p->on_done(p->on_done_ctx);
+                }
+                for (int u = 0; u < ucount; ++u) {
+                    cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
                 }
                 pthread_mutex_lock(&p->mu);
                 p->job_complete = 1;
@@ -365,7 +405,7 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
     for (int i = 0; i < ENGRAM_THREADS; ++i) {
         p->wargs[i].pager = p;
         p->wargs[i].worker_id = i;
-        if (posix_memalign((void **)&p->wargs[i].scratch, 16384, 8192) != 0) {
+        if (posix_memalign((void **)&p->wargs[i].scratch, 16384, ENGRAM_RUN_SCRATCH) != 0) {
             p->wargs[i].scratch = NULL;
         }
         pthread_create(&p->threads[i], &attr, engram_worker_fn, &p->wargs[i]);
@@ -427,7 +467,7 @@ void malm_engram_fetch_batch_async(
     MalmEngramPager *p,
     const uint32_t *token_ids,
     uint32_t count,
-    float *dst_f32,
+    float * __restrict dst_f32,
     void (*on_done)(void *),
     void *on_done_ctx
 ) {

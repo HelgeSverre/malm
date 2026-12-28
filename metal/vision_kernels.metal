@@ -566,7 +566,7 @@ kernel void qsa_qknorm_rope_kvstore_mrope_batch(
         ? mrope_pos[bi]
         : int4(cfg.y + int(bi), cfg.y + int(bi), cfg.y + int(bi), cfg.z + int(bi));
     uint kv_pos = uint(mp.w);
-    float freq  = pow(10000000.0f, -float(2u * lane) / 64.0f);
+    float freq  = fast::exp2(-0.72667177f * float(lane));
     float theta = imrope_pos_for_lane(mp, lane) * freq;
     float c = cos(theta), s = sin(theta);
 
@@ -632,7 +632,7 @@ kernel void qsa_qknorm_rope_kvstore_mrope_batch_q8(
         ? mrope_pos[bi]
         : int4(cfg.y + int(bi), cfg.y + int(bi), cfg.y + int(bi), cfg.z + int(bi));
     uint kv_pos = uint(mp.w);
-    float freq  = pow(10000000.0f, -float(2u * lane) / 64.0f);
+    float freq  = fast::exp2(-0.72667177f * float(lane));
     float theta = imrope_pos_for_lane(mp, lane) * freq;
     float c = cos(theta), s = sin(theta);
 
@@ -713,7 +713,7 @@ kernel void qsa_indexer_qk_pool_mrope_batch(
         float inv = rsqrt(simd_sum(ss) / 128.0f + 1e-6f);
         float x0 = qh[lane] * inv * w_qnorm[lane];
         float x1 = qh[lane + 32u] * inv * w_qnorm[lane + 32u];
-        float freq  = pow(10000000.0f, -float(2u * lane) / 64.0f);
+        float freq  = fast::exp2(-0.72667177f * float(lane));
         float theta = imrope_pos_for_lane(mp, lane) * freq;
         float c = cos(theta), s = sin(theta);
         qo[lane]       = x0 * c - x1 * s;
@@ -722,7 +722,7 @@ kernel void qsa_indexer_qk_pool_mrope_batch(
         qo[lane + 96u] = qh[lane + 96u] * inv * w_qnorm[lane + 96u];
     } else {
         device const float *kr = K_idx_raw + bi * 128u;
-        device float       *kd = K_raw_buf + (kv_pos & 511u) * 128u;
+        device float       *kd = K_raw_buf + (kv_pos & 1023u) * 128u;
         for (uint i = lane; i < 128u; i += 32u) kd[i] = kr[i];
     }
 }
@@ -741,7 +741,7 @@ kernel void qsa_indexer_pool_blocks_mrope(
 {
     uint b  = uint(cfg.z) + tg_id;
     uint p  = b * 4u;
-    uint pr = p & 511u;
+    uint pr = p & 1023u;
     float m0 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane]       + K_raw_buf[(pr+1u)*128u + lane]       + K_raw_buf[(pr+2u)*128u + lane]       + K_raw_buf[(pr+3u)*128u + lane]);
     float m1 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane + 32u] + K_raw_buf[(pr+1u)*128u + lane + 32u] + K_raw_buf[(pr+2u)*128u + lane + 32u] + K_raw_buf[(pr+3u)*128u + lane + 32u]);
     float m2 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane + 64u] + K_raw_buf[(pr+1u)*128u + lane + 64u] + K_raw_buf[(pr+2u)*128u + lane + 64u] + K_raw_buf[(pr+3u)*128u + lane + 64u]);
@@ -754,7 +754,7 @@ kernel void qsa_indexer_pool_blocks_mrope(
     int4 mp = (cfg.x != 0)
         ? blk_mrope[tg_id]
         : int4(int(p) + cfg.y, int(p) + cfg.y, int(p) + cfg.y, int(p));
-    float freq  = pow(10000000.0f, -float(2u * lane) / 64.0f);
+    float freq  = fast::exp2(-0.72667177f * float(lane));
     float theta = imrope_pos_for_lane(mp, lane) * freq;
     float c = cos(theta), s = sin(theta);
 
