@@ -19,23 +19,47 @@ Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4e
 
 ---
 
-## Performance Snapshot (`Apple M2 Max · 32 GB`)
+## Benchmarks (`Apple M2 Max · 32 GB`)
 
-| Workload | Measured | Notes |
+<p align="center">
+  <img src="assets/benchmarks.png" alt="Malm vs llama.cpp 1.2.0 matched benchmark leaderboard on Apple M2 Max 32 GB (Qwen4-35B-A3B UD-IQ4_XS)" width="100%" />
+</p>
+
+### Matched Head-to-Head Comparison (Same Mac, Same OS, Identical `UD-IQ4_XS` GGUF)
+
+Tested sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** at `--ctx 24576`, `temperature=0`, thinking off, verified `0%` idle GPU before each run:
+
+| Engine & Configuration | Gorilla-6 Mean Decode | `prose` | `code` | `json` | `edit` | `math` | `sql` | **4K Cold Prefill** | **18K Cold Prefill** | **4K Decode** | **18K Decode** | Swap Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Malm (`--dflash` adaptive `K∈[1..7]`)** | **118.3 tok/s** *(2.24×)* | **77.0** | **118.9** | **123.3** | **145.1** | 124.5 | **120.7** | 680 *(764 peak)* | 686 *(693 peak)* | 76.0 | 84.3 | **−40 MiB** |
+| **Malm (`blk.40` MTP default)** | **110–116 tok/s** *(2.19×)* | 66–77 | 83–116 | **118–130** | 138.5 | **135.2** | 118.8 | **746** | **746** | **98.0** | **97–102** | **−128 MiB** |
+| **Malm (Spec OFF, `MALM_MTP_K=0`)** | **80.5 tok/s** *(1.52×)* | **81.2** | 80.8 | 80.6 | 80.0 | 80.7 | 79.4 | **798–800** *(1.31×)* | **791** *(1.30×)* | 75.9 | 75.2 | +853 MiB *(cold)* |
+| `llama-server 1.2.0` (Spec OFF, `-fa on`) | 52.9 tok/s *(1.00×)* | 54.2 | 51.2 | 51.8 | 52.9 | 53.6 | 53.9 | 611 *(1.00×)* | 610 *(1.00×)* | 50.6 | 46.0 | +522 MiB |
+| `llama-server 1.2.0` (`--spec-type draft-mtp`) | 39.4 tok/s *(0.74×)* | 25.2 | 39.8 | 39.5 | 47.5 | 44.5 | 39.8 | 549 | 548 | 28.7 | 30.1 | +735 MiB |
+
+### Published External M2 Max Context *(Different Machines / RAM / Quants / macOS)*
+
+| Engine | Reported Hardware / Quant | Decode tok/s | Cold Prefill tok/s |
+| --- | --- | ---: | ---: |
+| **Malm (`--dflash` / `blk.40` MTP)** | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **118.3 mean (199.5 peak) · 97–102 @ 18K** | **746–800 @ 4K · 746–791 @ 18K** |
+| Splash-M1 1.8.2 *(external)* | M2 Max 64 GB · macOS 26.4+ · modified `UD-Q4_K_M` | 115 avg (21 turns) · 236 peak | 1,003 @ 18.6K |
+| Splash-M1 *(32 GB anecdotal)* | M2 Max 32 GB · MLX 4-bit | ~96–100 median · 177 peak | — |
+| oMLX *(external)* | M2 Max 30c · 32 GB · `oQ4h` / 38c · 64 GB · `oQ4e` | 63–82 *(32 GB)* / 85–99 *(64 GB)* | 1,210 @ 4K *(64 GB)* |
+| Strata *(external)* | M2 Max 38c · 96 GB · `UD-IQ4_XS` | 48.7–53.3 | 898 @ 4K |
+
+### Engine & System Telemetry
+
+| Metric | Measured | Notes |
 | --- | ---: | --- |
 | Warm engine weight load (`load=`) | **214–334 ms** | `RO MAP_SHARED` zero-copy mmap + 5× parallel `MTLResidencySet` |
 | Cold NVMe weight load (`19.5 GiB`) | **3.95 s** | ~5.2 GB/s sustained NVMe saturation |
 | `Malm.app` launch → `/health` ready | **1.75–3.4 s** | Full SwiftUI app + 248K tokenizer + cached Metal PSOs + Q4\_0 draft head |
-| Pure non-speculative decode (`MALM_MTP_K=0`) | **80.5 tok/s** | **1.52×** `llama-server 1.2.0` (`52.9 tok/s`) on identical `UD-IQ4_XS` shards |
-| Gorilla-6 decode (`--dflash` adaptive `K∈[1..7]`) | **118.3 tok/s mean** | **2.24×** `llama-server` (`edit 145.1` · `math 124.5` · `json 123.3` · `sql 120.7` · `code 118.9` · `199.5` peak bursts) |
-| Gorilla-6 decode (`blk.40` MTP default) | **110–116 tok/s mean** | `edit 138.5` · `math 135.2` · `json 129.8` · `sql 118.8` (`0 MiB` extra drafter RAM) |
-| Long-context 18K decode (`blk.40` MTP) | **96.8–101.9 tok/s** | **2.10×–2.22×** `llama-server 1.2.0` (`46.0 tok/s`) with exact FP16 QSA KV cache |
-| Cold prefill (`B=512`, exact Engram, 4K / 18K) | **746–800 / 746–791 tok/s** | **1.30×–1.31×** `llama-server 1.2.0` (`610 tok/s`) via `half2[256]` pair-table MoE + double-buffered Engram overlap |
 | Multi-turn / `<think>`-stripped follow-up TTFT | **183–279 ms** | `13,500–14,900 tok/s` eff. prefill via 6-slot LRU prefix cache |
 | Brand-new 18K OpenCode session TTFT | **871 ms** | `46.5×` faster than cold start via `is_sys_anchor` |
-| Metal allocation (`--ctx 24576`) | **20,688 MiB** | `20,933 MiB` with `--dflash` (`−110 MiB` saved via BF16 GDN + scratch aliasing; `0` swap growth) |
+| Vision ViT (`mmproj-F16.gguf`, `768²`) | **314 ms GPU / 336 ms wall** | `0 MiB` idle GPU RAM, `0%` UBC page-cache churn, `cos_sim = 0.999999` |
+| Metal allocation (`--ctx 24576`) | **20,688 MiB** | `20,933 MiB` with `--dflash` (`−110 MiB` saved via BF16 GDN + scratch aliasing) |
 
-See the [Sprint Q1–Q3 Matched Competitive Leaderboard (`Malm` vs `llama-server 1.2.0`)](docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md), [Apple M2 Max hardware/API/codegen research reports](docs/research/), and [earlier benchmarks](docs/benchmarks/).
+See the full [Sprint Q1–Q3 Matched Competitive Leaderboard](docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md), [Apple M2 Max hardware/API/codegen research reports](docs/research/), and [earlier benchmarks](docs/benchmarks/).
 
 ---
 
