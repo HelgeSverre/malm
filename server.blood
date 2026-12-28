@@ -1221,7 +1221,7 @@ priv fn serve_qwen4_chat(
     }
 
     let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-    let max_draft_cap: u64 = if qwen4_engine_has_dspine2(eng) { 7u64 } else { 6u64 }
+    let max_draft_cap: u64 = if qwen4_engine_has_dspine2(eng) || qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
     let total_sent: u64 = 0
 
     if parsed.stream {

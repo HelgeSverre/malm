@@ -699,20 +699,10 @@ kernel void moe_down_sum_q4_k(
     uint sh_iq = iq << 4;
 
     float tot = 0.0f;
+    #pragma clang loop unroll(disable)
     for (uint slot = 0u; slot < 8u; ++slot) {
         uint eid = top_ids[slot];
         float ew = top_w[slot];
-
-        device const float4 *y1v = (device const float4 *)(h_in + slot * 512u + ib * 256u + y_offset);
-        float4 yl0 = y1v[0],  yl1 = y1v[1],  yl2 = y1v[2],  yl3 = y1v[3];
-        float4 ym0 = y1v[8],  ym1 = y1v[9],  ym2 = y1v[10], ym3 = y1v[11];
-        float4 yh0 = y1v[32], yh1 = y1v[33], yh2 = y1v[34], yh3 = y1v[35];
-        float4 yn0 = y1v[40], yn1 = y1v[41], yn2 = y1v[42], yn3 = y1v[43];
-
-        float4 s0 = (yl0 + yl1) + (yl2 + yl3); float sumy0 = (s0.x + s0.y) + (s0.z + s0.w);
-        float4 s1 = (ym0 + ym1) + (ym2 + ym3); float sumy1 = (s1.x + s1.y) + (s1.z + s1.w);
-        float4 s2 = (yh0 + yh1) + (yh2 + yh3); float sumy2 = (s2.x + s2.y) + (s2.z + s2.w);
-        float4 s3 = (yn0 + yn1) + (yn2 + yn3); float sumy3 = (s3.x + s3.y) + (s3.z + s3.w);
 
         device const block_q4_K &b = W_down[eid * 4096u + row * 2u + ib];
         uint4 hdr = *(device const uint4 *)&b;
@@ -724,19 +714,37 @@ kernel void moe_down_sum_q4_k(
         ushort sc1 = a2_s & kmask1;
         ushort sc2 = (a4_s & kmask2) | ((a0_s & kmask3) >> 2);
         ushort sc3 = ((a4_s >> 4) & kmask2) | ((a2_s & kmask3) >> 2);
-        uint4 q1 = *(device const uint4 *)(b.qs + q_offset);
-        float a0 = dot(yl0, float4(as_type<uchar4>(q1.x & 0x0F0F0F0Fu))) + dot(yl1, float4(as_type<uchar4>(q1.y & 0x0F0F0F0Fu)))
-                 + dot(yl2, float4(as_type<uchar4>(q1.z & 0x0F0F0F0Fu))) + dot(yl3, float4(as_type<uchar4>(q1.w & 0x0F0F0F0Fu)));
-        float a1 = dot(ym0, float4(as_type<uchar4>(q1.x & 0xF0F0F0F0u))) + dot(ym1, float4(as_type<uchar4>(q1.y & 0xF0F0F0F0u)))
-                 + dot(ym2, float4(as_type<uchar4>(q1.z & 0xF0F0F0F0u))) + dot(ym3, float4(as_type<uchar4>(q1.w & 0xF0F0F0F0u)));
-        uint4 q2 = *(device const uint4 *)(b.qs + q_offset + 64u);
-        float a2 = dot(yh0, float4(as_type<uchar4>(q2.x & 0x0F0F0F0Fu))) + dot(yh1, float4(as_type<uchar4>(q2.y & 0x0F0F0F0Fu)))
-                 + dot(yh2, float4(as_type<uchar4>(q2.z & 0x0F0F0F0Fu))) + dot(yh3, float4(as_type<uchar4>(q2.w & 0x0F0F0F0Fu)));
-        float a3 = dot(yn0, float4(as_type<uchar4>(q2.x & 0xF0F0F0F0u))) + dot(yn1, float4(as_type<uchar4>(q2.y & 0xF0F0F0F0u)))
-                 + dot(yn2, float4(as_type<uchar4>(q2.z & 0xF0F0F0F0u))) + dot(yn3, float4(as_type<uchar4>(q2.w & 0xF0F0F0F0u)));
-        float p0 = fma(float(sc2 & 0xFFu), a2, float(sc0 & 0xFFu) * a0);
-        float p1 = fma(float(sc2 >> 8),    a3, float(sc0 >> 8)    * a1);
-        float pm = fma(float(sc3 >> 8), sumy3, fma(float(sc3 & 0xFFu), sumy2, fma(float(sc1 >> 8), sumy1, float(sc1 & 0xFFu) * sumy0)));
+
+        device const float4 *y1v = (device const float4 *)(h_in + slot * 512u + ib * 256u + y_offset);
+        float p0, p1, pm;
+        {
+            uint4 q1 = *(device const uint4 *)(b.qs + q_offset);
+            float4 yl0 = y1v[0], yl1 = y1v[1], yl2 = y1v[2], yl3 = y1v[3];
+            float4 s0 = (yl0 + yl1) + (yl2 + yl3);
+            float a0 = dot(yl0, float4(as_type<uchar4>(q1.x & 0x0F0F0F0Fu))) + dot(yl1, float4(as_type<uchar4>(q1.y & 0x0F0F0F0Fu)))
+                     + dot(yl2, float4(as_type<uchar4>(q1.z & 0x0F0F0F0Fu))) + dot(yl3, float4(as_type<uchar4>(q1.w & 0x0F0F0F0Fu)));
+            float4 ym0 = y1v[8], ym1 = y1v[9], ym2 = y1v[10], ym3 = y1v[11];
+            float4 s1 = (ym0 + ym1) + (ym2 + ym3);
+            float a1 = dot(ym0, float4(as_type<uchar4>(q1.x & 0xF0F0F0F0u))) + dot(ym1, float4(as_type<uchar4>(q1.y & 0xF0F0F0F0u)))
+                     + dot(ym2, float4(as_type<uchar4>(q1.z & 0xF0F0F0F0u))) + dot(ym3, float4(as_type<uchar4>(q1.w & 0xF0F0F0F0u)));
+            p0 = float(sc0 & 0xFFu) * a0;
+            p1 = float(sc0 >> 8)    * a1;
+            pm = fma(float(sc1 >> 8), (s1.x + s1.y) + (s1.z + s1.w), float(sc1 & 0xFFu) * ((s0.x + s0.y) + (s0.z + s0.w)));
+        }
+        {
+            uint4 q2 = *(device const uint4 *)(b.qs + q_offset + 64u);
+            float4 yh0 = y1v[32], yh1 = y1v[33], yh2 = y1v[34], yh3 = y1v[35];
+            float4 s2 = (yh0 + yh1) + (yh2 + yh3);
+            float a2 = dot(yh0, float4(as_type<uchar4>(q2.x & 0x0F0F0F0Fu))) + dot(yh1, float4(as_type<uchar4>(q2.y & 0x0F0F0F0Fu)))
+                     + dot(yh2, float4(as_type<uchar4>(q2.z & 0x0F0F0F0Fu))) + dot(yh3, float4(as_type<uchar4>(q2.w & 0x0F0F0F0Fu)));
+            float4 yn0 = y1v[40], yn1 = y1v[41], yn2 = y1v[42], yn3 = y1v[43];
+            float4 s3 = (yn0 + yn1) + (yn2 + yn3);
+            float a3 = dot(yn0, float4(as_type<uchar4>(q2.x & 0xF0F0F0F0u))) + dot(yn1, float4(as_type<uchar4>(q2.y & 0xF0F0F0F0u)))
+                     + dot(yn2, float4(as_type<uchar4>(q2.z & 0xF0F0F0F0u))) + dot(yn3, float4(as_type<uchar4>(q2.w & 0xF0F0F0F0u)));
+            p0 = fma(float(sc2 & 0xFFu), a2, p0);
+            p1 = fma(float(sc2 >> 8),    a3, p1);
+            pm = fma(float(sc3 >> 8), (s3.x + s3.y) + (s3.z + s3.w), fma(float(sc3 & 0xFFu), (s2.x + s2.y) + (s2.z + s2.w), pm));
+        }
         float v = fma(float(dm.x), fma(0.0625f, p1, p0), -float(dm.y) * pm);
         tot = fma(ew, v, tot);
     }
@@ -6195,7 +6203,7 @@ inline QsaPartial qsa_gqa8_partial(
     threadgroup half4 (&shK)[8][64], threadgroup half4 (&shV)[8][64])
 {
     constexpr float kScaleLog2E = 0.0625f * 1.4426950408889634f;
-    float4 q0 = qp[0] * kScaleLog2E, q1 = qp[1] * kScaleLog2E;
+    half4 q0 = half4(qp[0] * kScaleLog2E), q1 = half4(qp[1] * kScaleLog2E);
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     float m_max = -INFINITY, l_sum = 0.0f;
     uint l2 = lane * 2u;
@@ -6220,7 +6228,10 @@ inline QsaPartial qsa_gqa8_partial(
         float tile_max = m_max;
         #pragma unroll
         for (uint k = 0u; k < 8u; ++k) {
-            float s = simd_sum(dot(q0, float4(shK[k][l2])) + dot(q1, float4(shK[k][l2 + 1u])));
+            half4 p0 = q0 * shK[k][l2];
+            half4 p1 = fma(q1, shK[k][l2 + 1u], p0);
+            float part = float(p1.x + p1.y) + float(p1.z + p1.w);
+            float s = simd_sum(part);
             if (k >= cnt) s = -INFINITY;
             sc[k] = s;
             tile_max = max(tile_max, s);
@@ -6229,15 +6240,19 @@ inline QsaPartial qsa_gqa8_partial(
         l_sum *= exp_old;
         o0 *= exp_old;
         o1 *= exp_old;
+        half4 vo0 = half4(0.0h), vo1 = half4(0.0h);
         #pragma unroll
         for (uint k = 0u; k < 8u; ++k) {
             float w = k < cnt ? fast::exp2(sc[k] - tile_max) : 0.0f;
             // Weights are nonnegative. Make each addition depend on the last
             // sum so fast math cannot reassociate the unrolled denominator.
             l_sum = max(l_sum, l_sum + w);
-            o0 = fma(float4(w), float4(shV[k][l2]),      o0);
-            o1 = fma(float4(w), float4(shV[k][l2 + 1u]), o1);
+            half hw = half(w);
+            vo0 = fma(half4(hw), shV[k][l2],      vo0);
+            vo1 = fma(half4(hw), shV[k][l2 + 1u], vo1);
         }
+        o0 += float4(vo0);
+        o1 += float4(vo1);
         m_max = tile_max;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -7608,5 +7623,6 @@ kernel void cert_lm_final_argmax(
 }
 
 #include "dspine2_kernels.metal"
+#include "dflash2_kernels.metal"
 #include "vision_kernels.metal"
 

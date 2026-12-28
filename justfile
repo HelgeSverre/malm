@@ -104,6 +104,20 @@ convert-dspine2 quant="q4_k" min_mb="4.0":
     uv run --with numpy tools/convert_dspine2.py models/Qwen4-35B-A3B-DSpine2 \
       --quant "{{quant}}" --min-mb "{{min_mb}}"
 
+# Download incoai Qwen4-35B-A3B-DFlash2 parallel block drafter (BF16 safetensors) into models/.
+[group('models')]
+fetch-dflash2:
+    mkdir -p models/Qwen4-35B-A3B-DFlash2
+    huggingface-cli download incoai/Qwen4-35B-A3B-DFlash2 \
+      --include "config.json" "model.safetensors" \
+      --local-dir models/Qwen4-35B-A3B-DFlash2
+
+# Convert DFlash2 BF16 safetensors to compact 202 MiB Q4_K/Q8_0/F32 Malm GGUF v3.
+[group('models')]
+convert-dflash2:
+    uv run --with numpy tools/convert_dflash2.py --self-test
+    uv run --with numpy tools/convert_dflash2.py models/Qwen4-35B-A3B-DFlash2
+
 # ── install ───────────────────────────────────────────────────────────
 
 # Install an optimized Malm.app to ~/Applications.

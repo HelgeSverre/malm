@@ -56,6 +56,12 @@ typedef struct {
 #define MALM_DSPINE_NUM_LAYERS    5
 #define MALM_DSPINE_TOTAL_SLOTS  (MALM_DSPINE_GLOBAL_SLOTS + MALM_DSPINE_NUM_LAYERS * MALM_DSPINE_LAYER_STRIDE) // 216
 
+// Sprint Q3: Native Metal 3.1 Qwen4-35B-A3B-DFlash2 Drafter slot layout (81 tensors in 81 slots)
+#define MALM_DFLASH2_GLOBAL_SLOTS 6u
+#define MALM_DFLASH2_LAYER_STRIDE 15u
+#define MALM_DFLASH2_NUM_LAYERS   5u
+#define MALM_DFLASH2_TOTAL_SLOTS  (MALM_DFLASH2_GLOBAL_SLOTS + MALM_DFLASH2_NUM_LAYERS * MALM_DFLASH2_LAYER_STRIDE) // 81
+
 uint64_t malm_qwen4_create(
     uint64_t metal_ctx_handle,
     const uint64_t *slab_handles, uint64_t n_slabs,
@@ -121,6 +127,16 @@ uint32_t malm_qwen4_attach_dspine2(
     uint64_t n_refs
 );
 uint32_t malm_qwen4_has_dspine2(uint64_t eng_handle);
+
+// Attach a loaded 1-slab DFlash2 GGUF (81-slot MalmTensorRef table) to the engine.
+// Returns 1 if DFlash2 kernels & KV ring initialized cleanly, 0 otherwise (falls back to blk.40 MTP).
+uint32_t malm_qwen4_attach_dflash2(
+    uint64_t eng_handle,
+    uint64_t dflash_slab_handle,
+    const MalmTensorRef *refs,
+    uint64_t n_refs
+);
+uint32_t malm_qwen4_has_dflash2(uint64_t eng_handle);
 
 // Sprint P: Native Metal 3.1 Qwen4 Vision Encoder (mmproj-F16.gguf) + 3D Interleaved M-RoPE
 // Attach an mmproj GGUF file (zero-copy RO mmap, 0 wired RAM when idle). Returns 1 on success.

@@ -106,6 +106,11 @@ typedef struct {
     void     *dsp_bnd_x;
     void     *dsp_sel_pos;
     void     *dsp_sel_len;
+    // Sprint Q3: DFlash2 sliding KV ring snapshot (10 MiB when active, NULL otherwise)
+    uint32_t  df_valid;
+    uint32_t  df_ring_len;
+    void     *df_K_ring;
+    void     *df_V_ring;
 } MalmPrefixSlot;
 
 typedef struct {
@@ -587,6 +592,50 @@ static int cmp_u32_asc(const void *a, const void *b) {
     uint32_t       env_spec_profile;
     uint32_t       env_gpu_time;
     uint32_t       env_debug;
+
+    // Sprint Q3: Native Metal 3.1 DFlash2 Parallel Block Diffusion Drafter
+    uint32_t       has_dflash2;
+    uint32_t       dflash_slab_idx;
+    id<MTLBuffer>  dflash_slab;
+    MalmTensorRef  dflash_refs[MALM_DFLASH2_TOTAL_SLOTS];
+    uint32_t       df_ring_len;
+    uint32_t       df_pend_pos0;
+    uint32_t       df_pend_count;
+    id<MTLBuffer>  b_df_tap;
+    id<MTLBuffer>  b_df_hc0;
+    id<MTLBuffer>  b_df_hc;
+    id<MTLBuffer>  b_df_kraw;
+    id<MTLBuffer>  b_df_vraw;
+    id<MTLBuffer>  b_df_K_ring;
+    id<MTLBuffer>  b_df_V_ring;
+    id<MTLBuffer>  b_df_h;
+    id<MTLBuffer>  b_df_xn;
+    id<MTLBuffer>  b_df_dyn;
+    id<MTLBuffer>  b_df_c0;
+    id<MTLBuffer>  b_df_Q;
+    id<MTLBuffer>  b_df_Qrot;
+    id<MTLBuffer>  b_df_Kblk;
+    id<MTLBuffer>  b_df_ao;
+    id<MTLBuffer>  b_df_oout;
+    id<MTLBuffer>  b_df_gate;
+    id<MTLBuffer>  b_df_up;
+    id<MTLBuffer>  b_df_hmlp;
+    id<MTLBuffer>  b_df_hfin;
+    id<MTLBuffer>  b_df_selh;
+    id<MTLBuffer>  b_df_logits;
+    id<MTLBuffer>  b_df_part_val;
+    id<MTLBuffer>  b_df_part_idx;
+    id<MTLBuffer>  b_df_out_toks;
+    id<MTLComputePipelineState> p_df_tap_copy;
+    id<MTLComputePipelineState> p_df_rmsnorm;
+    id<MTLComputePipelineState> p_df_kv_ring;
+    id<MTLComputePipelineState> p_df_embed_q5k;
+    id<MTLComputePipelineState> p_df_dyn_conv;
+    id<MTLComputePipelineState> p_df_qk_rope;
+    id<MTLComputePipelineState> p_df_gqa_attn;
+    id<MTLComputePipelineState> p_df_lm_narrow;
+    id<MTLComputePipelineState> p_df_topk1;
+    id<MTLComputePipelineState> p_df_sel_walk;
 }
 @end
 
@@ -616,6 +665,8 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
     free(s->dsp_bnd_x);
     free(s->dsp_sel_pos);
     free(s->dsp_sel_len);
+    free(s->df_K_ring);
+    free(s->df_V_ring);
     memset(s, 0, sizeof(*s));
 }
 
@@ -2021,6 +2072,7 @@ static uint32_t sample_from_logits(MalmQwen4Engine *e, const float *logits, uint
 }
 
 #include "dspine2_driver.h"
+#include "dflash2_driver.h"
 
 // ============================================================================
 // Engine Lifecycle
@@ -2624,6 +2676,48 @@ uint32_t malm_qwen4_has_dspine2(uint64_t eng_handle) {
     }
 }
 
+uint32_t malm_qwen4_attach_dflash2(
+    uint64_t eng_handle,
+    uint64_t dflash_slab_handle,
+    const MalmTensorRef *refs,
+    uint64_t n_refs
+) {
+    if (!eng_handle || !dflash_slab_handle || !refs || n_refs < MALM_DFLASH2_TOTAL_SLOTS) return 0u;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        uint32_t df_idx = (e->dflash_slab_idx != 0u) ? e->dflash_slab_idx : (uint32_t)e->n_slabs;
+        if (df_idx >= 16u) return 0u;
+
+        id<MTLBuffer> slab = (__bridge id<MTLBuffer>)(void *)(uintptr_t)dflash_slab_handle;
+        if (!slab) return 0u;
+
+        e->slabs[df_idx]   = slab;
+        e->dflash_slab     = slab;
+        e->dflash_slab_idx = df_idx;
+        if (df_idx == e->n_slabs) e->n_slabs++;
+        memcpy(e->dflash_refs, refs, MALM_DFLASH2_TOTAL_SLOTS * sizeof(MalmTensorRef));
+        for (uint32_t i = 0u; i < MALM_DFLASH2_TOTAL_SLOTS; ++i) {
+            e->dflash_refs[i].slab_idx = df_idx;
+        }
+
+        if (dflash2_init_core_and_psos(e)) {
+            e->has_dflash2 = 1u;
+            dflash2_reset_live(e);
+            return 1u;
+        }
+        e->has_dflash2 = 0u;
+        return 0u;
+    }
+}
+
+uint32_t malm_qwen4_has_dflash2(uint64_t eng_handle) {
+    if (!eng_handle) return 0u;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        return e->has_dflash2 ? 1u : 0u;
+    }
+}
+
 uint32_t malm_qwen4_attach_vision(uint64_t eng_handle, const uint8_t *mmproj_path, uint64_t mmproj_path_len) {
     if (!eng_handle || !mmproj_path || mmproj_path_len == 0) return 0u;
     @autoreleasepool {
@@ -2714,6 +2808,7 @@ static void reset_live_state(MalmQwen4Engine *e) {
     e->mrope_active = 0u;
     e->img_override_active = 0u;
     dspine2_reset_live_taps(e);
+    dflash2_reset_live(e);
     sync_draft_history_reset(e);
 }
 
@@ -3152,6 +3247,9 @@ static void encode_layer_body_single(
         dspine2_maybe_capture_layer_tap(e, *cb_io, enc_io, il, 1u, 0u);
         enc = *enc_io;
     }
+    if (e->has_dflash2) {
+        dflash2_maybe_capture_layer_tap(e, enc, il, 1u);
+    }
 
     if (((il + 1u) % 4u) != 0u) {
         encode_gemv(e, enc, L[14], e->b_cur, 0, e->b_qkvz, 0, 2048u, 12288u);
@@ -3334,6 +3432,9 @@ static void encode_layer_body_batch(
     if (e->dsp_taps_enabled) {
         dspine2_maybe_capture_layer_tap(e, *cb_io, enc_io, il, B, save_spec_replay);
         enc = *enc_io;
+    }
+    if (e->has_dflash2) {
+        dflash2_maybe_capture_layer_tap(e, enc, il, B);
     }
 
     if (((il + 1u) % 4u) != 0u) {
@@ -4140,6 +4241,9 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         if (e->dsp_taps_enabled) {
             dspine2_commit_taps_after_cb(e, 0u, 0u, 1u, pos + 1u);
         }
+        if (e->has_dflash2) {
+            dflash2_commit_ctx_sync(e, 0u, 1u, pos);
+        }
         if (e->live_tokens && pos == e->live_len && pos < e->max_ctx) {
             e->live_tokens[pos] = token_id;
             e->live_len = pos + 1u;
@@ -4475,6 +4579,7 @@ uint32_t malm_qwen4_prefill_batch(
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         flush_pending_gdn_tape(e);
+        if (e->has_dflash2) dflash2_flush_pending(e);
         if ((uint64_t)pos0 + n_tokens > (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
                     pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
@@ -4483,8 +4588,9 @@ uint32_t malm_qwen4_prefill_batch(
             return 0xFFFFFFFFu;
         }
         uint32_t mtp_env_disable = (e->env_mtp_k_override == 0) ? 1u : 0u;
-        // Skip blk.40 prefill KV catch-up completely when DSpine2 is active (faster prefill!)
-        uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !mtp_env_disable) ? 1u : 0u;
+        // Skip blk.40 prefill KV catch-up completely when DSpine2 or DFlash2 is active (faster prefill!)
+        uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !e->has_dflash2 && !mtp_env_disable) ? 1u : 0u;
+        uint32_t total_end = pos0 + (uint32_t)n_tokens;
 
         uint64_t done = 0;
         uint64_t pending_engram_wait = 0ULL;
@@ -4515,6 +4621,11 @@ uint32_t malm_qwen4_prefill_batch(
             }
             if (e->dsp_taps_enabled) {
                 dspine2_commit_taps_after_cb(e, 0u, 0u, chunk, p0 + chunk);
+            }
+            if (e->has_dflash2 && (p0 + chunk + MALM_DF2_RING_SIZE > total_end)) {
+                uint32_t win_lo = (total_end > MALM_DF2_RING_SIZE) ? (total_end - MALM_DF2_RING_SIZE) : 0u;
+                uint32_t skip = (p0 < win_lo) ? (win_lo - p0) : 0u;
+                dflash2_commit_ctx_sync(e, skip, chunk - skip, p0 + skip);
             }
 
             if (do_mtp) {
@@ -4611,8 +4722,9 @@ static size_t prefix_slot_bytes_for_cap(MalmQwen4Engine *e, uint32_t cap) {
     size_t idx_raw   = has_idx ? (11ULL * 3ULL * 128ULL * sizeof(float)) : 0ULL;
     size_t idx_pl_1l = has_idx ? ((size_t)(cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
     size_t dsp_bytes = e->dsp_taps_enabled ? dspine2_prefix_tap_bytes() : 0ULL;
+    size_t df_bytes  = e->has_dflash2 ? (2ULL * dflash2_ring_bytes()) : 0ULL;
     return tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
-           22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l + dsp_bytes;
+           22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l + dsp_bytes + df_bytes;
 }
 
 static int prefix_realloc_buf(void **ptr, size_t new_bytes) {
@@ -4847,6 +4959,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         dst->len       = len;
         dst->mtp_ready = e->mtp_ready;
         if (e->dsp_taps_enabled) dspine2_prefix_slot_save(e, dst);
+    if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
         dst->last_used = ++e->prefix_lru_tick;
         e->prefix_delta_saves++;
         e->prefix_kv_bytes_copied += copied_kv;
@@ -4969,6 +5082,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     dst->rope_pos_delta = e->rope_pos_delta;
     dst->img_sig        = e->live_img_sig;
     if (e->dsp_taps_enabled) dspine2_prefix_slot_save(e, dst);
+    if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
     dst->is_sys_anchor = is_sys_anchor;
     dst->last_used     = ++e->prefix_lru_tick;
     dst->bytes_used    = need_bytes;
@@ -5037,6 +5151,7 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     e->rope_pos_delta = src->rope_pos_delta;
     e->live_img_sig   = src->img_sig;
     if (e->dsp_taps_enabled) dspine2_prefix_slot_restore(e, src);
+    if (e->has_dflash2) dflash2_prefix_slot_restore(e, src);
     e->last_cb_error = 0u;
     memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
     e->live_len = len;
@@ -5391,8 +5506,8 @@ uint32_t malm_qwen4_prefill_multimodal(
         }
 
         // 5. Stream remaining tokens [start_pos .. cur_kv) through batched trunk + blk.40 MTP with 3D IMROPE!
-        uint32_t mtp_env_disable = (getenv("MALM_MTP_K") && atoi(getenv("MALM_MTP_K")) == 0) ? 1u : 0u;
-        uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !mtp_env_disable) ? 1u : 0u;
+        uint32_t mtp_env_disable = (e->env_mtp_k_override == 0) ? 1u : 0u;
+        uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !e->has_dflash2 && !mtp_env_disable) ? 1u : 0u;
         uint32_t failed = 0u;
 
         uint32_t pos = start_pos;
@@ -5448,6 +5563,11 @@ uint32_t malm_qwen4_prefill_multimodal(
             }
             if (e->dsp_taps_enabled) {
                 dspine2_commit_taps_after_cb(e, 0u, 0u, chunk, pos + chunk);
+            }
+            if (e->has_dflash2 && (pos + chunk + MALM_DF2_RING_SIZE > cur_kv)) {
+                uint32_t win_lo = (cur_kv > MALM_DF2_RING_SIZE) ? (cur_kv - MALM_DF2_RING_SIZE) : 0u;
+                uint32_t skip = (pos < win_lo) ? (win_lo - pos) : 0u;
+                dflash2_commit_ctx_sync(e, skip, chunk - skip, pos + skip);
             }
 
             if (do_mtp) {
@@ -5530,7 +5650,9 @@ uint32_t malm_qwen4_spec_step(
         }
         float margin_thresh = e->env_mtp_margin;
 
-        uint32_t drafter_ready = e->has_dspine2 ? e->dsp_taps_ready : (e->has_mtp && e->mtp_ready);
+        uint32_t drafter_ready = e->has_dflash2
+            ? ((e->df_ring_len + e->df_pend_count == pos) ? 1u : 0u)
+            : (e->has_dspine2 ? e->dsp_taps_ready : (e->has_mtp && e->mtp_ready));
         if (!drafter_ready || max_draft == 0u || pos + 2u >= e->max_ctx) {
             uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
             if (t == 0xFFFFFFFFu) return 0u;
@@ -5615,7 +5737,36 @@ uint32_t malm_qwen4_spec_step(
             }
         }
 
-        // 2a-3. Native Metal 3.1 DSpine2-b8 drafter (1-CB 7-token draft, overlaps anchor Engram read!)
+        // 2a-3. Native Metal 3.1 DFlash2 parallel block drafter (1-CB 7-token draft, overlaps anchor Engram read!)
+        if (!used_fast_draft && e->has_dflash2) {
+            malm_engram_fetch_async(
+                e->engram,
+                verify_toks[0],
+                (float *)e->b_emb_ple.contents,
+                NULL,
+                NULL
+            );
+            engram_prefetched = 1u;
+
+            uint32_t df_k = 0u;
+            if (encode_dflash2_draft_round(
+                    e, last_token, pos, K_max, do_sample,
+                    verify_toks + 1u, draft_q_ids, draft_q_probs, draft_q_keep, draft_q_chosen_p,
+                    &df_k) && df_k > 0u) {
+                K = df_k;
+                used_fast_draft = 4u;
+                margin0 = 1.0f;
+            } else {
+                malm_engram_wait(e->engram);
+                malm_engram_restore_state(e->engram, engram_ckpt);
+                uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
+                if (t == 0xFFFFFFFFu) return 0u;
+                out_tokens[0] = t;
+                return 1u;
+            }
+        }
+
+        // 2a-4. Native Metal 3.1 DSpine2-b8 drafter (1-CB 7-token draft, overlaps anchor Engram read!)
         if (!used_fast_draft && e->has_dspine2) {
             malm_engram_fetch_async(
                 e->engram,
@@ -5732,6 +5883,11 @@ uint32_t malm_qwen4_spec_step(
         }
         double t_s1 = CFAbsoluteTimeGetCurrent();
 
+        // If a zero-cost fast drafter (TOOL_JUMP/SAM) bypassed encode_dflash2_draft_round, flush any pending DFlash2 taps before verify overwrites b_df_tap!
+        if (e->has_dflash2 && e->df_pend_count > 0u) {
+            dflash2_flush_pending(e);
+        }
+
         // 3. Verify all M = K + 1 tokens in ONE batched 40-layer pass (first `engram_prefetched` rows ALREADY fetched!)
         uint32_t M = K + 1u;
         e->last_cb_error = 0u;
@@ -5818,14 +5974,19 @@ uint32_t malm_qwen4_spec_step(
             if (m > k_mtp) e->recycle_accepted += (uint64_t)(m - k_mtp);
         }
 
-        if (!e->has_dspine2) {
+        if (!e->has_dspine2 && !e->has_dflash2) {
             stage_mtp_row(e, m);
         }
 
         // 5+6. Lazy GDN tape folding (BF16 S -> 0 GDN replay in post!), rollback PLE/cstate if m < K, refresh blk.40 KV!
         uint32_t need_rollback = (m < K) ? 1u : 0u;
-        uint32_t need_mtp_kv   = (!e->has_dspine2 && (used_fast_draft || m >= 1u)) ? 1u : 0u;
+        uint32_t need_mtp_kv   = (!e->has_dspine2 && !e->has_dflash2 && (used_fast_draft || m >= 1u)) ? 1u : 0u;
         uint32_t need_gdn_post = e->gdn_bf16 ? 0u : 1u;
+        if (e->has_dflash2) {
+            // Defer committing the n_emitted accepted rows from b_df_tap into DFlash2 KV ring to start of next draft CB (0 post CB on full accept!)
+            e->df_pend_pos0  = pos;
+            e->df_pend_count = n_emitted;
+        }
         if (e->gdn_bf16) {
             // Defer folding n_emitted rows into b_gdn_S to the start of the NEXT verify pass (0 post GDN CB!)
             id<MTLBuffer> tmp_c = e->b_spec_qkv_conv;
@@ -5938,7 +6099,7 @@ uint32_t malm_qwen4_spec_step(
                 return 0u;
             }
         }
-        if (!e->has_dspine2) {
+        if (!e->has_dspine2 && !e->has_dflash2) {
             commit_mtp_row(e);
         }
         if (e->dsp_taps_enabled) {
@@ -5958,7 +6119,8 @@ uint32_t malm_qwen4_spec_step(
         if (e->env_spec_profile) {
             const char *src_tag = (used_fast_draft == 1u) ? "TOOL_JUMP"
                                 : ((used_fast_draft == 2u) ? "SAM"
-                                : ((used_fast_draft == 3u) ? "DSPINE2" : "MTP"));
+                                : ((used_fast_draft == 3u) ? "DSPINE2"
+                                : ((used_fast_draft == 4u) ? "DFLASH2" : "MTP")));
             fprintf(stderr, "[SPEC pos=%u src=%s K=%u m0=%.2f acc=%u/%u samL=%u rec=%u] draft=%.2fms verify=%.2fms post=%.2fms total=%.2fms (%.1f tok/s)\n",
                     pos, src_tag, K, margin0, m, K, sam_match_len, recycle_added, (t_s1 - t_s0)*1e3, (t_s2 - t_s1)*1e3, (t_s3 - t_s2)*1e3, (t_s3 - t_s0)*1e3,
                     (double)n_emitted / (t_s3 - t_s0));

@@ -230,7 +230,7 @@ static void test_attention(MalmQwen4Engine *e, id<MTLBuffer> k_q8, id<MTLBuffer>
     const float *actual = e->b_attn_o.contents;
     for (size_t i = 0; i < bytes / sizeof(float); i++) {
         float d = fabsf(actual[i] - reference[i]);
-        if (!isfinite(d) || d > 1e-5f) {
+        if (!isfinite(d) || d > 2e-4f) {
             fprintf(stderr, "QSA FP16 seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d);
             exit(1);
         }

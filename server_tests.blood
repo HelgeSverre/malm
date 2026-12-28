@@ -468,3 +468,58 @@ test "multimodal request extracts image URLs across OpenAI, Responses, and Anthr
     assert collected.len() == 3
     assert collected[2] == "data:image/jpeg;base64,BBB="
 }
+
+test "dflash2 tensor table maps all 81 tensors into exact 81-slot layout" {
+    let index: Map<str, u64> = Map.new()
+    let tensors: Vec<TensorLoc> = []
+    let names: Vec<str> = [
+        "fc.weight",
+        "hidden_norm.weight",
+        "norm.weight",
+        "candidate_selector.hidden_projection.weight",
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.successor_codebook"
+    ]
+    for li in 0..5 {
+        names.push("layers.$li.input_layernorm.weight")
+        names.push("layers.$li.attention_conv.base_kernel")
+        names.push("layers.$li.attention_conv.kernel_projection.weight")
+        names.push("layers.$li.self_attn.q_proj.weight")
+        names.push("layers.$li.self_attn.k_proj.weight")
+        names.push("layers.$li.self_attn.v_proj.weight")
+        names.push("layers.$li.self_attn.q_norm.weight")
+        names.push("layers.$li.self_attn.k_norm.weight")
+        names.push("layers.$li.self_attn.o_proj.weight")
+        names.push("layers.$li.post_attention_layernorm.weight")
+        names.push("layers.$li.mlp_conv.base_kernel")
+        names.push("layers.$li.mlp_conv.kernel_projection.weight")
+        names.push("layers.$li.mlp.gate_proj.weight")
+        names.push("layers.$li.mlp.up_proj.weight")
+        names.push("layers.$li.mlp.down_proj.weight")
+    }
+    for i in 0..names.len() {
+        add_dspine_test_tensor(mut index, mut tensors, names[i].clone(), 12u32)
+    }
+
+    let table = build_dflash2_tensor_table_from_index(index, tensors) catch {
+        EngineError.MissingTensor | EngineError.EngineInitFailed => {
+            assert false
+            return
+        }
+    }
+    assert table.len() == 81
+    for i in 0..81 {
+        assert table[i].offset != 0u64
+    }
+
+    let empty_idx: Map<str, u64> = Map.new()
+    let missing_failed = false
+    let _res: Vec<TensorRefC> = build_dflash2_tensor_table_from_index(empty_idx, tensors) catch {
+        EngineError.MissingTensor => {
+            missing_failed = true
+            []
+        }
+        EngineError.EngineInitFailed => []
+    }
+    assert missing_failed
+}

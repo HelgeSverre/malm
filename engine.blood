@@ -36,6 +36,8 @@ priv extern service Qwen4Sys {
     fn tool_jump_stats(eng: u64, mut rounds: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_tool_jump_stats"
     fn attach_dspine2(eng: u64, dspine_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dspine2"
     fn has_dspine2(eng: u64) -> u32 = "malm_qwen4_has_dspine2"
+    fn attach_dflash2(eng: u64, dflash_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dflash2"
+    fn has_dflash2(eng: u64) -> u32 = "malm_qwen4_has_dflash2"
     fn attach_vision(eng: u64, mmproj_path: [u8]) -> u32 = "malm_qwen4_attach_vision"
     fn has_vision(eng: u64) -> u32 = "malm_qwen4_has_vision"
     fn prefill_multimodal(
@@ -316,6 +318,63 @@ pub fn qwen4_engine_attach_dspine2(eng: Qwen4EngineHandle, weights: LoadedWeight
 
 pub fn qwen4_engine_has_dspine2(eng: Qwen4EngineHandle) -> bool needs { Qwen4Sys } {
     Qwen4Sys.has_dspine2(eng.handle) != 0u32
+}
+
+pub fn build_dflash2_tensor_table_from_index(index: Map<str, u64>, tensors: [TensorLoc]) -> Vec<TensorRefC> fails { EngineError } {
+    // 6 global slots + 5 * 15 layer slots = 81 slots
+    let total: u64 = 6 + 5 * 15
+    let table: Vec<TensorRefC> = []
+    for _ in 0..total {
+        table.push(TensorRefC { slab_idx: 0u32, elem_type: 0u32, offset: 0u64 })
+    }
+
+    table[0] = lookup_dspine_ref(index, tensors, "fc.weight")?
+    table[1] = lookup_dspine_ref(index, tensors, "hidden_norm.weight")?
+    table[2] = lookup_dspine_ref(index, tensors, "norm.weight")?
+    table[3] = lookup_dspine_ref(index, tensors, "candidate_selector.hidden_projection.weight")?
+    table[4] = lookup_dspine_ref(index, tensors, "candidate_selector.predecessor_codebook")?
+    table[5] = lookup_dspine_ref(index, tensors, "candidate_selector.successor_codebook")?
+
+    for li in 0..5 {
+        let base: u64 = 6 + li * 15
+        table[base + 0]  = lookup_dspine_ref(index, tensors, "layers.$li.input_layernorm.weight")?
+        table[base + 1]  = lookup_dspine_ref(index, tensors, "layers.$li.attention_conv.base_kernel")?
+        table[base + 2]  = lookup_dspine_ref(index, tensors, "layers.$li.attention_conv.kernel_projection.weight")?
+        table[base + 3]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.q_proj.weight")?
+        table[base + 4]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.k_proj.weight")?
+        table[base + 5]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.v_proj.weight")?
+        table[base + 6]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.q_norm.weight")?
+        table[base + 7]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.k_norm.weight")?
+        table[base + 8]  = lookup_dspine_ref(index, tensors, "layers.$li.self_attn.o_proj.weight")?
+        table[base + 9]  = lookup_dspine_ref(index, tensors, "layers.$li.post_attention_layernorm.weight")?
+        table[base + 10] = lookup_dspine_ref(index, tensors, "layers.$li.mlp_conv.base_kernel")?
+        table[base + 11] = lookup_dspine_ref(index, tensors, "layers.$li.mlp_conv.kernel_projection.weight")?
+        table[base + 12] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.gate_proj.weight")?
+        table[base + 13] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.up_proj.weight")?
+        table[base + 14] = lookup_dspine_ref(index, tensors, "layers.$li.mlp.down_proj.weight")?
+    }
+    table
+}
+
+pub fn build_dflash2_tensor_table(w: LoadedWeights) -> Vec<TensorRefC> fails { EngineError } {
+    build_dflash2_tensor_table_from_index(w.index, w.tensors)?
+}
+
+pub fn qwen4_engine_attach_dflash2(eng: Qwen4EngineHandle, weights: LoadedWeights) -> bool needs { Qwen4Sys } {
+    if weights.slabs.len() != 1 {
+        return false
+    }
+    let table = build_dflash2_tensor_table(weights) catch {
+        EngineError.MissingTensor | EngineError.EngineInitFailed => {
+            return false
+        }
+    }
+    let slab_h = metal_buf_handle(weights.slabs[0])
+    Qwen4Sys.attach_dflash2(eng.handle, slab_h, table) != 0u32
+}
+
+pub fn qwen4_engine_has_dflash2(eng: Qwen4EngineHandle) -> bool needs { Qwen4Sys } {
+    Qwen4Sys.has_dflash2(eng.handle) != 0u32
 }
 
 pub fn qwen4_engine_attach_vision(eng: Qwen4EngineHandle, mmproj_path: str) -> bool needs { Qwen4Sys } {
