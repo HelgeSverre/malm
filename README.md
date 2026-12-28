@@ -25,13 +25,13 @@ Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4e
 | --- | ---: | --- |
 | Warm engine weight load (`load=`) | **334 ms** | `RO MAP_SHARED` zero-copy mmap + 5× parallel `MTLResidencySet` |
 | Cold NVMe weight load (`19.5 GiB`) | **3.95 s** | ~5.2 GB/s sustained NVMe saturation |
-| `Malm.app` launch → `/health` ready | **1.75–3.4 s** | Full SwiftUI app + 248K tokenizer + 98 PSOs + Q4\_0 draft head |
-| Short-context decode (`code`, `K=1..6` MTP) | **119.9 tok/s** | `87%` MTP draft acceptance, `100%` exact greedy verification |
-| Long-context decode (`>2,051` QSA sparse) | **82.0 tok/s** | GPU-resident Top-512 radix selector + GQA-8 Split-K FA2 |
-| Long-context cold prefill (`B=256`, exact Engram) | **561.6 tok/s** | `simdgroup_half8x8` `64×64` GEMMs + zero-atomic grouped MoE |
+| `Malm.app` launch → `/health` ready | **1.75–3.4 s** | Full SwiftUI app + 248K tokenizer + cached Metal PSOs + Q4\_0 draft head |
+| Short-context decode (`K=1..6` MTP + Tool-Jump) | **91–140 tok/s** | `91` Rust code · `112` reasoning · `129` `<tool_call>` · `140` JSON (`100%` exact greedy) |
+| Long-context decode (`>2,051` QSA sparse) | **83–113 tok/s** | FP16 MMA indexer + GPU radix Top-512 + GQA-8 Split-K FA2 (`89.6` @ 2.9K, `83.3` @ 4.8K) |
+| Long-context cold prefill (`B=256`, exact Engram) | **563–627 tok/s** | `simdgroup_half8x8` `64×64` GEMMs + zero-atomic grouped MoE (`605` default, `627` w/ `--dspine`) |
 | Multi-turn / `<think>`-stripped follow-up TTFT | **183–279 ms** | `13,500–14,900 tok/s` eff. prefill via 6-slot LRU prefix cache |
 | Brand-new 18K OpenCode session TTFT | **871 ms** | `46.5×` faster than 40.5 s cold start via `is_sys_anchor` |
-| Metal allocation (`--ctx 32768`) | **20,703 MiB** | Reported by `/v1/stats` after loading the model |
+| Metal allocation (`--ctx 32768`) | **20,809 MiB** | Reported by `/v1/stats` (FP16 KV; `~20,479 MiB` with `MALM_KV_Q8=1`) |
 
 See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-malm-sprint-n-o-fp16-indexer-and-dspine2.md), [Sprint M parallel A/B report](docs/benchmarks/2026-12-28-malm-sprint-m-parallel-techniques-ab.md), [QSA and MTP comparison](docs/benchmarks/2026-12-28-malm-qsa-mtp.md), and [earlier benchmarks](docs/benchmarks/).
 
@@ -43,7 +43,7 @@ See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-
 | --- | --- | --- | --- |
 | **Memory & Startup** | Read-only `PROT_READ, MAP_SHARED` zero-copy `mmap` (`newBufferWithBytesNoCopy`) | `metal/bridge.m` | Eliminates 18.2 GiB `vm_map_wire` COW storm (`11.5 s → 0.33 s` warm, `3.95 s` cold) |
 | **Memory & Startup** | 5× parallel per-slab `MTLResidencySet` via `dispatch_apply` | `metal/bridge.m` | Saturates M2 Max NVMe (~5.2 GB/s) and drops warm residency to ~230 ms |
-| **Memory & Startup** | Persistent `MTLBinaryArchive` PSO disk cache + parallel build + ZFOD scratch | `metal/qwen4_engine.m` | Caches all 119 Metal PSOs in `~/Library/Caches/malm/` (`~9 ms` warm load, auto-recovers corrupt caches) |
+| **Memory & Startup** | Persistent `MTLBinaryArchive` PSO disk cache + parallel build + ZFOD scratch | `metal/qwen4_engine.m` | Caches all 120 core (+ 25 DSpine2) Metal PSOs in `~/Library/Caches/malm/` (`~9 ms` warm load, auto-recovers corrupt caches) |
 | **Memory & Startup** | 512-slot GPU ring buffer for `b_idx_k_raw_cache` | `metal/kernels.metal`, `metal/qwen4_engine.m` | Frees **173.25 MiB** of permanent wired Metal GPU RAM (`176 → 2.75 MiB`) |
 | **Quantized Compute** | FMA-rearranged `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` GEMV & MoE kernels | `metal/kernels.metal` | Shiftless `0xF0` nibbles, `uint2`/`uint4`/`packed_ushort2` loads, hoisted `-32·Σx` (`+9.7%–26.3%` isolated) |
 | **Quantized Compute** | 64-TG cooperative single-dispatch fused MoE router GEMV + Top-8 softmax | `metal/kernels.metal`, `metal/qwen4_engine.m` | Eliminates 41 router dispatches & barriers per pass with bit-exact top-8 weights (`F32`/`BF16`/`Q8_0`) |
@@ -101,7 +101,7 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` + `blood lint` |
 | `just test` | Run the Blood test suite (`17` tests) |
-| `just test-qsa` | Check MTP state, Metal attention, ring writes and top-512 ties without model files |
+| `just test-qsa` | Run white-box Metal tests (MTP, QSA FP16/Q8\_0, ReplaySSM GDN, Certified LM, DSpine2 kernels/taps, `MTLBinaryArchive`) without model files |
 | `just bench-qsa <baseline.metallib>` | Compare 108 attention workloads against the shader library from `0492a78` |
 | `tools/bench-qsa.sh <baseline-dir> target` | Compare two release builds on identical prompts and verify generated text |
 | `just package` / `just release` | Sign (and optionally notarize) `Malm.app` with Developer ID |
@@ -110,8 +110,8 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 
 ```sh
 ./target/malm-release                                  # Metal device info + compute self-check
-./target/malm-release serve --port 7420 --ctx 32768    # OpenAI HTTP/SSE server (add --stub for dry-run)
-./target/malm-release generate <shard1> <shard2> <prompt> [max_tokens]
+./target/malm-release serve --port 7420 --ctx 32768    # OpenAI HTTP/SSE server (add --stub or --dspine [path])
+./target/malm-release generate <shard1> <shard2> <prompt> [max_tokens] [--dspine [path]]
 ./target/malm-release load-check <shard1>              # measure zero-copy mmap + residency load time
 ./target/malm-release inspect <gguf...>                # inspect GGUF headers & slab layout
 ./target/malm-release tokenize <shard1> <text>         # encode + decode round-trip check
@@ -237,8 +237,8 @@ Point any OpenAI-compatible tool (Cursor, Continue, Aider, Python `openai` SDK) 
 ## Layout
 
 - `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `weights.blood`, `engine.blood`, `metal.blood`, `io.blood` — Blood engine host, GGUF loader, BPE + streaming UTF-8 tokenizer, OpenAI HTTP/SSE server, and tool-call parser
-- `metal/` — 146 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m` + `dspine2_driver.h`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
+- `metal/` — 146 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
 - `app/` — Native Swift macOS menubar monitor & chat app (`no.helgesverre.malm`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and standardized benchmarks (`docs/benchmarks/`)
-- `tools/` — App bundling, signing, and notarization scripts
+- `tools/` — App bundling, signing, notarization, benchmark runners, and `convert_dspine2.py` (`DSpine2-b8` → `Q4_K` GGUF converter)
 - `probes/` — Gitignored scratch directory for isolated GPU/CPU microbenchmarks and regression tests
