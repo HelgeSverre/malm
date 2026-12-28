@@ -270,10 +270,9 @@ static int cmp_u32_asc(const void *a, const void *b) {
 
     // Embedded blk.40 MTP state
     id<MTLBuffer> b_mtp_h_pending;  // [8192]
-    id<MTLBuffer> b_mtp_h_cur;      // [8192]
+    id<MTLBuffer> b_mtp_h_next;     // [8192] last accepted trunk row, staged until KV catch-up succeeds
     id<MTLBuffer> b_mtp_eh_cat;     // [4, 4096]
     id<MTLBuffer> b_mtp_R;          // [8192]
-    id<MTLBuffer> b_mtp_saved_R;    // [MALM_MAX_BATCH, 8192]
     id<MTLBuffer> b_draft_lm_qs;    // [MALM_DRAFT_VOCAB, 64] uint4
     id<MTLBuffer> b_draft_lm_sc;    // [MALM_DRAFT_VOCAB, 64] half
     id            engine_rset;      // id<MTLResidencySet> for engine scratch/draft buffers (macOS 15+)
@@ -1387,10 +1386,9 @@ uint64_t malm_qwen4_create(
         e->b_out_tok       = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
 
         e->b_mtp_h_pending = alloc_shared(e->device, 8192 * sizeof(float));
-        e->b_mtp_h_cur     = alloc_shared(e->device, 8192 * sizeof(float));
+        e->b_mtp_h_next    = alloc_shared(e->device, 8192 * sizeof(float));
         e->b_mtp_eh_cat    = alloc_shared(e->device, MB * 4 * 4096 * sizeof(float));
         e->b_mtp_R         = alloc_shared(e->device, 8192 * sizeof(float));
-        e->b_mtp_saved_R   = alloc_shared(e->device, MB * 8192 * sizeof(float));
 
         // Allocate live token mirror (multi-session LRU slots allocate lazily on demand in pageable CPU RAM!)
         e->live_tokens = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
@@ -2417,7 +2415,8 @@ static void encode_mtp_kv_catchup_batch_in_cb(
     [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     enc_barrier(enc);
 
-    // 2. R_blk40[B, 8192] = eh_proj([4096, 2048]) @ eh_cat[B*4, 4096] (reuse b_R since saved_R has trunk R!)
+    // 2. The barrier above finishes all reads of the trunk rows in b_R.
+    // Only the last accepted row survives this projection, in b_mtp_h_next.
     encode_gemm_batch(e, enc, e->refs[13], e->b_mtp_eh_cat, 0, e->b_R, 0, 4096u, 2048u, B * 4u);
     enc_barrier(enc);
 
@@ -2447,6 +2446,19 @@ static void encode_mtp_kv_catchup_batch_in_cb(
     [enc setBytes:&pos0 length:sizeof(pos0) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     enc_barrier(enc);
+}
+
+// KV catch-up reads the previous pending row and the trunk rows in b_R.
+// Keep the next pending row separate until the command buffer succeeds.
+static inline void stage_mtp_row(MalmQwen4Engine *e, uint32_t row) {
+    const size_t bytes = 8192u * sizeof(float);
+    memcpy(e->b_mtp_h_next.contents, (const uint8_t *)e->b_R.contents + row * bytes, bytes);
+}
+
+static inline void commit_mtp_row(MalmQwen4Engine *e) {
+    id<MTLBuffer> old = e->b_mtp_h_pending;
+    e->b_mtp_h_pending = e->b_mtp_h_next;
+    e->b_mtp_h_next = old;
 }
 
 // ============================================================================
@@ -2486,16 +2498,15 @@ uint32_t malm_qwen4_prefill_batch(
             }
 
             if (do_mtp) {
-                // Save trunk blk.39 residuals for this chunk before blk.40 reuses b_R
-                memcpy(e->b_mtp_saved_R.contents, e->b_R.contents, (size_t)chunk * 8192ULL * sizeof(float));
+                stage_mtp_row(e, chunk - 1u);
 
                 id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if (chunk > 1u && e->p_mtp_embed_hnorm_b != nil) {
-                    encode_mtp_kv_catchup_batch_in_cb(e, enc, chunk, p0, e->b_mtp_h_pending, 0ULL, e->b_mtp_saved_R, 0ULL);
+                    encode_mtp_kv_catchup_batch_in_cb(e, enc, chunk, p0, e->b_mtp_h_pending, 0ULL, e->b_R, 0ULL);
                 } else {
                     for (uint32_t k = 0; k < chunk; ++k) {
-                        id<MTLBuffer> h_buf = (k == 0u) ? e->b_mtp_h_pending : e->b_mtp_saved_R;
+                        id<MTLBuffer> h_buf = (k == 0u) ? e->b_mtp_h_pending : e->b_R;
                         uint64_t      h_off = (k == 0u) ? 0ULL : ((uint64_t)(k - 1u) * 8192ULL * sizeof(float));
                         encode_mtp_step_in_cb(e, &cb, &enc, tokens[done + k], h_buf, h_off, e->b_mtp_R, 0ULL, p0 + k, 0u);
                     }
@@ -2508,9 +2519,7 @@ uint32_t malm_qwen4_prefill_batch(
                     e->mtp_ready = 0u;
                     do_mtp = 0u;
                 } else {
-                    memcpy(e->b_mtp_h_pending.contents,
-                           (const uint8_t *)e->b_mtp_saved_R.contents + (size_t)(chunk - 1u) * 8192ULL * sizeof(float),
-                           8192ULL * sizeof(float));
+                    commit_mtp_row(e);
                     e->mtp_ready = 1u;
                 }
             }
@@ -2917,7 +2926,6 @@ uint32_t malm_qwen4_spec_step(
         uint32_t draft_q_keep[MALM_MAX_SPEC_M];
         float    draft_q_chosen_p[MALM_MAX_SPEC_M];
         verify_toks[0] = last_token;
-        memcpy(e->b_mtp_h_cur.contents, e->b_mtp_h_pending.contents, 8192ULL * sizeof(float));
 
         uint32_t K = 0u;
         uint32_t used_pld = 0u;
@@ -2969,7 +2977,10 @@ uint32_t malm_qwen4_spec_step(
 
             id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            encode_mtp_step_in_cb(e, &cb, &enc, verify_toks[i], e->b_mtp_h_cur, 0ULL, e->b_mtp_R, 0ULL, pos + i, 1u);
+            // The embedding kernel consumes the previous draft before the
+            // projection writes b_mtp_R, separated by an encoder barrier.
+            id<MTLBuffer> h_in = i == 0u ? e->b_mtp_h_pending : e->b_mtp_R;
+            encode_mtp_step_in_cb(e, &cb, &enc, verify_toks[i], h_in, 0ULL, e->b_mtp_R, 0ULL, pos + i, 1u);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -3011,9 +3022,6 @@ uint32_t malm_qwen4_spec_step(
                 draft_q_chosen_p[i] = qp;
                 if (i == 0u) margin0 = qp;
                 if (margin_thresh > 0.0f && i + 1u < K_max && qp < 0.72f) break;
-            }
-            if (i + 1u < K_max) {
-                memcpy(e->b_mtp_h_cur.contents, e->b_mtp_R.contents, 8192ULL * sizeof(float));
             }
         }
         double t_s1 = CFAbsoluteTimeGetCurrent();
@@ -3091,9 +3099,7 @@ uint32_t malm_qwen4_spec_step(
         e->mtp_drafted  += (uint64_t)K;
         e->mtp_accepted += (uint64_t)m;
 
-        // Save exact trunk residuals b_R[0..m] (needed for h_pending & blk.40 KV catch-up!)
-        // NOTE: b_mtp_h_pending is updated AFTER pcb completes so used_pld can read previous h_pending for pos!
-        memcpy(e->b_mtp_saved_R.contents, e->b_R.contents, (size_t)n_emitted * 8192ULL * sizeof(float));
+        stage_mtp_row(e, m);
 
         // 5+6. Commit/Rollback GDN+PLE+Engram AND refresh blk.40 KV cache in ONE single command buffer!
         uint32_t need_rollback = (m < K) ? 1u : 0u;
@@ -3166,7 +3172,7 @@ uint32_t malm_qwen4_spec_step(
                         encode_mtp_kv_catchup_batch_in_cb(
                             e, penc, n_emitted, pos,
                             e->b_mtp_h_pending, 0ULL,
-                            e->b_mtp_saved_R, 0ULL
+                            e->b_R, 0ULL
                         );
                     } else {
                         encode_mtp_step_in_cb(e, &pcb, &penc, verify_toks[0], e->b_mtp_h_pending, 0ULL, e->b_mtp_R, 0ULL, pos, 0u);
@@ -3175,13 +3181,13 @@ uint32_t malm_qwen4_spec_step(
                     memcpy(e->b_tokens_in.contents, verify_toks + 1u, (size_t)m * sizeof(uint32_t));
                     encode_mtp_kv_catchup_batch_in_cb(
                         e, penc, m, pos + 1u,
-                        e->b_mtp_saved_R, 0ULL,
-                        e->b_mtp_saved_R, 8192ULL * sizeof(float)
+                        e->b_R, 0ULL,
+                        e->b_R, 8192ULL * sizeof(float)
                     );
                 } else {
                     for (uint32_t j = 0u; j < m; ++j) {
                         uint64_t h_off = (uint64_t)j * 8192ULL * sizeof(float);
-                        encode_mtp_step_in_cb(e, &pcb, &penc, verify_toks[j + 1u], e->b_mtp_saved_R, h_off, e->b_mtp_R, 0ULL, pos + 1u + j, 0u);
+                        encode_mtp_step_in_cb(e, &pcb, &penc, verify_toks[j + 1u], e->b_R, h_off, e->b_mtp_R, 0ULL, pos + 1u + j, 0u);
                     }
                 }
             }
@@ -3195,9 +3201,7 @@ uint32_t malm_qwen4_spec_step(
                 return 0u;
             }
         }
-        memcpy(e->b_mtp_h_pending.contents,
-               (const uint8_t *)e->b_mtp_saved_R.contents + (size_t)m * 8192ULL * sizeof(float),
-               8192ULL * sizeof(float));
+        commit_mtp_row(e);
         e->cur_s_buf ^= 1u;
 
         if (e->live_tokens && pos == e->live_len && pos + n_emitted <= e->max_ctx) {

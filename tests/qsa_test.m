@@ -13,6 +13,31 @@ static void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
     }
 }
 
+static void test_mtp_pending_row(MalmQwen4Engine *e) {
+    const size_t stride = 8192 * sizeof(float);
+    e->b_R = alloc_shared(e->device, MALM_MAX_BATCH * stride);
+    e->b_mtp_h_pending = alloc_shared(e->device, stride);
+    e->b_mtp_h_next = alloc_shared(e->device, stride);
+    memset(e->b_mtp_h_pending.contents, 0, stride);
+    const uint32_t rows[] = {255, 0, 6, 2};
+    uint8_t expected = 0;
+    for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); i++) {
+        uint8_t *trunk = e->b_R.contents;
+        memset(trunk, 0xff, e->b_R.length);
+        memset(trunk + rows[i] * stride, i + 1, stride);
+        stage_mtp_row(e, rows[i]);
+        // The projection clobbers the trunk while PLD still needs the old row.
+        memset(trunk, 0, e->b_R.length);
+        const uint8_t *pending = e->b_mtp_h_pending.contents;
+        for (size_t j = 0; j < stride; j++) assert(pending[j] == expected);
+        if (i == 1) continue; // Simulate failure before the command buffer completes.
+        commit_mtp_row(e);
+        expected = i + 1;
+        pending = e->b_mtp_h_pending.contents;
+        for (size_t j = 0; j < stride; j++) assert(pending[j] == expected);
+    }
+}
+
 static void test_ring(MalmQwen4Engine *e) {
     // An identity projection makes each expected K row directly observable.
     MalmTensorRef layer[MALM_LAYER_STRIDE] = {0};
@@ -151,6 +176,7 @@ int main(void) {
 #undef BUF
         e->b_K_cache = alloc_shared(e->device, e->max_ctx * 512 * sizeof(__fp16));
         e->b_V_cache = alloc_shared(e->device, e->max_ctx * 512 * sizeof(__fp16));
+        test_mtp_pending_row(e);
         test_ring(e);
 
         srand(42);
@@ -184,7 +210,7 @@ int main(void) {
         test_attention(e, 768, 5);
         test_attention(e, 256, 40);
         test_attention(e, 2055, 7);
-        puts("QSA ring, selection, scratch bounds and attention checks passed");
+        puts("MTP pending row and QSA ring, selection, scratch bounds and attention checks passed");
     }
     return 0;
 }
