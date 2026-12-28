@@ -35,6 +35,18 @@ void malm_engram_fetch_batch_async(
     void *on_done_ctx
 );
 
+// Start asynchronous tree lookup for `count` DFS-ordered tree tokens (`parent[0] = -1`, `parent[i] < i`),
+// using each node's parent/grandparent for 2-gram and 3-gram hashes WITHOUT mutating internal history.
+void malm_engram_fetch_tree_async(
+    MalmEngramPager *p,
+    const uint32_t *token_ids,
+    const int32_t *parent,
+    uint32_t count,
+    float *dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+);
+
 // Snapshot / restore 2-token n-gram window (for speculative rollback!)
 void malm_engram_save_state(MalmEngramPager *p, int32_t prev_out[2]);
 void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]);

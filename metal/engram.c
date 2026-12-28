@@ -563,6 +563,106 @@ void malm_engram_fetch_async(
     malm_engram_fetch_batch_async(p, &token_id, 1u, dst_f32, on_done, on_done_ctx);
 }
 
+void malm_engram_fetch_tree_async(
+    MalmEngramPager *p,
+    const uint32_t *token_ids,
+    const int32_t *parent,
+    uint32_t count,
+    float * __restrict dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+) {
+    malm_engram_wait(p);
+    if (count == 0) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+    if (count > ENGRAM_MAX_BATCH) count = ENGRAM_MAX_BATCH;
+
+    int32_t hist0 = p->prev_tok[0];
+    int32_t hist1 = p->prev_tok[1];
+
+    int mcount = 0;
+    for (uint32_t t = 0; t < count; ++t) {
+        uint32_t token_id = token_ids[t];
+        int32_t p1_idx = parent[t];
+        int32_t preds[2];
+        if (p1_idx < 0) {
+            preds[0] = hist1;
+            preds[1] = hist0;
+        } else {
+            preds[0] = (int32_t)token_ids[p1_idx];
+            int32_t p2_idx = parent[p1_idx];
+            preds[1] = (p2_idx < 0) ? hist1 : (int32_t)token_ids[p2_idx];
+        }
+
+        uint64_t ctx[3];
+        ctx[0] = (uint64_t)token_id;
+        int cut = 0;
+        for (int s = 0; s < 2; ++s) {
+            if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
+                cut = 1;
+            }
+            ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
+        }
+
+        uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
+        uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
+
+        uint32_t rows[ENGRAM_HEADS];
+        for (int g = 0; g < 8; ++g) {
+            rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
+            rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
+        }
+
+        int base_off = (int)(t * 2048u);
+        for (int h = 0; h < ENGRAM_HEADS; ++h) {
+            if (cache_lookup(p, rows[h], dst_f32 + base_off + h * 128)) {
+                p->hits++;
+            } else {
+                p->misses++;
+                p->miss_items[mcount].row_id  = rows[h];
+                p->miss_items[mcount].dst_off = base_off + h * 128;
+                mcount++;
+            }
+        }
+    }
+
+    if (mcount == 0) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+    if (mcount > 1) {
+        qsort(p->miss_items, (size_t)mcount, sizeof(EngramMissItem), cmp_miss_item);
+    }
+    int ucount = 0;
+    for (int i = 0; i < mcount; ) {
+        uint32_t r = p->miss_items[i].row_id;
+        int j = i + 1;
+        while (j < mcount && p->miss_items[j].row_id == r) j++;
+        p->uniq_jobs[ucount].row_id    = r;
+        p->uniq_jobs[ucount].start_idx = i;
+        p->uniq_jobs[ucount].count     = j - i;
+        ucount++;
+        i = j;
+    }
+
+    int nworkers = (ucount < ENGRAM_THREADS) ? ucount : ENGRAM_THREADS;
+
+    pthread_mutex_lock(&p->mu);
+    p->miss_count = mcount;
+    p->uniq_count = ucount;
+    p->active_workers = nworkers;
+    p->cur_dst = dst_f32;
+    p->on_done = on_done;
+    p->on_done_ctx = on_done_ctx;
+    atomic_store_explicit(&p->remaining_workers, nworkers, memory_order_release);
+    p->job_complete = 0;
+    p->job_gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+}
+
 void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out) {
     if (!p) {
         if (hits_out) *hits_out = 0;

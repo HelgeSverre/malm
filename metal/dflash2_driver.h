@@ -171,10 +171,11 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     e->p_df_lm_narrow = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_sg8");
     e->p_df_topk1     = make_pso(e->device, lib, @"df2_topk16_stage1");
     e->p_df_sel_walk  = make_pso(e->device, lib, @"df2_selector_chain_walk");
+    e->p_df_sel_tree  = make_pso(e->device, lib, @"df2_selector_tree_extract");
 
     if (!e->p_df_tap_copy || !e->p_df_rmsnorm || !e->p_df_kv_ring || !e->p_df_embed_q5k ||
         !e->p_df_dyn_conv || !e->p_df_qk_rope || !e->p_df_gqa_attn || !e->p_df_lm_narrow ||
-        !e->p_df_topk1 || !e->p_df_sel_walk) {
+        !e->p_df_topk1 || !e->p_df_sel_walk || !e->p_df_sel_tree) {
         fprintf(stderr, "malm_dflash2: one or more DFlash2 PSOs missing\n");
         return 0;
     }
@@ -207,13 +208,14 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     e->b_df_logits   = alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float)); // 2.57 MiB
     e->b_df_part_val = alloc_shared(e->device, 7ULL * 1024ULL * sizeof(float));
     e->b_df_part_idx = alloc_shared(e->device, 7ULL * 1024ULL * sizeof(uint32_t));
-    e->b_df_out_toks = alloc_shared(e->device, 16ULL * sizeof(uint32_t)); // [0..6]=toks, [7..13]=probs
+    e->b_df_out_toks  = alloc_shared(e->device, 16ULL * sizeof(uint32_t)); // [0..6]=toks, [7..13]=probs
+    e->b_df_tree_cand = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
 
     if (!e->b_df_tap || !e->b_df_hc0 || !e->b_df_hc || !e->b_df_kraw || !e->b_df_vraw ||
         !e->b_df_K_ring || !e->b_df_V_ring || !e->b_df_h || !e->b_df_xn || !e->b_df_dyn ||
         !e->b_df_c0 || !e->b_df_Q || !e->b_df_Qrot || !e->b_df_Kblk || !e->b_df_ao ||
         !e->b_df_oout || !e->b_df_gate || !e->b_df_up || !e->b_df_hmlp || !e->b_df_hfin ||
-        !e->b_df_selh || !e->b_df_logits || !e->b_df_part_val || !e->b_df_part_idx || !e->b_df_out_toks) {
+        !e->b_df_selh || !e->b_df_logits || !e->b_df_part_val || !e->b_df_part_idx || !e->b_df_out_toks || !e->b_df_tree_cand) {
         fprintf(stderr, "malm_dflash2: scratch buffer allocation failed\n");
         return 0;
     }
@@ -227,7 +229,7 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
                 e->b_df_K_ring, e->b_df_V_ring, e->b_df_h, e->b_df_xn, e->b_df_dyn, e->b_df_c0,
                 e->b_df_Q, e->b_df_Qrot, e->b_df_Kblk, e->b_df_ao, e->b_df_oout,
                 e->b_df_gate, e->b_df_up, e->b_df_hmlp, e->b_df_hfin, e->b_df_selh,
-                e->b_df_logits, e->b_df_part_val, e->b_df_part_idx, e->b_df_out_toks
+                e->b_df_logits, e->b_df_part_val, e->b_df_part_idx, e->b_df_out_toks, e->b_df_tree_cand
             };
             for (size_t i = 0; i < sizeof(df_bufs) / sizeof(df_bufs[0]); ++i) {
                 if (df_bufs[i]) [rset addAllocation:df_bufs[i]];
@@ -444,7 +446,8 @@ static int encode_dflash2_draft_round(
     }
     enc_barrier(enc);
 
-    // 5. Greedy: Exact Top-16 + 7-step Bilinear Candidate Selector Lattice Walk on GPU!
+    // 5. Greedy: Exact Top-16 + 7-step Bilinear Candidate Selector (Tree Extractor or Chain Walk!)
+    uint32_t use_tree_sel = (!do_sample && e->env_df2_tree && e->p_df_sel_tree && e->b_df_tree_cand) ? 1u : 0u;
     if (!do_sample) {
         uint32_t vnar = MALM_DF2_NARROW_VOCAB;
         [enc setComputePipelineState:e->p_df_topk1];
@@ -455,15 +458,27 @@ static int encode_dflash2_draft_round(
         [enc dispatchThreadgroups:MTLSizeMake(64u, 7u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         enc_barrier(enc);
 
-        [enc setComputePipelineState:e->p_df_sel_walk];
-        [enc setBuffer:e->b_df_part_val offset:0 atIndex:0];
-        [enc setBuffer:e->b_df_part_idx offset:0 atIndex:1];
-        [enc setBuffer:e->b_df_selh     offset:0 atIndex:2];
-        [enc setBuffer:e->dflash_slab   offset:R[4].offset atIndex:3];
-        [enc setBuffer:e->dflash_slab   offset:R[5].offset atIndex:4];
-        [enc setBuffer:e->b_df_out_toks offset:0 atIndex:5];
-        [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        if (use_tree_sel) {
+            [enc setComputePipelineState:e->p_df_sel_tree];
+            [enc setBuffer:e->b_df_part_val  offset:0 atIndex:0];
+            [enc setBuffer:e->b_df_part_idx  offset:0 atIndex:1];
+            [enc setBuffer:e->b_df_selh      offset:0 atIndex:2];
+            [enc setBuffer:e->dflash_slab    offset:R[4].offset atIndex:3];
+            [enc setBuffer:e->dflash_slab    offset:R[5].offset atIndex:4];
+            [enc setBuffer:e->b_df_tree_cand offset:0 atIndex:5];
+            [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:e->p_df_sel_walk];
+            [enc setBuffer:e->b_df_part_val offset:0 atIndex:0];
+            [enc setBuffer:e->b_df_part_idx offset:0 atIndex:1];
+            [enc setBuffer:e->b_df_selh     offset:0 atIndex:2];
+            [enc setBuffer:e->dflash_slab   offset:R[4].offset atIndex:3];
+            [enc setBuffer:e->dflash_slab   offset:R[5].offset atIndex:4];
+            [enc setBuffer:e->b_df_out_toks offset:0 atIndex:5];
+            [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
     }
 
     [enc endEncoding];
@@ -474,20 +489,222 @@ static int encode_dflash2_draft_round(
         return 0;
     }
 
-    if (!do_sample) {
+    e->spec_tree.N = 0u;
+    e->spec_tree.is_branched = 0u;
+
+    if (!do_sample && use_tree_sel) {
+        // Cost-Optimal Best-First Speculative Tree Builder (N <= 8, max 3 branch points -> fits 24 KiB TG SRAM!)
+        // Calibrated to Sprint R2a M2 Max latencies: t_draft = 4.3 ms, verify(B=2..8) = 18.4..33.6 ms.
+        static const float kVerifyMs[8] = { 0.0f, 18.4f, 21.8f, 24.8f, 27.5f, 29.8f, 31.8f, 33.6f };
+        static float s_alpha = -1.0f;
+        if (s_alpha < 0.0f) {
+            const char *ea = getenv("MALM_DF2_ALPHA");
+            s_alpha = ea ? (float)atof(ea) : 0.90f;
+        }
+        const uint32_t *tc = (const uint32_t *)e->b_df_tree_cand.contents;
+        uint32_t max_nodes = (K + 1u < 8u) ? (K + 1u) : 8u;
+
+        typedef struct {
+            uint32_t tok;
+            int32_t  parent;
+            uint32_t depth;
+            uint32_t is_spine;
+            uint32_t u_slot;
+            uint32_t next_r;
+            uint32_t n_children;
+            float    reach_prob;
+            float    cond_prob;
+        } RawTreeNode;
+
+        RawTreeNode raw[8];
+        memset(raw, 0, sizeof(raw));
+        raw[0].tok = anchor_tok;
+        raw[0].parent = -1;
+        raw[0].depth = 0u;
+        raw[0].is_spine = 1u;
+        raw[0].u_slot = 0u;
+        raw[0].reach_prob = 1.0f;
+        raw[0].cond_prob = 1.0f;
+
+        uint32_t n_raw = 1u;
+        uint32_t n_branch_pts = 0u;
+        float exp_toks = 1.0f;
+        float best_tps = 0.0f;
+        uint32_t best_n = 2u;
+        float t_draft = 4.3f;
+
+        while (n_raw < max_nodes) {
+            int best_par = -1;
+            uint32_t best_tok = 0xFFFFFFFFu;
+            uint32_t best_r = 0u;
+            float best_gain = -1.0f;
+            float best_pcond = 0.0f;
+
+            for (uint32_t v = 0u; v < n_raw; ++v) {
+                if (raw[v].depth >= 7u) continue;
+                if (!raw[v].is_spine && raw[v].u_slot >= 4u) continue;
+                if (raw[v].tok == 248046u || raw[v].tok == 248044u) continue;
+                if (raw[v].n_children == 1u && n_branch_pts >= 3u) continue;
+
+                uint32_t p_idx = raw[v].depth;
+                uint32_t u_idx = raw[v].is_spine ? 0u : raw[v].u_slot;
+                // Only branch to a strong #2 runner-up (r_limit = 2) on spine nodes;
+                // off-spine nodes take their exact top-1 continuation (r == 0).
+                uint32_t r_limit = raw[v].is_spine ? 2u : 1u;
+                while (raw[v].next_r < r_limit) {
+                    uint32_t r = raw[v].next_r;
+                    uint32_t off = ((p_idx * 4u + u_idx) * 4u + r) * 2u;
+                    uint32_t ctok = tc[off + 0u];
+                    float cp = 0.0f;
+                    memcpy(&cp, &tc[off + 1u], sizeof(float));
+                    if (ctok == 0xFFFFFFFFu) { raw[v].next_r++; continue; }
+                    // Top-16 softmax inflates runner-up mass on high-entropy prose: require >=0.28 raw prob
+                    // and a conservative discount for side branches (r >= 1) so diffuse steps stay lean!
+                    if (r >= 1u && cp < 0.28f) { raw[v].next_r++; continue; }
+                    int dup = 0;
+                    for (uint32_t j = 1u; j < n_raw; ++j) {
+                        if (raw[j].parent == (int32_t)v && raw[j].tok == ctok) { dup = 1; break; }
+                    }
+                    if (dup) { raw[v].next_r++; continue; }
+                    float eff_alpha = (r == 0u && raw[v].is_spine) ? s_alpha : (s_alpha * 0.55f);
+                    float q = cp * eff_alpha;
+                    if (q > 0.96f) q = 0.96f;
+                    if (q < 0.0f)  q = 0.0f;
+                    float gain = raw[v].reach_prob * q;
+                    if (gain > best_gain) {
+                        best_gain = gain;
+                        best_par = (int)v;
+                        best_tok = ctok;
+                        best_r = r;
+                        best_pcond = q;
+                    }
+                    break;
+                }
+            }
+            if (best_par < 0 || best_gain <= 0.0f) break;
+
+            uint32_t v = (uint32_t)best_par;
+            raw[v].next_r = best_r + 1u;
+            if (raw[v].n_children == 1u) n_branch_pts++;
+            raw[v].n_children++;
+
+            RawTreeNode *cn = &raw[n_raw];
+            cn->tok = best_tok;
+            cn->parent = (int32_t)v;
+            cn->depth = raw[v].depth + 1u;
+            cn->is_spine = (raw[v].is_spine && best_r == 0u) ? 1u : 0u;
+            cn->u_slot = (raw[v].is_spine && best_r >= 1u && best_r < 4u) ? best_r : 0xFFu;
+            cn->next_r = 0u;
+            cn->n_children = 0u;
+            cn->reach_prob = best_gain;
+            cn->cond_prob = best_pcond;
+            n_raw++;
+
+            exp_toks += best_gain;
+            float tps = exp_toks / (t_draft + kVerifyMs[n_raw - 1u]);
+            if (tps > best_tps) {
+                best_tps = tps;
+                best_n = n_raw;
+            }
+        }
+        if (best_n > n_raw) best_n = n_raw;
+        if (best_n < 2u) best_n = n_raw;
+
+        uint32_t dfs_raw[8];
+        int32_t  raw_to_dfs[8];
+        for (uint32_t i = 0u; i < 8u; ++i) raw_to_dfs[i] = -1;
+        uint32_t stack[8];
+        uint32_t sp = 0u;
+        stack[sp++] = 0u;
+        uint32_t n_dfs = 0u;
+        while (sp > 0u) {
+            uint32_t r_idx = stack[--sp];
+            raw_to_dfs[r_idx] = (int32_t)n_dfs;
+            dfs_raw[n_dfs++] = r_idx;
+            uint32_t kids[8];
+            uint32_t nk = 0u;
+            for (uint32_t j = 1u; j < best_n; ++j) {
+                if (raw[j].parent == (int32_t)r_idx) kids[nk++] = j;
+            }
+            for (uint32_t a = 0u; a < nk; ++a) {
+                for (uint32_t b = a + 1u; b < nk; ++b) {
+                    if (raw[kids[b]].cond_prob > raw[kids[a]].cond_prob) {
+                        uint32_t tmp = kids[a]; kids[a] = kids[b]; kids[b] = tmp;
+                    }
+                }
+            }
+            for (int k = (int)nk - 1; k >= 0; --k) {
+                stack[sp++] = kids[k];
+            }
+        }
+
+        MalmSpecTree *tr = &e->spec_tree;
+        memset(tr, 0, sizeof(*tr));
+        tr->N = n_dfs;
+        tr->is_branched = 0u;
+        uint32_t child_cnt[8] = {0};
+        for (uint32_t i = 0u; i < n_dfs; ++i) {
+            uint32_t ri = dfs_raw[i];
+            tr->tokens[i] = raw[ri].tok;
+            tr->parent[i] = (raw[ri].parent < 0) ? -1 : raw_to_dfs[raw[ri].parent];
+            tr->depth[i]  = raw[ri].depth;
+            tr->anc_mask[i] = (tr->parent[i] < 0) ? (1u << i) : (tr->anc_mask[tr->parent[i]] | (1u << i));
+            tr->gdn_restore[i] = 0xFFu;
+            tr->gdn_save[i]    = 0xFFu;
+            if (i > 0u) {
+                if (tr->parent[i] != (int32_t)(i - 1u)) tr->is_branched = 1u;
+                child_cnt[tr->parent[i]]++;
+            }
+        }
+
+        if (tr->is_branched) {
+            uint32_t slot_free[3] = { 1u, 1u, 1u };
+            uint32_t par_slot[8];
+            uint32_t par_rem[8];
+            for (uint32_t i = 0u; i < 8u; ++i) { par_slot[i] = 0xFFu; par_rem[i] = child_cnt[i]; }
+            for (uint32_t i = 0u; i < n_dfs; ++i) {
+                if (i > 0u) {
+                    uint32_t p = (uint32_t)tr->parent[i];
+                    if (p != i - 1u && par_slot[p] < 3u) {
+                        tr->gdn_restore[i] = par_slot[p];
+                    }
+                    if (par_rem[p] > 0u) {
+                        par_rem[p]--;
+                        if (par_rem[p] == 0u && par_slot[p] < 3u) {
+                            slot_free[par_slot[p]] = 1u;
+                        }
+                    }
+                }
+                if (child_cnt[i] >= 2u) {
+                    uint32_t chosen = 0xFFu;
+                    for (uint32_t s = 0u; s < 3u; ++s) {
+                        if (slot_free[s]) { chosen = s; slot_free[s] = 0u; break; }
+                    }
+                    if (chosen < 3u) {
+                        tr->gdn_save[i] = chosen;
+                        par_slot[i] = chosen;
+                    } else {
+                        tr->is_branched = 0u;
+                        break;
+                    }
+                }
+            }
+        }
+
+        K = (tr->N > 1u) ? (tr->N - 1u) : 1u;
+        for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = tr->tokens[i + 1u];
+    } else if (!do_sample) {
         const uint32_t *ot = (const uint32_t *)e->b_df_out_toks.contents;
         for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = ot[i];
 
-        // Cost-optimal adaptive verify length K_opt in [1..K] maximizing E[toks(k)] / (T_draft + T_verify(k+1))!
-        // Calibrated M2 Max verify latency curve (ms) for B = 2..8:
-        static const float kVerifyMs[8] = { 0.0f, 18.0f, 22.0f, 25.5f, 28.5f, 31.0f, 33.2f, 35.5f };
+        static const float kVerifyMs[8] = { 0.0f, 18.4f, 21.8f, 24.8f, 27.5f, 29.8f, 31.8f, 33.6f };
         static float s_alpha = -1.0f;
         if (s_alpha < 0.0f) {
             const char *ea = getenv("MALM_DF2_ALPHA");
             s_alpha = ea ? (float)atof(ea) : 0.90f;
         }
         if (s_alpha > 0.0f && K > 1u) {
-            float t_draft = 4.2f;
+            float t_draft = 4.3f;
             float surv = 1.0f;
             float exp_toks = 1.0f;
             uint32_t best_k = 1u;

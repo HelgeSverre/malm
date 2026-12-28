@@ -563,3 +563,138 @@ kernel void df2_selector_chain_walk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// 9c. Sprint R2b: Top-4 Conditional Tree Candidate Extractor (7 depths x up to 4 parents x top-4 children)
+//     Exports out_tree[(p * 16 + u * 4 + c) * 2 + {0: full_tok, 1: as_type<uint>(prob)}] (896 bytes total!)
+//     Parents at depth p: for p=0, only u=0 (anchor_tok); for p>=1, u in 0..3 are the top-4 narrow tokens
+//     produced by the primary parent (u=0) at depth p-1!
+//     Launch: gridTG = (1, 1, 1), tg = (256, 1, 1)
+kernel void df2_selector_tree_extract(
+    device const float      *part_val   [[buffer(0)]], // [7, 1024]
+    device const uint       *part_idx   [[buffer(1)]], // [7, 1024]
+    device const float      *sel_h      [[buffer(2)]], // [7, 256]
+    device const block_q8_0 *pred_cb    [[buffer(3)]], // [96064, 8 blocks]
+    device const block_q8_0 *succ_cb    [[buffer(4)]], // [96064, 8 blocks]
+    device uint             *out_tree   [[buffer(5)]], // [7 * 4 * 4 * 2] = 224 uints
+    constant uint           &anchor_tok [[buffer(6)]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    ushort sg                           [[simdgroup_index_in_threadgroup]],
+    ushort lane                         [[thread_index_in_simdgroup]])
+{
+    threadgroup float sh_v[8];
+    threadgroup uint  sh_i[8];
+    threadgroup float cand_val[16];
+    threadgroup uint  cand_idx[16];
+    threadgroup float score_c[16];
+    threadgroup float pred_vec[256];
+    threadgroup uint  prev_parents[4];
+    threadgroup uint  next_parents[4];
+
+    if (tid == 0u) {
+        prev_parents[0] = df2_full_to_narrow(anchor_tok);
+        prev_parents[1] = 0xFFFFFFFFu;
+        prev_parents[2] = 0xFFFFFFFFu;
+        prev_parents[3] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint blk = tid >> 5;
+    uint sub = tid & 31u;
+
+    for (uint p = 0u; p < 7u; ++p) {
+        device const float *pv = part_val + p * 1024u;
+        device const uint  *pi = part_idx + p * 1024u;
+
+        // 1. Exact Top-16 merge over 1024 stage-1 candidates
+        for (uint k = 0u; k < 16u; ++k) {
+            float bv = -INFINITY;
+            uint  bi = 0xFFFFFFFFu;
+            for (uint j = tid; j < 1024u; j += 256u) {
+                uint id = pi[j];
+                if (id == 0xFFFFFFFFu) continue;
+                bool already = false;
+                for (uint q = 0u; q < k; ++q) {
+                    if (cand_idx[q] == id) { already = true; break; }
+                }
+                if (!already) {
+                    float v = pv[j];
+                    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+                }
+            }
+            float wv = simd_max(bv);
+            uint  wi = simd_min((bv == wv) ? bi : 0xFFFFFFFFu);
+            if (lane == 0u) { sh_v[sg] = wv; sh_i[sg] = wi; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float sv = (lane < 8u) ? sh_v[lane] : -INFINITY;
+                uint  si = (lane < 8u) ? sh_i[lane] : 0xFFFFFFFFu;
+                float fv = simd_max(sv);
+                uint  fi = simd_min((sv == fv) ? si : 0xFFFFFFFFu);
+                if (lane == 0u) {
+                    cand_val[k] = fv;
+                    cand_idx[k] = fi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 2. Score all 16 candidates conditioned on each parent u in [0..n_par-1]
+        uint n_par = (p == 0u) ? 1u : 4u;
+        float sh_d = sel_h[p * 256u + tid];
+        for (uint u = 0u; u < n_par; ++u) {
+            uint p_nar = prev_parents[u];
+            if (p_nar != 0xFFFFFFFFu) {
+                device const block_q8_0 &pb = pred_cb[p_nar * 8u + blk];
+                pred_vec[tid] = float(pb.d) * float(pb.qs[sub]) * sh_d;
+            } else {
+                pred_vec[tid] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint c = pass * 8u + sg;
+                uint c_nar = cand_idx[c];
+                float edge = 0.0f;
+                if (p_nar != 0xFFFFFFFFu && c_nar != 0xFFFFFFFFu) {
+                    float acc = 0.0f;
+                    device const block_q8_0 *sb_row = succ_cb + c_nar * 8u;
+                    #pragma unroll
+                    for (uint b = 0u; b < 8u; ++b) {
+                        device const block_q8_0 &sb = sb_row[b];
+                        acc = fma(pred_vec[b * 32u + lane], float(sb.d) * float(sb.qs[lane]), acc);
+                    }
+                    edge = simd_sum(acc);
+                }
+                if (lane == 0u) score_c[c] = cand_val[c] + edge;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Extract exact top-4 candidates & softmax probs over top-16 for parent u!
+            if (sg == 0u) {
+                float sc = (lane < 16u) ? score_c[lane] : -INFINITY;
+                uint  ci = (lane < 16u) ? cand_idx[lane] : 0xFFFFFFFFu;
+                float max_sc = simd_max(sc);
+                float ex = (lane < 16u) ? fast::exp(sc - max_sc) : 0.0f;
+                float z  = max(simd_sum(ex), 1e-9f);
+                float prob = ex / z;
+
+                float cur_sc = sc;
+                for (uint r = 0u; r < 4u; ++r) {
+                    float best_sc = simd_max(cur_sc);
+                    uint  best_ci = simd_min((cur_sc == best_sc) ? ci : 0xFFFFFFFFu);
+                    float best_p  = simd_max((ci == best_ci && lane < 16u) ? prob : 0.0f);
+                    if (ci == best_ci) cur_sc = -INFINITY;
+                    if (lane == 0u) {
+                        uint out_off = ((p * 4u + u) * 4u + r) * 2u;
+                        out_tree[out_off + 0u] = (best_ci != 0xFFFFFFFFu) ? df2_narrow_to_full(best_ci) : 0xFFFFFFFFu;
+                        out_tree[out_off + 1u] = as_type<uint>(best_p);
+                        if (u == 0u) next_parents[r] = best_ci;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid < 4u) prev_parents[tid] = next_parents[tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
