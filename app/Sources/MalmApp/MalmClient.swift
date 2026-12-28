@@ -69,23 +69,88 @@ enum EngineStatusMode: Equatable, Sendable {
     }
 }
 
-// MARK: - Attachments (Text Files Only while vision_ready == false)
+// MARK: - Attachments (Text Files + Images when vision_ready == true)
 
 struct AttachedTextFile: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let filename: String
     let byteCount: Int
     let content: String
+    let isImage: Bool
+    let mimeType: String?
+    let imageBase64: String?
+    let imageWidth: Int?
+    let imageHeight: Int?
 
     init(id: UUID = UUID(), filename: String, byteCount: Int, content: String) {
         self.id = id
         self.filename = filename
         self.byteCount = byteCount
         self.content = content
+        self.isImage = false
+        self.mimeType = nil
+        self.imageBase64 = nil
+        self.imageWidth = nil
+        self.imageHeight = nil
+    }
+
+    init(
+        id: UUID = UUID(),
+        imageFilename: String,
+        byteCount: Int,
+        mimeType: String,
+        imageBase64: String,
+        width: Int,
+        height: Int
+    ) {
+        self.id = id
+        self.filename = imageFilename
+        self.byteCount = byteCount
+        self.content = ""
+        self.isImage = true
+        self.mimeType = mimeType
+        self.imageBase64 = imageBase64
+        self.imageWidth = width
+        self.imageHeight = height
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename, byteCount, content, isImage, mimeType, imageBase64, imageWidth, imageHeight
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        filename = try c.decode(String.self, forKey: .filename)
+        byteCount = try c.decode(Int.self, forKey: .byteCount)
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        isImage = try c.decodeIfPresent(Bool.self, forKey: .isImage) ?? false
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+        imageBase64 = try c.decodeIfPresent(String.self, forKey: .imageBase64)
+        imageWidth = try c.decodeIfPresent(Int.self, forKey: .imageWidth)
+        imageHeight = try c.decodeIfPresent(Int.self, forKey: .imageHeight)
+    }
+
+    var dataURI: String? {
+        guard isImage, let mimeType, let imageBase64 else { return nil }
+        return "data:\(mimeType);base64,\(imageBase64)"
+    }
+
+    var nsImage: NSImage? {
+        guard isImage, let imageBase64, let data = Data(base64Encoded: imageBase64) else { return nil }
+        return NSImage(data: data)
     }
 
     var estimatedTokens: Int {
-        max(1, Int(ceil(Double(byteCount) / 4.0)))
+        if isImage {
+            if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
+                let gridW = max(1, (w + 31) / 32)
+                let gridH = max(1, (h + 31) / 32)
+                return max(16, min(1024, gridW * gridH))
+            }
+            return 256
+        }
+        return max(1, Int(ceil(Double(byteCount) / 4.0)))
     }
 }
 
@@ -96,8 +161,10 @@ enum FileAttachmentResult {
 
 enum TextFileLoader {
     static let maxBytes = 4_000_000
+    static let maxImageBytes = 20_000_000
+    private static let maxImageDimension: CGFloat = 1536
     private static let imageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "ico", "svg", "avif",
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "ico", "avif",
     ]
 
     static func load(url: URL, visionReady: Bool) -> FileAttachmentResult {
@@ -107,8 +174,14 @@ enum TextFileLoader {
         // Check UTType or extension for images
         let isImageExt = imageExtensions.contains(ext)
         let isImageUTType = (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) ?? false
-        if (isImageExt || isImageUTType) && !visionReady {
-            return .rejected("\(name) is an image, and the engine reads text only.")
+        if isImageExt || isImageUTType {
+            if !visionReady {
+                return .rejected("\(name) is an image, and vision is not loaded.")
+            }
+            guard let data = try? Data(contentsOf: url) else {
+                return .rejected("Could not read \(name).")
+            }
+            return loadImageData(data, filename: name, fileExtension: ext, visionReady: visionReady)
         }
 
         guard let data = try? Data(contentsOf: url) else {
@@ -116,7 +189,7 @@ enum TextFileLoader {
         }
 
         if data.count > maxBytes {
-            return .rejected("\(name) is too large for the 8,192-token context.")
+            return .rejected("\(name) is too large for the context.")
         }
 
         // Binary check: NUL byte or non-UTF8
@@ -129,6 +202,112 @@ enum TextFileLoader {
         }
 
         return .accepted(AttachedTextFile(filename: name, byteCount: data.count, content: text))
+    }
+
+    static func loadImageData(
+        _ data: Data,
+        filename: String,
+        fileExtension ext: String = "png",
+        visionReady: Bool
+    ) -> FileAttachmentResult {
+        guard visionReady else {
+            return .rejected("\(filename) is an image, and vision is not loaded.")
+        }
+        if data.count > maxImageBytes {
+            return .rejected("\(filename) is too large (>20 MB).")
+        }
+        guard let nsImage = NSImage(data: data),
+              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            return .rejected("Could not decode image \(filename).")
+        }
+
+        let origW = cgImage.width
+        let origH = cgImage.height
+        guard origW > 0, origH > 0 else {
+            return .rejected("Could not decode image \(filename).")
+        }
+
+        // Preserve original PNG/JPEG bytes when within dimension & size limits;
+        // otherwise transcode/downscale cleanly to PNG or JPEG so Vision prefill stays fast.
+        let needsResize = CGFloat(max(origW, origH)) > maxImageDimension
+        let isDirectPNG = ext == "png" && !needsResize && data.count <= 6_000_000
+        let isDirectJPEG = (ext == "jpg" || ext == "jpeg") && !needsResize && data.count <= 6_000_000
+
+        if isDirectPNG {
+            return .accepted(AttachedTextFile(
+                imageFilename: filename,
+                byteCount: data.count,
+                mimeType: "image/png",
+                imageBase64: data.base64EncodedString(),
+                width: origW,
+                height: origH
+            ))
+        }
+        if isDirectJPEG {
+            return .accepted(AttachedTextFile(
+                imageFilename: filename,
+                byteCount: data.count,
+                mimeType: "image/jpeg",
+                imageBase64: data.base64EncodedString(),
+                width: origW,
+                height: origH
+            ))
+        }
+
+        let scale = needsResize ? (maxImageDimension / CGFloat(max(origW, origH))) : 1.0
+        let outW = max(1, Int(round(CGFloat(origW) * scale)))
+        let outH = max(1, Int(round(CGFloat(origH) * scale)))
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: outW,
+            pixelsHigh: outH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return .rejected("Could not encode image \(filename).")
+        }
+        rep.size = NSSize(width: outW, height: outH)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        nsImage.draw(
+            in: NSRect(x: 0, y: 0, width: outW, height: outH),
+            from: .zero,
+            operation: .copy,
+            fraction: 1.0
+        )
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]),
+           jpeg.count <= 6_000_000
+        {
+            return .accepted(AttachedTextFile(
+                imageFilename: filename,
+                byteCount: jpeg.count,
+                mimeType: "image/jpeg",
+                imageBase64: jpeg.base64EncodedString(),
+                width: outW,
+                height: outH
+            ))
+        }
+        if let png = rep.representation(using: .png, properties: [:]) {
+            return .accepted(AttachedTextFile(
+                imageFilename: filename,
+                byteCount: png.count,
+                mimeType: "image/png",
+                imageBase64: png.base64EncodedString(),
+                width: outW,
+                height: outH
+            ))
+        }
+        return .rejected("Could not encode image \(filename).")
     }
 }
 
@@ -1128,14 +1307,18 @@ final class MalmStore {
 
     func send(prompt: String, files: [AttachedTextFile]) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating, engineMode == .ready else { return }
+        guard (!trimmed.isEmpty || !files.isEmpty), !isGenerating, engineMode == .ready else { return }
 
         let promptEst = conversationBaseTokens + estimateDraftTokens(draft: trimmed, files: files)
         guard promptEst < contextLimit else { return }
 
         if turns.isEmpty {
-            let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
-            chatTitle = String(firstLine.prefix(48))
+            if !trimmed.isEmpty {
+                let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
+                chatTitle = String(firstLine.prefix(48))
+            } else if let firstFile = files.first {
+                chatTitle = String(firstFile.filename.prefix(48))
+            }
         }
 
         let reqMaxTokens = replyLimit
@@ -1159,20 +1342,41 @@ final class MalmStore {
         busyStartedAt = Date()
         engineMode = .answering
 
-        // Assemble OpenAI messages payload (pasting attached text files into user message)
+        // Assemble OpenAI messages payload (multimodal array when images are attached)
         var payloadMessages: [[String: Any]] = []
         let trimmedSys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSys.isEmpty {
             payloadMessages.append(["role": "system", "content": trimmedSys])
         }
         for t in turns {
-            var userContent = t.userPrompt
-            if !t.attachedFiles.isEmpty {
-                for f in t.attachedFiles {
-                    userContent += "\n\n--- \(f.filename) ---\n\(f.content)"
+            let imageFiles = t.attachedFiles.filter(\.isImage)
+            let textFiles = t.attachedFiles.filter { !$0.isImage }
+            var userText = t.userPrompt
+            if !textFiles.isEmpty {
+                for f in textFiles {
+                    if !userText.isEmpty {
+                        userText += "\n\n"
+                    }
+                    userText += "--- \(f.filename) ---\n\(f.content)"
                 }
             }
-            payloadMessages.append(["role": "user", "content": userContent])
+            if imageFiles.isEmpty {
+                payloadMessages.append(["role": "user", "content": userText])
+            } else {
+                var parts: [[String: Any]] = []
+                for img in imageFiles {
+                    if let uri = img.dataURI {
+                        parts.append([
+                            "type": "image_url",
+                            "image_url": ["url": uri],
+                        ])
+                    }
+                }
+                if !userText.isEmpty {
+                    parts.append(["type": "text", "text": userText])
+                }
+                payloadMessages.append(["role": "user", "content": parts])
+            }
             if t.id != turnID {
                 var assistantEntry: [String: Any] = ["role": "assistant", "content": t.content]
                 if !t.reasoning.isEmpty {

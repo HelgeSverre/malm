@@ -27,7 +27,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        hasDraftContent
             && store.engineMode == .ready
             && !store.isGenerating
             && !isOverContext
@@ -187,7 +187,10 @@ struct ChatView: View {
                 placeholder: placeholderText,
                 isFocused: $isComposerFocused,
                 measuredHeight: $composerHeight,
-                onSubmit: { submit() }
+                onSubmit: { submit() },
+                onPasteImage: { data, name, ext in
+                    ingestImageData(data, filename: name, ext: ext)
+                }
             )
             .frame(height: min(max(composerHeight, 46), 260))
             .padding(.bottom, 6)
@@ -337,12 +340,27 @@ struct ChatView: View {
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 handled = true
-                Task { @MainActor in
-                    attachmentWarning = "dropped-image.png is an image, and the engine reads text only."
+                let suggested = provider.suggestedName.map { "\($0).png" } ?? "dropped-image.png"
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in
+                        ingestImageData(data, filename: suggested, ext: "png")
+                    }
                 }
             }
         }
         return handled
+    }
+
+    private func ingestImageData(_ data: Data, filename: String, ext: String) {
+        let visionReady = store.stats?.visionReady == true
+        switch TextFileLoader.loadImageData(data, filename: filename, fileExtension: ext, visionReady: visionReady) {
+        case .accepted(let file):
+            attachedFiles.append(file)
+            attachmentWarning = ""
+        case .rejected(let reason):
+            attachmentWarning = reason
+        }
     }
 
     private func ingestFileURLs(_ urls: [URL]) {
@@ -381,14 +399,44 @@ private struct ChatTurnView: View {
             // User bubble (right-aligned, asymmetric 10/10/3/10 radius)
             HStack {
                 Spacer(minLength: 80)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(turn.userPrompt)
-                        .font(MalmTheme.sans(13))
-                        .lineSpacing(4)
-                        .foregroundStyle(MalmTheme.userBubbleText)
-                        .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 6) {
+                    let imageFiles = turn.attachedFiles.filter(\.isImage)
+                    let textFiles = turn.attachedFiles.filter { !$0.isImage }
 
-                    ForEach(turn.attachedFiles) { file in
+                    if !imageFiles.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(imageFiles) { file in
+                                if let nsImg = file.nsImage {
+                                    Image(nsImage: nsImg)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(maxWidth: 240, maxHeight: 180)
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(MalmTheme.attachmentBorder, lineWidth: 1)
+                                        )
+                                } else {
+                                    HStack(spacing: 6) {
+                                        MalmIcon(kind: .file, size: 12)
+                                        Text(file.filename)
+                                            .font(MalmTheme.sans(11))
+                                    }
+                                    .foregroundStyle(MalmTheme.userBubbleFileText)
+                                }
+                            }
+                        }
+                    }
+
+                    if !turn.userPrompt.isEmpty {
+                        Text(turn.userPrompt)
+                            .font(MalmTheme.sans(13))
+                            .lineSpacing(4)
+                            .foregroundStyle(MalmTheme.userBubbleText)
+                            .textSelection(.enabled)
+                    }
+
+                    ForEach(textFiles) { file in
                         HStack(spacing: 6) {
                             MalmIcon(kind: .file, size: 12)
                             Text(file.filename)
@@ -973,17 +1021,31 @@ private struct AttachmentChip: View {
 
     var body: some View {
         HStack(spacing: 9) {
-            MalmIcon(kind: .file, size: 16)
-                .foregroundStyle(MalmTheme.accent)
+            if file.isImage, let nsImg = file.nsImage {
+                Image(nsImage: nsImg)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 28, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            } else {
+                MalmIcon(kind: .file, size: 16)
+                    .foregroundStyle(MalmTheme.accent)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.filename)
                     .font(MalmTheme.sans(11))
                     .foregroundStyle(MalmTheme.textControl)
                     .lineLimit(1)
-                Text("~\(MalmTheme.formatInt(file.estimatedTokens)) tokens")
-                    .font(MalmTheme.mono(10))
-                    .foregroundStyle(MalmTheme.textMuted)
+                if file.isImage, let w = file.imageWidth, let h = file.imageHeight {
+                    Text("\(w)×\(h) · ~\(MalmTheme.formatInt(file.estimatedTokens)) tok")
+                        .font(MalmTheme.mono(10))
+                        .foregroundStyle(MalmTheme.textMuted)
+                } else {
+                    Text("~\(MalmTheme.formatInt(file.estimatedTokens)) tokens")
+                        .font(MalmTheme.mono(10))
+                        .foregroundStyle(MalmTheme.textMuted)
+                }
             }
 
             Button(action: onRemove) {
@@ -1123,6 +1185,7 @@ private struct ComposerTextView: NSViewRepresentable {
     @Binding var isFocused: Bool
     @Binding var measuredHeight: CGFloat
     let onSubmit: () -> Void
+    let onPasteImage: (Data, String, String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1139,6 +1202,9 @@ private struct ComposerTextView: NSViewRepresentable {
         let textView = SubmittingNSTextView()
         textView.delegate = context.coordinator
         textView.onSubmit = { context.coordinator.parent.onSubmit() }
+        textView.onPasteImage = { data, name, ext in
+            context.coordinator.parent.onPasteImage(data, name, ext)
+        }
         textView.onFocusChange = { focused in
             DispatchQueue.main.async {
                 context.coordinator.parent.isFocused = focused
@@ -1177,6 +1243,7 @@ private struct ComposerTextView: NSViewRepresentable {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? SubmittingNSTextView else { return }
         textView.onSubmit = onSubmit
+        textView.onPasteImage = onPasteImage
         if textView.placeholderText != placeholder {
             textView.placeholderText = placeholder
             textView.needsDisplay = true
@@ -1220,7 +1287,33 @@ private struct ComposerTextView: NSViewRepresentable {
 private final class SubmittingNSTextView: NSTextView {
     var onSubmit: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
+    var onPasteImage: ((Data, String, String) -> Void)?
     var placeholderText: String = ""
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        if let onPasteImage {
+            if let png = pb.data(forType: .png) {
+                onPasteImage(png, "pasted-image.png", "png")
+                return
+            }
+            if let tiff = pb.data(forType: .tiff) {
+                onPasteImage(tiff, "pasted-image.png", "tiff")
+                return
+            }
+            if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+               let first = urls.first
+            {
+                let ext = first.pathExtension.lowercased()
+                let isImg = (try? first.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) ?? false
+                if isImg, let data = try? Data(contentsOf: first) {
+                    onPasteImage(data, first.lastPathComponent, ext.isEmpty ? "png" : ext)
+                    return
+                }
+            }
+        }
+        super.paste(sender)
+    }
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
