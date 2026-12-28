@@ -113,9 +113,15 @@ struct MonitorView: View {
         let peak = visibleChartRequests.compactMap { selectedMetric.value(for: $0) }.max() ?? 0
         guard peak > base else { return base }
         let step: Double = switch selectedMetric {
-        case .firstToken: 2.0
-        case .cacheHits: 20.0
-        default: 20.0
+        case .firstToken:
+            peak > 12 ? 4.0 : 2.0
+        case .cacheHits:
+            20.0
+        default:
+            if peak > 1000 { 400.0 }
+            else if peak > 400 { 200.0 }
+            else if peak > 160 { 40.0 }
+            else { 20.0 }
         }
         return ceil(peak / step) * step
     }
@@ -353,7 +359,7 @@ struct MonitorView: View {
                     }
                 }
             }
-            .padding(.leading, 38)
+            .padding(.leading, 44)
             .padding(.top, 9)
             .frame(height: 18)
         }
@@ -453,11 +459,11 @@ private struct YAxisColumn: View {
                     .font(MalmTheme.mono(10))
                     .foregroundStyle(MalmTheme.textAxis)
                     .lineLimit(1)
-                    .frame(width: 30, alignment: .trailing)
-                    .position(x: 15, y: frac * height)
+                    .frame(width: 36, alignment: .trailing)
+                    .position(x: 18, y: frac * height)
             }
         }
-        .frame(width: 30, height: height)
+        .frame(width: 36, height: height)
     }
 }
 

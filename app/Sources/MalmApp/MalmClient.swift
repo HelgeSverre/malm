@@ -545,11 +545,42 @@ final class MalmStore {
         if let s = stats, s.prefillTokS > 0 {
             return s.prefillTokS
         }
-        return 68.7 // fallback only if no prior prefill speed exists; avoided in display if zero
+        return 310.0
+    }
+
+    /// Cold (uncached) prefill throughput estimate: avoids letting a 2,500+ tok/s prefix-cached
+    /// follow-up skew cold turn-1 TTFT estimates.
+    var estimatedColdPrefillTokS: Double {
+        let coldCandidates = requests.suffix(12).map(\.prefillTokS).filter { $0 > 0 && $0 <= 650 }
+        if let lastCold = coldCandidates.last {
+            return lastCold
+        }
+        return lastPrefillTokS
     }
 
     var hasMeasuredPrefillSpeed: Bool {
         (requests.last?.prefillTokS ?? 0) > 0 || (stats?.prefillTokS ?? 0) > 0
+    }
+
+    /// Estimates TTFT accounting for Sprint G multi-turn prefix caching:
+    /// - Turn 1 (cold): full prompt is prefilled.
+    /// - Turn 2+ (Thinking Off): live prefix cache hits all prior turns; only new draft/files are prefilled.
+    /// - Turn 2+ (Thinking On): turn-boundary checkpoint hits prior prompt; last reply + new draft/files are prefilled.
+    func estimateWaitSeconds(draft: String, files: [AttachedTextFile]) -> Double? {
+        guard hasMeasuredPrefillSpeed else { return nil }
+        let rate = max(estimatedColdPrefillTokS, 1.0)
+        let newTokens = estimateDraftTokens(draft: draft, files: files)
+        if turns.isEmpty {
+            return Double(max(newTokens, 1)) / rate
+        }
+        let suffixTokens: Int
+        if reasoningEffort == .off {
+            suffixTokens = max(newTokens + 12, 1)
+        } else {
+            let lastReply = turns.last?.replyTokens ?? 0
+            suffixTokens = max(newTokens + lastReply + 16, 1)
+        }
+        return Double(suffixTokens) / rate
     }
 
     /// Label shown on the header model/status pill.
@@ -1107,7 +1138,6 @@ final class MalmStore {
             chatTitle = String(firstLine.prefix(48))
         }
 
-        let isSampled = temperature > 0.0
         let reqMaxTokens = replyLimit
         let reqTemp = temperature
         let reqTopP = topP
@@ -1119,7 +1149,7 @@ final class MalmStore {
             userPrompt: trimmed,
             attachedFiles: files,
             promptTokens: promptEst,
-            draftingOff: isSampled
+            draftingOff: false
         )
         turns.append(newTurn)
         activeTurnID = turnID
@@ -1298,7 +1328,9 @@ final class MalmStore {
                         turns[idx].mtpAcceptRate = nil
                     } else {
                         let totalOut = thinkingCount + replyCount
-                        if totalOut >= reqMaxTokens {
+                        if totalOut == 0 && turns[idx].errorMessage == nil {
+                            turns[idx].errorMessage = "No tokens returned"
+                        } else if totalOut >= reqMaxTokens {
                             turns[idx].hitReplyLimit = true
                         }
                     }
@@ -1331,11 +1363,16 @@ final class MalmStore {
                         if lastReq.promptTokens > 0 {
                             turns[idx].promptTokens = lastReq.promptTokens
                         }
-                    }
-                    if !isSampled {
-                        turns[idx].mtpAcceptRate = s.mtpAcceptRate
+                        if let pct = lastReq.acceptPercent {
+                            turns[idx].draftingOff = false
+                            turns[idx].mtpAcceptRate = pct / 100.0
+                        } else {
+                            turns[idx].draftingOff = true
+                            turns[idx].mtpAcceptRate = nil
+                        }
                     } else {
-                        turns[idx].mtpAcceptRate = nil
+                        turns[idx].draftingOff = false
+                        turns[idx].mtpAcceptRate = s.mtpAcceptRate
                     }
                 }
             }

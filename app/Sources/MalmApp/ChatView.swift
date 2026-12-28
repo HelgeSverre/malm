@@ -267,9 +267,11 @@ struct ChatView: View {
                     if isOverContext {
                         Text("over 8,192 context. Remove a file or start a new chat.")
                             .foregroundStyle(MalmTheme.failedText)
-                    } else if store.hasMeasuredPrefillSpeed {
-                        let waitSec = Double(draftTotalEstimate) / store.lastPrefillTokS
-                        Text(String(format: "%.1f s to first token", waitSec))
+                    } else if let waitSec = store.estimateWaitSeconds(draft: draft, files: attachedFiles) {
+                        let waitLabel = waitSec < 0.1
+                            ? "<0.1 s to first token"
+                            : String(format: "%.1f s to first token", waitSec)
+                        Text(waitLabel)
                             .foregroundStyle(MalmTheme.accentSoft)
                     } else {
                         Text("– s to first token")
@@ -653,7 +655,8 @@ private struct ChatRightColumn: View {
         }()
 
         let sparkValues = store.recentDecodeSpeeds
-        let sparkMax = max(100.0, sparkValues.max() ?? 100.0)
+        let sparkPeak = sparkValues.max() ?? 0
+        let sparkMax = sparkPeak > 100.0 ? ceil(sparkPeak / 20.0) * 20.0 : 100.0
 
         return VStack(alignment: .leading, spacing: 0) {
             Text(isLive ? "THIS REPLY" : "LAST REPLY")
@@ -728,7 +731,6 @@ private struct ChatRightColumn: View {
 
     private var generationBlock: some View {
         let showRaise = (store.reasoningEffort == .high || store.reasoningEffort == .xhigh) && store.replyLimit < 2048
-        let isSampled = store.temperature > 0.0
         let dropWidth: CGFloat = isNarrow ? 102 : 114
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -791,24 +793,14 @@ private struct ChatRightColumn: View {
                 }
             }
 
-            if showRaise || isSampled {
-                VStack(alignment: .leading, spacing: 5) {
-                    if showRaise {
-                        Button("Thinking uses reply budget · Raise to 2,048") {
-                            store.replyLimit = 2048
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .foregroundStyle(MalmTheme.accentAction)
-                    }
-
-                    if isSampled {
-                        Text("Drafting off above temp 0")
-                            .foregroundStyle(MalmTheme.accentAction)
-                    }
+            if showRaise {
+                Button("Thinking uses reply budget · Raise to 2,048") {
+                    store.replyLimit = 2048
                 }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .font(MalmTheme.sans(10.5))
-                .lineSpacing(2.5)
+                .foregroundStyle(MalmTheme.accentAction)
                 .padding(.top, 11)
             }
         }
