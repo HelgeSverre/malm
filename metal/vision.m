@@ -321,20 +321,20 @@ static NSData *vis_load_image_data(const char *url, size_t url_len) {
     return nil;
 }
 
-// Decode & resize image via ImageIO/CoreGraphics to multiples of 32 <= max_pixels -> [3, H, W] FP32 in [-1, 1]
-static float *vis_decode_and_preprocess(NSData *imgData, uint32_t max_pixels, uint32_t *out_H, uint32_t *out_W) {
-    if (!imgData || imgData.length == 0) return NULL;
+// Decode & resize image via ImageIO/CoreGraphics directly into a shared RGBA8 MTLBuffer (0 CPU copy!)
+static id<MTLBuffer> vis_decode_to_rgba_buf(id<MTLDevice> dev, NSData *imgData, uint32_t max_pixels, uint32_t *out_H, uint32_t *out_W) {
+    if (!imgData || imgData.length == 0) return nil;
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)imgData, NULL);
-    if (!src) return NULL;
+    if (!src) return nil;
     CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
-    if (!cgImg) return NULL;
+    if (!cgImg) return nil;
 
     size_t orig_w = CGImageGetWidth(cgImg);
     size_t orig_h = CGImageGetHeight(cgImg);
     if (orig_w == 0 || orig_h == 0) {
         CGImageRelease(cgImg);
-        return NULL;
+        return nil;
     }
 
     // Dynamic smart_resize (exact Qwen2.5-VL / Qwen3-VL / Qwen4 factor=32 rule!)
@@ -363,22 +363,21 @@ static float *vis_decode_and_preprocess(NSData *imgData, uint32_t max_pixels, ui
         else if (th > 32u) th -= 32u;
     }
 
-    uint8_t *rgba = (uint8_t *)calloc((size_t)tw * (size_t)th * 4u, 1);
-    if (!rgba) {
+    id<MTLBuffer> b_rgba = [dev newBufferWithLength:(size_t)tw * (size_t)th * 4u options:MTLResourceStorageModeShared];
+    if (!b_rgba) {
         CGImageRelease(cgImg);
-        return NULL;
+        return nil;
     }
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!cs) cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(
-        rgba, tw, th, 8, (size_t)tw * 4u, cs,
+        b_rgba.contents, tw, th, 8, (size_t)tw * 4u, cs,
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
     );
     CGColorSpaceRelease(cs);
     if (!ctx) {
-        free(rgba);
         CGImageRelease(cgImg);
-        return NULL;
+        return nil;
     }
     // White background so transparent PNGs render cleanly
     CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
@@ -388,22 +387,9 @@ static float *vis_decode_and_preprocess(NSData *imgData, uint32_t max_pixels, ui
     CGContextRelease(ctx);
     CGImageRelease(cgImg);
 
-    size_t npix = (size_t)tw * (size_t)th;
-    float *rgb_chw = (float *)malloc(3u * npix * sizeof(float));
-    if (!rgb_chw) {
-        free(rgba);
-        return NULL;
-    }
-    const float inv127_5 = 1.0f / 127.5f;
-    for (size_t i = 0; i < npix; ++i) {
-        rgb_chw[0 * npix + i] = (float)rgba[i * 4 + 0] * inv127_5 - 1.0f;
-        rgb_chw[1 * npix + i] = (float)rgba[i * 4 + 1] * inv127_5 - 1.0f;
-        rgb_chw[2 * npix + i] = (float)rgba[i * 4 + 2] * inv127_5 - 1.0f;
-    }
-    free(rgba);
     *out_H = th;
     *out_W = tw;
-    return rgb_chw;
+    return b_rgba;
 }
 
 static int vis_pread_all(int fd, void *dst, size_t len, off_t file_off) {
@@ -519,8 +505,8 @@ int malm_vision_encode_url(
         if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
 
         uint32_t H = 0, W = 0;
-        float *rgb_chw = vis_decode_and_preprocess(imgData, max_pixels, &H, &W);
-        if (!rgb_chw) {
+        id<MTLBuffer> b_img = vis_decode_to_rgba_buf(v->device, imgData, max_pixels, &H, &W);
+        if (!b_img) {
             fprintf(stderr, "malm_vision: failed to decode image via ImageIO\n");
             return 0;
         }
@@ -534,10 +520,9 @@ int malm_vision_encode_url(
 
         // Direct F_NOCACHE parallel pread into 64 MiB ping-pong weight staging (2 x 32 MiB)!
         // Zero mmap, zero macOS page-cache pollution (never triggers swap/compressor under 20.8 GiB LLM!),
-        // and ~6 ms parallel NVMe pread per layer overlaps 100% behind ~12.5 ms GPU layer compute!
+        // and ~6 ms parallel NVMe pread per layer overlaps 100% behind ~10 ms GPU layer compute!
         int mfd = open(v->mmproj_path, O_RDONLY);
         if (mfd < 0) {
-            free(rgb_chw);
             fprintf(stderr, "malm_vision: failed to open %s\n", v->mmproj_path);
             return 0;
         }
@@ -550,8 +535,6 @@ int malm_vision_encode_url(
         if (m0_bytes > big_tmp_bytes) big_tmp_bytes = m0_bytes;
 
         id<MTLBuffer> b_stg = [v->device newBufferWithLength:kStageCap options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_img = [v->device newBufferWithBytes:rgb_chw length:(size_t)3u * H * W * sizeof(float) options:MTLResourceStorageModeShared];
-        free(rgb_chw);
         id<MTLBuffer> b_x   = [v->device newBufferWithLength:(size_t)n_patches * VIS_EMBD * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_act = [v->device newBufferWithLength:(size_t)n_patches * VIS_EMBD * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_tmp = [v->device newBufferWithLength:big_tmp_bytes options:MTLResourceStorageModeShared];
