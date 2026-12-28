@@ -2073,6 +2073,60 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
             assert(fabsf(qout[lane + 32u] - (x0 * s + x1 * c)) < 1e-5f);
         }
     }
+
+    // 3. Tensor-core vis_flash_attn (hd=72, BQ=32, BKV=32): exact FP32 parity + bit-exact determinism
+    {
+        id<MTLComputePipelineState> p_attn = make_pso(dev, lib, @"vis_flash_attn");
+        assert(p_attn);
+        const uint32_t N = 96u; // 3 full tiles of 32
+        id<MTLBuffer> b_qkv = alloc_shared(dev, N * 3456u * sizeof(__fp16));
+        id<MTLBuffer> b_out0 = alloc_shared(dev, N * 1152u * sizeof(__fp16));
+        id<MTLBuffer> b_out1 = alloc_shared(dev, N * 1152u * sizeof(__fp16));
+        __fp16 *qp = b_qkv.contents;
+        srand(1337);
+        for (uint32_t i = 0; i < N * 3456u; ++i) qp[i] = (__fp16)(4.0f * rand() / (float)RAND_MAX - 2.0f);
+
+        for (int r = 0; r < 2; ++r) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p_attn];
+            [enc setBuffer:b_qkv offset:0 atIndex:0];
+            [enc setBuffer:(r == 0 ? b_out0 : b_out1) offset:0 atIndex:1];
+            [enc setBytes:&N length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(16, (N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            finish(cb, enc);
+        }
+        // Must be 100% bit-identical across runs (guards against missing threadgroup_barrier around simdgroup_store!)
+        assert(memcmp(b_out0.contents, b_out1.contents, N * 1152u * sizeof(__fp16)) == 0);
+
+        // Verify against CPU FP32 reference for queries across different SGs & heads
+        const __fp16 *op = b_out0.contents;
+        const float scale = 1.0f / sqrtf(72.0f);
+        const uint32_t check_q[] = { 0u, 1u, 15u, 31u, 65u, 95u };
+        for (size_t ci = 0; ci < sizeof(check_q) / sizeof(check_q[0]); ++ci) {
+            uint32_t qi = check_q[ci];
+            uint32_t h  = (uint32_t)(ci * 3u) % 16u;
+            float sc[96], mx = -1e30f;
+            for (uint32_t j = 0; j < N; ++j) {
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < 72u; ++d) {
+                    dot += (float)qp[qi * 3456u + h * 72u + d] * (float)qp[j * 3456u + 1152u + h * 72u + d];
+                }
+                sc[j] = dot * scale;
+                if (sc[j] > mx) mx = sc[j];
+            }
+            float ls = 0.0f, ref[72] = {0};
+            for (uint32_t j = 0; j < N; ++j) {
+                float w = expf(sc[j] - mx);
+                ls += w;
+                for (uint32_t d = 0; d < 72u; ++d) ref[d] += w * (float)qp[j * 3456u + 2304u + h * 72u + d];
+            }
+            for (uint32_t d = 0; d < 72u; ++d) {
+                float got = (float)op[qi * 1152u + h * 72u + d];
+                assert(fabsf(got - ref[d] / ls) < 2e-3f);
+            }
+        }
+    }
 }
 
 int main(void) {

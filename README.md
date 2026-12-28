@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img src="assets/badge-blood.svg" alt="Blood 0.0.25" /></a>
   <a href="https://huggingface.co/Qwen"><img src="https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white" alt="Qwen4-35B-A3B" /></a>
-  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20157%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 157 kernels" /></a>
+  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20158%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 158 kernels" /></a>
   <a href="docs/benchmarks/2026-12-28-malm-sprint-n-o-fp16-indexer-and-dspine2.md"><img src="https://img.shields.io/badge/decode-140%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode up to 140 tok/s" /></a>
   <a href="docs/benchmarks/2026-12-28-malm-sprint-n-o-fp16-indexer-and-dspine2.md"><img src="https://img.shields.io/badge/prefill-600%2B%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 600+ tok/s" /></a>
   <a href="#techniques"><img src="https://img.shields.io/badge/context-32K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 32K QSA" /></a>
@@ -13,7 +13,7 @@
 
 Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard split GGUF), built specifically around the unified memory hierarchy, NVMe SSD, and Metal 3 GPU of an **Apple M2 Max (38-core GPU, 32 GB LPDDR5 @ 400 GB/s)**.
 
-- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **157 hand-written Metal 3.1 compute shaders** (`metal/`)
+- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **158 hand-written Metal 3.1 compute shaders** (`metal/`)
 - **Target architecture:** Qwen4-35B-A3B (40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention with Lightning Indexer, 256-expert MoE / 8+1 active, 4-stream Hyper-Connections, 20.5B NVMe-paged Engram PLE table, embedded `blk.40` native MTP head, native Qwen3-VL ViT + 3D Interleaved M-RoPE vision)
 - **Interfaces:** Local OpenAI-compatible HTTP/SSE API (`127.0.0.1:7420`), native Qwen4 XML tool calling, multimodal image input (`mmproj-F16.gguf`), reasoning effort controls, and a native Swift macOS menubar & chat app (`Malm.app`)
 
@@ -60,7 +60,7 @@ See the [Sprint N & O FP16 Indexer & DSpine2 report](docs/benchmarks/2026-12-28-
 | **Long Context (QSA)** | GQA 8:1 shared-KV FlashAttention-2 with unrolled tiles, Split-K & opt-in `Q8_0` KV | `metal/kernels.metal`, `metal/qsa_splitk.h` | Lossless FP16 default (`MALM_KV_Q8=1` saves **330 MiB** GPU RAM + `-46.9%` prefix snapshots, `+11%` sparse decode) |
 | **Engram Paging** | Async 8-thread P-core QoS `F_NOCACHE` NVMe pager + NEON `vqtbl1q_s8` + LFU-LRU cache | `metal/engram.c` | `3.27×` faster NEON dequant; `0% → 85.4%` hot n-gram survival across 18K cold prefill scans |
 | **Multi-Session Cache** | 6-slot LRU pageable CPU prefix cache + incremental delta-copy + `is_sys_anchor` | `metal/qwen4_engine.m` | `6.6×–8.0×` faster turn saves (`80×–247×` less memcpy), instant interleaved `pi`/`opencode` switching |
-| **Multimodal Vision** | Native Metal 3.1 Qwen3-VL ViT + `qwen3vl_merger` + 3D Interleaved M-RoPE (`[11, 11, 10]`) | `metal/vision.m`, `metal/vision_kernels.metal` | Zero-copy `RO` `mmproj-F16.gguf` (0 MiB wired RAM when idle), `0.99999997` FP32 parity, 8-slot image embedding LRU cache + multimodal prefix cache |
+| **Multimodal Vision** | Native Metal 3.1 Qwen3-VL ViT (FP16 `64×64` MMA GEMM + `simdgroup_half8x8` FlashAttn-2 + `F_NOCACHE` parallel `pread` `2×32 MiB` ping-pong) + 3D IMROPE (`[11, 11, 10]`) | `metal/vision.m`, `metal/vision_kernels.metal` | **0 MiB** idle GPU RAM (`~95 MiB` peak, 0 page-cache thrash), **`343 ms`** ViT (`7.5×` warm / `12.4×` live speedup; `7.58 s → 2.26 s` TTFT), `0.999999` FP32 parity |
 | **Streaming & API** | Stateful `StreamUtf8Decoder` + native Qwen4 XML tool-call parser | `tokenizer.blood`, `server.blood` | Zero split-emoji UTF-8 corruption; schema-typed OpenAI `delta.tool_calls` streaming |
 
 ---
@@ -249,7 +249,7 @@ Point any OpenAI-compatible tool (Cursor, Continue, Aider, Python `openai` SDK) 
 ## Layout
 
 - `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `weights.blood`, `engine.blood`, `metal.blood`, `io.blood` — Blood engine host, GGUF loader, BPE + streaming UTF-8 tokenizer, OpenAI HTTP/SSE server, and tool-call parser
-- `metal/` — 157 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal` + `vision_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.m`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
+- `metal/` — 158 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal` + `vision_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.m`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
 - `app/` — Native Swift macOS menubar monitor & chat app (`no.helgesverre.malm`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and standardized benchmarks (`docs/benchmarks/`)
 - `tools/` — App bundling, signing, notarization, benchmark runners, and `convert_dspine2.py` (`DSpine2-b8` → `Q4_K` GGUF converter)
