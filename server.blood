@@ -3,19 +3,29 @@ namespace malm
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
 pub const QWEN4_IM_END_ID: u32 = 248046u32
+pub const QWEN4_TOOL_CALL_START_ID: u32 = 248058u32
+pub const QWEN4_TOOL_CALL_END_ID: u32 = 248059u32
 pub const QWEN4_THINK_START_ID: u32 = 248068u32
 pub const QWEN4_THINK_END_ID: u32 = 248069u32
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
 
 pub struct ChatMessage {
     pub role: str
     pub content: str
     pub reasoning_content: str = ""
     pub image_count: u64 = 0
+    pub tool_calls: Vec<ToolCall> = []
 }
 
 pub struct ChatCompletionRequest {
     pub model: str = "qwen4-35b-a3b"
     pub messages: Vec<ChatMessage> = []
+    pub tools: Vec<str> = []
     pub stream: bool = false
     pub max_tokens: u64 = 512
     pub reasoning_effort: str = "off"
@@ -126,6 +136,15 @@ pub fn normalize_reasoning_effort(raw: str) -> str {
     "off"
 }
 
+priv fn slice_to_str(bs: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        out.push_byte(bs[i])
+    }
+    let s = out.to_str() catch { std.Malformed => return .None }
+    .Some(s)
+}
+
 pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails { std.json.Bad } {
     let bs: [u8] = body
     let c = std.json.Cursor.new(bs)
@@ -150,6 +169,20 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
         reasoning_effort = if enabled { "high" } else { "off" }
     }
 
+    let tools: Vec<str> = []
+    if c.opt_field("tools")? is .Some(tarr_val) {
+        let tarr = tarr_val
+        if tarr.kind()? is .Array {
+            while tarr.next_elem()? is .Some(titem) {
+                if slice_to_str(titem.raw()?) is .Some(raw_t) {
+                    if !raw_t.is_empty() {
+                        tools.push(raw_t)
+                    }
+                }
+            }
+        }
+    }
+
     let messages: Vec<ChatMessage> = []
     let total_images: u64 = 0
     if c.opt_field("messages")? is .Some(arr_val) {
@@ -157,6 +190,9 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
         while arr.next_elem()? is .Some(m) {
             let role = m.str_or("role", "user")?
             let reasoning_content = m.str_or("reasoning_content", "")?
+            if reasoning_content.is_empty() {
+                reasoning_content = m.str_or("reasoning", "")?
+            }
             let content = ""
             let image_count: u64 = 0
             if m.opt_field("content")? is .Some(cv_val) {
@@ -187,11 +223,49 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
                     }
                 }
             }
+            let msg_tool_calls: Vec<ToolCall> = []
+            if m.opt_field("tool_calls")? is .Some(tc_arr_val) {
+                let tc_arr = tc_arr_val
+                if tc_arr.kind()? is .Array {
+                    while tc_arr.next_elem()? is .Some(tci) {
+                        let tcid = tci.str_or("id", "")?
+                        let tname = ""
+                        let targs = "{}"
+                        if tci.opt_field("function")? is .Some(fn_obj) {
+                            tname = fn_obj.str_or("name", "")?
+                            if fn_obj.opt_field("arguments")? is .Some(av) {
+                                if av.kind()? is .Str {
+                                    targs = av.as_str()?
+                                } else if slice_to_str(av.raw()?) is .Some(raw_a) {
+                                    targs = raw_a
+                                }
+                            }
+                        } else {
+                            tname = tci.str_or("name", "")?
+                            if tci.opt_field("arguments")? is .Some(av) {
+                                if av.kind()? is .Str {
+                                    targs = av.as_str()?
+                                } else if slice_to_str(av.raw()?) is .Some(raw_a) {
+                                    targs = raw_a
+                                }
+                            }
+                        }
+                        if !tname.is_empty() {
+                            msg_tool_calls.push(ToolCall {
+                                id: tcid,
+                                name: tname,
+                                arguments: targs,
+                            })
+                        }
+                    }
+                }
+            }
             messages.push(ChatMessage {
                 role,
                 content,
                 reasoning_content,
                 image_count,
+                tool_calls: msg_tool_calls,
             })
         }
     }
@@ -199,6 +273,7 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
     ChatCompletionRequest {
         model,
         messages,
+        tools,
         stream,
         max_tokens,
         reasoning_effort,
@@ -208,6 +283,164 @@ pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails {
         top_k,
         seed,
     }
+}
+
+priv fn render_tool_call_body_xml(tc: ToolCall) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("\n<function=${tc.name}>\n")
+    let abs: [u8] = tc.arguments
+    let ac = std.json.Cursor.new(abs)
+    let is_obj = try {
+        match ac.kind()? {
+            .Object => true
+            .Str | .Array | .Null | .Bool | .Number => false
+        }
+    } catch { std.json.Bad => false }
+    if is_obj {
+        loop {
+            let opt_f = ac.next_field() catch { std.json.Bad => break }
+            let .Some(f) = opt_f else { break }
+            let .Some(k) = slice_to_str(f.key_raw) else { continue }
+            let opt_val: Option<str> = try {
+                match f.value.kind()? {
+                    .Str => .Some(f.value.as_str()?)
+                    .Object | .Array | .Null | .Bool | .Number => slice_to_str(f.value.raw()?)
+                }
+            } catch { std.json.Bad => .None }
+            if opt_val is .Some(val_s) {
+                out.push_str("<parameter=$k>\n$val_s\n</parameter>\n")
+            }
+        }
+    }
+    out.push_str("</function>\n")
+    out.to_str() catch { std.Malformed => "\n<function=${tc.name}>\n</function>\n" }
+}
+
+priv fn lookup_tool_param_type(tools: Vec<str>, fn_name: str, param_name: str) -> str {
+    for t_raw in tools {
+        let tbs: [u8] = t_raw
+        let tc = std.json.Cursor.new(tbs)
+        let opt_type: Option<str> = try {
+            let fn_c = if tc.opt_field("function")? is .Some(fc) { fc } else { tc }
+            let name = fn_c.str_or("name", "")?
+            if name == fn_name {
+                if fn_c.opt_field("parameters")? is .Some(pc) {
+                    if pc.opt_field("properties")? is .Some(props) {
+                        if props.opt_field(param_name)? is .Some(prop) {
+                            .Some(prop.str_or("type", "unknown")?)
+                        } else {
+                            .Some("unknown")
+                        }
+                    } else {
+                        .Some("unknown")
+                    }
+                } else {
+                    .Some("unknown")
+                }
+            } else {
+                .None
+            }
+        } catch { std.json.Bad => .None }
+        if opt_type is .Some(pt) {
+            return pt
+        }
+    }
+    "unknown"
+}
+
+priv fn is_valid_json_value(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let bs: [u8] = trimmed
+    let c = std.json.Cursor.new(bs)
+    let _ = c.raw() catch { std.json.Bad => return false }
+    true
+}
+
+priv fn strip_single_edge_newlines(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    let bs: [u8] = s
+    if start < end && bs[start] == 13u8 {
+        start += 1
+    }
+    if start < end && bs[start] == 10u8 {
+        start += 1
+    }
+    if end > start && bs[end - 1] == 10u8 {
+        end -= 1
+    }
+    if end > start && bs[end - 1] == 13u8 {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Option<ToolCall> {
+    let fn_tag = "<function="
+    let fn_pos = xml_body.find(fn_tag) catch { NotFound => return .None }
+    let after_fn = xml_body[(fn_pos + fn_tag.len())..xml_body.len()].clone()
+    let fn_gt = after_fn.find(">") catch { NotFound => return .None }
+    let fn_name = after_fn[0..fn_gt].trim().clone()
+    if fn_name.is_empty() {
+        return .None
+    }
+
+    let args_buf = std.bytes.Bytes.with_capacity(256)
+    args_buf.push_str("{")
+    let n_params: u64 = 0
+    let rest = after_fn[(fn_gt + 1)..after_fn.len()].clone()
+    let p_tag = "<parameter="
+    let p_end_tag = "</parameter>"
+
+    loop {
+        let p_pos = rest.find(p_tag) catch { NotFound => break }
+        let after_p = rest[(p_pos + p_tag.len())..rest.len()].clone()
+        let p_gt = after_p.find(">") catch { NotFound => break }
+        let p_name = after_p[0..p_gt].trim().clone()
+        let val_start = after_p[(p_gt + 1)..after_p.len()].clone()
+        let p_end = val_start.find(p_end_tag) catch { NotFound => val_start.len() }
+        let raw_val = strip_single_edge_newlines(val_start[0..p_end].clone())
+
+        if !p_name.is_empty() {
+            if n_params > 0 {
+                args_buf.push_str(",")
+            }
+            let ek = json_escape(p_name)
+            args_buf.push_str("\"$ek\":")
+            let schema_t = lookup_tool_param_type(tools, fn_name, p_name)
+            let trimmed_v = raw_val.trim()
+            let emit_raw = if schema_t == "integer" || schema_t == "number" || schema_t == "boolean" || schema_t == "array" || schema_t == "object" {
+                is_valid_json_value(trimmed_v)
+            } else if schema_t == "string" {
+                false
+            } else {
+                (trimmed_v.starts_with("{") || trimmed_v.starts_with("[")) && is_valid_json_value(trimmed_v)
+            }
+            if emit_raw {
+                args_buf.push_str(trimmed_v)
+            } else {
+                let ev = json_escape(raw_val)
+                args_buf.push_str("\"$ev\"")
+            }
+            n_params += 1
+        }
+
+        if p_end + p_end_tag.len() >= val_start.len() {
+            break
+        }
+        rest = val_start[(p_end + p_end_tag.len())..val_start.len()].clone()
+    }
+
+    args_buf.push_str("}")
+    let args_json = args_buf.to_str() catch { std.Malformed => "{}" }
+    .Some(ToolCall {
+        id: call_id.clone(),
+        name: fn_name,
+        arguments: args_json,
+    })
 }
 
 priv fn find_last_user_index(messages: Vec<ChatMessage>) -> (bool, u64) {
@@ -222,11 +455,19 @@ priv fn find_last_user_index(messages: Vec<ChatMessage>) -> (bool, u64) {
     (found, idx)
 }
 
-pub fn format_qwen4_chat_prompt(messages: Vec<ChatMessage>, reasoning_effort: str) -> str {
+pub fn format_qwen4_chat_prompt_with_tools(messages: Vec<ChatMessage>, tools: Vec<str>, reasoning_effort: str) -> str {
     let effort = normalize_reasoning_effort(reasoning_effort)
     let (has_user, last_user_idx) = find_last_user_index(messages)
     let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("<|im_start|>system\nReasoning effort is set to $effort.<|im_end|>\n")
+    out.push_str("<|im_start|>system\nReasoning effort is set to $effort.")
+    if tools.len() > 0 {
+        out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+        for t in tools {
+            out.push_str("$t\n")
+        }
+        out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+    }
+    out.push_str("<|im_end|>\n")
     for i in 0..messages.len() {
         let m = messages[i]
         if m.role == "system" || m.role == "developer" {
@@ -236,7 +477,12 @@ pub fn format_qwen4_chat_prompt(messages: Vec<ChatMessage>, reasoning_effort: st
         } else if m.role == "assistant" {
             let keep_r = !has_user || i > last_user_idx
             let r = if keep_r { m.reasoning_content.clone() } else { "" }
-            out.push_str("<|im_start|>assistant\n<think>$r</think>${m.content}<|im_end|>\n")
+            out.push_str("<|im_start|>assistant\n<think>$r</think>${m.content}")
+            for tc in m.tool_calls {
+                let tc_body = render_tool_call_body_xml(tc)
+                out.push_str("<tool_call>$tc_body</tool_call>")
+            }
+            out.push_str("<|im_end|>\n")
         } else if m.role == "tool" {
             out.push_str("<|im_start|>tool\n${m.content}\n<|im_end|>\n")
         } else {
@@ -251,6 +497,10 @@ pub fn format_qwen4_chat_prompt(messages: Vec<ChatMessage>, reasoning_effort: st
     out.to_str() catch { std.Malformed => "<|im_start|>assistant\n<think></think>" }
 }
 
+pub fn format_qwen4_chat_prompt(messages: Vec<ChatMessage>, reasoning_effort: str) -> str {
+    format_qwen4_chat_prompt_with_tools(messages, [], reasoning_effort)
+}
+
 priv fn append_encoded(tok: Tokenizer, text: str, allow_special: bool, mut out: Vec<u32>) {
     if text.is_empty() {
         return
@@ -262,13 +512,25 @@ priv fn append_encoded(tok: Tokenizer, text: str, allow_special: bool, mut out: 
 }
 
 // Segment-level anti-injection encoding per Qwen4 encoding_qwen4.py (§7.3):
-// scaffolding delimiters use allow_special = true; all message payloads use allow_special = false.
-pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, reasoning_effort: str) -> Vec<u32> {
+// scaffolding delimiters use allow_special = true; all message/tool payloads use allow_special = false.
+pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, tools: Vec<str>, reasoning_effort: str) -> Vec<u32> {
     let effort = normalize_reasoning_effort(reasoning_effort)
     let (has_user, last_user_idx) = find_last_user_index(messages)
     let out: Vec<u32> = []
 
-    append_encoded(tok, "<|im_start|>system\nReasoning effort is set to $effort.<|im_end|>\n", true, mut out)
+    append_encoded(tok, "<|im_start|>system\nReasoning effort is set to $effort.", true, mut out)
+    if tools.len() > 0 {
+        append_encoded(tok, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false, mut out)
+        for t in tools {
+            append_encoded(tok, t, false, mut out)
+            append_encoded(tok, "\n", false, mut out)
+        }
+        append_encoded(tok, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", false, mut out)
+        append_encoded(tok, "<tool_call>", true, mut out)
+        append_encoded(tok, "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", false, mut out)
+        append_encoded(tok, "</tool_call>", true, mut out)
+    }
+    append_encoded(tok, "<|im_end|>\n", true, mut out)
 
     for i in 0..messages.len() {
         let m = messages[i]
@@ -288,6 +550,11 @@ pub fn encode_qwen4_chat_prompt(tok: Tokenizer, messages: Vec<ChatMessage>, reas
             }
             append_encoded(tok, "</think>", true, mut out)
             append_encoded(tok, m.content, false, mut out)
+            for tc in m.tool_calls {
+                append_encoded(tok, "<tool_call>", true, mut out)
+                append_encoded(tok, render_tool_call_body_xml(tc), false, mut out)
+                append_encoded(tok, "</tool_call>", true, mut out)
+            }
             append_encoded(tok, "<|im_end|>\n", true, mut out)
         } else if m.role == "tool" {
             append_encoded(tok, "<|im_start|>tool\n", true, mut out)
@@ -489,15 +756,70 @@ pub fn sse_reasoning_chunk_line(req_id: u64, model: str, delta_reasoning: str) -
     "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"$r\"},\"finish_reason\":null}]}\n\n"
 }
 
-pub fn sse_stop_line_with_usage(req_id: u64, model: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+pub fn sse_tool_call_chunk_line(req_id: u64, model: str, index: u64, tc: ToolCall) -> str {
     let m = json_escape(model)
+    let id = json_escape(tc.id)
+    let name = json_escape(tc.name)
+    let args = json_escape(tc.arguments)
+    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":$index,\"id\":\"$id\",\"type\":\"function\",\"function\":{\"name\":\"$name\",\"arguments\":\"$args\"}}]},\"finish_reason\":null}]}\n\n"
+}
+
+pub fn sse_stop_line_with_reason_and_usage(req_id: u64, model: str, finish_reason: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+    let m = json_escape(model)
+    let fr = json_escape(finish_reason)
     let total = prompt_tokens + completion_tokens
-    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}\n\ndata: [DONE]\n\n"
+    "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$fr\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}\n\ndata: [DONE]\n\n"
+}
+
+pub fn sse_stop_line_with_usage(req_id: u64, model: str, prompt_tokens: u64, completion_tokens: u64) -> str {
+    sse_stop_line_with_reason_and_usage(req_id, model, "stop", prompt_tokens, completion_tokens)
 }
 
 pub fn sse_stop_line(req_id: u64, model: str) -> str {
     let m = json_escape(model)
     "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+}
+
+pub fn completion_json_full(
+    req_id: u64,
+    model: str,
+    full_text: str,
+    reasoning_text: str,
+    tool_calls: Vec<ToolCall>,
+    prompt_tokens: u64,
+    completion_tokens: u64
+) -> str {
+    let m = json_escape(model)
+    let c = json_escape(full_text)
+    let total = prompt_tokens + completion_tokens
+    let fr = if tool_calls.len() > 0 { "tool_calls" } else { "stop" }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"")
+    if !reasoning_text.is_empty() {
+        let r = json_escape(reasoning_text)
+        out.push_str(",\"reasoning_content\":\"$r\"")
+    }
+    if full_text.is_empty() && tool_calls.len() > 0 {
+        out.push_str(",\"content\":null")
+    } else {
+        out.push_str(",\"content\":\"$c\"")
+    }
+    if tool_calls.len() > 0 {
+        out.push_str(",\"tool_calls\":[")
+        for i in 0..tool_calls.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            let tc = tool_calls[i]
+            let tid = json_escape(tc.id)
+            let tname = json_escape(tc.name)
+            let targs = json_escape(tc.arguments)
+            out.push_str("{\"id\":\"$tid\",\"type\":\"function\",\"function\":{\"name\":\"$tname\",\"arguments\":\"$targs\"}}")
+        }
+        out.push_str("]")
+    }
+    out.push_str("},\"finish_reason\":\"$fr\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}")
+    out.to_str() catch { std.Malformed => "{}" }
 }
 
 pub fn completion_json_with_reasoning(
@@ -508,14 +830,7 @@ pub fn completion_json_with_reasoning(
     prompt_tokens: u64,
     completion_tokens: u64
 ) -> str {
-    let m = json_escape(model)
-    let c = json_escape(full_text)
-    let total = prompt_tokens + completion_tokens
-    if reasoning_text.is_empty() {
-        return "{\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"$c\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}"
-    }
-    let r = json_escape(reasoning_text)
-    "{\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"$r\",\"content\":\"$c\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}"
+    completion_json_full(req_id, model, full_text, reasoning_text, [], prompt_tokens, completion_tokens)
 }
 
 pub fn completion_json(req_id: u64, model: str, full_text: str, prompt_tokens: u64, completion_tokens: u64) -> str {
@@ -632,7 +947,7 @@ priv fn serve_qwen4_chat(
     let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
     qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
-    let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, effort)
+    let prompt_ids = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
     if prompt_ids.len() >= 32768 {
         let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 32768 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)
         send_str(conn, err_resp) catch {
@@ -669,6 +984,9 @@ priv fn serve_qwen4_chat(
         }
         let sent: u64 = 0
         let vision_note_sent = false
+        let in_tool_call = false
+        let tool_call_buf = std.bytes.Bytes.with_capacity(256)
+        let tool_call_count: u64 = 0
         let t_dec = std.perf.now_ns()
         let done_stream = false
         let pending_tok = next_tok
@@ -696,6 +1014,30 @@ priv fn serve_qwen4_chat(
                         }
                         sent += 1
                     }
+                } else if in_tool_call {
+                    if t_out == QWEN4_TOOL_CALL_END_ID {
+                        in_tool_call = false
+                        let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+                        tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                        let cid = "call_malm_${req_id}_${tool_call_count}"
+                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                            let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
+                            send_str(conn, tchunk) catch {
+                                std.sys.IoError => {
+                                    state.stats.status = "ready"
+                                    return
+                                }
+                            }
+                            tool_call_count += 1
+                        }
+                    } else {
+                        tool_call_buf.push_str(tokenizer_decode(tok, [t_out]))
+                        sent += 1
+                    }
+                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
+                    in_tool_call = true
+                    tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                    sent += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
                         vision_note_sent = true
@@ -747,6 +1089,30 @@ priv fn serve_qwen4_chat(
                         }
                         sent += 1
                     }
+                } else if in_tool_call {
+                    if t_out == QWEN4_TOOL_CALL_END_ID {
+                        in_tool_call = false
+                        let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+                        tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                        let cid = "call_malm_${req_id}_${tool_call_count}"
+                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                            let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
+                            send_str(conn, tchunk) catch {
+                                std.sys.IoError => {
+                                    state.stats.status = "ready"
+                                    return
+                                }
+                            }
+                            tool_call_count += 1
+                        }
+                    } else {
+                        tool_call_buf.push_str(tokenizer_decode(tok, [t_out]))
+                        sent += 1
+                    }
+                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
+                    in_tool_call = true
+                    tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                    sent += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
                         vision_note_sent = true
@@ -771,6 +1137,20 @@ priv fn serve_qwen4_chat(
                 next_tok = t_out
             }
         }
+        if in_tool_call && tool_call_buf.len() > 0 {
+            let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+            let cid = "call_malm_${req_id}_${tool_call_count}"
+            if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
+                send_str(conn, tchunk) catch {
+                    std.sys.IoError => {
+                        state.stats.status = "ready"
+                        return
+                    }
+                }
+                tool_call_count += 1
+            }
+        }
         if needs_vision_note && !vision_note_sent {
             let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
             send_str(conn, note_chunk) catch {
@@ -780,7 +1160,8 @@ priv fn serve_qwen4_chat(
                 }
             }
         }
-        let stop = sse_stop_line_with_usage(req_id, parsed.model, prompt_ids.len(), sent)
+        let finish_reason = if tool_call_count > 0 { "tool_calls" } else { "stop" }
+        let stop = sse_stop_line_with_reason_and_usage(req_id, parsed.model, finish_reason, prompt_ids.len(), sent)
         send_str(conn, stop) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"
@@ -796,6 +1177,9 @@ priv fn serve_qwen4_chat(
     } else {
         let reasoning_acc = std.bytes.Bytes.with_capacity(512)
         let content_acc = std.bytes.Bytes.with_capacity(1024)
+        let in_tool_call = false
+        let tool_call_buf = std.bytes.Bytes.with_capacity(256)
+        let tool_calls_out: Vec<ToolCall> = []
         if needs_vision_note {
             content_acc.push_str(vision_unavailable_note(parsed.total_images))
         }
@@ -817,6 +1201,23 @@ priv fn serve_qwen4_chat(
                         reasoning_acc.push_str(tokenizer_decode(tok, [next_tok]))
                         sent += 1
                     }
+                } else if in_tool_call {
+                    if next_tok == QWEN4_TOOL_CALL_END_ID {
+                        in_tool_call = false
+                        let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+                        tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                        let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
+                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                            tool_calls_out.push(tc)
+                        }
+                    } else {
+                        tool_call_buf.push_str(tokenizer_decode(tok, [next_tok]))
+                        sent += 1
+                    }
+                } else if next_tok == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
+                    in_tool_call = true
+                    tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                    sent += 1
                 } else if next_tok != QWEN4_THINK_END_ID {
                     content_acc.push_str(tokenizer_decode(tok, [next_tok]))
                     sent += 1
@@ -843,11 +1244,35 @@ priv fn serve_qwen4_chat(
                         reasoning_acc.push_str(tokenizer_decode(tok, [t_out]))
                         sent += 1
                     }
+                } else if in_tool_call {
+                    if t_out == QWEN4_TOOL_CALL_END_ID {
+                        in_tool_call = false
+                        let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+                        tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                        let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
+                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                            tool_calls_out.push(tc)
+                        }
+                    } else {
+                        tool_call_buf.push_str(tokenizer_decode(tok, [t_out]))
+                        sent += 1
+                    }
+                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
+                    in_tool_call = true
+                    tool_call_buf = std.bytes.Bytes.with_capacity(256)
+                    sent += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     content_acc.push_str(tokenizer_decode(tok, [t_out]))
                     sent += 1
                 }
                 next_tok = t_out
+            }
+        }
+        if in_tool_call && tool_call_buf.len() > 0 {
+            let xml_s = tool_call_buf.to_str() catch { std.Malformed => "<invalid-utf8>" }
+            let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
+            if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
+                tool_calls_out.push(tc)
             }
         }
         let dec_ns = std.perf.now_ns() - t_dec
@@ -862,7 +1287,7 @@ priv fn serve_qwen4_chat(
             ""
         }
         let full_text = content_acc.to_str() catch { std.Malformed => "<invalid-utf8>" }
-        let body = completion_json_with_reasoning(req_id, parsed.model, full_text, full_reasoning, prompt_ids.len(), sent)
+        let body = completion_json_full(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, prompt_ids.len(), sent)
         send_str(conn, http_json_response("200 OK", body)) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"
