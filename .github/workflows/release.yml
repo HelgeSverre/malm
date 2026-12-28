@@ -61,6 +61,7 @@ jobs:
 
       - name: Run checks and unit tests
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test

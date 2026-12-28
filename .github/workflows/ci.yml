@@ -46,6 +46,7 @@ jobs:
 
       - name: Blood check, lint, and unit tests
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test
