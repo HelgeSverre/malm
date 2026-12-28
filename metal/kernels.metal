@@ -1702,8 +1702,8 @@ kernel void embed_q5_k_4stream_batch(
     Rb[tid + dim * 3] = val;
 }
 
-// --- Batched F32 GEMM (weight read ONCE per 4-token tile!) ---
-// Launch: gridTG = ((M + 1) / 2, (B + 3) / 4, 1), tg = (64, 1, 1)
+// --- Batched F32 GEMM (weight read ONCE per 5-token tile!) ---
+// Launch: gridTG = ((M + 1) / 2, (B + 4) / 5, 1), tg = (64, 1, 1)
 kernel void gemm_f32_batch(
     device const float *W    [[buffer(0)]],
     device const float *X    [[buffer(1)]], // [B, K]
@@ -1715,9 +1715,9 @@ kernel void gemm_f32_batch(
 {
     uint K = dims.x, M = dims.y, B = dims.z;
     uint row = tg_id.x * 2u + simd_gid;
-    uint t0  = tg_id.y * 4u;
+    uint t0  = tg_id.y * 5u;
     if (row >= M || t0 >= B) return;
-    uint bc = min(4u, B - t0);
+    uint bc = min(5u, B - t0);
 
     device const float4 *w4 = (device const float4 *)(W + row * K);
     uint k4 = K >> 2;
@@ -1725,29 +1725,33 @@ kernel void gemm_f32_batch(
     device const float4 *x1 = (device const float4 *)(X + min(t0 + 1u, B - 1u) * K);
     device const float4 *x2 = (device const float4 *)(X + min(t0 + 2u, B - 1u) * K);
     device const float4 *x3 = (device const float4 *)(X + min(t0 + 3u, B - 1u) * K);
+    device const float4 *x4 = (device const float4 *)(X + min(t0 + 4u, B - 1u) * K);
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     for (uint i = lane; i < k4; i += 32u) {
         float4 wv = w4[i];
         a0 += dot(wv, x0[i]);
         if (bc > 1u) a1 += dot(wv, x1[i]);
         if (bc > 2u) a2 += dot(wv, x2[i]);
         if (bc > 3u) a3 += dot(wv, x3[i]);
+        if (bc > 4u) a4 += dot(wv, x4[i]);
     }
     a0 = simd_sum(a0);
     if (bc > 1u) a1 = simd_sum(a1);
     if (bc > 2u) a2 = simd_sum(a2);
     if (bc > 3u) a3 = simd_sum(a3);
+    if (bc > 4u) a4 = simd_sum(a4);
     if (lane == 0u) {
         Y[(t0 + 0u) * M + row] = a0;
         if (bc > 1u) Y[(t0 + 1u) * M + row] = a1;
         if (bc > 2u) Y[(t0 + 2u) * M + row] = a2;
         if (bc > 3u) Y[(t0 + 3u) * M + row] = a3;
+        if (bc > 4u) Y[(t0 + 4u) * M + row] = a4;
     }
 }
 
-// --- Batched BF16 GEMM (weight read ONCE per 4-token tile!) ---
-// Launch: gridTG = ((M + 3) / 4, (B + 3) / 4, 1), tg = (128, 1, 1)
+// --- Batched BF16 GEMM (weight read ONCE per 5-token tile!) ---
+// Launch: gridTG = ((M + 3) / 4, (B + 4) / 5, 1), tg = (128, 1, 1)
 kernel void gemm_bf16_batch(
     device const ushort *W    [[buffer(0)]],
     device const float  *X    [[buffer(1)]],
@@ -1759,9 +1763,9 @@ kernel void gemm_bf16_batch(
 {
     uint K = dims.x, M = dims.y, B = dims.z;
     uint row = tg_id.x * 4u + simd_gid;
-    uint t0  = tg_id.y * 4u;
+    uint t0  = tg_id.y * 5u;
     if (row >= M || t0 >= B) return;
-    uint bc = min(4u, B - t0);
+    uint bc = min(5u, B - t0);
 
     device const ushort4 *w4 = (device const ushort4 *)(W + row * K);
     uint k4 = K >> 2;
@@ -1769,8 +1773,9 @@ kernel void gemm_bf16_batch(
     device const float4 *x1 = (device const float4 *)(X + min(t0 + 1u, B - 1u) * K);
     device const float4 *x2 = (device const float4 *)(X + min(t0 + 2u, B - 1u) * K);
     device const float4 *x3 = (device const float4 *)(X + min(t0 + 3u, B - 1u) * K);
+    device const float4 *x4 = (device const float4 *)(X + min(t0 + 4u, B - 1u) * K);
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
     for (uint i = lane; i < k4; i += 32u) {
         ushort4 u = w4[i];
         float4 wf = float4(bf16_to_f32(u.x), bf16_to_f32(u.y), bf16_to_f32(u.z), bf16_to_f32(u.w));
@@ -1778,16 +1783,19 @@ kernel void gemm_bf16_batch(
         if (bc > 1u) a1 += dot(wf, x1[i]);
         if (bc > 2u) a2 += dot(wf, x2[i]);
         if (bc > 3u) a3 += dot(wf, x3[i]);
+        if (bc > 4u) a4 += dot(wf, x4[i]);
     }
     a0 = simd_sum(a0);
     if (bc > 1u) a1 = simd_sum(a1);
     if (bc > 2u) a2 = simd_sum(a2);
     if (bc > 3u) a3 = simd_sum(a3);
+    if (bc > 4u) a4 = simd_sum(a4);
     if (lane == 0u) {
         Y[(t0 + 0u) * M + row] = a0;
         if (bc > 1u) Y[(t0 + 1u) * M + row] = a1;
         if (bc > 2u) Y[(t0 + 2u) * M + row] = a2;
         if (bc > 3u) Y[(t0 + 3u) * M + row] = a3;
+        if (bc > 4u) Y[(t0 + 4u) * M + row] = a4;
     }
 }
 
@@ -2105,8 +2113,82 @@ kernel void gemm_q6_k_batch(
     }
 }
 
-// --- Batched Fused HC Down+Inject + SiLU (Q8_0, K=8192, M=256 or 260, 2 SGs/row = 16 blks in flight!) ---
-// Launch: gridTG = (out_m, (B + 3) / 4, 1), tg = (64, 1, 1)
+// --- Sprint H: Low-register 1x-dequant Q6_K GEMM for B <= 5 (beats outer-t by 22-36%!) ---
+// Launch: gridTG = ((M + 3) / 4, (B + 4) / 5, 1), tg = (128, 1, 1)
+kernel void gemm_q6_k_b5(
+    device const block_q6_K *W    [[buffer(0)]],
+    device const float      *X    [[buffer(1)]],
+    device float            *Y    [[buffer(2)]],
+    constant uint4          &dims [[buffer(3)]], // (K, M, B, 0)
+    uint2 tg_id                   [[threadgroup_position_in_grid]],
+    ushort simd_gid               [[simdgroup_index_in_threadgroup]],
+    ushort lane                   [[thread_index_in_simdgroup]])
+{
+    uint K = dims.x, M = dims.y, B = dims.z;
+    uint row = tg_id.x * 4u + simd_gid;
+    uint t0  = tg_id.y * 5u;
+    if (row >= M || t0 >= B) return;
+    uint bc = min(5u, B - t0);
+    uint nb = K >> 8;
+
+    device const block_q6_K *w0 = W + row * nb;
+    uint ix = lane >> 3;          // 0..3 (4 blocks in flight!)
+    uint l4 = lane & 7u;          // 0..7
+    uint il = l4 << 2;            // 0..28
+    uint is = l4 >> 2;            // 0 or 1
+
+    uint xbase = t0 * K + il;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
+
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        device const block_q6_K &b = w0[ib];
+        float bd = float(b.d);
+        #pragma unroll
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            uint ql_off = half_i * 64u + il;
+            uint qh_off = half_i * 32u + il;
+            uint sc_off = half_i * 8u + is;
+            uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4 *)(b.ql + ql_off)));
+            uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4 *)(b.ql + ql_off + 32u)));
+            uint qhv = as_type<uint>(uchar4(*(device const packed_uchar4 *)(b.qh + qh_off)));
+            uint blk_x = xbase + (ib << 8) + (half_i << 7);
+
+            {
+                float4 w1 = (float4(as_type<uchar4>((ql0 & 0x0F0F0F0Fu) | (((qhv >> 0) & 0x03030303u) << 4))) - 32.0f) * (bd * float(b.scales[sc_off + 0]));
+                float4 w2 = (float4(as_type<uchar4>((ql1 & 0x0F0F0F0Fu) | (((qhv >> 2) & 0x03030303u) << 4))) - 32.0f) * (bd * float(b.scales[sc_off + 2]));
+                { device const float4 *xp = (device const float4 *)(X + blk_x);         a0 += dot(w1, xp[0]) + dot(w2, xp[8]); }
+                if (bc > 1u) { device const float4 *xp = (device const float4 *)(X + blk_x + K);     a1 += dot(w1, xp[0]) + dot(w2, xp[8]); }
+                if (bc > 2u) { device const float4 *xp = (device const float4 *)(X + blk_x + 2u*K);  a2 += dot(w1, xp[0]) + dot(w2, xp[8]); }
+                if (bc > 3u) { device const float4 *xp = (device const float4 *)(X + blk_x + 3u*K);  a3 += dot(w1, xp[0]) + dot(w2, xp[8]); }
+                if (bc > 4u) { device const float4 *xp = (device const float4 *)(X + blk_x + 4u*K);  a4 += dot(w1, xp[0]) + dot(w2, xp[8]); }
+            }
+            {
+                float4 w3 = (float4(as_type<uchar4>(((ql0 >> 4) & 0x0F0F0F0Fu) | (((qhv >> 4) & 0x03030303u) << 4))) - 32.0f) * (bd * float(b.scales[sc_off + 4]));
+                float4 w4 = (float4(as_type<uchar4>(((ql1 >> 4) & 0x0F0F0F0Fu) | (((qhv >> 6) & 0x03030303u) << 4))) - 32.0f) * (bd * float(b.scales[sc_off + 6]));
+                { device const float4 *xp = (device const float4 *)(X + blk_x);         a0 += dot(w3, xp[16]) + dot(w4, xp[24]); }
+                if (bc > 1u) { device const float4 *xp = (device const float4 *)(X + blk_x + K);     a1 += dot(w3, xp[16]) + dot(w4, xp[24]); }
+                if (bc > 2u) { device const float4 *xp = (device const float4 *)(X + blk_x + 2u*K);  a2 += dot(w3, xp[16]) + dot(w4, xp[24]); }
+                if (bc > 3u) { device const float4 *xp = (device const float4 *)(X + blk_x + 3u*K);  a3 += dot(w3, xp[16]) + dot(w4, xp[24]); }
+                if (bc > 4u) { device const float4 *xp = (device const float4 *)(X + blk_x + 4u*K);  a4 += dot(w3, xp[16]) + dot(w4, xp[24]); }
+            }
+        }
+    }
+    a0 = simd_sum(a0);
+    if (bc > 1u) a1 = simd_sum(a1);
+    if (bc > 2u) a2 = simd_sum(a2);
+    if (bc > 3u) a3 = simd_sum(a3);
+    if (bc > 4u) a4 = simd_sum(a4);
+    if (lane == 0u) {
+        Y[(t0 + 0u) * M + row] = a0;
+        if (bc > 1u) Y[(t0 + 1u) * M + row] = a1;
+        if (bc > 2u) Y[(t0 + 2u) * M + row] = a2;
+        if (bc > 3u) Y[(t0 + 3u) * M + row] = a3;
+        if (bc > 4u) Y[(t0 + 4u) * M + row] = a4;
+    }
+}
+
+// --- Batched Fused HC Down+Inject + SiLU (Q8_0, K=8192, M=256 or 260, B_TILE=5, 2 SGs/row = 16 blks!) ---
+// Launch: gridTG = (out_m, (B + 4) / 5, 1), tg = (64, 1, 1)
 kernel void hc_down_inject_silu_q8_0_batch(
     device const block_q8_0 *W      [[buffer(0)]],
     device const float      *x_hat  [[buffer(1)]], // [B, 8192]
@@ -2117,65 +2199,53 @@ kernel void hc_down_inject_silu_q8_0_batch(
     ushort simd_gid                 [[simdgroup_index_in_threadgroup]],
     ushort lane                     [[thread_index_in_simdgroup]])
 {
-    threadgroup float sh[4];
+    threadgroup float sh[5];
     uint out_m = params.x, B = params.y;
     uint row = tg_id.x;
-    uint t0  = tg_id.y * 4u;
+    uint t0  = tg_id.y * 5u;
     if (row >= out_m || t0 >= B) return;
-    uint bc = min(4u, B - t0);
+    uint bc = min(5u, B - t0);
 
     device const block_q8_0 *w = W + row * 256u;
     uint b_lane = (simd_gid * 8u) + (lane >> 2); // 0..15 (16 blocks in flight per row!)
     uint sub    = (lane & 3u) << 3;
-    uint x0 = (t0 + 0u) * 8192u;
-    uint x1 = (t0 + 1u) * 8192u;
-    uint x2 = (t0 + 2u) * 8192u;
-    uint x3 = (t0 + 3u) * 8192u;
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    uint xb     = t0 * 8192u;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f, a4 = 0.f;
 
     for (uint ib = b_lane; ib < 256u; ib += 16u) {
         device const block_q8_0 &b = w[ib];
         float d = float(b.d);
         float4 q0 = float4(*(device const packed_char4 *)(b.qs + sub)) * d;
         float4 q1 = float4(*(device const packed_char4 *)(b.qs + sub + 4)) * d;
-        uint xoff = (ib << 5) + sub;
-        { device const float4 *xp = (device const float4 *)(x_hat + x0 + xoff); a0 += dot(q0, xp[0]) + dot(q1, xp[1]); }
-        if (bc > 1u) { device const float4 *xp = (device const float4 *)(x_hat + x1 + xoff); a1 += dot(q0, xp[0]) + dot(q1, xp[1]); }
-        if (bc > 2u) { device const float4 *xp = (device const float4 *)(x_hat + x2 + xoff); a2 += dot(q0, xp[0]) + dot(q1, xp[1]); }
-        if (bc > 3u) { device const float4 *xp = (device const float4 *)(x_hat + x3 + xoff); a3 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        uint xoff = xb + (ib << 5) + sub;
+        { device const float4 *xp = (device const float4 *)(x_hat + xoff);             a0 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        if (bc > 1u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 8192u);  a1 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        if (bc > 2u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 16384u); a2 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        if (bc > 3u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 24576u); a3 += dot(q0, xp[0]) + dot(q1, xp[1]); }
+        if (bc > 4u) { device const float4 *xp = (device const float4 *)(x_hat + xoff + 32768u); a4 += dot(q0, xp[0]) + dot(q1, xp[1]); }
     }
     a0 = simd_sum(a0);
     if (bc > 1u) a1 = simd_sum(a1);
     if (bc > 2u) a2 = simd_sum(a2);
     if (bc > 3u) a3 = simd_sum(a3);
+    if (bc > 4u) a4 = simd_sum(a4);
     if (simd_gid == 1u && lane == 0u) {
-        sh[0] = a0; sh[1] = a1; sh[2] = a2; sh[3] = a3;
+        sh[0] = a0; sh[1] = a1; sh[2] = a2; sh[3] = a3; sh[4] = a4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_gid == 0u && lane == 0u) {
-        float v0 = 0.25f * (a0 + sh[0]);
-        if (row < 256u) lo[(t0 + 0u) * 256u + row] = silu_f(v0);
-        else inject[(t0 + 0u) * 4u + (row - 256u)] = v0;
-        if (bc > 1u) {
-            float v1 = 0.25f * (a1 + sh[1]);
-            if (row < 256u) lo[(t0 + 1u) * 256u + row] = silu_f(v1);
-            else inject[(t0 + 1u) * 4u + (row - 256u)] = v1;
-        }
-        if (bc > 2u) {
-            float v2 = 0.25f * (a2 + sh[2]);
-            if (row < 256u) lo[(t0 + 2u) * 256u + row] = silu_f(v2);
-            else inject[(t0 + 2u) * 4u + (row - 256u)] = v2;
-        }
-        if (bc > 3u) {
-            float v3 = 0.25f * (a3 + sh[3]);
-            if (row < 256u) lo[(t0 + 3u) * 256u + row] = silu_f(v3);
-            else inject[(t0 + 3u) * 4u + (row - 256u)] = v3;
-        }
+        #define WRITE_HC_DN(IDX, VAL) { float v = 0.25f * ((VAL) + sh[IDX]); if (row < 256u) lo[(t0 + (IDX)) * 256u + row] = silu_f(v); else inject[(t0 + (IDX)) * 4u + (row - 256u)] = v; }
+        WRITE_HC_DN(0u, a0)
+        if (bc > 1u) WRITE_HC_DN(1u, a1)
+        if (bc > 2u) WRITE_HC_DN(2u, a2)
+        if (bc > 3u) WRITE_HC_DN(3u, a3)
+        if (bc > 4u) WRITE_HC_DN(4u, a4)
+        #undef WRITE_HC_DN
     }
 }
 
-// --- Batched Fused HC Up (Q6_K) + Gate Collapse (scalar accumulators, zero dynamic loops!) ---
-// Launch: gridTG = (2048 / 4, (B + 3) / 4, 1), tg = (128, 1, 1)
+// --- Batched Fused HC Up (Q6_K) + Gate Collapse (B_TILE=5, scalar accumulators, maxT=1024!) ---
+// Launch: gridTG = (2048 / 4, (B + 4) / 5, 1), tg = (128, 1, 1)
 kernel void hc_up_collapse_q6_k_batch(
     device const block_q6_K *W_up  [[buffer(0)]],
     device const float      *lo    [[buffer(1)]], // [B, 256]
@@ -2187,16 +2257,13 @@ kernel void hc_up_collapse_q6_k_batch(
     ushort lane                    [[thread_index_in_simdgroup]])
 {
     uint d  = tg_id.x * 4u + simd_gid;
-    uint t0 = tg_id.y * 4u;
+    uint t0 = tg_id.y * 5u;
     if (d >= 2048u || t0 >= B) return;
-    uint bc = min(4u, B - t0);
+    uint bc = min(5u, B - t0);
 
     uint l = lane, is = l >> 4;
-    uint l0 = (t0 + 0u) * 256u + l;
-    uint l1 = (t0 + 1u) * 256u + l;
-    uint l2 = (t0 + 2u) * 256u + l;
-    uint l3 = (t0 + 3u) * 256u + l;
-    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+    uint lbase = t0 * 256u + l;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f;
 
     #pragma unroll
     for (uint s = 0u; s < 4u; ++s) {
@@ -2214,32 +2281,24 @@ kernel void hc_up_collapse_q6_k_batch(
         float wb2 = bd * float(b.scales[8u + is + 4]) * float(int((ql0b >> 4)   | (((qhvb >> 4) & 3u) << 4)) - 32);
         float wb3 = bd * float(b.scales[8u + is + 6]) * float(int((ql1b >> 4)   | (((qhvb >> 6) & 3u) << 4)) - 32);
 
-        {
-            device const float *lt = lo + l0;
-            float gs = simd_sum(wa0*lt[0] + wa1*lt[32] + wa2*lt[64] + wa3*lt[96] + wb0*lt[128] + wb1*lt[160] + wb2*lt[192] + wb3*lt[224]);
-            if (lane == 0u) s0 += x_hat[(t0 + 0u) * 8192u + s * 2048u + d] * sigmoid_f(gs);
+        #define HCUP_STEP(IDX, ACC) { \
+            device const float *lt = lo + lbase + (IDX) * 256u; \
+            float gs = simd_sum(wa0*lt[0] + wa1*lt[32] + wa2*lt[64] + wa3*lt[96] + wb0*lt[128] + wb1*lt[160] + wb2*lt[192] + wb3*lt[224]); \
+            if (lane == 0u) (ACC) += x_hat[(t0 + (IDX)) * 8192u + s * 2048u + d] * sigmoid_f(gs); \
         }
-        if (bc > 1u) {
-            device const float *lt = lo + l1;
-            float gs = simd_sum(wa0*lt[0] + wa1*lt[32] + wa2*lt[64] + wa3*lt[96] + wb0*lt[128] + wb1*lt[160] + wb2*lt[192] + wb3*lt[224]);
-            if (lane == 0u) s1 += x_hat[(t0 + 1u) * 8192u + s * 2048u + d] * sigmoid_f(gs);
-        }
-        if (bc > 2u) {
-            device const float *lt = lo + l2;
-            float gs = simd_sum(wa0*lt[0] + wa1*lt[32] + wa2*lt[64] + wa3*lt[96] + wb0*lt[128] + wb1*lt[160] + wb2*lt[192] + wb3*lt[224]);
-            if (lane == 0u) s2 += x_hat[(t0 + 2u) * 8192u + s * 2048u + d] * sigmoid_f(gs);
-        }
-        if (bc > 3u) {
-            device const float *lt = lo + l3;
-            float gs = simd_sum(wa0*lt[0] + wa1*lt[32] + wa2*lt[64] + wa3*lt[96] + wb0*lt[128] + wb1*lt[160] + wb2*lt[192] + wb3*lt[224]);
-            if (lane == 0u) s3 += x_hat[(t0 + 3u) * 8192u + s * 2048u + d] * sigmoid_f(gs);
-        }
+        HCUP_STEP(0u, s0)
+        if (bc > 1u) HCUP_STEP(1u, s1)
+        if (bc > 2u) HCUP_STEP(2u, s2)
+        if (bc > 3u) HCUP_STEP(3u, s3)
+        if (bc > 4u) HCUP_STEP(4u, s4)
+        #undef HCUP_STEP
     }
     if (lane == 0u) {
         mixed[(t0 + 0u) * 2048u + d] = 0.25f * s0;
         if (bc > 1u) mixed[(t0 + 1u) * 2048u + d] = 0.25f * s1;
         if (bc > 2u) mixed[(t0 + 2u) * 2048u + d] = 0.25f * s2;
         if (bc > 3u) mixed[(t0 + 3u) * 2048u + d] = 0.25f * s3;
+        if (bc > 4u) mixed[(t0 + 4u) * 2048u + d] = 0.25f * s4;
     }
 }
 
@@ -2263,8 +2322,8 @@ kernel void hc_gate_collapse_batch(
     mixed[bi * 2048u + d] = 0.25f * s;
 }
 
-// --- Batched Fused Shared Expert Gate+Up+SwiGLU (Q8_0, [2048, 512]) ---
-// Launch: gridTG = (512 / 4, (B + 3) / 4, 1), tg = (128, 1, 1) -> 4 rows/TG
+// --- Batched Fused Shared Expert Gate+Up+SwiGLU (Q8_0, [2048, 512], B_TILE=5!) ---
+// Launch: gridTG = (512 / 4, (B + 4) / 5, 1), tg = (128, 1, 1) -> 4 rows/TG
 kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
     device const block_q8_0 *W_gate [[buffer(0)]],
     device const block_q8_0 *W_up   [[buffer(1)]],
@@ -2276,40 +2335,49 @@ kernel void shexp_fused_gate_up_swiglu_q8_0_batch(
     ushort lane                     [[thread_index_in_simdgroup]])
 {
     uint row = tg_id.x * 4u + simd_gid;
-    uint t0  = tg_id.y * 4u;
+    uint t0  = tg_id.y * 5u;
     if (row >= 512u || t0 >= B) return;
-    uint bc = min(4u, B - t0);
+    uint bc = min(5u, B - t0);
 
     device const block_q8_0 *wg = W_gate + row * 64u;
     device const block_q8_0 *wu = W_up   + row * 64u;
     uint b_lane = lane >> 2, sub = (lane & 3u) << 3;
-    float ga[4] = {0.f, 0.f, 0.f, 0.f};
-    float ua[4] = {0.f, 0.f, 0.f, 0.f};
+    uint xb = t0 * 2048u;
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f, g4 = 0.f;
+    float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f;
 
     for (uint ib = b_lane; ib < 64u; ib += 8u) {
         device const block_q8_0 &bg = wg[ib];
         float dg = float(bg.d);
-        float4 qg0 = float4(*(device const packed_char4 *)(bg.qs + sub));
-        float4 qg1 = float4(*(device const packed_char4 *)(bg.qs + sub + 4));
+        float4 qg0 = float4(*(device const packed_char4 *)(bg.qs + sub)) * dg;
+        float4 qg1 = float4(*(device const packed_char4 *)(bg.qs + sub + 4)) * dg;
 
         device const block_q8_0 &bu = wu[ib];
         float du = float(bu.d);
-        float4 qu0 = float4(*(device const packed_char4 *)(bu.qs + sub));
-        float4 qu1 = float4(*(device const packed_char4 *)(bu.qs + sub + 4));
+        float4 qu0 = float4(*(device const packed_char4 *)(bu.qs + sub)) * du;
+        float4 qu1 = float4(*(device const packed_char4 *)(bu.qs + sub + 4)) * du;
 
-        uint xoff = (ib << 5) + sub;
-        for (uint t = 0; t < bc; ++t) {
-            device const float4 *xp = (device const float4 *)(X + (t0 + t) * 2048u + xoff);
-            float4 xv0 = xp[0], xv1 = xp[1];
-            ga[t] += dg * (dot(qg0, xv0) + dot(qg1, xv1));
-            ua[t] += du * (dot(qu0, xv0) + dot(qu1, xv1));
+        uint xoff = xb + (ib << 5) + sub;
+        #define SHEXP_T(IDX, GA, UA) { \
+            device const float4 *xp = (device const float4 *)(X + xoff + (IDX) * 2048u); \
+            float4 xv0 = xp[0], xv1 = xp[1]; \
+            (GA) += dot(qg0, xv0) + dot(qg1, xv1); \
+            (UA) += dot(qu0, xv0) + dot(qu1, xv1); \
         }
+        SHEXP_T(0u, g0, u0)
+        if (bc > 1u) SHEXP_T(1u, g1, u1)
+        if (bc > 2u) SHEXP_T(2u, g2, u2)
+        if (bc > 3u) SHEXP_T(3u, g3, u3)
+        if (bc > 4u) SHEXP_T(4u, g4, u4)
+        #undef SHEXP_T
     }
-    for (uint t = 0; t < bc; ++t) {
-        float g = simd_sum(ga[t]);
-        float u = simd_sum(ua[t]);
-        if (lane == 0u) H[(t0 + t) * 512u + row] = silu_f(g) * u;
-    }
+    #define SHEXP_W(IDX, GA, UA) { float g = simd_sum(GA), u = simd_sum(UA); if (lane == 0u) H[(t0 + (IDX)) * 512u + row] = silu_f(g) * u; }
+    SHEXP_W(0u, g0, u0)
+    if (bc > 1u) SHEXP_W(1u, g1, u1)
+    if (bc > 2u) SHEXP_W(2u, g2, u2)
+    if (bc > 3u) SHEXP_W(3u, g3, u3)
+    if (bc > 4u) SHEXP_W(4u, g4, u4)
+    #undef SHEXP_W
 }
 
 // --- Batched Elementwise & Norm Kernels (grid.y = B) ---
