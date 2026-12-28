@@ -689,7 +689,7 @@ final class MalmStore {
     }
 
     var engineVersion: String {
-        stats?.version ?? "0.2.0"
+        stats?.version ?? "0.3.0"
     }
 
     var workingSetMib: UInt64 {

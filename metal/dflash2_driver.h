@@ -162,7 +162,10 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     e->p_df_dyn_conv  = make_pso(e->device, lib, @"df2_dyn_conv_b8");
     e->p_df_qk_rope   = make_pso(e->device, lib, @"df2_qk_norm_rope_b8");
     e->p_df_gqa_attn  = make_pso(e->device, lib, @"df2_gqa_attn_b8");
+    e->p_df_gqa_attn_v2_sk  = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk");
+    e->p_df_gqa_attn_v2_red = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk_red");
     e->p_df_lm_narrow = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_sg8");
+    e->p_df_lm_narrow_fast = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
     e->p_df_topk1     = make_pso(e->device, lib, @"df2_topk16_stage1");
     e->p_df_sel_walk  = make_pso(e->device, lib, @"df2_selector_chain_walk");
     e->p_df_sel_tree  = make_pso(e->device, lib, @"df2_selector_tree_extract");
@@ -342,17 +345,43 @@ static int encode_dflash2_draft_round(
         enc_barrier(enc);
 
         // 2f. Causal + sliding-window-2048 GQA 16:2 attention over [ring; block]
+        // Sprint T: Split-K MMA (reuses dead b_df_logits, 0 extra RAM) for cache_len >= 128!
         uint64_t roff = (uint64_t)li * (uint64_t)MALM_DF2_RING_SIZE * 2ULL * 128ULL * sizeof(uint16_t);
-        [enc setComputePipelineState:e->p_df_gqa_attn];
-        [enc setBuffer:e->b_df_Qrot   offset:0 atIndex:0];
-        [enc setBuffer:e->b_df_K_ring offset:roff atIndex:1];
-        [enc setBuffer:e->b_df_V_ring offset:roff atIndex:2];
-        [enc setBuffer:e->b_df_Kblk   offset:0 atIndex:3];
-        [enc setBuffer:e->b_df_vraw   offset:0 atIndex:4];
-        [enc setBuffer:e->b_df_ao     offset:0 atIndex:5];
-        [enc setBytes:&cache_len length:sizeof(cache_len) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(16u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        enc_barrier(enc);
+        if (cache_len >= 128u && e->p_df_gqa_attn_v2_sk && e->p_df_gqa_attn_v2_red) {
+            uint32_t n_splits = (cache_len >= 1536u) ? 32u : 16u;
+            uint64_t ml_off   = (uint64_t)n_splits * 65536ULL;
+            uint32_t sk_p[2]  = { cache_len, n_splits };
+            [enc setComputePipelineState:e->p_df_gqa_attn_v2_sk];
+            [enc setBuffer:e->b_df_Qrot   offset:0 atIndex:0];
+            [enc setBuffer:e->b_df_K_ring offset:roff atIndex:1];
+            [enc setBuffer:e->b_df_V_ring offset:roff atIndex:2];
+            [enc setBuffer:e->b_df_Kblk   offset:0 atIndex:3];
+            [enc setBuffer:e->b_df_vraw   offset:0 atIndex:4];
+            [enc setBuffer:e->b_df_logits offset:0 atIndex:5];
+            [enc setBuffer:e->b_df_logits offset:ml_off atIndex:6];
+            [enc setBytes:sk_p length:sizeof(sk_p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(2u, n_splits, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_df_gqa_attn_v2_red];
+            [enc setBuffer:e->b_df_logits offset:0 atIndex:0];
+            [enc setBuffer:e->b_df_logits offset:ml_off atIndex:1];
+            [enc setBuffer:e->b_df_ao     offset:0 atIndex:2];
+            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(16u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            enc_barrier(enc);
+        } else {
+            [enc setComputePipelineState:e->p_df_gqa_attn];
+            [enc setBuffer:e->b_df_Qrot   offset:0 atIndex:0];
+            [enc setBuffer:e->b_df_K_ring offset:roff atIndex:1];
+            [enc setBuffer:e->b_df_V_ring offset:roff atIndex:2];
+            [enc setBuffer:e->b_df_Kblk   offset:0 atIndex:3];
+            [enc setBuffer:e->b_df_vraw   offset:0 atIndex:4];
+            [enc setBuffer:e->b_df_ao     offset:0 atIndex:5];
+            [enc setBytes:&cache_len length:sizeof(cache_len) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(16u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            enc_barrier(enc);
+        }
 
         // 2g. o_proj + attention_conv stage 1 + residual -> b_df_h
         encode_gemm_batch(e, enc, L[8], e->b_df_ao, 0ULL, e->b_df_oout, 0ULL, 2048u, 2048u, 8u);
@@ -427,13 +456,23 @@ static int encode_dflash2_draft_round(
 
     // 4. Narrow 96,064-vocab Q4_0 SoA LM Head + selector hidden_projection (concurrent!)
     uint32_t lm_dims[4] = { 2048u, MALM_DF2_NARROW_VOCAB, 7u, MALM_DF2_NARROW_BASE };
-    [enc setComputePipelineState:e->p_df_lm_narrow];
-    [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
-    [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
-    [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
-    [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
-    [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    if (e->p_df_lm_narrow_fast) {
+        [enc setComputePipelineState:e->p_df_lm_narrow_fast];
+        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+        [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
+        [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
+        [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    } else {
+        [enc setComputePipelineState:e->p_df_lm_narrow];
+        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+        [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
+        [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
+        [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+    }
 
     if (!do_sample) {
         encode_gemm_batch(e, enc, R[3], e->b_df_hfin, 0ULL, e->b_df_selh, 0ULL, 2048u, 256u, 7u);

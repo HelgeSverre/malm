@@ -90,7 +90,7 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
         stats: EngineStats {
             status: "ready",
             engine: "malm",
-            version: "0.2.0",
+            version: "0.3.0",
             backend: "metal-stub",
             model: "qwen4-35b-a3b",
             gpu_name: gpu_name.clone(),
@@ -893,7 +893,7 @@ pub fn models_json() -> str {
 pub fn health_json(state: ServerState) -> str {
     let gpu = json_escape(state.stats.gpu_name)
     let st = json_escape(state.stats.status)
-    "{\"status\":\"$st\",\"engine\":\"malm\",\"version\":\"0.2.0\",\"gpu\":\"$gpu\"}"
+    "{\"status\":\"$st\",\"engine\":\"malm\",\"version\":\"0.3.0\",\"gpu\":\"$gpu\"}"
 }
 
 pub fn stats_json(state: ServerState) -> str {
@@ -949,7 +949,7 @@ priv fn build_stub_tokens(prompt: str, total_images: u64, state: ServerState) ->
         out.push(vision_unavailable_note(total_images))
     }
     out.push("[malm ")
-    out.push("0.2.0 ")
+    out.push("0.3.0 ")
     out.push("| ")
     out.push(gpu)
     out.push(" ")

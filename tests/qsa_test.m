@@ -2705,6 +2705,727 @@ static void test_sprint_s_prefix_disk_cache(void) {
     rmdir(tmpdir);
 }
 
+static uint32_t st_rng(uint32_t *s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static float st_randf(uint32_t *s, float lo, float hi) {
+    return lo + (hi - lo) * ((float)(st_rng(s) & 0xFFFFFFu) / (float)0x1000000u);
+}
+
+static void test_sprint_t_dense_decode(MalmQwen4Engine *e) {
+    id<MTLComputePipelineState> p_q8_ref   = make_pso(e->device, e->lib, @"gemm_q8_0_batch");
+    id<MTLComputePipelineState> p_q8_fast  = make_pso(e->device, e->lib, @"gemm_q8_0_b8_fast");
+    id<MTLComputePipelineState> p_bf_ref   = make_pso(e->device, e->lib, @"gemm_bf16_batch");
+    id<MTLComputePipelineState> p_bf_fast  = make_pso(e->device, e->lib, @"gemm_bf16_b8_fast");
+    id<MTLComputePipelineState> p_q5_ref   = make_pso(e->device, e->lib, @"gemm_q5_k_batch");
+    id<MTLComputePipelineState> p_q5_fast  = make_pso(e->device, e->lib, @"gemm_q5_k_b8_fast");
+    id<MTLComputePipelineState> p_q4_ref   = make_pso(e->device, e->lib, @"gemm_q4_k_batch");
+    id<MTLComputePipelineState> p_q4_fast  = make_pso(e->device, e->lib, @"gemm_q4_k_b8_fast");
+    id<MTLComputePipelineState> p_hcd_ref  = make_pso(e->device, e->lib, @"hc_down_inject_silu_q8_0_batch");
+    id<MTLComputePipelineState> p_hcd_fast = make_pso(e->device, e->lib, @"hc_down_silu_q8_0_b8_fast");
+    id<MTLComputePipelineState> p_hcu_ref  = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_batch");
+    id<MTLComputePipelineState> p_hcu_fast = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_b8_fast");
+    id<MTLComputePipelineState> p_sh_ref   = make_pso(e->device, e->lib, @"shexp_fused_gate_up_swiglu_q8_0_batch");
+    id<MTLComputePipelineState> p_sh_fast  = make_pso(e->device, e->lib, @"shexp_fused_gate_up_swiglu_q8_0_b8_fast");
+    id<MTLComputePipelineState> p_rt_ref   = make_pso(e->device, e->lib, @"moe_router_gemv_topk8_batch");
+    id<MTLComputePipelineState> p_rt_fast  = make_pso(e->device, e->lib, @"moe_router_gemv_topk8_b8_fast");
+    id<MTLComputePipelineState> p_lm_ref   = make_pso(e->device, e->lib, @"gemm_q4_0_soa_sg8");
+    id<MTLComputePipelineState> p_lm_fast  = make_pso(e->device, e->lib, @"lm_head_q4_0_b8_fast");
+    id<MTLComputePipelineState> p_df_ref   = make_pso(e->device, e->lib, @"df2_lm_head_narrow_q4_0_sg8");
+    id<MTLComputePipelineState> p_df_fast  = make_pso(e->device, e->lib, @"df2_lm_head_narrow_q4_0_b8_fast");
+    assert(p_q8_ref && p_q8_fast && p_bf_ref && p_bf_fast && p_q5_ref && p_q5_fast && p_q4_ref && p_q4_fast);
+    assert(p_hcd_ref && p_hcd_fast && p_hcu_ref && p_hcu_fast && p_sh_ref && p_sh_fast);
+    assert(p_rt_ref && p_rt_fast && p_lm_ref && p_lm_fast && p_df_ref && p_df_fast);
+
+    uint32_t seed = 0x51A7BEEFu;
+    const uint32_t B = 7u, K = 2048u, M = 259u;
+    id<MTLBuffer> b_X = alloc_shared(e->device, 8ULL * 8192ULL * sizeof(float));
+    id<MTLBuffer> b_Yref = alloc_shared(e->device, 8ULL * 2048ULL * sizeof(float));
+    id<MTLBuffer> b_Ynew = alloc_shared(e->device, 8ULL * 2048ULL * sizeof(float));
+    for (size_t i = 0; i < 8ULL * 8192ULL; ++i) ((float *)b_X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+
+    // 1. Q8_0 (34 B/blk), BF16, Q5_K (176 B/blk), Q4_K (144 B/blk)
+    {
+        id<MTLBuffer> wq8 = alloc_shared(e->device, (size_t)M * (K / 32u) * 34ULL);
+        uint8_t *p = wq8.contents;
+        for (size_t i = 0; i < (size_t)M * (K / 32u); ++i) {
+            uint8_t *blk = p + i * 34ULL;
+            __fp16 d = (__fp16)st_randf(&seed, 0.0002f, 0.0008f);
+            memcpy(blk, &d, 2);
+            for (int j = 0; j < 32; ++j) ((int8_t *)(blk + 2))[j] = (int8_t)((int)(st_rng(&seed) % 121u) - 60);
+        }
+        uint32_t dims[4] = { K, M, B, 0u };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_q8_ref];
+        [enc setBuffer:wq8 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Yref offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_q8_fast];
+        [enc setBuffer:wq8 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Ynew offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        const float *yr = b_Yref.contents, *yn = b_Ynew.contents;
+        for (size_t i = 0; i < (size_t)B * M; ++i) {
+            if (!isfinite(yn[i]) || fabsf(yr[i] - yn[i]) > 1e-3f * fmaxf(1.0f, fabsf(yr[i]))) {
+                fprintf(stderr, "Q8_0 mismatch i=%zu yr=%g yn=%g diff=%g\n", i, yr[i], yn[i], fabsf(yr[i] - yn[i]));
+                assert(0);
+            }
+        }
+    }
+    {
+        id<MTLBuffer> wbf = alloc_shared(e->device, (size_t)M * K * sizeof(uint16_t));
+        uint16_t *p = wbf.contents;
+        for (size_t i = 0; i < (size_t)M * K; ++i) {
+            float v = st_randf(&seed, -0.05f, 0.05f);
+            uint32_t u; memcpy(&u, &v, 4); p[i] = (uint16_t)(u >> 16);
+        }
+        uint32_t dims[4] = { K, M, B, 0u };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_bf_ref];
+        [enc setBuffer:wbf offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Yref offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 6u) / 7u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_bf_fast];
+        [enc setBuffer:wbf offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Ynew offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        const float *yr = b_Yref.contents, *yn = b_Ynew.contents;
+        for (size_t i = 0; i < (size_t)B * M; ++i) {
+            if (!isfinite(yn[i]) || fabsf(yr[i] - yn[i]) > 1e-3f * fmaxf(1.0f, fabsf(yr[i]))) {
+                fprintf(stderr, "BF16 mismatch i=%zu yr=%g yn=%g diff=%g\n", i, yr[i], yn[i], fabsf(yr[i] - yn[i]));
+                assert(0);
+            }
+        }
+    }
+    {
+        id<MTLBuffer> wq5 = alloc_shared(e->device, (size_t)M * (K / 256u) * 176ULL);
+        id<MTLBuffer> wq4 = alloc_shared(e->device, (size_t)M * (K / 256u) * 144ULL);
+        uint8_t *p5 = wq5.contents, *p4 = wq4.contents;
+        for (size_t i = 0; i < (size_t)M * (K / 256u); ++i) {
+            uint8_t *b5 = p5 + i * 176ULL;
+            __fp16 d5 = (__fp16)0.00012f, dm5 = (__fp16)0.0018f;
+            memcpy(b5, &d5, 2); memcpy(b5 + 2, &dm5, 2);
+            for (int j = 4; j < 16; ++j) b5[j] = (uint8_t)(st_rng(&seed) & 0x3Fu);
+            for (int j = 16; j < 176; ++j) b5[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+            uint8_t *b4 = p4 + i * 144ULL;
+            __fp16 d4 = (__fp16)0.00025f, dm4 = (__fp16)0.0018f;
+            memcpy(b4, &d4, 2); memcpy(b4 + 2, &dm4, 2);
+            for (int j = 4; j < 16; ++j) b4[j] = (uint8_t)(st_rng(&seed) & 0x3Fu);
+            for (int j = 16; j < 144; ++j) b4[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+        }
+        uint32_t dims[4] = { K, M, B, 0u };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_q5_ref];
+        [enc setBuffer:wq5 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Yref offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_q5_fast];
+        [enc setBuffer:wq5 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Ynew offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        const float *yr = b_Yref.contents, *yn = b_Ynew.contents;
+        for (size_t i = 0; i < (size_t)B * M; ++i) {
+            if (!isfinite(yn[i]) || fabsf(yr[i] - yn[i]) > 1e-3f * fmaxf(1.0f, fabsf(yr[i]))) {
+                fprintf(stderr, "Q5_K mismatch i=%zu yr=%g yn=%g diff=%g\n", i, yr[i], yn[i], fabsf(yr[i] - yn[i]));
+                assert(0);
+            }
+        }
+
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_q4_ref];
+        [enc setBuffer:wq4 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Yref offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_q4_fast];
+        [enc setBuffer:wq4 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Ynew offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * M; ++i)
+            assert(isfinite(yn[i]) && fabsf(yr[i] - yn[i]) <= 1e-3f * fmaxf(1.0f, fabsf(yr[i])));
+    }
+
+    // 2. HC down+silu, HC up+collapse, shexp fused, router fused, LM head Q4_0 SoA
+    {
+        id<MTLBuffer> w_hcd = alloc_shared(e->device, 260ULL * 256ULL * 34ULL);
+        uint8_t *p = w_hcd.contents;
+        for (size_t i = 0; i < 260ULL * 256ULL; ++i) {
+            uint8_t *blk = p + i * 34ULL;
+            __fp16 d = (__fp16)0.0005f; memcpy(blk, &d, 2);
+            for (int j = 0; j < 32; ++j) ((int8_t *)(blk + 2))[j] = (int8_t)((int)(st_rng(&seed) % 61u) - 30);
+        }
+        id<MTLBuffer> lo_r = alloc_shared(e->device, 8ULL * 256ULL * 4ULL);
+        id<MTLBuffer> lo_n = alloc_shared(e->device, 8ULL * 256ULL * 4ULL);
+        id<MTLBuffer> ij_r = alloc_shared(e->device, 8ULL * 4ULL * 4ULL);
+        id<MTLBuffer> ij_n = alloc_shared(e->device, 8ULL * 4ULL * 4ULL);
+        uint32_t hp[2] = { 260u, B };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_hcd_ref];
+        [enc setBuffer:w_hcd offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:lo_r offset:0 atIndex:2]; [enc setBuffer:ij_r offset:0 atIndex:3];
+        [enc setBytes:hp length:sizeof(hp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(260, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_hcd_fast];
+        [enc setBuffer:w_hcd offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:lo_n offset:0 atIndex:2]; [enc setBuffer:ij_n offset:0 atIndex:3];
+        [enc setBytes:hp length:sizeof(hp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((260u + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 256u; ++i)
+            assert(fabsf(((float *)lo_r.contents)[i] - ((float *)lo_n.contents)[i]) < 5e-4f);
+        for (size_t i = 0; i < (size_t)B * 4u; ++i)
+            assert(fabsf(((float *)ij_r.contents)[i] - ((float *)ij_n.contents)[i]) < 5e-4f);
+
+        // HC up+collapse Q6_K (210 B/blk, 8192 rows x 1 blk)
+        id<MTLBuffer> w_hcu = alloc_shared(e->device, 8192ULL * 210ULL);
+        uint8_t *pu = w_hcu.contents;
+        for (size_t i = 0; i < 8192ULL; ++i) {
+            uint8_t *blk = pu + i * 210ULL;
+            for (int j = 0; j < 208; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0x1Fu);
+            __fp16 d = (__fp16)0.005f; memcpy(blk + 208, &d, 2);
+        }
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_hcu_ref];
+        [enc setBuffer:w_hcu offset:0 atIndex:0]; [enc setBuffer:lo_r offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Yref offset:0 atIndex:3];
+        [enc setBytes:&B length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_hcu_fast];
+        [enc setBuffer:w_hcu offset:0 atIndex:0]; [enc setBuffer:lo_r offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Ynew offset:0 atIndex:3];
+        [enc setBytes:&B length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 2048u; ++i)
+            assert(fabsf(((float *)b_Yref.contents)[i] - ((float *)b_Ynew.contents)[i]) < 5e-4f);
+
+        // Shared expert fused gate+up+SwiGLU Q8_0 (512 rows x 64 blocks)
+        id<MTLBuffer> w_sg = alloc_shared(e->device, 512ULL * 64ULL * 34ULL);
+        id<MTLBuffer> w_su = alloc_shared(e->device, 512ULL * 64ULL * 34ULL);
+        uint8_t *psg = w_sg.contents, *psu = w_su.contents;
+        for (size_t i = 0; i < 512ULL * 64ULL; ++i) {
+            uint8_t *bg = psg + i * 34ULL, *bu = psu + i * 34ULL;
+            __fp16 d = (__fp16)0.0005f; memcpy(bg, &d, 2); memcpy(bu, &d, 2);
+            for (int j = 0; j < 32; ++j) {
+                ((int8_t *)(bg + 2))[j] = (int8_t)((int)(st_rng(&seed) % 81u) - 40);
+                ((int8_t *)(bu + 2))[j] = (int8_t)((int)(st_rng(&seed) % 81u) - 40);
+            }
+        }
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_sh_ref];
+        [enc setBuffer:w_sg offset:0 atIndex:0]; [enc setBuffer:w_su offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Yref offset:0 atIndex:3];
+        [enc setBytes:&B length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(512u / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_sh_fast];
+        [enc setBuffer:w_sg offset:0 atIndex:0]; [enc setBuffer:w_su offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Ynew offset:0 atIndex:3];
+        [enc setBytes:&B length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 512u; ++i)
+            assert(isfinite(((float *)b_Ynew.contents)[i]) && fabsf(((float *)b_Yref.contents)[i] - ((float *)b_Ynew.contents)[i]) < 5e-4f);
+    }
+
+    // 3. Fused router F32 + shexp Q8_0 + LM head Q4_0 SoA
+    {
+        id<MTLBuffer> w_rt = alloc_shared(e->device, 256ULL * 2048ULL * 4ULL);
+        for (size_t i = 0; i < 256ULL * 2048ULL; ++i) ((float *)w_rt.contents)[i] = st_randf(&seed, -0.2f, 0.2f);
+        id<MTLBuffer> scr = alloc_shared(e->device, (8ULL * 256ULL + 16ULL) * 4ULL);
+        memset(scr.contents, 0, scr.length);
+        id<MTLBuffer> id_r = alloc_shared(e->device, 8ULL * 8ULL * 4ULL);
+        id<MTLBuffer> id_n = alloc_shared(e->device, 8ULL * 8ULL * 4ULL);
+        id<MTLBuffer> tw_r = alloc_shared(e->device, 8ULL * 8ULL * 4ULL);
+        id<MTLBuffer> tw_n = alloc_shared(e->device, 8ULL * 8ULL * 4ULL);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_rt_ref];
+        [enc setBuffer:w_rt offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:scr offset:0 atIndex:2]; [enc setBuffer:id_r offset:0 atIndex:3];
+        [enc setBuffer:tw_r offset:0 atIndex:4]; [enc setBytes:&B length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_rt_fast];
+        [enc setBuffer:w_rt offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:scr offset:0 atIndex:2]; [enc setBuffer:id_n offset:0 atIndex:3];
+        [enc setBuffer:tw_n offset:0 atIndex:4]; [enc setBytes:&B length:4 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 8u; ++i) {
+            assert(((uint32_t *)id_r.contents)[i] == ((uint32_t *)id_n.contents)[i]);
+            assert(fabsf(((float *)tw_r.contents)[i] - ((float *)tw_n.contents)[i]) < 5e-4f);
+        }
+
+        const uint32_t V = 515u;
+        id<MTLBuffer> lmq = alloc_shared(e->device, (size_t)V * 64ULL * 16ULL);
+        id<MTLBuffer> lms = alloc_shared(e->device, (size_t)V * 64ULL * 2ULL);
+        for (size_t i = 0; i < (size_t)V * 64ULL * 4ULL; ++i) ((uint32_t *)lmq.contents)[i] = st_rng(&seed);
+        for (size_t i = 0; i < (size_t)V * 64ULL; ++i) ((__fp16 *)lms.contents)[i] = (__fp16)st_randf(&seed, 0.001f, 0.005f);
+        id<MTLBuffer> lr = alloc_shared(e->device, (size_t)B * V * 4ULL);
+        id<MTLBuffer> ln = alloc_shared(e->device, (size_t)B * V * 4ULL);
+        uint32_t ld[4] = { 2048u, V, B, 0u };
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_lm_ref];
+        [enc setBuffer:lmq offset:0 atIndex:0]; [enc setBuffer:lms offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:lr offset:0 atIndex:3];
+        [enc setBytes:ld length:sizeof(ld) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_lm_fast];
+        [enc setBuffer:lmq offset:0 atIndex:0]; [enc setBuffer:lms offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ln offset:0 atIndex:3];
+        [enc setBytes:ld length:sizeof(ld) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * V; ++i)
+            assert(fabsf(((float *)lr.contents)[i] - ((float *)ln.contents)[i]) < 5e-4f);
+    }
+}
+
+static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
+    id<MTLComputePipelineState> p_gref  = make_pso(e->device, e->lib, @"moe_group_b256");
+    id<MTLComputePipelineState> p_hist  = make_pso(e->device, e->lib, @"moe_group_hist_par");
+    id<MTLComputePipelineState> p_scan  = make_pso(e->device, e->lib, @"moe_group_scan_worklist");
+    id<MTLComputePipelineState> p_scat  = make_pso(e->device, e->lib, @"moe_group_scatter_par");
+    id<MTLComputePipelineState> p_gu_r  = make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_sg8_grouped");
+    id<MTLComputePipelineState> p_gu[4] = {
+        make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bm16_bn64"),
+        make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn32"),
+        make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn16"),
+        make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn8")
+    };
+    id<MTLComputePipelineState> p_dn_r  = make_pso(e->device, e->lib, @"moe_down_q4_k_bm64_grouped");
+    id<MTLComputePipelineState> p_dn[4] = {
+        make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm32_bn64"),
+        make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn32"),
+        make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn16"),
+        make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn8")
+    };
+    assert(p_gref && p_hist && p_scan && p_scat && p_gu_r && p_dn_r);
+    for (int k = 0; k < 4; ++k) assert(p_gu[k] && p_dn[k]);
+
+    uint32_t seed = 0x13579BDFu;
+    const uint32_t B = 128u, E = 32u, PSTRIDE = MALM_MAX_BATCH;
+    id<MTLBuffer> b_ids   = alloc_shared(e->device, (size_t)B * 8ULL * 4ULL);
+    id<MTLBuffer> ep_ref  = alloc_shared(e->device, 256ULL * PSTRIDE * 4ULL);
+    id<MTLBuffer> ec_ref  = alloc_shared(e->device, 256ULL * 4ULL);
+    id<MTLBuffer> ae_ref  = alloc_shared(e->device, 256ULL * 4ULL);
+    id<MTLBuffer> ac_ref  = alloc_shared(e->device, 16ULL);
+    id<MTLBuffer> ep_new  = alloc_shared(e->device, 256ULL * PSTRIDE * 4ULL);
+    id<MTLBuffer> ec_new  = alloc_shared(e->device, 256ULL * 4ULL);
+    id<MTLBuffer> ae_new  = alloc_shared(e->device, 256ULL * 4ULL);
+    id<MTLBuffer> ac_new  = alloc_shared(e->device, 16ULL);
+    id<MTLBuffer> hist    = alloc_shared(e->device, 64ULL * 256ULL * 2ULL);
+    id<MTLBuffer> wpool   = alloc_shared(e->device, 3072ULL * 8ULL);
+    id<MTLBuffer> ind     = alloc_shared(e->device, 8ULL * 16ULL);
+
+    // Skewed expert IDs so all 4 worklist buckets (BN=64, 32, 16, 8) execute!
+    uint32_t *ids = b_ids.contents;
+    for (uint32_t t = 0; t < B; ++t) {
+        for (uint32_t k = 0; k < 8u; ++k) {
+            uint32_t r = st_rng(&seed) % 100u;
+            uint32_t ex = (r < 45u) ? (k % 4u) : ((r < 75u) ? (4u + (st_rng(&seed) % 8u)) : (12u + (st_rng(&seed) % (E - 12u))));
+            ids[t * 8u + k] = ex;
+        }
+    }
+
+    uint32_t grp_old[2] = { B * 8u, PSTRIDE };
+    MalmMoeGroupCfg gcfg = {
+        .n_pairs = B * 8u, .p_stride = PSTRIDE, .n_parts = (B * 8u + 255u) / 256u,
+        .swap_mask = (1u << 0) | (1u << 4),
+        .gu_b = {64, 32, 16, 8}, .gu_m = {32, 16, 16, 16},
+        .dn_b = {64, 32, 16, 8}, .dn_m = {64, 32, 32, 32},
+        .gu_t0_min = 41u, .dn_t0_min = 49u
+    };
+    id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [enc setComputePipelineState:p_gref];
+    [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:ep_ref offset:0 atIndex:1];
+    [enc setBuffer:ec_ref offset:0 atIndex:2]; [enc setBuffer:ae_ref offset:0 atIndex:3];
+    [enc setBuffer:ac_ref offset:0 atIndex:4]; [enc setBytes:grp_old length:sizeof(grp_old) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc setComputePipelineState:p_hist];
+    [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:hist offset:0 atIndex:1];
+    [enc setBytes:&gcfg length:sizeof(gcfg) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(gcfg.n_parts, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_barrier(enc);
+    [enc setComputePipelineState:p_scan];
+    [enc setBuffer:hist offset:0 atIndex:0]; [enc setBuffer:ec_new offset:0 atIndex:1];
+    [enc setBuffer:ae_new offset:0 atIndex:2]; [enc setBuffer:ac_new offset:0 atIndex:3];
+    [enc setBuffer:wpool offset:0 atIndex:4]; [enc setBuffer:ind offset:0 atIndex:5];
+    [enc setBytes:&gcfg length:sizeof(gcfg) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_barrier(enc);
+    [enc setComputePipelineState:p_scat];
+    [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:hist offset:0 atIndex:1];
+    [enc setBuffer:ep_new offset:0 atIndex:2]; [enc setBytes:&gcfg length:sizeof(gcfg) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(gcfg.n_parts, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish(cb, enc);
+
+    // Bit-exact grouping verification
+    assert(*(uint32_t *)ac_ref.contents == *(uint32_t *)ac_new.contents);
+    for (uint32_t ex = 0; ex < 256u; ++ex) {
+        uint32_t cr = ((uint32_t *)ec_ref.contents)[ex];
+        assert(cr == ((uint32_t *)ec_new.contents)[ex]);
+        for (uint32_t k = 0; k < cr; ++k) {
+            assert(((uint32_t *)ep_ref.contents)[ex * PSTRIDE + k] ==
+                   ((uint32_t *)ep_new.contents)[ex * PSTRIDE + k]);
+        }
+    }
+
+    // 4-bucket IQ4_XS Gate+Up & Q4_K Down parity
+    id<MTLBuffer> b_X   = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
+    id<MTLBuffer> b_Wgu = alloc_shared(e->device, (size_t)(E + 4u) * 512ULL * 8ULL * 136ULL);
+    id<MTLBuffer> b_Wdn = alloc_shared(e->device, (size_t)E * 2048ULL * 2ULL * 144ULL);
+    id<MTLBuffer> b_hr  = alloc_shared(e->device, (size_t)B * 8ULL * 512ULL * 4ULL);
+    id<MTLBuffer> b_hn  = alloc_shared(e->device, (size_t)B * 8ULL * 512ULL * 4ULL);
+    id<MTLBuffer> b_dr  = alloc_shared(e->device, (size_t)B * 8ULL * 2048ULL * 4ULL);
+    id<MTLBuffer> b_dn  = alloc_shared(e->device, (size_t)B * 8ULL * 2048ULL * 4ULL);
+    for (size_t i = 0; i < (size_t)B * 2048ULL; ++i) ((float *)b_X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+    uint8_t *pgu = b_Wgu.contents;
+    for (size_t i = 0; i < (size_t)(E + 4u) * 512ULL * 8ULL; ++i) {
+        uint8_t *blk = pgu + i * 136ULL;
+        __fp16 d = (__fp16)0.0001f; memcpy(blk, &d, 2);
+        uint16_t sh = (uint16_t)(st_rng(&seed) & 0xFFFFu); memcpy(blk + 2, &sh, 2);
+        for (int j = 4; j < 8; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0x33u);
+        for (int j = 8; j < 136; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+    }
+    uint8_t *pdn = b_Wdn.contents;
+    for (size_t i = 0; i < (size_t)E * 2048ULL * 2ULL; ++i) {
+        uint8_t *blk = pdn + i * 144ULL;
+        __fp16 d = (__fp16)0.0002f, dm = (__fp16)0.0015f;
+        memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2);
+        for (int j = 4; j < 16; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0x3Fu);
+        for (int j = 16; j < 144; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+    }
+
+    uint64_t up_off = 4ULL * 512ULL * 8ULL * 136ULL;
+    uint32_t pstr = PSTRIDE;
+    cb = [e->queue commandBuffer];
+    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [enc setComputePipelineState:p_gu_r];
+    [enc setBuffer:b_Wgu offset:0 atIndex:0]; [enc setBuffer:b_Wgu offset:up_off atIndex:1];
+    [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ep_ref offset:0 atIndex:3];
+    [enc setBuffer:ec_ref offset:0 atIndex:4]; [enc setBuffer:ae_ref offset:0 atIndex:5];
+    [enc setBuffer:ac_ref offset:0 atIndex:6]; [enc setBuffer:b_hr offset:0 atIndex:7];
+    [enc setBytes:&pstr length:4 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(16, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    const uint64_t gu_wo[4] = { 0ULL, 512ULL * 8ULL, 1024ULL * 8ULL, 1280ULL * 8ULL };
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint32_t kc[2] = { pstr, (k == 0u) ? 1u : 0u };
+        [enc setComputePipelineState:p_gu[k]];
+        [enc setBuffer:b_Wgu offset:0 atIndex:0]; [enc setBuffer:b_Wgu offset:up_off atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ep_new offset:0 atIndex:3];
+        [enc setBuffer:wpool offset:gu_wo[k] atIndex:4]; [enc setBuffer:ind offset:(uint64_t)k * 16ULL atIndex:5];
+        [enc setBuffer:b_hn offset:0 atIndex:6]; [enc setBytes:kc length:sizeof(kc) atIndex:7];
+        [enc dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:(uint64_t)k * 16ULL threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    enc_barrier(enc);
+    [enc setComputePipelineState:p_dn_r];
+    [enc setBuffer:b_Wdn offset:0 atIndex:0]; [enc setBuffer:b_hr offset:0 atIndex:1];
+    [enc setBuffer:ep_ref offset:0 atIndex:2]; [enc setBuffer:ec_ref offset:0 atIndex:3];
+    [enc setBuffer:ae_ref offset:0 atIndex:4]; [enc setBuffer:ac_ref offset:0 atIndex:5];
+    [enc setBuffer:b_dr offset:0 atIndex:6]; [enc setBytes:&pstr length:4 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(32, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    const uint64_t dn_wo[4] = { 1536ULL * 8ULL, 2048ULL * 8ULL, 2560ULL * 8ULL, 2816ULL * 8ULL };
+    for (uint32_t k = 0; k < 4u; ++k) {
+        uint32_t kc[2] = { pstr, (k == 0u) ? 1u : 0u };
+        [enc setComputePipelineState:p_dn[k]];
+        [enc setBuffer:b_Wdn offset:0 atIndex:0]; [enc setBuffer:b_hr offset:0 atIndex:1];
+        [enc setBuffer:ep_new offset:0 atIndex:2]; [enc setBuffer:wpool offset:dn_wo[k] atIndex:3];
+        [enc setBuffer:ind offset:(uint64_t)(4u + k) * 16ULL atIndex:4]; [enc setBuffer:b_dn offset:0 atIndex:5];
+        [enc setBytes:kc length:sizeof(kc) atIndex:6];
+        [enc dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:(uint64_t)(4u + k) * 16ULL threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    finish(cb, enc);
+    for (size_t i = 0; i < (size_t)B * 8ULL * 512ULL; ++i)
+        assert(isfinite(((float *)b_hn.contents)[i]) && fabsf(((float *)b_hr.contents)[i] - ((float *)b_hn.contents)[i]) < 1e-4f);
+    for (size_t i = 0; i < (size_t)B * 8ULL * 2048ULL; ++i)
+        assert(isfinite(((float *)b_dn.contents)[i]) && fabsf(((float *)b_dr.contents)[i] - ((float *)b_dn.contents)[i]) < 1e-4f);
+}
+
+static void test_sprint_t_gdn_hc_prefill(MalmQwen4Engine *e) {
+    id<MTLComputePipelineState> p_gdn_ref  = make_pso(e->device, e->lib, @"gdn_recurrence_batch_bf16");
+    id<MTLComputePipelineState> p_wy_prep  = make_pso(e->device, e->lib, @"gdn_wy32_prep_hk");
+    id<MTLComputePipelineState> p_wy_rec   = make_pso(e->device, e->lib, @"gdn_recurrence_chunk_wy_bf16");
+    id<MTLComputePipelineState> p_q6_sp    = make_pso(e->device, e->lib, @"gemm_q6_k_splash_bm32");
+    id<MTLComputePipelineState> p_hc_col   = make_pso(e->device, e->lib, @"hc_gate_collapse_batch");
+    id<MTLComputePipelineState> p_hc_fuse  = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_prefill_bm32");
+    id<MTLComputePipelineState> p_q8_ref   = make_pso(e->device, e->lib, @"gemm_q8_0_batch");
+    id<MTLComputePipelineState> p_q8_sm    = make_pso(e->device, e->lib, @"gemm_q8_0_bm32_bn64_smallm");
+    assert(p_gdn_ref && p_wy_prep && p_wy_rec && p_q6_sp && p_hc_col && p_hc_fuse && p_q8_ref && p_q8_sm);
+
+    uint32_t seed = 0xCAFE1234u;
+    // 1. GDN WY-32 chunk recurrence vs gdn_recurrence_batch_bf16 (non-multiple B=77)
+    {
+        const uint32_t B = 77u, Nc = (B + 31u) / 32u;
+        id<MTLBuffer> qkv = alloc_shared(e->device, (size_t)B * 8192ULL * 4ULL);
+        id<MTLBuffer> ba  = alloc_shared(e->device, (size_t)B * 64ULL * 4ULL);
+        id<MTLBuffer> sa  = alloc_shared(e->device, 32ULL * 4ULL);
+        id<MTLBuffer> dt  = alloc_shared(e->device, 32ULL * 4ULL);
+        id<MTLBuffer> Sr  = alloc_shared(e->device, 32ULL * 128ULL * 128ULL * 2ULL);
+        id<MTLBuffer> Sn  = alloc_shared(e->device, 32ULL * 128ULL * 128ULL * 2ULL);
+        id<MTLBuffer> Or  = alloc_shared(e->device, (size_t)B * 4096ULL * 4ULL);
+        id<MTLBuffer> On  = alloc_shared(e->device, (size_t)B * 4096ULL * 4ULL);
+        id<MTLBuffer> wy  = alloc_shared(e->device, (size_t)Nc * 266240ULL * 2ULL);
+        id<MTLBuffer> dum = alloc_shared(e->device, 256ULL);
+        for (size_t i = 0; i < (size_t)B * 8192ULL; ++i) ((float *)qkv.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+        for (size_t i = 0; i < (size_t)B * 64ULL; ++i) ((float *)ba.contents)[i] = st_randf(&seed, -1.0f, 1.0f);
+        for (uint32_t i = 0; i < 32u; ++i) { ((float *)sa.contents)[i] = -0.3f; ((float *)dt.contents)[i] = -0.5f; }
+        memset(Sr.contents, 0, Sr.length);
+        memset(Sn.contents, 0, Sn.length);
+        uint32_t rp[4] = { B, 0u, 0u, 0u };
+        uint32_t wp[4] = { B, Nc, 0u, 0u };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_gdn_ref];
+        [enc setBuffer:qkv offset:0 atIndex:0]; [enc setBuffer:ba offset:0 atIndex:1];
+        [enc setBuffer:sa offset:0 atIndex:2]; [enc setBuffer:dt offset:0 atIndex:3];
+        [enc setBuffer:Sr offset:0 atIndex:4]; [enc setBuffer:Or offset:0 atIndex:5];
+        [enc setBytes:rp length:sizeof(rp) atIndex:6];
+        [enc setBuffer:dum offset:0 atIndex:7]; [enc setBuffer:dum offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_wy_prep];
+        [enc setBuffer:qkv offset:0 atIndex:0]; [enc setBuffer:ba offset:0 atIndex:1];
+        [enc setBuffer:sa offset:0 atIndex:2]; [enc setBuffer:dt offset:0 atIndex:3];
+        [enc setBuffer:wy offset:0 atIndex:4]; [enc setBytes:wp length:sizeof(wp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(Nc, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_wy_rec];
+        [enc setBuffer:qkv offset:0 atIndex:0]; [enc setBuffer:wy offset:0 atIndex:1];
+        [enc setBuffer:Sn offset:0 atIndex:2]; [enc setBuffer:On offset:0 atIndex:3];
+        [enc setBytes:wp length:sizeof(wp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(4, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 4096ULL; ++i)
+            assert(isfinite(((float *)On.contents)[i]) && fabsf(((float *)Or.contents)[i] - ((float *)On.contents)[i]) < 5e-4f);
+        const uint16_t *sr_u = Sr.contents, *sn_u = Sn.contents;
+        for (size_t i = 0; i < 32ULL * 128ULL * 128ULL; ++i) {
+            uint32_t br = ((uint32_t)sr_u[i]) << 16, bn = ((uint32_t)sn_u[i]) << 16;
+            float fr = 0.0f, fn = 0.0f;
+            memcpy(&fr, &br, 4); memcpy(&fn, &bn, 4);
+            // BF16 has 7 mantissa bits (1 ULP = 1/128 * |fr|): allow <= 1.5 BF16 ULPs
+            assert(isfinite(fn) && fabsf(fr - fn) <= 0.012f * fmaxf(0.25f, fabsf(fr)));
+        }
+    }
+
+    // 2. Fused HC Up+Collapse Q6_K prefill (B=77) + Small-M Q8_0 (M=64, B=77)
+    {
+        const uint32_t B = 77u;
+        id<MTLBuffer> w_up = alloc_shared(e->device, 8192ULL * 210ULL);
+        uint8_t *pu = w_up.contents;
+        for (size_t i = 0; i < 8192ULL; ++i) {
+            uint8_t *blk = pu + i * 210ULL;
+            for (int j = 0; j < 208; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0x1Fu);
+            __fp16 d = (__fp16)0.005f; memcpy(blk + 208, &d, 2);
+        }
+        id<MTLBuffer> lo = alloc_shared(e->device, (size_t)B * 256ULL * 4ULL);
+        id<MTLBuffer> xh = alloc_shared(e->device, (size_t)B * 8192ULL * 4ULL);
+        id<MTLBuffer> hg = alloc_shared(e->device, (size_t)B * 8192ULL * 4ULL);
+        id<MTLBuffer> mr = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
+        id<MTLBuffer> mn = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
+        for (size_t i = 0; i < (size_t)B * 256ULL; ++i) ((float *)lo.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+        for (size_t i = 0; i < (size_t)B * 8192ULL; ++i) ((float *)xh.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+        uint32_t d6[4] = { 256u, 8192u, B, 0u };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_q6_sp];
+        [enc setBuffer:w_up offset:0 atIndex:0]; [enc setBuffer:lo offset:0 atIndex:1];
+        [enc setBuffer:hg offset:0 atIndex:2]; [enc setBytes:d6 length:sizeof(d6) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(8192u / 32u, (B + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_hc_col];
+        [enc setBuffer:xh offset:0 atIndex:0]; [enc setBuffer:hg offset:0 atIndex:1]; [enc setBuffer:mr offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:p_hc_fuse];
+        [enc setBuffer:w_up offset:0 atIndex:0]; [enc setBuffer:lo offset:0 atIndex:1];
+        [enc setBuffer:xh offset:0 atIndex:2]; [enc setBuffer:mn offset:0 atIndex:3];
+        [enc setBytes:&B length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, (B + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * 2048ULL; ++i)
+            assert(fabsf(((float *)mr.contents)[i] - ((float *)mn.contents)[i]) < 1e-5f);
+
+        // Small-M Q8_0 (M=64, K=2048, B=77)
+        const uint32_t M = 64u, K = 2048u;
+        id<MTLBuffer> wq8 = alloc_shared(e->device, (size_t)M * (K / 32u) * 34ULL);
+        uint8_t *p = wq8.contents;
+        for (size_t i = 0; i < (size_t)M * (K / 32u); ++i) {
+            uint8_t *blk = p + i * 34ULL;
+            __fp16 d = (__fp16)0.0005f; memcpy(blk, &d, 2);
+            for (int j = 0; j < 32; ++j) ((int8_t *)(blk + 2))[j] = (int8_t)((int)(st_rng(&seed) % 101u) - 50);
+        }
+        id<MTLBuffer> yr = alloc_shared(e->device, (size_t)B * M * 4ULL);
+        id<MTLBuffer> yn = alloc_shared(e->device, (size_t)B * M * 4ULL);
+        uint32_t d8[4] = { K, M, B, 0u };
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_q8_ref];
+        [enc setBuffer:wq8 offset:0 atIndex:0]; [enc setBuffer:xh offset:0 atIndex:1];
+        [enc setBuffer:yr offset:0 atIndex:2]; [enc setBytes:d8 length:sizeof(d8) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(M / 4u, (B + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_q8_sm];
+        [enc setBuffer:wq8 offset:0 atIndex:0]; [enc setBuffer:xh offset:0 atIndex:1];
+        [enc setBuffer:yn offset:0 atIndex:2]; [enc setBytes:d8 length:sizeof(d8) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, (B + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < (size_t)B * M; ++i)
+            assert(isfinite(((float *)yn.contents)[i]) && fabsf(((float *)yr.contents)[i] - ((float *)yn.contents)[i]) < 5e-4f);
+    }
+}
+
+static void test_sprint_t_spec_and_hybrid(MalmQwen4Engine *e) {
+    // 1. DFlash2 Split-K MMA attention (cache_len = 256 & 2048) vs df2_gqa_attn_b8
+    id<MTLComputePipelineState> p_df_ref = make_pso(e->device, e->lib, @"df2_gqa_attn_b8");
+    id<MTLComputePipelineState> p_df_sk  = make_pso(e->device, e->lib, @"df2_gqa_attn_b8_v2_sk");
+    id<MTLComputePipelineState> p_df_red = make_pso(e->device, e->lib, @"df2_gqa_attn_b8_v2_sk_red");
+    assert(p_df_ref && p_df_sk && p_df_red);
+
+    uint32_t seed = 0x2468ACE0u;
+    id<MTLBuffer> Q  = alloc_shared(e->device, 8ULL * 2048ULL * 4ULL);
+    id<MTLBuffer> Kr = alloc_shared(e->device, 2048ULL * 256ULL * 2ULL);
+    id<MTLBuffer> Vr = alloc_shared(e->device, 2048ULL * 256ULL * 2ULL);
+    id<MTLBuffer> Kb = alloc_shared(e->device, 8ULL * 256ULL * 2ULL);
+    id<MTLBuffer> Vb = alloc_shared(e->device, 8ULL * 256ULL * 4ULL);
+    id<MTLBuffer> Or = alloc_shared(e->device, 8ULL * 2048ULL * 4ULL);
+    id<MTLBuffer> On = alloc_shared(e->device, 8ULL * 2048ULL * 4ULL);
+    id<MTLBuffer> lg = alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * 4ULL);
+    for (size_t i = 0; i < 8ULL * 2048ULL; ++i) ((float *)Q.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+    for (size_t i = 0; i < 2048ULL * 256ULL; ++i) {
+        ((__fp16 *)Kr.contents)[i] = (__fp16)st_randf(&seed, -0.5f, 0.5f);
+        ((__fp16 *)Vr.contents)[i] = (__fp16)st_randf(&seed, -0.5f, 0.5f);
+    }
+    for (size_t i = 0; i < 8ULL * 256ULL; ++i) {
+        ((__fp16 *)Kb.contents)[i] = (__fp16)st_randf(&seed, -0.5f, 0.5f);
+        ((float *)Vb.contents)[i]  = st_randf(&seed, -0.5f, 0.5f);
+    }
+    const uint32_t clens[2] = { 256u, 2048u };
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t cl = clens[ci];
+        uint32_t ns = (cl >= 1536u) ? 32u : 16u;
+        uint64_t ml_off = (uint64_t)ns * 65536ULL;
+        uint32_t skp[2] = { cl, ns };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_df_ref];
+        [enc setBuffer:Q offset:0 atIndex:0]; [enc setBuffer:Kr offset:0 atIndex:1];
+        [enc setBuffer:Vr offset:0 atIndex:2]; [enc setBuffer:Kb offset:0 atIndex:3];
+        [enc setBuffer:Vb offset:0 atIndex:4]; [enc setBuffer:Or offset:0 atIndex:5];
+        [enc setBytes:&cl length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:p_df_sk];
+        [enc setBuffer:Q offset:0 atIndex:0]; [enc setBuffer:Kr offset:0 atIndex:1];
+        [enc setBuffer:Vr offset:0 atIndex:2]; [enc setBuffer:Kb offset:0 atIndex:3];
+        [enc setBuffer:Vb offset:0 atIndex:4]; [enc setBuffer:lg offset:0 atIndex:5];
+        [enc setBuffer:lg offset:ml_off atIndex:6]; [enc setBytes:skp length:sizeof(skp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(2, ns, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_df_red];
+        [enc setBuffer:lg offset:0 atIndex:0]; [enc setBuffer:lg offset:ml_off atIndex:1];
+        [enc setBuffer:On offset:0 atIndex:2]; [enc setBytes:&ns length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(16, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        finish(cb, enc);
+        for (size_t i = 0; i < 8ULL * 2048ULL; ++i)
+            assert(isfinite(((float *)On.contents)[i]) && fabsf(((float *)Or.contents)[i] - ((float *)On.contents)[i]) < 1e-4f);
+    }
+
+    // 2. 1-CB Chained MTP argmax + shortlist remap + embed PSO availability & bit-exact check
+    id<MTLComputePipelineState> p_a1_ref = make_pso(e->device, e->lib, @"argmax_vocab_stage1");
+    id<MTLComputePipelineState> p_a2_ref = make_pso(e->device, e->lib, @"argmax_vocab_stage2");
+    id<MTLComputePipelineState> p_a1_ch  = make_pso(e->device, e->lib, @"mtp_chain_argmax_stage1");
+    id<MTLComputePipelineState> p_a2_ch  = make_pso(e->device, e->lib, @"mtp_chain_argmax_margin");
+    assert(p_a1_ref && p_a2_ref && p_a1_ch && p_a2_ch);
+    assert(make_pso(e->device, e->lib, @"mtp_chain_embed_hnorm_concat") != nil);
+    assert(make_pso(e->device, e->lib, @"mtp_chain_qknorm_rope_kvstore_q8") != nil);
+    assert(make_pso(e->device, e->lib, @"mtp_chain_qsa_dense_q8") != nil);
+    assert(make_pso(e->device, e->lib, @"mtp_chain_gemv_q4_0_soa") != nil);
+    {
+        const uint32_t vocab = 4096u;
+        id<MTLBuffer> logits = alloc_shared(e->device, vocab * 4ULL);
+        id<MTLBuffer> pv = alloc_shared(e->device, 512ULL * 4ULL);
+        id<MTLBuffer> pi = alloc_shared(e->device, 256ULL * 4ULL);
+        id<MTLBuffer> ot = alloc_shared(e->device, 16ULL);
+        id<MTLBuffer> st = alloc_shared(e->device, 256ULL);
+        for (uint32_t i = 0; i < vocab; ++i) ((float *)logits.contents)[i] = st_randf(&seed, -5.0f, 5.0f);
+        ((float *)logits.contents)[3973] = 12.5f;
+        ((float *)logits.contents)[100]  = 9.0f;
+        memset(st.contents, 0, st.length);
+        uint32_t a1c[2] = { vocab, 0u };
+        MalmMtpChainArgmaxCfg acfg = {
+            .step = 0u, .k_max = 4u, .vocab = vocab, .shortlist_base = 3968u, .spec_base = 2048u,
+            .slots_per_step = 0u, .margin_thresh = 0.0f, .margin_slope = 0.30f, .flags = 0u, .pad = {0,0,0}
+        };
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_a1_ref];
+        [enc setBuffer:logits offset:0 atIndex:0]; [enc setBuffer:pv offset:0 atIndex:1];
+        [enc setBuffer:pi offset:0 atIndex:2]; [enc setBytes:&vocab length:4 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_a2_ref];
+        [enc setBuffer:pv offset:0 atIndex:0]; [enc setBuffer:pi offset:0 atIndex:1]; [enc setBuffer:ot offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_a1_ch];
+        [enc setBuffer:logits offset:0 atIndex:0]; [enc setBuffer:pv offset:0 atIndex:1];
+        [enc setBuffer:pi offset:0 atIndex:2]; [enc setBuffer:st offset:0 atIndex:3];
+        [enc setBytes:a1c length:sizeof(a1c) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        enc_barrier(enc);
+        [enc setComputePipelineState:p_a2_ch];
+        [enc setBuffer:pv offset:0 atIndex:0]; [enc setBuffer:pi offset:0 atIndex:1];
+        [enc setBuffer:st offset:0 atIndex:2]; [enc setBuffer:st offset:0 atIndex:3];
+        [enc setBytes:&acfg length:sizeof(acfg) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        const MalmMtpChainState *cst = st.contents;
+        assert(((uint32_t *)ot.contents)[0] == 3973u);
+        assert(cst->drafted_k == 1u);
+        assert(cst->toks[1] == 2048u + (3973u - 3968u)); // shortlist remap verified!
+        assert(fabsf(cst->margins[0] - 3.5f) < 1e-5f);
+    }
+
+    // 3. Hybrid Spec Scheduler (hybrid_spec.h) state-machine invariants
+    {
+        MalmHybridSpecState hs;
+        malm_hybrid_spec_init_ex(&hs, 1u, 1u, 1u);
+        assert(malm_hybrid_spec_need_mtp_state(&hs) == 1u);
+        // Short context stays on DFlash2 even under low acc
+        for (int r = 0; r < 10; ++r) {
+            assert(malm_hybrid_spec_choose(&hs, 1024u, 1u, 1u) == MALM_HYBRID_DRAFT_DFLASH2);
+            malm_hybrid_spec_observe(&hs, MALM_HYBRID_DRAFT_DFLASH2, 1024u, 7u, 2u, 3u, 30.0f);
+        }
+        assert(hs.switches_to_mtp == 0u);
+        // Long context (18K) low acc demotes DF2 -> MTP after min_df2_rounds=4
+        for (int r = 0; r < 4; ++r) {
+            assert(malm_hybrid_spec_choose(&hs, 18000u, 1u, 1u) == MALM_HYBRID_DRAFT_DFLASH2);
+            malm_hybrid_spec_observe(&hs, MALM_HYBRID_DRAFT_DFLASH2, 18000u, 7u, 3u, 4u, 45.0f);
+        }
+        assert(hs.switches_to_mtp == 1u);
+        assert(malm_hybrid_spec_choose(&hs, 18000u, 1u, 1u) == MALM_HYBRID_DRAFT_MTP);
+        // After 24 MTP rounds, re-probe triggers; failed probe backs off 24 -> 48
+        for (uint32_t r = 0; r < 24u; ++r) {
+            malm_hybrid_spec_observe(&hs, MALM_HYBRID_DRAFT_MTP, 18000u, 5u, 4u, 5u, 42.0f);
+        }
+        assert(hs.mode == (uint32_t)MALM_HYBRID_MODE_PROBE_DF2);
+        for (uint32_t r = 0; r < 3u; ++r) {
+            malm_hybrid_spec_observe(&hs, MALM_HYBRID_DRAFT_DFLASH2, 18000u, 7u, 3u, 4u, 45.0f);
+        }
+        assert(hs.mode == (uint32_t)MALM_HYBRID_MODE_MTP && hs.cur_probe_interval == 48u && hs.probes_failed == 1u);
+        // Reset restores DFlash2 mode cleanly
+        malm_hybrid_spec_reset(&hs);
+        assert(hs.mode == (uint32_t)MALM_HYBRID_MODE_DFLASH2 && hs.cur_probe_interval == 24u);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -2846,7 +3567,12 @@ int main(void) {
         test_sprint_s_verify_and_tree_q8(e, k_q8, v_q8, k_sc, v_sc);
         test_sprint_s_prefix_disk_cache();
 
-        puts("MTP pending row, QSA FP16+Q8_0 (kvstore, prefix cache, ring, selection, attention), Sprint S (128K topk, MMA prefill, shared-KV/Q8 tree verify, NVMe prefix cache) and MTLBinaryArchive checks passed");
+        test_sprint_t_dense_decode(e);
+        test_sprint_t_moe_prefill(e);
+        test_sprint_t_gdn_hc_prefill(e);
+        test_sprint_t_spec_and_hybrid(e);
+
+        puts("MTP pending row, QSA FP16+Q8_0 (kvstore, prefix cache, ring, selection, attention), Sprint S (128K topk, MMA prefill, shared-KV/Q8 tree verify, NVMe prefix cache), Sprint T (dense-decode, worklist MoE, WY-32 GDN+HC, DF2 Split-K, 1-CB MTP, hybrid spec) and MTLBinaryArchive checks passed");
     }
     return 0;
 }

@@ -7629,4 +7629,8 @@ kernel void cert_lm_final_argmax(
 #include "sprint_s_topk64k.metal"
 #include "sprint_s_verify.metal"
 #include "sprint_s_prefill.metal"
+#include "sprint_t_dense_decode.metal"
+#include "sprint_t_moe_prefill.metal"
+#include "sprint_t_gdn_hc.metal"
+#include "sprint_t_spec.metal"
 
