@@ -414,6 +414,8 @@ void malm_engram_fetch_batch_async(
     }
 
     int nworkers = (ucount < ENGRAM_THREADS) ? ucount : ENGRAM_THREADS;
+
+    pthread_mutex_lock(&p->mu);
     p->miss_count = mcount;
     p->uniq_count = ucount;
     p->active_workers = nworkers;
@@ -421,8 +423,6 @@ void malm_engram_fetch_batch_async(
     p->on_done = on_done;
     p->on_done_ctx = on_done_ctx;
     atomic_store_explicit(&p->remaining_workers, nworkers, memory_order_release);
-
-    pthread_mutex_lock(&p->mu);
     p->job_complete = 0;
     p->job_gen++;
     pthread_cond_broadcast(&p->cv_work);

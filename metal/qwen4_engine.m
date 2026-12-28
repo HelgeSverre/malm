@@ -754,7 +754,20 @@ static void encode_qsa_indexer_update(
     }
 }
 
-// Sparse QSA attention when (pos0 + B) > 2051: scores blocks on GPU, selects top-512 + tail on CPU, runs sparse kernel!
+// Strict total order matching GPU qsa_indexer_topk512_select:
+// higher score wins; on equal score, lower block index wins (so higher block index is evicted first).
+static inline int score_idx_worse(ScoreIdx a, ScoreIdx b) {
+    if (a.score != b.score) return a.score < b.score;
+    return a.blk > b.blk;
+}
+
+static inline uint32_t qsa_gqa8_splitk_count(uint32_t B) {
+    if (B <= 2u)  return 16u;
+    if (B <= 7u)  return 8u;
+    if (B <= 16u) return 4u;
+    return 2u; // B = 17..32 (max B * n_splits = 64, fits 1 MiB scratch!)
+}
+
 static void encode_qsa_dense_attn(
     MalmQwen4Engine *e,
     id<MTLComputeCommandEncoder> enc,
@@ -765,7 +778,7 @@ static void encode_qsa_dense_attn(
     uint32_t B
 ) {
     uint32_t max_seq = pos0 + B;
-    if (B >= 16u && max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
+    if (B >= 33u && max_seq >= 128u && e->p_qsa_attn_causal_gqa8_b) {
         [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_b];
         [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
         [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
@@ -777,8 +790,8 @@ static void encode_qsa_dense_attn(
         enc_barrier(enc);
         return;
     }
-    if (B < 16u && max_seq >= 256u && e->p_qsa_attn_causal_gqa8_sk && e->p_qsa_attn_splitk_red) {
-        uint32_t n_splits = (B <= 2u) ? 16u : (B <= 7u) ? 8u : 4u;
+    if (B <= 32u && max_seq >= 256u && e->p_qsa_attn_causal_gqa8_sk && e->p_qsa_attn_splitk_red) {
+        uint32_t n_splits = qsa_gqa8_splitk_count(B);
         uint32_t sp_params[2] = { pos0, n_splits };
         [enc setComputePipelineState:e->p_qsa_attn_causal_gqa8_sk];
         [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
@@ -862,8 +875,8 @@ static void run_qsa_sparse_attention_sync(
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_barrier(enc);
 
-        if (B < 16u) {
-            uint32_t n_splits = (B <= 2u) ? 16u : (B <= 7u) ? 8u : 4u;
+        if (B <= 32u) {
+            uint32_t n_splits = qsa_gqa8_splitk_count(B);
             [enc setComputePipelineState:e->p_qsa_attn_sparse_gqa8_sk];
             [enc setBuffer:e->b_Q_rot        offset:0 atIndex:0];
             [enc setBuffer:K_cache           offset:kv_layer_off atIndex:1];
@@ -923,7 +936,7 @@ static void run_qsa_sparse_attention_sync(
                 heap[k].score = sb[k];
                 heap[k].blk = k;
             }
-            // Build min-heap on score
+            // Build min-heap matching GPU tie-breaking (higher score wins; ties keep lower blk)
             for (int32_t start = (int32_t)(MALM_QSA_TOP_BLOCKS / 2u) - 1; start >= 0; --start) {
                 uint32_t idx = (uint32_t)start;
                 ScoreIdx v = heap[idx];
@@ -931,8 +944,8 @@ static void run_qsa_sparse_attention_sync(
                     uint32_t lc = (idx << 1) + 1u;
                     if (lc >= MALM_QSA_TOP_BLOCKS) break;
                     uint32_t rc = lc + 1u;
-                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && heap[rc].score < heap[lc].score) ? rc : lc;
-                    if (v.score <= heap[sm].score) break;
+                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && score_idx_worse(heap[rc], heap[lc])) ? rc : lc;
+                    if (!score_idx_worse(heap[sm], v)) break;
                     heap[idx] = heap[sm];
                     idx = sm;
                 }
@@ -940,16 +953,15 @@ static void run_qsa_sparse_attention_sync(
             }
             // Stream remaining blocks with 1-compare fast reject
             for (uint32_t b = MALM_QSA_TOP_BLOCKS; b < n_vis; ++b) {
-                float sc = sb[b];
-                if (sc <= heap[0].score) continue;
-                ScoreIdx v = { sc, b };
+                ScoreIdx v = { sb[b], b };
+                if (!score_idx_worse(heap[0], v)) continue;
                 uint32_t idx = 0u;
                 for (;;) {
                     uint32_t lc = (idx << 1) + 1u;
                     if (lc >= MALM_QSA_TOP_BLOCKS) break;
                     uint32_t rc = lc + 1u;
-                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && heap[rc].score < heap[lc].score) ? rc : lc;
-                    if (v.score <= heap[sm].score) break;
+                    uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && score_idx_worse(heap[rc], heap[lc])) ? rc : lc;
+                    if (!score_idx_worse(heap[sm], v)) break;
                     heap[idx] = heap[sm];
                     idx = sm;
                 }
@@ -2769,13 +2781,17 @@ uint32_t malm_qwen4_prefill_cached_ex(
                     }
                 }
             }
-            // 3. Save outgoing live session BEFORE switching/resetting (unless the incoming request is
-            //    continuing from a checkpoint that is already a prefix of `live_tokens`, e.g. <think>-strip!).
+            // 3. Save outgoing live session BEFORE switching/resetting — unless the incoming request is
+            //    continuing from a non-anchor checkpoint of this SAME conversation whose live tail contains
+            //    a </think> block (so we neither lose interleaved sessions sharing a sys_anchor nor save a dead <think> tail!).
             if (allow_cache && e->live_len >= 64u && (!e->has_mtp || e->mtp_ready)) {
                 uint32_t is_same_conv_think_strip = 0u;
-                if (best_slot >= 0 && e->live_tokens && e->live_len > best_len &&
+                if (best_slot >= 0 && !e->prefix_slots[best_slot].is_sys_anchor &&
+                    e->live_tokens && e->live_len > best_len &&
                     memcmp(e->live_tokens, e->prefix_slots[best_slot].tokens, (size_t)best_len * sizeof(uint32_t)) == 0) {
-                    is_same_conv_think_strip = 1u;
+                    for (uint32_t k = best_len; k < e->live_len; ++k) {
+                        if (e->live_tokens[k] == 248069u) { is_same_conv_think_strip = 1u; break; }
+                    }
                 }
                 if (!is_same_conv_think_strip) {
                     save_live_to_prefix_cache(e, 0u, best_slot);
