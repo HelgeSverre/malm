@@ -358,7 +358,13 @@ static int malm_ane_init(MalmAneState *a, id<MTLDevice> dev) {
 }
 
 static inline int malm_ane_can_run(MalmAneState *a, uint32_t B) {
+    // ANE MIL procedures are compiled for B=512 and B=256 only; strictly reject B > 512.
     return a->ready && !atomic_load_explicit(&a->retired, memory_order_relaxed) && (B == 512u || B == 256u);
+}
+
+// Maximum prefill chunk size compatible with active ANE offload (0 = ANE inactive -> full MALM_MAX_BATCH).
+static inline uint32_t malm_ane_active_max_batch(const MalmAneState *a) {
+    return (a && a->ready && !atomic_load_explicit(&a->retired, memory_order_relaxed)) ? 512u : 0u;
 }
 
 // Submit 1 async ANE evaluation for layer slot, returning sequence value (0 on failure -> fallback GPU).

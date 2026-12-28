@@ -6,6 +6,7 @@
 #include "sam_draft.h"
 #include "vision.h"
 #include "ane_offload.h"
+#include "prefix_disk_cache.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,11 +24,11 @@ static inline void malm_ensure_interactive_qos(void) {
     }
 }
 
-#define MALM_MAX_BATCH  512u
+#define MALM_MAX_BATCH  1024u
 #define MALM_MAX_SPEC_M 8u
 #define MALM_QSA_TOP_BLOCKS 512u
 #define MALM_QSA_MAX_SEL 2056u
-#define MALM_IDX_RAW_RING 1024u
+#define MALM_IDX_RAW_RING 2048u
 #define MALM_DRAFT_VOCAB_BASE      81920u
 #define MALM_DRAFT_VOCAB_SPEC_BASE 248040u
 #define MALM_DRAFT_VOCAB_SPEC_CNT  128u
@@ -101,49 +102,19 @@ typedef struct {
 } MalmTreePath;
 
 typedef struct {
+    uint32_t B;
+    uint32_t pos0;
+    uint32_t n_splits;
+    uint32_t flags;
+    uint32_t tail_mask[8];
+} MalmSharedVerifyParams;
+
+typedef struct {
     uint32_t n_tools;
     MalmToolJumpTool tools[MALM_TJ_MAX_TOOLS];
 } MalmToolJumpSchema;
 
-typedef struct {
-    uint32_t *tokens;
-    uint32_t  len;
-    uint32_t  cap;             // Allocated token capacity (rounded up to 256-token chunks)
-    uint32_t  mtp_ready;
-    uint32_t  is_sys_anchor;
-    int32_t   rope_pos_delta;
-    uint64_t  img_sig;
-    uint64_t  last_used;
-    size_t    bytes_used;
-    int32_t   engram[2];
-    void     *gdn_S;
-    void     *gdn_cstate;
-    void     *ple_hist;
-    void     *mtp_h_pending;
-    void     *K_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *V_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *K_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *V_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *mtp_K_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *mtp_V_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *mtp_K_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *mtp_V_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *idx_k_raw;       // 11 * 3 * 512 B fixed (trailing unpooled block, max 3 tokens/layer)
-    void     *idx_k_pool[11];  // each (cap >> 2) * 256 B (FP16)
-    // Sprint O: DSpine2-b8 trunk tap snapshot (~136 KiB when active, NULL otherwise)
-    uint32_t  dsp_taps_valid;
-    uint32_t  dsp_bnd_valid;
-    void     *dsp_h_prev;
-    void     *dsp_aux_prev;
-    void     *dsp_bnd_x;
-    void     *dsp_sel_pos;
-    void     *dsp_sel_len;
-    // Sprint Q3: DFlash2 sliding KV ring snapshot (10 MiB when active, NULL otherwise)
-    uint32_t  df_valid;
-    uint32_t  df_ring_len;
-    void     *df_K_ring;
-    void     *df_V_ring;
-} MalmPrefixSlot;
+typedef MalmPrefixSnapshot MalmPrefixSlot;
 
 typedef struct {
     id<MTLDevice> __unsafe_unretained device;
@@ -696,45 +667,41 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_gdn_conv1d_adv_all30;
     id<MTLComputePipelineState> p_gdn_recur_tree_bf16;
     id<MTLComputePipelineState> p_qsa_qknorm_rope_tree;
+    id<MTLComputePipelineState> p_qsa_qknorm_rope_tree_q8;
     id<MTLComputePipelineState> p_qsa_attn_tree_causal;
+    id<MTLComputePipelineState> p_qsa_attn_tree_causal_q8;
     id<MTLComputePipelineState> p_qsa_attn_tree_sparse;
     id<MTLComputePipelineState> p_spec_compact_tree;
+    id<MTLComputePipelineState> p_spec_compact_tree_q8;
+
+    // Sprint S: 128K GPU Top-512, Shared-KV Speculative Verify, Exact MMA Sparse Prefill, NVMe Prefix Cache
+    id<MTLComputePipelineState> p_qsa_attn_tree_sparse_gqa8;
+    id<MTLComputePipelineState> p_qsa_attn_tree_sparse_gqa8_sk;
+    id<MTLComputePipelineState> p_qsa_attn_tree_sparse_gqa8_q8;
+    id<MTLComputePipelineState> p_qsa_attn_tree_sparse_gqa8_sk_q8;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_verify_sh;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_verify_sh_sk;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_verify_sh_q8;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_verify_sh_sk_q8;
+    id<MTLComputePipelineState> p_qsa_idx_union_verify;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_mma;
+    id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_mma_q8;
+    uint32_t                    env_prefill_chunk;
+    uint32_t                    env_verify_shared_mode; // 0 = exact union (default), 1 = off, 2 = anchor
+    MalmDiskCache              *disk_cache;
 }
 @end
 
 static void free_prefix_slot(MalmPrefixSlot *s) {
-    if (!s) return;
-    free(s->tokens);
-    free(s->gdn_S);
-    free(s->gdn_cstate);
-    free(s->ple_hist);
-    free(s->mtp_h_pending);
-    for (uint32_t l = 0; l < 10u; ++l) {
-        free(s->K_cache[l]);
-        free(s->V_cache[l]);
-        free(s->K_scales[l]);
-        free(s->V_scales[l]);
-    }
-    free(s->mtp_K_cache);
-    free(s->mtp_V_cache);
-    free(s->mtp_K_scales);
-    free(s->mtp_V_scales);
-    free(s->idx_k_raw);
-    for (uint32_t l = 0; l < 11u; ++l) {
-        free(s->idx_k_pool[l]);
-    }
-    free(s->dsp_h_prev);
-    free(s->dsp_aux_prev);
-    free(s->dsp_bnd_x);
-    free(s->dsp_sel_pos);
-    free(s->dsp_sel_len);
-    free(s->df_K_ring);
-    free(s->df_V_ring);
-    memset(s, 0, sizeof(*s));
+    malm_prefix_snapshot_free(s);
 }
 
 @implementation MalmQwen4Engine
 - (void)dealloc {
+    if (disk_cache) {
+        malm_disk_cache_free(disk_cache);
+        disk_cache = NULL;
+    }
     malm_ane_destroy(&ane);
     if (@available(macOS 15.0, *)) {
         if (engine_rset) {
@@ -1522,21 +1489,41 @@ static void encode_qsa_qknorm_rope_kvstore(
     const uint32_t use_mrope = ((e->mrope_active || e->rope_pos_delta != 0) &&
                                 e->p_qsa_qknorm_rope_mrope_b != nil &&
                                 e->p_qsa_qknorm_rope_mrope_b_q8 != nil) ? 1u : 0u;
-    if (e->tree_verify_active && !e->kv_q8 && !use_mrope && e->p_qsa_qknorm_rope_tree) {
-        [enc setComputePipelineState:e->p_qsa_qknorm_rope_tree];
-        [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
-        [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
-        [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
-        [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
-        [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
-        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
-        [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
-        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
-        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
-        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
-        return;
+    if (e->tree_verify_active && !use_mrope) {
+        if (e->kv_q8 && e->p_qsa_qknorm_rope_tree_q8) {
+            [enc setComputePipelineState:e->p_qsa_qknorm_rope_tree_q8];
+            [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+            [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+            [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+            [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+            [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:9];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:10];
+            [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
+        if (!e->kv_q8 && e->p_qsa_qknorm_rope_tree) {
+            [enc setComputePipelineState:e->p_qsa_qknorm_rope_tree];
+            [enc setBuffer:e->b_Q_full offset:0 atIndex:0];
+            [enc setBuffer:e->b_K_raw  offset:0 atIndex:1];
+            [enc setBuffer:e->b_V_raw  offset:0 atIndex:2];
+            [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:3];
+            [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:4];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:5];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:6];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:7];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:8];
+            [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
     }
     if (use_mrope) {
         int32_t cfg[4] = { (int32_t)e->mrope_active, (int32_t)pos0 + e->rope_pos_delta, (int32_t)pos0, 0 };
@@ -1613,17 +1600,33 @@ static void encode_qsa_dense_attn_ex(
     uint32_t B
 ) {
     uint32_t max_seq = pos0 + B;
-    if (e->tree_verify_active && !e->kv_q8 && e->p_qsa_attn_tree_causal) {
-        [enc setComputePipelineState:e->p_qsa_attn_tree_causal];
-        [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
-        [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
-        [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
-        [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
-        [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
-        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        enc_barrier(enc);
-        return;
+    if (e->tree_verify_active) {
+        if (e->kv_q8 && e->p_qsa_attn_tree_causal_q8) {
+            [enc setComputePipelineState:e->p_qsa_attn_tree_causal_q8];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            [enc setBuffer:K_scales    offset:sc_layer_off atIndex:4];
+            [enc setBuffer:V_scales    offset:sc_layer_off atIndex:5];
+            [enc setBuffer:e->b_attn_o offset:0 atIndex:6];
+            [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
+        if (!e->kv_q8 && e->p_qsa_attn_tree_causal) {
+            [enc setComputePipelineState:e->p_qsa_attn_tree_causal];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            [enc setBuffer:e->b_attn_o offset:0 atIndex:4];
+            [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
     }
     uint32_t n_splits = qsa_gqa8_splitk_count(B, max_seq);
     if (e->kv_q8) {
@@ -1820,10 +1823,15 @@ static void run_qsa_sparse_attention_sync_ex(
         enc = *enc_io;
     }
 
-    // Sprint L/M Fast Path: 100% GPU-resident Top-512 selection + GQA-8 Shared-KV FlashAttention (ZERO GPU->CPU drain!)
-    id<MTLComputePipelineState> p_sp_b  = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_b_q8  : e->p_qsa_attn_sparse_gqa8_b;
-    id<MTLComputePipelineState> p_sp_sk = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_sk_q8 : e->p_qsa_attn_sparse_gqa8_sk;
-    if (n_vis_max <= 8192u && e->p_qsa_idx_topk512 && p_sp_b && p_sp_sk && e->p_qsa_attn_splitk_red) {
+    // Sprint L/M/S Fast Path: 100% GPU-resident Top-512 selection (up to 128K+ ctx!) +
+    // Shared-KV Speculative Verify / Tree GQA-8 Split-K / Exact GQA-8 MMA Sparse Prefill (ZERO GPU->CPU drain!)
+    id<MTLComputePipelineState> p_sp_b    = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_b_q8        : e->p_qsa_attn_sparse_gqa8_b;
+    id<MTLComputePipelineState> p_sp_sk   = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_sk_q8       : e->p_qsa_attn_sparse_gqa8_sk;
+    id<MTLComputePipelineState> p_tree_b  = e->kv_q8 ? e->p_qsa_attn_tree_sparse_gqa8_q8     : e->p_qsa_attn_tree_sparse_gqa8;
+    id<MTLComputePipelineState> p_tree_sk = e->kv_q8 ? e->p_qsa_attn_tree_sparse_gqa8_sk_q8  : e->p_qsa_attn_tree_sparse_gqa8_sk;
+    id<MTLComputePipelineState> p_ver_sk  = e->kv_q8 ? e->p_qsa_attn_sparse_verify_sh_sk_q8  : e->p_qsa_attn_sparse_verify_sh_sk;
+    id<MTLComputePipelineState> p_mma     = e->kv_q8 ? e->p_qsa_attn_sparse_gqa8_mma_q8      : e->p_qsa_attn_sparse_gqa8_mma;
+    if (e->p_qsa_idx_topk512 && p_sp_b && p_sp_sk && e->p_qsa_attn_splitk_red) {
         [enc setComputePipelineState:e->p_qsa_idx_topk512];
         [enc setBuffer:e->b_idx_scores  offset:0 atIndex:0];
         [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:1];
@@ -1832,17 +1840,223 @@ static void run_qsa_sparse_attention_sync_ex(
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_barrier(enc);
 
-        if (e->tree_verify_active && !e->kv_q8 && e->p_qsa_attn_tree_sparse) {
-            [enc setComputePipelineState:e->p_qsa_attn_tree_sparse];
-            [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
-            [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
-            [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
-            [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
-            [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
-            [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
-            [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
-            [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // Scratch sub-ranges inside b_idx_sel_pos (valid whenever B <= 8; zero extra Metal RAM!)
+        const uint64_t u_pos_off  = 8ULL  * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        const uint64_t u_mask_off = 16ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        const uint64_t u_len_off  = 20ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        const uint32_t sh_mode    = e->env_verify_shared_mode; // 0 = exact union, 1 = off, 2 = anchor
+        const uint32_t use_union  = (sh_mode == 0u) ? 1u : 0u;
+        const uint32_t can_shared = (B >= 4u && B <= 8u && sh_mode != 1u && p_ver_sk != nil &&
+                                     (!use_union || (pos0 <= 65536u && e->p_qsa_idx_union_verify != nil))) ? 1u : 0u;
+
+        if (e->tree_verify_active) {
+            if (can_shared) {
+                if (use_union) {
+                    uint32_t uparams[4] = { B, pos0, 0u, 0u };
+                    [enc setComputePipelineState:e->p_qsa_idx_union_verify];
+                    [enc setBuffer:e->b_idx_sel_pos offset:0          atIndex:0];
+                    [enc setBuffer:e->b_idx_sel_len offset:0          atIndex:1];
+                    [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:2];
+                    [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:3];
+                    [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:4];
+                    [enc setBytes:uparams length:sizeof(uparams) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc_barrier(enc);
+                }
+                const uint32_t n_splits = 16u;
+                MalmSharedVerifyParams svp;
+                memset(&svp, 0, sizeof(svp));
+                svp.B        = B;
+                svp.pos0     = pos0;
+                svp.n_splits = n_splits;
+                svp.flags    = use_union ? 3u : 2u;
+                memcpy(svp.tail_mask, e->spec_tree_meta.anc_mask, sizeof(svp.tail_mask));
+
+                [enc setComputePipelineState:p_ver_sk];
+                [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
+                [enc setBuffer:K_cache    offset:kv_layer_off atIndex:1];
+                [enc setBuffer:V_cache    offset:kv_layer_off atIndex:2];
+                if (e->kv_q8) {
+                    [enc setBuffer:K_scales offset:sc_layer_off atIndex:3];
+                    [enc setBuffer:V_scales offset:sc_layer_off atIndex:4];
+                    [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_pos_off : 0ULL) atIndex:5];
+                    [enc setBuffer:(use_union ? e->b_idx_sel_pos : e->b_idx_sel_len) offset:(use_union ? u_len_off : 0ULL) atIndex:6];
+                    [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_mask_off : 0ULL) atIndex:7];
+                    [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:8];
+                    [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:9];
+                    [enc setBytes:&svp length:sizeof(svp) atIndex:10];
+                } else {
+                    [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_pos_off : 0ULL) atIndex:3];
+                    [enc setBuffer:(use_union ? e->b_idx_sel_pos : e->b_idx_sel_len) offset:(use_union ? u_len_off : 0ULL) atIndex:4];
+                    [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_mask_off : 0ULL) atIndex:5];
+                    [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:6];
+                    [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:7];
+                    [enc setBytes:&svp length:sizeof(svp) atIndex:8];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(2, 1, n_splits) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                enc_barrier(enc);
+
+                [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+                [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+                [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+                [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+                [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                enc_barrier(enc);
+                return;
+            }
+            if (p_tree_sk && p_tree_b) {
+                uint32_t n_splits = qsa_gqa8_splitk_count(B, pos0 + B);
+                if (n_splits) {
+                    [enc setComputePipelineState:p_tree_sk];
+                    [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
+                    [enc setBuffer:K_cache    offset:kv_layer_off atIndex:1];
+                    [enc setBuffer:V_cache    offset:kv_layer_off atIndex:2];
+                    if (e->kv_q8) {
+                        [enc setBuffer:K_scales          offset:sc_layer_off atIndex:3];
+                        [enc setBuffer:V_scales          offset:sc_layer_off atIndex:4];
+                        [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:5];
+                        [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:6];
+                        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:7];
+                        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:8];
+                        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:9];
+                        [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:10];
+                    } else {
+                        [enc setBuffer:e->b_idx_sel_pos  offset:0 atIndex:3];
+                        [enc setBuffer:e->b_idx_sel_len  offset:0 atIndex:4];
+                        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:5];
+                        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
+                        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:7];
+                        [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:8];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc_barrier(enc);
+
+                    [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+                    [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+                    [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+                    [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+                    [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+                    [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    enc_barrier(enc);
+                } else {
+                    [enc setComputePipelineState:p_tree_b];
+                    [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+                    [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+                    [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+                    [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+                    if (e->kv_q8) {
+                        [enc setBuffer:K_scales         offset:sc_layer_off atIndex:4];
+                        [enc setBuffer:V_scales         offset:sc_layer_off atIndex:5];
+                        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6];
+                        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+                        [enc setBuffer:e->b_attn_o      offset:0 atIndex:8];
+                        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:9];
+                    } else {
+                        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+                        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+                        [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+                        [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:7];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    enc_barrier(enc);
+                }
+                return;
+            }
+            if (!e->kv_q8 && e->p_qsa_attn_tree_sparse) {
+                [enc setComputePipelineState:e->p_qsa_attn_tree_sparse];
+                [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
+                [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
+                [enc setBuffer:K_cache          offset:kv_layer_off atIndex:2];
+                [enc setBuffer:V_cache          offset:kv_layer_off atIndex:3];
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+                [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+                [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                enc_barrier(enc);
+                return;
+            }
+        }
+
+        // Causal Speculative Verify Shared-KV Multi-Row MMA (B = 4..8, 1 KV pass across all B rows!)
+        if (!e->tree_verify_active && can_shared) {
+            if (use_union) {
+                uint32_t uparams[4] = { B, pos0, 1u, 0u };
+                [enc setComputePipelineState:e->p_qsa_idx_union_verify];
+                [enc setBuffer:e->b_idx_sel_pos offset:0          atIndex:0];
+                [enc setBuffer:e->b_idx_sel_len offset:0          atIndex:1];
+                [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:2];
+                [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:3];
+                [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:4];
+                [enc setBytes:uparams length:sizeof(uparams) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                enc_barrier(enc);
+            }
+            const uint32_t n_splits = 16u;
+            MalmSharedVerifyParams svp;
+            memset(&svp, 0, sizeof(svp));
+            svp.B        = B;
+            svp.pos0     = pos0;
+            svp.n_splits = n_splits;
+            svp.flags    = use_union ? 5u : 0u;
+
+            [enc setComputePipelineState:p_ver_sk];
+            [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
+            [enc setBuffer:K_cache    offset:kv_layer_off atIndex:1];
+            [enc setBuffer:V_cache    offset:kv_layer_off atIndex:2];
+            if (e->kv_q8) {
+                [enc setBuffer:K_scales offset:sc_layer_off atIndex:3];
+                [enc setBuffer:V_scales offset:sc_layer_off atIndex:4];
+                [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_pos_off : 0ULL) atIndex:5];
+                [enc setBuffer:(use_union ? e->b_idx_sel_pos : e->b_idx_sel_len) offset:(use_union ? u_len_off : 0ULL) atIndex:6];
+                [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_mask_off : 0ULL) atIndex:7];
+                [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:8];
+                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:9];
+                [enc setBytes:&svp length:sizeof(svp) atIndex:10];
+            } else {
+                [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_pos_off : 0ULL) atIndex:3];
+                [enc setBuffer:(use_union ? e->b_idx_sel_pos : e->b_idx_sel_len) offset:(use_union ? u_len_off : 0ULL) atIndex:4];
+                [enc setBuffer:e->b_idx_sel_pos offset:(use_union ? u_mask_off : 0ULL) atIndex:5];
+                [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:6];
+                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:7];
+                [enc setBytes:&svp length:sizeof(svp) atIndex:8];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(2, 1, n_splits) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+            [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+            [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            enc_barrier(enc);
+            return;
+        }
+
+        // Drop-in 100% Exact GQA-8 MMA Sparse Prefill Attention (B > 8, 2.6-2.7x faster, 0 B extra scratch!)
+        if (!e->tree_verify_active && B > 8u && p_mma) {
+            [enc setComputePipelineState:p_mma];
+            [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
+            [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
+            [enc setBuffer:K_cache     offset:kv_layer_off atIndex:2];
+            [enc setBuffer:V_cache     offset:kv_layer_off atIndex:3];
+            if (e->kv_q8) {
+                [enc setBuffer:K_scales         offset:sc_layer_off atIndex:4];
+                [enc setBuffer:V_scales         offset:sc_layer_off atIndex:5];
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+                [enc setBuffer:e->b_attn_o      offset:0 atIndex:8];
+            } else {
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
+                [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             enc_barrier(enc);
             return;
         }
@@ -2295,25 +2509,33 @@ uint64_t malm_qwen4_create(
             @"ane_stage_x_f32_to_f16_T", @"ane_stage_w_q5k_to_f16", @"ane_stage_w_q8_0_qsa_g_to_f16",
             @"gdn_conv1d_silu_par_s8192", @"gdn_conv1d_tail_s8192", @"gdn_rmsnorm_sigmoid_gate_ane_batch", @"ane_y_f16_T_to_f32",
             @"ple_dilated_conv_inject_tree", @"ple_hist_advance_path", @"gdn_conv1d_silu_tree", @"gdn_conv1d_advance_path_all30",
-            @"gdn_recurrence_tree_bf16", @"qsa_qknorm_rope_kvstore_tree", @"qsa_attn_tree_causal", @"qsa_attn_tree_sparse",
-            @"spec_compact_tree_state",
+            @"gdn_recurrence_tree_bf16", @"qsa_qknorm_rope_kvstore_tree", @"qsa_qknorm_rope_kvstore_tree_q8",
+            @"qsa_attn_tree_causal", @"qsa_attn_tree_causal_q8", @"qsa_attn_tree_sparse",
+            @"spec_compact_tree_state", @"spec_compact_tree_state_q8",
             @"moe_reduce_top8_batch", @"zero_f32_buf",
             @"argmax_vocab_stage1_batch", @"argmax_vocab_stage2_batch", @"mtp_embed_hnorm_concat", @"mtp_embed_hnorm_concat_batch",
             @"moe_fused_gate_up_swiglu_q5_k", @"moe_down_sum_q5_k", @"repack_q6k_to_q4_0_shortlist", @"gemv_q4_0_soa",
             @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_indexer_score_blocks_mma", @"qsa_attn_sparse_batch",
-            @"qsa_indexer_topk512_select", @"qsa_attn_sparse_gqa8_batch", @"qsa_attn_sparse_gqa8_splitk",
+            @"qsa_indexer_topk512_v2", @"qsa_attn_sparse_gqa8_batch", @"qsa_attn_sparse_gqa8_splitk",
             @"qsa_attn_causal_gqa8_batch", @"qsa_attn_causal_gqa8_splitk", @"qsa_attn_splitk_reduce",
-            // Sprint M: Q8_0 Quantized QSA KV pipelines
+            // Sprint M/S: Q8_0_v2 Quantized QSA KV pipelines
             @"qsa_qknorm_rope_kvstore_q8", @"qsa_qknorm_rope_kvstore_batch_q8",
             @"qsa_attn_decode_dense_q8", @"qsa_attn_batch_causal_q8", @"qsa_attn_sparse_batch_q8",
-            @"qsa_attn_sparse_gqa8_batch_q8", @"qsa_attn_sparse_gqa8_splitk_q8",
-            @"qsa_attn_causal_gqa8_batch_q8", @"qsa_attn_causal_gqa8_splitk_q8",
+            @"qsa_attn_sparse_gqa8_batch_q8_v2", @"qsa_attn_sparse_gqa8_splitk_q8_v2",
+            @"qsa_attn_causal_gqa8_batch_q8_v2", @"qsa_attn_causal_gqa8_splitk_q8_v2",
             // Sprint M: 64-TG cooperative fused MoE router pipelines
             @"moe_router_gemv_topk8_batch", @"moe_router_gemv_topk8_bf16_batch", @"moe_router_gemv_topk8_q8_0_batch",
             // Sprint M: Certified Two-Stage Exact 248K LM Head pipelines
             @"repack_q6k_to_q4_0_full", @"gemm_q4_0_soa_b3", @"gemm_q4_0_soa_sg8",
             @"cert_lm_xnorm_reset", @"cert_lm_lb_top4_exact", @"cert_lm_collect_survivors",
-            @"cert_lm_prep_indirect", @"cert_lm_q6k_survivors", @"cert_lm_q6k_fallback", @"cert_lm_final_argmax"
+            @"cert_lm_prep_indirect", @"cert_lm_q6k_survivors", @"cert_lm_q6k_fallback", @"cert_lm_final_argmax",
+            // Sprint S: Speculative Verify + Exact GQA-8 MMA Sparse Prefill pipelines
+            @"qsa_attn_tree_sparse_gqa8", @"qsa_attn_tree_sparse_gqa8_sk",
+            @"qsa_attn_tree_sparse_gqa8_q8", @"qsa_attn_tree_sparse_gqa8_sk_q8",
+            @"qsa_attn_sparse_gqa8_verify_shared", @"qsa_attn_sparse_gqa8_verify_shared_sk",
+            @"qsa_attn_sparse_gqa8_verify_shared_q8", @"qsa_attn_sparse_gqa8_verify_shared_sk_q8",
+            @"qsa_indexer_union_topk512_verify",
+            @"qsa_attn_sparse_gqa8_mma", @"qsa_attn_sparse_gqa8_mma_q8"
         ];
         NSUInteger nPsos = psoNames.count;
         NSArray *psos = malm_build_psos_with_archive(e->device, lib, lib_hash, psoNames, NULL, NULL);
@@ -2418,9 +2640,12 @@ uint64_t malm_qwen4_create(
         e->p_gdn_conv1d_adv_all30    = NEXT_PSO();
         e->p_gdn_recur_tree_bf16     = NEXT_PSO();
         e->p_qsa_qknorm_rope_tree    = NEXT_PSO();
+        e->p_qsa_qknorm_rope_tree_q8 = NEXT_PSO();
         e->p_qsa_attn_tree_causal    = NEXT_PSO();
+        e->p_qsa_attn_tree_causal_q8 = NEXT_PSO();
         e->p_qsa_attn_tree_sparse    = NEXT_PSO();
         e->p_spec_compact_tree       = NEXT_PSO();
+        e->p_spec_compact_tree_q8    = NEXT_PSO();
         e->p_moe_reduce_top8_b       = NEXT_PSO();
         e->p_zero_f32              = NEXT_PSO();
         e->p_argmax1_b             = NEXT_PSO();
@@ -2464,6 +2689,17 @@ uint64_t malm_qwen4_create(
         e->p_cert_q6k_surv              = NEXT_PSO();
         e->p_cert_q6k_fall              = NEXT_PSO();
         e->p_cert_final_arg             = NEXT_PSO();
+        e->p_qsa_attn_tree_sparse_gqa8       = NEXT_PSO();
+        e->p_qsa_attn_tree_sparse_gqa8_sk    = NEXT_PSO();
+        e->p_qsa_attn_tree_sparse_gqa8_q8    = NEXT_PSO();
+        e->p_qsa_attn_tree_sparse_gqa8_sk_q8 = NEXT_PSO();
+        e->p_qsa_attn_sparse_verify_sh       = NEXT_PSO();
+        e->p_qsa_attn_sparse_verify_sh_sk    = NEXT_PSO();
+        e->p_qsa_attn_sparse_verify_sh_q8    = NEXT_PSO();
+        e->p_qsa_attn_sparse_verify_sh_sk_q8 = NEXT_PSO();
+        e->p_qsa_idx_union_verify            = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_mma        = NEXT_PSO();
+        e->p_qsa_attn_sparse_gqa8_mma_q8     = NEXT_PSO();
         #undef NEXT_PSO
         if (pso_idx != nPsos) {
             fprintf(stderr, "malm_qwen4: PSO table mismatch (%lu != %lu)\n",
@@ -2473,7 +2709,16 @@ uint64_t malm_qwen4_create(
 
         const char *env_kv_q8   = getenv("MALM_KV_Q8");
         const char *env_kv_fp16 = getenv("MALM_KV_FP16");
-        uint32_t want_q8 = (env_kv_q8 && atoi(env_kv_q8) != 0) && !(env_kv_fp16 && atoi(env_kv_fp16) != 0);
+        uint32_t want_q8 = 0u;
+        if (env_kv_fp16 && atoi(env_kv_fp16) != 0) {
+            want_q8 = 0u;
+        } else if (env_kv_q8 != NULL) {
+            want_q8 = (atoi(env_kv_q8) != 0) ? 1u : 0u;
+        } else if (e->max_ctx >= 24576u) {
+            // Auto-enable Q8_0_v2 KV at >=24K ctx: saves 248-660 MiB (keeps 24K-64K under 21.8 GiB Metal cap)
+            // with cos_sim >= 0.99995 and faster 32K prefill; override via MALM_KV_FP16=1 or MALM_KV_Q8=0.
+            want_q8 = 1u;
+        }
         e->kv_q8 = (want_q8 &&
             e->p_qsa_qknorm_rope_q8 && e->p_qsa_qknorm_rope_b_q8 &&
             e->p_qsa_attn_dense_q8 && e->p_qsa_attn_causal_b_q8 && e->p_qsa_attn_sparse_b_q8 &&
@@ -2502,6 +2747,20 @@ uint64_t malm_qwen4_create(
         e->env_debug        = getenv("MALM_DEBUG") ? 1u : 0u;
         const char *env_tree = getenv("MALM_DF2_TREE");
         e->env_df2_tree     = (!env_tree || atoi(env_tree) != 0) ? 1u : 0u;
+        const char *env_pchunk = getenv("MALM_PREFILL_CHUNK");
+        uint32_t pchunk = (env_pchunk && atoi(env_pchunk) > 0) ? (uint32_t)atoi(env_pchunk) : MALM_MAX_BATCH;
+        if (pchunk > MALM_MAX_BATCH) pchunk = MALM_MAX_BATCH;
+        e->env_prefill_chunk = pchunk;
+        const char *env_vsh = getenv("MALM_VERIFY_SHARED");
+        if (!env_vsh || strcmp(env_vsh, "1") == 0 || strcmp(env_vsh, "union") == 0) {
+            e->env_verify_shared_mode = 0u; // exact union (lossless default)
+        } else if (strcmp(env_vsh, "0") == 0 || strcmp(env_vsh, "off") == 0) {
+            e->env_verify_shared_mode = 1u; // off
+        } else if (strcmp(env_vsh, "2") == 0 || strcmp(env_vsh, "anchor") == 0) {
+            e->env_verify_shared_mode = 2u; // anchor
+        } else {
+            e->env_verify_shared_mode = 0u;
+        }
         malm_ane_init(&e->ane, e->device);
 
         size_t MB = (size_t)MALM_MAX_BATCH;
@@ -2626,6 +2885,28 @@ uint64_t malm_qwen4_create(
         memset(e->prefix_slots, 0, sizeof(e->prefix_slots));
         e->prefix_lru_tick = 0;
         e->prefix_cache_bytes = 0;
+
+        // Sprint S: Crash-safe NVMe persistent prefix cache (header-only startup scan, F_NOCACHE, XXH64)
+        {
+            uint64_t slab_sizes[16] = {0};
+            for (uint64_t si = 0; si < e->n_slabs; ++si) {
+                slab_sizes[si] = (uint64_t)e->slabs[si].length;
+            }
+            struct stat s2st;
+            uint64_t s2_size = (stat(s2path, &s2st) == 0) ? (uint64_t)s2st.st_size : 0ULL;
+            MalmDiskCacheCompat dc_compat;
+            memset(&dc_compat, 0, sizeof(dc_compat));
+            dc_compat.model_fingerprint = malm_disk_cache_compute_model_fingerprint(
+                slab_sizes, e->n_slabs, e->refs, sizeof(e->refs), shard2_data_offset, s2_size
+            );
+            dc_compat.kv_q8       = e->kv_q8;
+            dc_compat.gdn_bf16    = e->gdn_bf16;
+            dc_compat.has_indexer = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
+            dc_compat.has_mtp     = e->has_mtp;
+            dc_compat.ctx_cap     = e->max_ctx;
+            e->disk_cache         = NULL;
+            (void)malm_disk_cache_init(&e->disk_cache, &dc_compat, NULL);
+        }
 
         // Build Certified Full-248K Q4_0 SoA Sketch (273.8 MiB) reused by BOTH exact greedy LM head
         // AND blk.40 draft shortlist (eliminates separate 94.5 MiB draft buffer -> +179 MiB net RAM,
@@ -5000,17 +5281,21 @@ uint32_t malm_qwen4_prefill_batch(
         uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !e->has_dflash2 && !mtp_env_disable) ? 1u : 0u;
         uint32_t total_end = pos0 + (uint32_t)n_tokens;
 
+        uint32_t max_chunk = (e->env_prefill_chunk > 0u) ? e->env_prefill_chunk : MALM_MAX_BATCH;
+        uint32_t ane_cap = malm_ane_active_max_batch(&e->ane);
+        if (ane_cap > 0u && max_chunk > ane_cap) max_chunk = ane_cap;
+
         uint64_t done = 0;
         uint64_t pending_engram_wait = 0ULL;
         while (done < n_tokens) {
-            uint32_t chunk = (uint32_t)((n_tokens - done > MALM_MAX_BATCH) ? MALM_MAX_BATCH : (n_tokens - done));
+            uint32_t chunk = (uint32_t)((n_tokens - done > max_chunk) ? max_chunk : (n_tokens - done));
             uint32_t is_last_chunk = (done + chunk == n_tokens) ? 1u : 0u;
             uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u
                                  : ((is_last_chunk && e->dsp_taps_enabled) ? 3u : 0u);
             uint32_t p0 = pos0 + (uint32_t)done;
 
             uint64_t rem_after = n_tokens - (done + chunk);
-            uint32_t next_chunk = (uint32_t)((rem_after > MALM_MAX_BATCH) ? MALM_MAX_BATCH : rem_after);
+            uint32_t next_chunk = (uint32_t)((rem_after > max_chunk) ? max_chunk : rem_after);
             const uint32_t *next_toks = (next_chunk > 0u) ? (tokens + done + chunk) : NULL;
             uint64_t next_engram_wait = 0ULL;
 
@@ -5111,6 +5396,11 @@ static void evict_slot(MalmQwen4Engine *e, uint32_t idx) {
     MalmPrefixSlot *s = &e->prefix_slots[idx];
     if (e->prefix_cache_bytes >= s->bytes_used) e->prefix_cache_bytes -= s->bytes_used;
     else e->prefix_cache_bytes = 0;
+    if (e->disk_cache && s->len >= 64u && s->tokens) {
+        // Zero-copy ownership transfer to NVMe async writer (also frees & zeroes *s on skip/error)
+        (void)malm_disk_cache_save_async_take(e->disk_cache, s);
+        return;
+    }
     free_prefix_slot(s);
 }
 
@@ -5214,7 +5504,10 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         if (s->len == len && s->img_sig == e->live_img_sig && s->rope_pos_delta == e->rope_pos_delta &&
             s->tokens && memcmp(s->tokens, e->live_tokens, (size_t)len * sizeof(uint32_t)) == 0) {
             s->last_used = ++e->prefix_lru_tick;
-            if (is_sys_anchor) s->is_sys_anchor = 1u;
+            if (is_sys_anchor && !s->is_sys_anchor) {
+                s->is_sys_anchor = 1u;
+                if (e->disk_cache) (void)malm_disk_cache_save_async(e->disk_cache, s);
+            }
             return;
         }
     }
@@ -5367,10 +5660,13 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         dst->len       = len;
         dst->mtp_ready = e->mtp_ready;
         if (e->dsp_taps_enabled) dspine2_prefix_slot_save(e, dst);
-    if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
+        if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
         dst->last_used = ++e->prefix_lru_tick;
         e->prefix_delta_saves++;
         e->prefix_kv_bytes_copied += copied_kv;
+        if (e->disk_cache && (dst->is_sys_anchor || dst->len >= 2048u)) {
+            (void)malm_disk_cache_save_async(e->disk_cache, dst);
+        }
         return;
     }
 
@@ -5421,7 +5717,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         }
     }
     if (ok && has_idx) {
-        dst->idx_k_raw = malloc(11ULL * raw_slot_s);
+        dst->idx_k_raw = calloc(1u, 11ULL * raw_slot_s);
         if (!dst->idx_k_raw) ok = 0;
         for (uint32_t l = 0; ok && l < 11u; ++l) {
             dst->idx_k_pool[l] = malloc(idx_pl_cap_1l);
@@ -5496,6 +5792,13 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     dst->bytes_used    = need_bytes;
     e->prefix_cache_bytes += need_bytes;
     e->prefix_kv_bytes_copied += copied_kv;
+    if (e->disk_cache && (dst->is_sys_anchor || dst->len >= 2048u)) {
+        int drc = malm_disk_cache_save_async(e->disk_cache, dst);
+        if (getenv("MALM_PREFIX_DEBUG")) {
+            fprintf(stderr, "[PREFIX] disk_save_async len=%u anchor=%u df=%u rc=%d\n",
+                    dst->len, dst->is_sys_anchor, dst->df_valid, drc);
+        }
+    }
 }
 
 static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
@@ -5581,7 +5884,8 @@ uint32_t malm_qwen4_prefill_cached_ex(
         uint32_t allow_cache = !(env_nocache && atoi(env_nocache) != 0);
 
         // 1. Check live GPU state first (0 ms copy!)
-        uint32_t live_draft_ok = e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready);
+        uint32_t live_draft_ok = e->has_dflash2 ? 1u : (e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready));
+        uint32_t disk_hit = 0u;
         if (allow_cache &&
             e->live_len > 0u &&
             e->live_img_sig == 0u &&
@@ -5600,7 +5904,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             if (allow_cache) {
                 for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                     MalmPrefixSlot *s = &e->prefix_slots[i];
-                    uint32_t slot_draft_ok = e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready);
+                    uint32_t slot_draft_ok = e->has_dflash2 ? 1u : (e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready));
                     if (s->len > best_len && s->img_sig == 0u && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
                         slot_draft_ok && s->tokens &&
                         memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -5625,6 +5929,44 @@ uint32_t malm_qwen4_prefill_cached_ex(
                     save_live_to_prefix_cache(e, 0u, best_slot);
                 }
             }
+            // 3B. Check NVMe persistent prefix cache if it has a longer match than RAM!
+            if (allow_cache && e->disk_cache && n_tokens > 64u) {
+                uint32_t max_match = (uint32_t)(n_tokens - 1u);
+                if (max_match >= e->max_ctx) max_match = e->max_ctx - 1u;
+                uint32_t req_mtp = (!e->has_dspine2 && !e->has_dflash2 && e->has_mtp) ? 1u : 0u;
+                uint32_t req_dsp = e->has_dspine2 ? 1u : 0u;
+                MalmDiskCacheMatch dm;
+                if (max_match > best_len &&
+                    malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
+                                                 max_match, 0ULL, req_mtp, req_dsp, &dm) &&
+                    dm.n_tokens > best_len && dm.n_tokens < e->max_ctx) {
+                    MalmPrefixSnapshot loaded;
+                    memset(&loaded, 0, sizeof(loaded));
+                    if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
+                                                         max_match, 0ULL, req_mtp, req_dsp, &loaded) == MALM_DISK_CACHE_OK &&
+                        loaded.len > best_len && loaded.len < e->max_ctx) {
+                        size_t max_bytes = MALM_PREFIX_MAX_BYTES;
+                        const char *env_mb = getenv("MALM_CACHE_MAX_MB");
+                        if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
+                        int32_t vic = find_lru_victim_slot(e, 1u, -1);
+                        if (vic < 0) vic = find_lru_victim_slot(e, 0u, -1);
+                        if (vic >= 0) {
+                            evict_slot(e, (uint32_t)vic);
+                            prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1);
+                            e->prefix_slots[vic] = loaded;
+                            e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                            e->prefix_cache_bytes += loaded.bytes_used;
+                            best_slot = vic;
+                            best_len  = loaded.len;
+                            disk_hit  = 1u;
+                        } else {
+                            malm_prefix_snapshot_free(&loaded);
+                        }
+                    } else {
+                        malm_prefix_snapshot_free(&loaded);
+                    }
+                }
+            }
             if (best_slot >= 0) {
                 restore_prefix_slot(e, (uint32_t)best_slot);
                 start_pos = best_len;
@@ -5637,9 +5979,9 @@ uint32_t malm_qwen4_prefill_cached_ex(
         }
 
         if (getenv("MALM_PREFIX_DEBUG")) {
-            fprintf(stderr, "[PREFIX] total=%llu cached=%u new=%llu sys=%u cache_mb=%.1f hits=%llu saved_tot=%llu\n",
+            fprintf(stderr, "[PREFIX] total=%llu cached=%u new=%llu sys=%u disk_hit=%u cache_mb=%.1f hits=%llu saved_tot=%llu\n",
                     (unsigned long long)n_tokens, start_pos, (unsigned long long)(n_tokens - start_pos),
-                    sys_prefix_len, (double)e->prefix_cache_bytes / (1024.0 * 1024.0),
+                    sys_prefix_len, disk_hit, (double)e->prefix_cache_bytes / (1024.0 * 1024.0),
                     (unsigned long long)e->prefix_hits, (unsigned long long)e->prefix_tokens_saved);
         }
 
@@ -5841,7 +6183,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t start_pos = 0u;
         const char *env_nocache = getenv("MALM_NO_PREFIX_CACHE");
         uint32_t allow_cache = !(env_nocache && atoi(env_nocache) != 0);
-        uint32_t live_draft_ok = e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready);
+        uint32_t live_draft_ok = e->has_dflash2 ? 1u : (e->has_dspine2 ? e->dsp_taps_ready : (!e->has_mtp || e->mtp_ready));
         int live_strad = 0;
         uint64_t live_want_sig = (allow_cache && e->live_len > 0u && e->live_len < cur_kv)
             ? compute_img_sig_upto(spans, icur, e->live_len, &live_strad) : 0u;
@@ -5864,7 +6206,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             if (allow_cache) {
                 for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                     MalmPrefixSlot *s = &e->prefix_slots[i];
-                    uint32_t slot_draft_ok = e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready);
+                    uint32_t slot_draft_ok = e->has_dflash2 ? 1u : (e->has_dspine2 ? s->dsp_taps_valid : (!e->has_mtp || s->mtp_ready));
                     if (s->len > best_len && s->len < cur_kv && s->len < e->max_ctx &&
                         slot_draft_ok && s->tokens &&
                         memcmp(s->tokens, exp_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -5888,6 +6230,52 @@ uint32_t malm_qwen4_prefill_multimodal(
                 }
                 if (!is_same_conv_think_strip) {
                     save_live_to_prefix_cache(e, 0u, best_slot);
+                }
+            }
+            // Check NVMe persistent prefix cache (matching full_img_sig or pre-image text anchor)
+            if (allow_cache && e->disk_cache && cur_kv > 64u) {
+                uint32_t max_match = cur_kv - 1u;
+                if (max_match >= e->max_ctx) max_match = e->max_ctx - 1u;
+                uint32_t req_mtp = (!e->has_dspine2 && !e->has_dflash2 && e->has_mtp) ? 1u : 0u;
+                uint32_t req_dsp = e->has_dspine2 ? 1u : 0u;
+                uint64_t cand_sigs[2] = { full_img_sig, 0ULL };
+                uint32_t cand_max[2]  = { max_match, (icur > 0u && spans[0].start_kv < max_match) ? spans[0].start_kv : max_match };
+                uint32_t n_cands = (full_img_sig != 0ULL) ? 2u : 1u;
+                for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+                    MalmDiskCacheMatch dm;
+                    if (cand_max[ci] > best_len &&
+                        malm_disk_cache_find_best_ex(e->disk_cache, exp_tokens, cur_kv,
+                                                     cand_max[ci], cand_sigs[ci], req_mtp, req_dsp, &dm) &&
+                        dm.n_tokens > best_len && dm.n_tokens < e->max_ctx) {
+                        int dstrad = 0;
+                        uint64_t want_sig = compute_img_sig_upto(spans, icur, dm.n_tokens, &dstrad);
+                        if (!dstrad && dm.img_sig == want_sig) {
+                            MalmPrefixSnapshot loaded;
+                            memset(&loaded, 0, sizeof(loaded));
+                            if (malm_disk_cache_find_and_load_ex(e->disk_cache, exp_tokens, cur_kv,
+                                                                 cand_max[ci], cand_sigs[ci], req_mtp, req_dsp, &loaded) == MALM_DISK_CACHE_OK &&
+                                loaded.len > best_len && loaded.len < e->max_ctx) {
+                                size_t max_bytes = MALM_PREFIX_MAX_BYTES;
+                                const char *env_mb = getenv("MALM_CACHE_MAX_MB");
+                                if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
+                                int32_t vic = find_lru_victim_slot(e, 1u, -1);
+                                if (vic < 0) vic = find_lru_victim_slot(e, 0u, -1);
+                                if (vic >= 0) {
+                                    evict_slot(e, (uint32_t)vic);
+                                    prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1);
+                                    e->prefix_slots[vic] = loaded;
+                                    e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                                    e->prefix_cache_bytes += loaded.bytes_used;
+                                    best_slot = vic;
+                                    best_len  = loaded.len;
+                                } else {
+                                    malm_prefix_snapshot_free(&loaded);
+                                }
+                            } else {
+                                malm_prefix_snapshot_free(&loaded);
+                            }
+                        }
+                    }
                 }
             }
             if (best_slot >= 0) {
@@ -5918,9 +6306,13 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t do_mtp = (e->has_mtp && !e->has_dspine2 && !e->has_dflash2 && !mtp_env_disable) ? 1u : 0u;
         uint32_t failed = 0u;
 
+        uint32_t mm_max_chunk = (e->env_prefill_chunk > 0u) ? e->env_prefill_chunk : MALM_MAX_BATCH;
+        uint32_t mm_ane_cap = malm_ane_active_max_batch(&e->ane);
+        if (mm_ane_cap > 0u && mm_max_chunk > mm_ane_cap) mm_max_chunk = mm_ane_cap;
+
         uint32_t pos = start_pos;
         while (pos < cur_kv) {
-            uint32_t chunk = (cur_kv - pos > MALM_MAX_BATCH) ? MALM_MAX_BATCH : (cur_kv - pos);
+            uint32_t chunk = (cur_kv - pos > mm_max_chunk) ? mm_max_chunk : (cur_kv - pos);
             uint32_t is_last_chunk = (pos + chunk == cur_kv) ? 1u : 0u;
             uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u
                                  : ((is_last_chunk && e->dsp_taps_enabled) ? 3u : 0u);
@@ -6297,8 +6689,11 @@ uint32_t malm_qwen4_spec_step(
         }
 
         // 3. Verify all M = K + 1 tokens (either Branching Tree when DFlash2 branched, OR fast straight chain!)
+        const uint32_t tree_kv_ok = (!e->kv_q8) ||
+            (e->p_qsa_qknorm_rope_tree_q8 != nil && e->p_qsa_attn_tree_causal_q8 != nil &&
+             e->p_qsa_attn_tree_sparse_gqa8_sk_q8 != nil && e->p_spec_compact_tree_q8 != nil);
         if (used_fast_draft == 4u && e->spec_tree.is_branched && !do_sample &&
-            e->gdn_bf16 && !e->kv_q8 && !e->mrope_active && e->p_gdn_recur_tree_bf16) {
+            e->gdn_bf16 && tree_kv_ok && !e->mrope_active && e->p_gdn_recur_tree_bf16) {
             MalmSpecTree tr = e->spec_tree;
             malm_engram_wait(e->engram);
             malm_engram_restore_state(e->engram, engram_ckpt);
@@ -6403,15 +6798,29 @@ uint32_t malm_qwen4_spec_step(
             [penc dispatchThreadgroups:MTLSizeMake(64, 30, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             if (need_compact) {
-                [penc setComputePipelineState:e->p_spec_compact_tree];
-                [penc setBuffer:e->b_K_cache             offset:0 atIndex:0];
-                [penc setBuffer:e->b_V_cache             offset:0 atIndex:1];
-                [penc setBuffer:e->b_idx_k_raw_cache     offset:0 atIndex:2];
-                [penc setBuffer:e->b_spec_qkv_conv_alt   offset:0 atIndex:3];
-                [penc setBuffer:e->b_spec_beta_alpha_alt offset:0 atIndex:4];
-                [penc setBuffer:e->b_df_tap              offset:0 atIndex:5];
-                [penc setBytes:&tp length:sizeof(tp) atIndex:6];
-                [penc dispatchThreadgroups:MTLSizeMake(50, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (e->kv_q8 && e->p_spec_compact_tree_q8) {
+                    [penc setComputePipelineState:e->p_spec_compact_tree_q8];
+                    [penc setBuffer:e->b_K_cache             offset:0 atIndex:0];
+                    [penc setBuffer:e->b_V_cache             offset:0 atIndex:1];
+                    [penc setBuffer:e->b_K_scales            offset:0 atIndex:2];
+                    [penc setBuffer:e->b_V_scales            offset:0 atIndex:3];
+                    [penc setBuffer:e->b_idx_k_raw_cache     offset:0 atIndex:4];
+                    [penc setBuffer:e->b_spec_qkv_conv_alt   offset:0 atIndex:5];
+                    [penc setBuffer:e->b_spec_beta_alpha_alt offset:0 atIndex:6];
+                    [penc setBuffer:e->b_df_tap              offset:0 atIndex:7];
+                    [penc setBytes:&tp length:sizeof(tp) atIndex:8];
+                    [penc dispatchThreadgroups:MTLSizeMake(50, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [penc setComputePipelineState:e->p_spec_compact_tree];
+                    [penc setBuffer:e->b_K_cache             offset:0 atIndex:0];
+                    [penc setBuffer:e->b_V_cache             offset:0 atIndex:1];
+                    [penc setBuffer:e->b_idx_k_raw_cache     offset:0 atIndex:2];
+                    [penc setBuffer:e->b_spec_qkv_conv_alt   offset:0 atIndex:3];
+                    [penc setBuffer:e->b_spec_beta_alpha_alt offset:0 atIndex:4];
+                    [penc setBuffer:e->b_df_tap              offset:0 atIndex:5];
+                    [penc setBytes:&tp length:sizeof(tp) atIndex:6];
+                    [penc dispatchThreadgroups:MTLSizeMake(50, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
 
             uint32_t first_b = pos >> 2;

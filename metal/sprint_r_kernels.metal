@@ -1615,7 +1615,7 @@ kernel void qsa_attn_tree_sparse(
 kernel void spec_compact_tree_state(
     device half           *K_cache    [[buffer(0)]], // [10, max_ctx, 2, 256]
     device half           *V_cache    [[buffer(1)]], // [10, max_ctx, 2, 256]
-    device float          *idx_k_raw  [[buffer(2)]], // [10, 1024, 128]
+    device float          *idx_k_raw  [[buffer(2)]], // [10, 2048, 128]
     device float          *pend_conv  [[buffer(3)]], // [30, 8, 8192]
     device float          *pend_ba    [[buffer(4)]], // [30, 8, 64]
     device float          *df_tap     [[buffer(5)]], // [8, 10240]
@@ -1629,7 +1629,7 @@ kernel void spec_compact_tree_state(
         ulong layer_kv = ulong(l) * ulong(tp.max_ctx) * 512ULL;
         device half *kl = K_cache + layer_kv;
         device half *vl = V_cache + layer_kv;
-        device float *ik = idx_k_raw + ulong(l) * 1024ULL * 128ULL;
+        device float *ik = idx_k_raw + ulong(l) * 2048ULL * 128ULL;
         for (uint k = 0u; k < n; ++k) {
             uint src = tp.win_nodes[k];
             if (src == k) continue;
@@ -1638,7 +1638,7 @@ kernel void spec_compact_tree_state(
             ((device half2 *)(kl + ulong(d_pos) * 512ULL))[tid] = ((device const half2 *)(kl + ulong(s_pos) * 512ULL))[tid];
             ((device half2 *)(vl + ulong(d_pos) * 512ULL))[tid] = ((device const half2 *)(vl + ulong(s_pos) * 512ULL))[tid];
             if (tid < 128u && tp.max_ctx > 2051u) {
-                ik[(d_pos & 1023u) * 128u + tid] = ik[(s_pos & 1023u) * 128u + tid];
+                ik[(d_pos & 2047u) * 128u + tid] = ik[(s_pos & 2047u) * 128u + tid];
             }
         }
     } else if (tg_id < 40u) {
@@ -1657,6 +1657,246 @@ kernel void spec_compact_tree_state(
         }
     } else if (tg_id < 50u) {
         uint chunk = tg_id - 40u; // 0..9 -> 1024 floats each (256 float4s)
+        uint off4 = chunk * 256u + tid;
+        for (uint k = 0u; k < n; ++k) {
+            uint src = tp.win_nodes[k];
+            if (src == k) continue;
+            ((device float4 *)(df_tap + ulong(k) * 10240ULL))[off4] = ((device const float4 *)(df_tap + ulong(src) * 10240ULL))[off4];
+        }
+    }
+}
+
+// 5J. Sprint S: Q8_0 KV Tree QK-Norm + RoPE + KV-Store (enables --dflash branching tree with Q8_0 KV!)
+// Launch: gridTG=(5, B, 1), tg=(128, 1, 1)
+kernel void qsa_qknorm_rope_kvstore_tree_q8(
+    device const float    *Q_full  [[buffer(0)]],
+    device const float    *K_raw   [[buffer(1)]],
+    device const float    *V_raw   [[buffer(2)]],
+    device const float    *w_qnorm [[buffer(3)]],
+    device const float    *w_knorm [[buffer(4)]],
+    device float          *Q_out   [[buffer(5)]],
+    device float          *G_out   [[buffer(6)]],
+    device char           *K_q     [[buffer(7)]],
+    device char           *V_q     [[buffer(8)]],
+    device half           *K_sc    [[buffer(9)]],
+    device half           *V_sc    [[buffer(10)]],
+    constant MalmTreeMeta &tm      [[buffer(11)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint simd_gid                  [[simdgroup_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]])
+{
+    uint idx = tg_id.x * 4u + simd_gid;
+    uint bi  = tg_id.y;
+    if (idx >= 18u || bi >= tm.B) return;
+    uint rope_pos = tm.pos0 + tm.depth[bi];
+    uint kv_pos   = tm.pos0 + bi;
+
+    if (idx < 16u) {
+        device const float *qh = Q_full + bi * 8192u + idx * 512u;
+        device const float *gh = qh + 256u;
+        device float *qo = Q_out + bi * 4096u + idx * 256u;
+        device float *go = G_out + bi * 4096u + idx * 256u;
+
+        float ss = 0.0f;
+        for (uint i = lane; i < 256u; i += 32u) { float v = qh[i]; ss += v * v; go[i] = gh[i]; }
+        float inv = rsqrt(simd_sum(ss) / 256.0f + 1e-6f);
+
+        float x0 = qh[lane] * inv * w_qnorm[lane];
+        float x1 = qh[lane + 32u] * inv * w_qnorm[lane + 32u];
+        float freq = fast::exp2(-0.72667177f * float(lane));
+        float theta = float(rope_pos) * freq;
+        float c = cos(theta), s = sin(theta);
+        qo[lane]       = x0 * c - x1 * s;
+        qo[lane + 32u] = x0 * s + x1 * c;
+        for (uint i = 64u + lane; i < 256u; i += 32u) qo[i] = qh[i] * inv * w_qnorm[i];
+    } else {
+        uint kh_i = idx - 16u;
+        device const float *kh = K_raw + bi * 512u + kh_i * 256u;
+        device const float *vh = V_raw + bi * 512u + kh_i * 256u;
+        device char *kq  = K_q  + (kv_pos * 2u + kh_i) * 256u;
+        device half *ksc = K_sc + (kv_pos * 2u + kh_i) * 8u;
+        device char *vq  = V_q  + (kv_pos * 2u + kh_i) * 256u;
+        device half *vsc = V_sc + (kv_pos * 2u + kh_i) * 8u;
+
+        float ss = 0.0f;
+        for (uint blk = 0u; blk < 8u; ++blk) {
+            uint i = blk * 32u + lane;
+            float kv = kh[i];
+            ss += kv * kv;
+            qsa_quant_store_q8_blk32(vh[i], vq, vsc, blk, lane);
+        }
+        float inv = rsqrt(simd_sum(ss) / 256.0f + 1e-6f);
+
+        float x0 = kh[lane] * inv * w_knorm[lane];
+        float x1 = kh[lane + 32u] * inv * w_knorm[lane + 32u];
+        float freq = fast::exp2(-0.72667177f * float(lane));
+        float theta = float(rope_pos) * freq;
+        float c = cos(theta), s = sin(theta);
+        qsa_quant_store_q8_blk32(x0 * c - x1 * s, kq, ksc, 0u, lane);
+        qsa_quant_store_q8_blk32(x0 * s + x1 * c, kq, ksc, 1u, lane);
+        for (uint blk = 2u; blk < 8u; ++blk) {
+            uint i = blk * 32u + lane;
+            qsa_quant_store_q8_blk32(kh[i] * inv * w_knorm[i], kq, ksc, blk, lane);
+        }
+    }
+}
+
+// 5K. Sprint S: Q8_0 KV Tree Causal Attention (dense <=2051 ctx)
+// Launch: gridTG=(16, B, 1), tg=(128, 1, 1)
+kernel void qsa_attn_tree_causal_q8(
+    device const float    *Q_rot   [[buffer(0)]],
+    device const float    *G_attn  [[buffer(1)]],
+    device const char     *K_q     [[buffer(2)]],
+    device const char     *V_q     [[buffer(3)]],
+    device const half     *K_sc    [[buffer(4)]],
+    device const half     *V_sc    [[buffer(5)]],
+    device float          *out     [[buffer(6)]],
+    constant MalmTreeMeta &tm      [[buffer(7)]],
+    uint2 tg_id                    [[threadgroup_position_in_grid]],
+    uint tid                       [[thread_index_in_threadgroup]],
+    uint lane                      [[thread_index_in_simdgroup]],
+    uint simd_gid                  [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float  sh_m[4];
+    threadgroup float  sh_l[4];
+    threadgroup float4 sh_o0[128];
+    threadgroup float4 sh_o1[128];
+
+    uint h   = tg_id.x;
+    uint bi  = tg_id.y;
+    uint hk  = h >> 3;
+    uint blk = lane >> 2;
+    uint head_off = bi * 4096u + h * 256u + lane * 8u;
+
+    device const float4 *qp = (device const float4 *)(Q_rot + head_off);
+    float4 q0 = qp[0], q1 = qp[1];
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m_max = -INFINITY, l_sum = 0.0f;
+    const float scale = 0.0625f;
+
+    for (uint t = simd_gid; t < tm.pos0; t += 4u) {
+        uint kv_q_off  = (t * 2u + hk) * 256u + lane * 8u;
+        uint kv_sc_off = (t * 2u + hk) * 8u + blk;
+        device const char4 *kt = (device const char4 *)(K_q + kv_q_off);
+        device const char4 *vt = (device const char4 *)(V_q + kv_q_off);
+        half ks = K_sc[kv_sc_off];
+        half vs = V_sc[kv_sc_off];
+        half4 k0 = half4(kt[0]) * ks, k1 = half4(kt[1]) * ks;
+        half4 v0 = half4(vt[0]) * vs, v1 = half4(vt[1]) * vs;
+        float score = simd_sum(dot(q0, float4(k0)) + dot(q1, float4(k1))) * scale;
+        float new_max = max(m_max, score);
+        float exp_old = (l_sum > 0.0f) ? exp(m_max - new_max) : 0.0f;
+        float exp_cur = exp(score - new_max);
+        l_sum = l_sum * exp_old + exp_cur;
+        o0 = o0 * exp_old + exp_cur * float4(v0);
+        o1 = o1 * exp_old + exp_cur * float4(v1);
+        m_max = new_max;
+    }
+
+    uint mask = tm.anc_mask[bi];
+    for (uint j = simd_gid; j < tm.B; j += 4u) {
+        if (((mask >> j) & 1u) == 0u) continue;
+        uint t = tm.pos0 + j;
+        uint kv_q_off  = (t * 2u + hk) * 256u + lane * 8u;
+        uint kv_sc_off = (t * 2u + hk) * 8u + blk;
+        device const char4 *kt = (device const char4 *)(K_q + kv_q_off);
+        device const char4 *vt = (device const char4 *)(V_q + kv_q_off);
+        half ks = K_sc[kv_sc_off];
+        half vs = V_sc[kv_sc_off];
+        half4 k0 = half4(kt[0]) * ks, k1 = half4(kt[1]) * ks;
+        half4 v0 = half4(vt[0]) * vs, v1 = half4(vt[1]) * vs;
+        float score = simd_sum(dot(q0, float4(k0)) + dot(q1, float4(k1))) * scale;
+        float new_max = max(m_max, score);
+        float exp_old = (l_sum > 0.0f) ? exp(m_max - new_max) : 0.0f;
+        float exp_cur = exp(score - new_max);
+        l_sum = l_sum * exp_old + exp_cur;
+        o0 = o0 * exp_old + exp_cur * float4(v0);
+        o1 = o1 * exp_old + exp_cur * float4(v1);
+        m_max = new_max;
+    }
+
+    if (lane == 0u) { sh_m[simd_gid] = m_max; sh_l[simd_gid] = l_sum; }
+    sh_o0[tid] = o0;
+    sh_o1[tid] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_gid == 0u) {
+        float m_tot = max(max(sh_m[0], sh_m[1]), max(sh_m[2], sh_m[3]));
+        float w0 = (sh_l[0] > 0.0f) ? exp(sh_m[0] - m_tot) : 0.0f;
+        float w1 = (sh_l[1] > 0.0f) ? exp(sh_m[1] - m_tot) : 0.0f;
+        float w2 = (sh_l[2] > 0.0f) ? exp(sh_m[2] - m_tot) : 0.0f;
+        float w3 = (sh_l[3] > 0.0f) ? exp(sh_m[3] - m_tot) : 0.0f;
+        float denom = sh_l[0] * w0 + sh_l[1] * w1 + sh_l[2] * w2 + sh_l[3] * w3;
+        float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+        float4 f0 = (sh_o0[lane] * w0 + sh_o0[32u + lane] * w1 + sh_o0[64u + lane] * w2 + sh_o0[96u + lane] * w3) * inv_l;
+        float4 f1 = (sh_o1[lane] * w0 + sh_o1[32u + lane] * w1 + sh_o1[64u + lane] * w2 + sh_o1[96u + lane] * w3) * inv_l;
+
+        device const float4 *gp = (device const float4 *)(G_attn + head_off);
+        float4 g0 = gp[0], g1 = gp[1];
+        g0 = float4(sigmoid_f(g0.x), sigmoid_f(g0.y), sigmoid_f(g0.z), sigmoid_f(g0.w));
+        g1 = float4(sigmoid_f(g1.x), sigmoid_f(g1.y), sigmoid_f(g1.z), sigmoid_f(g1.w));
+        device float4 *op = (device float4 *)(out + head_off);
+        op[0] = f0 * g0;
+        op[1] = f1 * g1;
+    }
+}
+
+// 5L. Sprint S: Q8_0 KV In-place Winning-Path Compaction
+// Launch: gridTG=(50, 1, 1), tg=(256, 1, 1)
+kernel void spec_compact_tree_state_q8(
+    device char           *K_q        [[buffer(0)]], // [10, max_ctx, 2, 256]
+    device char           *V_q        [[buffer(1)]], // [10, max_ctx, 2, 256]
+    device half           *K_sc       [[buffer(2)]], // [10, max_ctx, 2, 8]
+    device half           *V_sc       [[buffer(3)]], // [10, max_ctx, 2, 8]
+    device float          *idx_k_raw  [[buffer(4)]], // [10, 2048, 128]
+    device float          *pend_conv  [[buffer(5)]], // [30, 8, 8192]
+    device float          *pend_ba    [[buffer(6)]], // [30, 8, 64]
+    device float          *df_tap     [[buffer(7)]], // [8, 10240]
+    constant MalmTreePath &tp         [[buffer(8)]],
+    uint tg_id                        [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]])
+{
+    uint n = tp.n_emitted;
+    if (tg_id < 10u) {
+        uint l = tg_id;
+        ulong layer_kv = ulong(l) * ulong(tp.max_ctx) * 512ULL;
+        ulong layer_sc = ulong(l) * ulong(tp.max_ctx) * 16ULL;
+        device char  *kl  = K_q  + layer_kv;
+        device char  *vl  = V_q  + layer_kv;
+        device half  *ksl = K_sc + layer_sc;
+        device half  *vsl = V_sc + layer_sc;
+        device float *ik  = idx_k_raw + ulong(l) * 2048ULL * 128ULL;
+        for (uint k = 0u; k < n; ++k) {
+            uint src = tp.win_nodes[k];
+            if (src == k) continue;
+            uint s_pos = tp.pos0 + src, d_pos = tp.pos0 + k;
+            // 512 bytes = 256 threads x 2 bytes
+            ((device char2 *)(kl + ulong(d_pos) * 512ULL))[tid] = ((device const char2 *)(kl + ulong(s_pos) * 512ULL))[tid];
+            ((device char2 *)(vl + ulong(d_pos) * 512ULL))[tid] = ((device const char2 *)(vl + ulong(s_pos) * 512ULL))[tid];
+            if (tid < 16u) {
+                ksl[ulong(d_pos) * 16ULL + tid] = ksl[ulong(s_pos) * 16ULL + tid];
+                vsl[ulong(d_pos) * 16ULL + tid] = vsl[ulong(s_pos) * 16ULL + tid];
+            }
+            if (tid < 128u && tp.max_ctx > 2051u) {
+                ik[(d_pos & 2047u) * 128u + tid] = ik[(s_pos & 2047u) * 128u + tid];
+            }
+        }
+    } else if (tg_id < 40u) {
+        uint g = tg_id - 10u;
+        device float *cv = pend_conv + ulong(g) * 8ULL * 8192ULL;
+        device float *ba = pend_ba   + ulong(g) * 8ULL * 64ULL;
+        for (uint k = 0u; k < n; ++k) {
+            uint src = tp.win_nodes[k];
+            if (src == k) continue;
+            for (uint j = tid; j < 2048u; j += 256u) {
+                ((device float4 *)(cv + ulong(k) * 8192ULL))[j] = ((device const float4 *)(cv + ulong(src) * 8192ULL))[j];
+            }
+            if (tid < 64u) {
+                ba[k * 64u + tid] = ba[src * 64u + tid];
+            }
+        }
+    } else if (tg_id < 50u) {
+        uint chunk = tg_id - 40u;
         uint off4 = chunk * 256u + tid;
         for (uint k = 0u; k < n; ++k) {
             uint src = tp.win_nodes[k];

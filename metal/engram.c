@@ -12,7 +12,7 @@
 #define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
 #define ENGRAM_BLOCK_BYTES 18ULL // half d + 16 nibble bytes
 #define ENGRAM_HEADS 16
-#define ENGRAM_MAX_BATCH 512
+#define ENGRAM_MAX_BATCH 1024
 #define ENGRAM_MAX_MISSES (ENGRAM_HEADS * ENGRAM_MAX_BATCH)
 #define ENGRAM_RUN_SCRATCH 65536ULL // 64 KiB aligned scratch for coalesced prefill pread runs
 #define ENGRAM_PLE_EOS 248044U

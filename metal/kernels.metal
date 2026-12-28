@@ -4226,9 +4226,9 @@ kernel void qsa_indexer_qk_pool_batch(
         qo[lane + 64u] = qh[lane + 64u] * inv * w_qnorm[lane + 64u];
         qo[lane + 96u] = qh[lane + 96u] * inv * w_qnorm[lane + 96u];
     } else {
-        // Store raw un-normed un-rotated K_idx at pos (512-slot ring buffer; only current block is read!)
+        // Store raw un-normed un-rotated K_idx at pos (2048-slot ring buffer; only current block is read!)
         device const float *kr = K_idx_raw + bi * 128u;
-        device float       *kd = K_raw_buf + (pos & 1023u) * 128u;
+        device float       *kd = K_raw_buf + (pos & 2047u) * 128u;
         for (uint i = lane; i < 128u; i += 32u) kd[i] = kr[i];
     }
 }
@@ -4245,7 +4245,7 @@ kernel void qsa_indexer_pool_blocks(
 {
     uint b = b0 + tg_id;
     uint p = b * 4u;
-    uint pr = p & 1023u;
+    uint pr = p & 2047u;
     float m0 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane]       + K_raw_buf[(pr+1u)*128u + lane]       + K_raw_buf[(pr+2u)*128u + lane]       + K_raw_buf[(pr+3u)*128u + lane]);
     float m1 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane + 32u] + K_raw_buf[(pr+1u)*128u + lane + 32u] + K_raw_buf[(pr+2u)*128u + lane + 32u] + K_raw_buf[(pr+3u)*128u + lane + 32u]);
     float m2 = 0.25f * (K_raw_buf[(pr+0u)*128u + lane + 64u] + K_raw_buf[(pr+1u)*128u + lane + 64u] + K_raw_buf[(pr+2u)*128u + lane + 64u] + K_raw_buf[(pr+3u)*128u + lane + 64u]);
@@ -7626,4 +7626,7 @@ kernel void cert_lm_final_argmax(
 #include "dflash2_kernels.metal"
 #include "vision_kernels.metal"
 #include "sprint_r_kernels.metal"
+#include "sprint_s_topk64k.metal"
+#include "sprint_s_verify.metal"
+#include "sprint_s_prefill.metal"
 

@@ -1176,8 +1176,8 @@ priv fn serve_qwen4_chat(
     let tool_hints = build_qwen4_tool_jump_hints(tok, parsed.tools)
     qwen4_engine_set_tool_hints(eng, tool_hints)
     let (prompt_ids, sys_prefix_len) = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
-    if prompt_ids.len() >= 32768 {
-        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 32768 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)
+    if prompt_ids.len() >= 65536 {
+        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prompt exceeds 65536 token context window","type":"invalid_request_error","code":"context_length_exceeded"}}"#)
         send_str(conn, err_resp) catch {
             std.sys.IoError => {
                 state.stats.status = "ready"
