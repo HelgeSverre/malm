@@ -514,7 +514,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
         }
         let gpu_us = (gpu_sec * 1000000.0).to_u64()
         std.sys.Stdio.write_out(
-            "malm 0.1.0 | GPU: $name | working set: ${ws_mb} MiB | max buf: ${max_buf_mb} MiB | tg mem: ${tg_kb} KiB | metal ok (${gpu_us} us)\n"
+            "malm 0.2.0 | GPU: $name | working set: ${ws_mb} MiB | max buf: ${max_buf_mb} MiB | tg mem: ${tg_kb} KiB | metal ok (${gpu_us} us)\n"
         )?
     }
 }

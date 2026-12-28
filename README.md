@@ -210,7 +210,7 @@ Make sure `Malm.app` (or `./target/malm-release serve`) is running and healthy f
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.1.0","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.2.0","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
