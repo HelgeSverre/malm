@@ -155,7 +155,7 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 
 ```sh
 ./target/malm-release                                  # Metal device info + compute self-check
-./target/malm-release serve --port 7420 --ctx 32768    # OpenAI HTTP/SSE server (also --shard1/--shard2/--model-dir/--mmproj/--no-vision/--dflash/--dspine/--stub)
+./target/malm-release serve --port 7420 --ctx 65536    # OpenAI HTTP/SSE server (also --shard1/--shard2/--model-dir/--mmproj/--no-vision/--dflash/--dspine/--stub)
 ./target/malm-release generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [path]] [--dspine [path]]
 ./target/malm-release load-check <shard1>              # measure zero-copy mmap + residency load time
 ./target/malm-release inspect <gguf...>                # inspect GGUF headers & slab layout
@@ -227,7 +227,7 @@ Add `malm` as an `openai-completions` provider in `~/.pi/agent/models.json`:
       "models": [
         {
           "id": "qwen4-35b-a3b",
-          "contextWindow": 32768,
+          "contextWindow": 65536,
           "maxTokens": 8192,
           "input": ["text", "image"],
           "reasoning": true
@@ -274,7 +274,7 @@ Add `malm` under `"provider"` in `~/.config/opencode/opencode.json`:
 }
 ```
 
-> **Tip:** `limit.context` is set to `65536` in OpenCode so OpenCode's ~20K auto-compaction buffer doesn't compact Turn 1 against its ~18K system+tools prompt; `malm serve` still enforces its configured `--ctx 32768` limit cleanly.
+> **Tip:** `malm serve` defaults to `--ctx 65536` with auto `Q8_0_v2` KV (`21,219 MiB` Metal allocation), matching OpenCode's `limit.context: 65536` and `limit.output: 8192`. OpenCode auto-compacts at ~49.5K tokens (16K compaction buffer), giving plenty of room past its ~18K system+tools prompt before hitting Malm's 64K limit.
 
 ### `curl` / Any OpenAI SDK
 
