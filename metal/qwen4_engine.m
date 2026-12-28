@@ -833,6 +833,15 @@ static id<MTLLibrary> load_kernels_library_ex(id<MTLDevice> dev, uint64_t *lib_h
     NSMutableArray<NSString *> *libPaths = [NSMutableArray array];
     NSString *resPath = NSBundle.mainBundle.resourcePath;
     if (resPath) [libPaths addObject:[resPath stringByAppendingPathComponent:@"malm.metallib"]];
+    // Symlink-safe lookup for CLI invocation (e.g. /opt/homebrew/bin/malm -> Malm.app/Contents/MacOS/malm-engine).
+    NSString *exeArg = NSProcessInfo.processInfo.arguments.firstObject;
+    if (exeArg.length > 0) {
+        NSString *realExe = [exeArg stringByResolvingSymlinksInPath];
+        NSString *appRes = [[[realExe stringByDeletingLastPathComponent]
+                              stringByDeletingLastPathComponent]
+                             stringByAppendingPathComponent:@"Resources/malm.metallib"];
+        if (![libPaths containsObject:appRes]) [libPaths addObject:appRes];
+    }
     [libPaths addObject:@"target/malm.metallib"];
     [libPaths addObject:@"/Users/helge/code/malm/target/malm.metallib"];
     for (NSString *p in libPaths) {

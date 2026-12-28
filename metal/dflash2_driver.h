@@ -149,15 +149,9 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         fprintf(stderr, "malm_dflash2: requires certified 248K Q4_0 LM head sketch (unset MALM_NO_CERTIFIED_LM)\n");
         return 0;
     }
-    NSError *err = nil;
-    NSString *libPath = @"target/malm.metallib";
-    if (![[NSFileManager defaultManager] fileExistsAtPath:libPath]) {
-        NSString *resPath = [[NSBundle mainBundle] pathForResource:@"malm" ofType:@"metallib"];
-        if (resPath) libPath = resPath;
-    }
-    id<MTLLibrary> lib = [e->device newLibraryWithURL:[NSURL fileURLWithPath:libPath] error:&err];
+    id<MTLLibrary> lib = load_kernels_library(e->device);
     if (!lib) {
-        fprintf(stderr, "malm_dflash2: failed to load metallib: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+        fprintf(stderr, "malm_dflash2: failed to load metallib\n");
         return 0;
     }
 

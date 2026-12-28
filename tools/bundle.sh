@@ -8,7 +8,8 @@ cd "${0:A:h}/.."
 CONFIG="${1:-debug}"
 ACTION="${2:-}"
 APP="dist/Malm.app"
-VERSION="0.1.0"
+VERSION="${MALM_VERSION:-$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)}"
+[[ -n "$VERSION" ]] || { print -u2 "could not read version from package.blood"; exit 1; }
 IDENTIFIER="no.helgesverre.malm"
 
 if [[ "$CONFIG" == "release" ]]; then

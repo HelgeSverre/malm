@@ -5,17 +5,18 @@
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img src="assets/badge-blood.svg" alt="Blood 0.0.25" /></a>
   <a href="https://huggingface.co/Qwen"><img src="https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white" alt="Qwen4-35B-A3B" /></a>
-  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20168%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 168 kernels" /></a>
-  <a href="docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md"><img src="https://img.shields.io/badge/decode-118%20mean%20%C2%B7%20199%20peak%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode 118 mean · 199 peak tok/s" /></a>
-  <a href="docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md"><img src="https://img.shields.io/badge/prefill-800%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 800 tok/s" /></a>
+  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20198%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 198 kernels" /></a>
+  <a href="docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md"><img src="https://img.shields.io/badge/decode-127%20mean%20%C2%B7%20213%20peak%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode 127 mean · 213 peak tok/s" /></a>
+  <a href="docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md"><img src="https://img.shields.io/badge/prefill-878%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 878 tok/s" /></a>
   <a href="#techniques"><img src="https://img.shields.io/badge/context-32K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 32K QSA" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square&labelColor=18181B" alt="MIT License" /></a>
 </p>
 
 Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard split GGUF), built specifically around the unified memory hierarchy, NVMe SSD, and Metal 3 GPU of an **Apple M2 Max (38-core GPU, 32 GB LPDDR5 @ 400 GB/s)**.
 
-- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **168 hand-written Metal 3.1 compute shaders** (`metal/`)
-- **Target architecture:** Qwen4-35B-A3B (40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention with Lightning Indexer, 256-expert MoE / 8+1 active, 4-stream Hyper-Connections, 20.5B NVMe-paged Engram PLE table, embedded `blk.40` native MTP + native `DFlash2` parallel block drafter, native Qwen3-VL ViT + 3D Interleaved M-RoPE vision)
-- **Interfaces:** Local OpenAI-compatible HTTP/SSE API (`127.0.0.1:7420`), native Qwen4 XML tool calling, multimodal image input (`mmproj-F16.gguf`), reasoning effort controls, and a native Swift macOS menubar & chat app (`Malm.app`)
+- **Engine & HTTP server:** [Blood](https://github.com/anomalyco/blood) host + thin ObjC/C Metal bridge + **198 hand-written Metal 3.1 compute shaders** (`metal/`)
+- **Target architecture:** Qwen4-35B-A3B (40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention with Lightning Indexer, 256-expert MoE / 8+1 active, 4-stream Hyper-Connections, 20.5B NVMe-paged Engram PLE table, embedded `blk.40` native MTP + branching-tree `DFlash2` parallel block drafter, native Qwen3-VL ViT + 3D Interleaved M-RoPE vision)
+- **Interfaces:** Local OpenAI-compatible HTTP/SSE API (`127.0.0.1:7420`), native Qwen4 XML tool calling, multimodal image input (`mmproj-F16.gguf` + drag/drop/paste in chat), reasoning effort controls, and a native Swift macOS menubar & chat app (`Malm.app`)
 
 ---
 
@@ -27,21 +28,21 @@ Hyper-optimized local LLM inference engine for **`Qwen/Qwen4-35B-A3B`** (`qwen4e
 
 ### Matched Head-to-Head Comparison (Same Mac, Same OS, Identical `UD-IQ4_XS` GGUF)
 
-Tested sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** at `--ctx 24576`, `temperature=0`, thinking off, verified `0%` idle GPU before each run:
+Tested sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** at `--ctx 24576`, `temperature=0`, thinking off, strictly one Metal process at a time:
 
 | Engine & Configuration | Gorilla-6 Mean Decode | `prose` | `code` | `json` | `edit` | `math` | `sql` | **4K Cold Prefill** | **18K Cold Prefill** | **4K Decode** | **18K Decode** | Swap Delta |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Malm (`--dflash` adaptive `K∈[1..7]`)** | **118.3 tok/s** *(2.24×)* | **77.0** | **118.9** | **123.3** | **145.1** | 124.5 | **120.7** | 680 *(764 peak)* | 686 *(693 peak)* | 76.0 | 84.3 | **−40 MiB** |
-| **Malm (`blk.40` MTP default)** | **110–116 tok/s** *(2.19×)* | 66–77 | 83–116 | **118–130** | 138.5 | **135.2** | 118.8 | **746** | **746** | **98.0** | **97–102** | **−128 MiB** |
-| **Malm (Spec OFF, `MALM_MTP_K=0`)** | **80.5 tok/s** *(1.52×)* | **81.2** | 80.8 | 80.6 | 80.0 | 80.7 | 79.4 | **798–800** *(1.31×)* | **791** *(1.30×)* | 75.9 | 75.2 | +853 MiB *(cold)* |
-| `llama-server 1.2.0` (Spec OFF, `-fa on`) | 52.9 tok/s *(1.00×)* | 54.2 | 51.2 | 51.8 | 52.9 | 53.6 | 53.9 | 611 *(1.00×)* | 610 *(1.00×)* | 50.6 | 46.0 | +522 MiB |
-| `llama-server 1.2.0` (`--spec-type draft-mtp`) | 39.4 tok/s *(0.74×)* | 25.2 | 39.8 | 39.5 | 47.5 | 44.5 | 39.8 | 549 | 548 | 28.7 | 30.1 | +735 MiB |
+| **Malm v0.1.0 (`--dflash` Tree `B≤8`)** | **127.4 tok/s** *(2.78×)* | **79.9** | **122.3** | 130.5 | 148.5 | **142.5** | **140.4** | 690 *(878 iso)* | **762** *(1.61×)* | 74.4 *(128.7 iso)* | 83.9 | +1,938 MiB *(cold)* |
+| **Malm v0.1.0 (`blk.40` MTP default)** | **123.8 tok/s** *(2.70×)* | 67.0 | 121.2 | **137.7** | **150.7** | 141.4 | 124.5 | **797** *(874 iso)* | 749 *(1.58×)* | **98.5** | **87.9** | **+184 MiB** |
+| **Malm v0.1.0 (Spec OFF, `MALM_MTP_K=0`)** | **72.9 tok/s** *(80.5 idle)* | 76.3 | 78.4 | 73.8 | 62.6 | 74.3 | 71.9 | 644 *(874 iso)* | 614 | 70.3 | 66.9 | **−384 MiB** |
+| `llama-server 1.2.0` (`--spec-type draft-mtp`) | 63.7 tok/s *(1.39×)* | 53.5 | 62.5 | 62.1 | 70.2 | 68.5 | 65.8 | 476 | 458 | 47.7 | 29.0 | +2,001 MiB |
+| `llama-server 1.2.0` (Spec OFF, `-fa on`) | 45.8 tok/s *(52.9 idle)* | 53.8 | 44.7 | 44.6 | 43.6 | 44.1 | 43.6 | 462 *(1.00×)* | 474 *(1.00×)* | 42.9 | 40.0 | +1,386 MiB |
 
 ### Published External M2 Max Context *(Different Machines / RAM / Quants / macOS)*
 
 | Engine | Reported Hardware / Quant | Decode tok/s | Cold Prefill tok/s |
 | --- | --- | ---: | ---: |
-| **Malm (`--dflash` / `blk.40` MTP)** | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **118.3 mean (199.5 peak) · 97–102 @ 18K** | **746–800 @ 4K · 746–791 @ 18K** |
+| **Malm v0.1.0 (`--dflash` / `blk.40` MTP)** | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **127.4 mean (213.3 peak) · 88–102 @ 18K** | **797–878 @ 4K (939 peak) · 762 @ 18K** |
 | Splash-M1 1.8.2 *(external)* | M2 Max 64 GB · macOS 26.4+ · modified `UD-Q4_K_M` | 115 avg (21 turns) · 236 peak | 1,003 @ 18.6K |
 | Splash-M1 *(32 GB anecdotal)* | M2 Max 32 GB · MLX 4-bit | ~96–100 median · 177 peak | — |
 | oMLX *(external)* | M2 Max 30c · 32 GB · `oQ4h` / 38c · 64 GB · `oQ4e` | 63–82 *(32 GB)* / 85–99 *(64 GB)* | 1,210 @ 4K *(64 GB)* |
@@ -59,7 +60,7 @@ Tested sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** at `
 | Vision ViT (`mmproj-F16.gguf`, `768²`) | **314 ms GPU / 336 ms wall** | `0 MiB` idle GPU RAM, `0%` UBC page-cache churn, `cos_sim = 0.999999` |
 | Metal allocation (`--ctx 24576`) | **20,688 MiB** | `20,933 MiB` with `--dflash` (`−110 MiB` saved via BF16 GDN + scratch aliasing) |
 
-See the full [Sprint Q1–Q3 Matched Competitive Leaderboard](docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md), [Apple M2 Max hardware/API/codegen research reports](docs/research/), and [earlier benchmarks](docs/benchmarks/).
+See the full [v0.1.0 Matched Competitive Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md), [Sprint Q1–Q3 Baseline](docs/benchmarks/2026-12-28-sprint-q-competitive-leaderboard.md), [Apple M2 Max hardware/API/codegen research reports](docs/research/), and [earlier benchmarks](docs/benchmarks/).
 
 ---
 
@@ -73,12 +74,12 @@ See the full [Sprint Q1–Q3 Matched Competitive Leaderboard](docs/benchmarks/20
 | **Memory & Startup** | 512-slot GPU ring buffer for `b_idx_k_raw_cache` | `metal/kernels.metal`, `metal/qwen4_engine.m` | Frees **173.25 MiB** of permanent wired Metal GPU RAM (`176 → 2.75 MiB`) |
 | **Quantized Compute** | FMA-rearranged `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` GEMV & MoE kernels | `metal/kernels.metal` | Shiftless `0xF0` nibbles, `uint2`/`uint4`/`packed_ushort2` loads, hoisted `-32·Σx` (`+9.7%–26.3%` isolated) |
 | **Quantized Compute** | 64-TG cooperative single-dispatch fused MoE router GEMV + Top-8 softmax | `metal/kernels.metal`, `metal/qwen4_engine.m` | Eliminates 41 router dispatches & barriers per pass with bit-exact top-8 weights (`F32`/`BF16`/`Q8_0`) |
-| **Quantized Compute** | `BM=64, BN=64` `simdgroup_half8x8` (FP32 accum) prefill GEMMs (`sg64`) | `metal/kernels.metal` | `1.29×` faster `Q5_K`/`Q6_K`/`Q8_0`/`Q4_K` prefill with `2.1e-4` max rel diff |
-| **Quantized Compute** | `BM=32, BN=8` exact FP32 `simdgroup_float8x8` verify GEMMs (`sg8`, incl. `Q4_K`) + native `B=8` fused HC/MoE | `metal/kernels.metal`, `metal/dspine2_kernels.metal` | Runs `M=2..8` speculative verify in 1 tensor-core tile (`gemm_q4_k_sg8` is `3.12×` faster than `gemm_q4_k_batch`) |
-| **LM Head** | 100% GPU-resident Certified Two-Stage Exact 248K LM Head | `metal/kernels.metal`, `metal/qwen4_engine.m` | Unified 248K mid-riser `Q4_0` SoA sketch + Cauchy–Schwarz pruning + indirect `Q6_K` (`1.62×–2.34×`, 0-mismatch exact greedy, reused by `blk.40`) |
-| **MoE Prefill** | Zero-atomic `B=512` grouped MoE (`half2[256]` pair-table `IQ4_XS` + `BN=32 u4` `Q4_K`) | `metal/kernels.metal` | `1.47×–1.68×` faster MoE prefill; pushes 4K/18K cold prefill to **`746–800 tok/s`** |
-| **GDN Mixer** | BF16 GDN recurrent state + lazy deferred tape folding + fused Conv1D+SiLU+L2Norm | `metal/kernels.metal`, `metal/qwen4_engine.m` | Cuts `b_gdn_S` `60 → 30 MiB` (`−110 MiB` total w/ scratch aliasing) and eliminates all 30 GDN post-verify replays (`0.00 ms` post on full accept) |
-| **Speculative Decode** | Native Metal 3.1 `Qwen4-35B-A3B-DFlash2` parallel block drafter (`Q4_K/Q8_0`, 201.7 MiB) | `metal/dflash2_kernels.metal`, `metal/dflash2_driver.h` | 1-CB 7-token draft, 0 MiB extra LM head RAM, cost-optimal adaptive `K∈[1..7]`, **`118.3 tok/s`** Gorilla-6 mean (`145–199` peak; `--dflash` / `MALM_DFLASH=1`) |
+| **Quantized Compute** | Splash Apple7/8 `sgmatrix::mma_acc` `BM=32, BN=64` zero-repack prefill GEMMs (`Q5_K`/`Q8_0`/`Q6_K`/`BF16`/`F32`) + `BM=64, BN=32` `Q4_K` MoE Down | `metal/sprint_r_kernels.metal` | 6 TGs/core (`5,120 B` TG SRAM, 1 barrier/step), `1.28×` MoE Down, **0 MiB** repack RAM → **`874–878 tok/s`** 4K cold prefill (**`939 tok/s`** peak dense chunk) |
+| **Quantized Compute** | Splash FP16-MMA `BM=32, BN=8` small-batch verify GEMMs (`Q4_K`/`Q5_K`/`Q8_0`) + native `B=8` fused HC/MoE | `metal/sprint_r_kernels.metal`, `metal/kernels.metal` | Cuts DFlash2 draft `4.8 → 4.1 ms` & `B=8` verify `35.8 → 33.0 ms` in 1 tensor-core tile |
+| **LM Head** | 100% GPU-resident Certified Two-Stage Exact 248K LM Head | `metal/kernels.metal`, `metal/qwen4_engine.m` | Unified 248K mid-riser `Q4_0` SoA sketch + Cauchy–Schwarz pruning + indirect `Q6_K` (`1.62×–2.34×`, 0-mismatch exact greedy, reused by `blk.40` & `DFlash2`) |
+| **MoE Prefill** | Zero-atomic `B=512` grouped MoE (`half2[256]` pair-table `IQ4_XS` + `BM64×BN32` `Q4_K`) | `metal/kernels.metal`, `metal/sprint_r_kernels.metal` | `1.47×–1.68×` faster MoE prefill; sustains **`749–878 tok/s`** cold prefill across 4K–18K |
+| **GDN Mixer** | BF16 GDN recurrent state + lazy deferred tape folding + TG-SRAM tree snapshots (`3×8 KiB`) | `metal/kernels.metal`, `metal/sprint_r_kernels.metal` | Cuts `b_gdn_S` `60 → 30 MiB` (`−110 MiB` total w/ scratch aliasing), `0 DRAM` branching-tree rollback, `0.00 ms` post on full accept |
+| **Speculative Decode** | Native Metal 3.1 `Qwen4-35B-A3B-DFlash2` Zero-Extra-RAM `B≤8` Branching Tree Drafter (`Q4_K/Q8_0`, 201.7 MiB) | `metal/dflash2_kernels.metal`, `metal/dflash2_driver.h`, `metal/sprint_r_kernels.metal` | 1-CB 7-token draft, 0 MiB extra LM head RAM, cost-optimal DFS tree (`N≤8`), **`127.4 tok/s`** Gorilla-6 mean (`150.3` code, **`213.3`** peak bursts; `--dflash`) |
 | **Silicon & Driver** | Full `MTLResidencySet` + `AGXG14X` `setGPUPriority:0` + `__unsafe_unretained` ARC elimination + ARM64 asm sampler | `metal/bridge.m`, `metal/qwen4_engine.m` | `0` ARC retains in `encode_gemv`, `−3%` decode & `3×` faster cold TTFT under desktop load, `8.1×–29.7×` faster ARM64 CPU sampling |
 | **Speculative Decode** | Native embedded `blk.40` MTP drafting (`K=1..6`, adaptive margin gate) | `metal/qwen4_engine.m` | Emits up to **7 exact tokens per trunk pass**; lossless Leviathan rejection sampling for `temp > 0` |
 | **Speculative Decode** | Zero-dependency 14-state Qwen4 `<tool_call>` XML structural jump-forward drafter | `metal/qwen4_engine.m`, `server.blood` | `49 ns` `K=6` schema-aware tool jumps (`+10–14%` tool-call decode, `100%` lossless greedy & sampled) |
@@ -106,7 +107,15 @@ See the full [Sprint Q1–Q3 Matched Competitive Leaderboard](docs/benchmarks/20
 
 ## Quickstart & Commands
 
-### 1. Fetch Model & Build
+### Install via Homebrew (macOS arm64, macOS 15+)
+
+```sh
+brew install --cask helgesverre/tap/malm
+```
+
+Installs signed & notarized `Malm.app` to `/Applications` and links the `malm` CLI engine binary onto your `PATH`.
+
+### Build from Source & Fetch Model
 
 ```sh
 just fetch-model          # download Qwen4-35B-A3B UD-IQ4_XS (2 shards) + MTP into models/
@@ -166,7 +175,8 @@ open dist/Malm.app        # launch menubar app + local server on 127.0.0.1:7420
 | `MALM_CACHE_MAX_MB` | `1024` | Max pageable CPU host RAM (MiB) for the 6-slot LRU prefix cache |
 | `MALM_MTP_K` | `6` | Cap speculative draft horizon (`0` disables MTP drafting) |
 | `MALM_MTP_MARGIN` | `2.0` | Logit margin gate for adaptive `K=1..6` (`0.0` = fixed `K`) |
-| `MALM_DFLASH` / `MALM_DFLASH_PATH` / `MALM_DF2_ALPHA` | `0` / `0.90` | Set `1` (or pass `--dflash [path]`) to attach the 202 MiB `DFlash2` parallel `K=7` drafter (`ALPHA` tunes adaptive `K∈[1..7]`) |
+| `MALM_DFLASH` / `MALM_DFLASH_PATH` / `MALM_DF2_TREE` | `0` / `1` | Set `MALM_DFLASH=1` (or `--dflash`) to attach the 202 MiB `DFlash2` drafter (`MALM_DF2_TREE=0` forces chain-only verify) |
+| `MALM_ANE_PREFILL` | `0` | Experimental opt-in Apple Neural Engine FP16 dynamic-weight prefill offload (`metal/ane_offload.h`) |
 | `MALM_GPU_PRIORITY` | `0` | AGX Metal command queue priority (`0` = high priority vs desktop contention; `-1` disables) |
 | `MALM_GDN_FP32` | `0` | Set `1` to force legacy 60 MiB FP32 GDN recurrent state instead of 30 MiB BF16 lazy-fold |
 | `MALM_DSPINE2` / `MALM_DSPINE2_PATH` | `0` | Set `1` (or pass `--dspine [path]`) to attach the 320 MiB `DSpine2-b8` parallel `K=7` drafter |
@@ -281,8 +291,15 @@ Point any OpenAI-compatible tool (Cursor, Continue, Aider, Python `openai` SDK) 
 ## Layout
 
 - `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `weights.blood`, `engine.blood`, `metal.blood`, `io.blood` — Blood engine host, GGUF loader, BPE + streaming UTF-8 tokenizer, OpenAI HTTP/SSE server, and tool-call parser
-- `metal/` — 158 Metal 3.1 compute shaders (`kernels.metal` + `dspine2_kernels.metal` + `vision_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dspine2_driver.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.m`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
-- `app/` — Native Swift macOS menubar monitor & chat app (`no.helgesverre.malm`)
+- `metal/` — 198 Metal 3.1 compute shaders (`kernels.metal` + `sprint_r_kernels.metal` + `dflash2_kernels.metal` + `dspine2_kernels.metal` + `vision_kernels.metal`), ObjC/C engine & prefix cache (`qwen4_engine.m`, `dflash2_driver.h`, `dspine2_driver.h`, `ane_offload.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.m`), Metal residency bridge (`bridge.m`), and NVMe Engram pager (`engram.c`)
+- `app/` — Native Swift macOS menubar monitor & multimodal chat app (`no.helgesverre.malm`)
+- `packaging/` — Homebrew cask template (`packaging/malm.rb`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and standardized benchmarks (`docs/benchmarks/`)
-- `tools/` — App bundling, signing, notarization, benchmark runners, and `convert_dspine2.py` (`DSpine2-b8` → `Q4_K` GGUF converter)
+- `tools/` — App bundling, signing, notarization, benchmark runners, and `convert_dflash2.py` / `convert_dspine2.py` GGUF converters
 - `probes/` — Gitignored scratch directory for isolated GPU/CPU microbenchmarks and regression tests
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

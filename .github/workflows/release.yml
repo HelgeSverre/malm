@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: malm-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, sign, and notarize
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate version
+        id: meta
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)
+          test -n "$version" || { echo "::error::could not read version from package.blood"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "::error::tag $GITHUB_REF_NAME does not match package.blood version $version"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::tag is not on main"; exit 1; }
+          fi
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          blood_bin=$(find "$RUNNER_TEMP/blood" -maxdepth 3 -name blood -type f -perm +111 | head -n 1)
+          test -n "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Ensure Metal compiler is available
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Run checks and unit tests
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release engine and Malm.app bundle
+        run: |
+          mkdir -p target
+          xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
+          xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
+          BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm-release
+          swift build --package-path app -c release
+          tools/bundle.sh release
+
+      - name: Import signing credentials
+        env:
+          APPLE_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.APPLE_APPLICATION_CERTIFICATE_BASE64 }}
+          APPLE_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_APPLICATION_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          kpass=$(uuidgen)
+          printf '%s' "$APPLE_APPLICATION_CERTIFICATE_BASE64" | /usr/bin/base64 -D > "$work/app.p12"
+          printf '%s' "$APPLE_NOTARY_KEY_BASE64" | /usr/bin/base64 -D > "$work/notary.p8"
+          chmod 600 "$work/app.p12" "$work/notary.p8"
+          security create-keychain -p "$kpass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kpass" "$keychain"
+          security import "$work/app.p12" -k "$keychain" -f pkcs12 -P "$APPLE_APPLICATION_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          xcrun notarytool store-credentials malm-notary --key "$work/notary.p8" \
+            --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" --keychain "$keychain"
+          echo "APPLE_SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "APPLE_NOTARY_PROFILE=malm-notary" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize, staple, and archive
+        env:
+          APPLE_APPLICATION_SIGNING_IDENTITY: ${{ secrets.APPLE_APPLICATION_SIGNING_IDENTITY }}
+        run: tools/release.sh
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-release
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/release/Malm-v*-arm64.zip
+            dist/release/SHA256SUMS
+
+      - name: Remove signing credentials
+        if: always()
+        run: |
+          if [[ -n "${APPLE_SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$APPLE_SIGNING_KEYCHAIN" || true
+          fi
+
+  publish:
+    name: Publish release and update Homebrew
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: signed-release
+          path: dist/release
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip="dist/release/Malm-v$VERSION-arm64.zip"
+          (cd dist/release && shasum -a 256 -c SHA256SUMS)
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir existing
+            cmp existing/SHA256SUMS dist/release/SHA256SUMS || { echo "::error::v$VERSION exists with different assets; bump the version"; exit 1; }
+          else
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --title "Malm v$VERSION" \
+              --generate-notes --verify-tag "$zip" dist/release/SHA256SUMS
+          fi
+
+      - name: Update Homebrew cask
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha=$(cut -d ' ' -f 1 dist/release/SHA256SUMS)
+          path=Casks/malm.rb
+          current=$(gh api "repos/HelgeSverre/homebrew-tap/contents/$path" --jq .content 2>/dev/null | base64 -d | sed -n 's/^  version "\(.*\)"/\1/p' || true)
+          if [[ -n "$current" ]] && [[ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]]; then
+            echo "::error::cask is at $current, refusing to downgrade to $VERSION"; exit 1
+          fi
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$sha/g" packaging/malm.rb > cask.rb
+          sha_blob=$(gh api "repos/HelgeSverre/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)
+          args=(-f message="malm $VERSION" -f content="$(base64 -w0 cask.rb)")
+          [[ -n "$sha_blob" ]] && args+=(-f sha="$sha_blob")
+          gh api --method PUT "repos/HelgeSverre/homebrew-tap/contents/$path" "${args[@]}" --jq .commit.html_url

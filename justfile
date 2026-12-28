@@ -25,7 +25,7 @@ default:
 # Build the M2-native optimized Blood engine binary (opt 3 + thin LTO).
 [group('build')]
 @release-build: metal
-    BLOOD_CPU=native blood build malm.main --opt 3 --lto thin -o target/malm-release
+    BLOOD_CPU="${BLOOD_CPU:-native}" blood build malm.main --opt 3 --lto thin -o target/malm-release
 
 # Build the development Malm.app bundle (Swift menubar/chat + engine).
 [group('build')]

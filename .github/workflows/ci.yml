@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: malm-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, check, and test
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          blood_bin=$(find "$RUNNER_TEMP/blood" -maxdepth 3 -name blood -type f -perm +111 | head -n 1)
+          test -n "$blood_bin"
+          echo "$(dirname "$blood_bin")" >> "$GITHUB_PATH"
+          "$blood_bin" --version
+
+      - name: Ensure Metal compiler is available
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Blood check, lint, and unit tests
+        run: |
+          blood check
+          blood lint
+          blood test
+
+      - name: Compile Metal 3.1 shader library
+        run: |
+          mkdir -p target
+          xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
+          xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
+
+      - name: Compile Metal white-box test binary
+        run: |
+          xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m \
+            -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -framework IOSurface \
+            -o target/test-qsa
+
+      - name: Build release engine and Malm.app bundle
+        run: |
+          BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm-release
+          swift build --package-path app -c release
+          tools/bundle.sh release
