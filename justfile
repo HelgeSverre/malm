@@ -81,6 +81,21 @@ fetch-model quant="UD-IQ4_XS":
       --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" \
       --local-dir models/Qwen4-35B-A3B
 
+# Download Tencent Qwen4-35B-A3B-DSpine2-b8 drafter (BF16 safetensors) into models/.
+[group('models')]
+fetch-dspine2:
+    mkdir -p models/Qwen4-35B-A3B-DSpine2
+    huggingface-cli download tencent/Qwen4-35B-A3B-DSpine2-b8 \
+      --include "config.json" "model.safetensors" \
+      --local-dir models/Qwen4-35B-A3B-DSpine2
+
+# Convert DSpine2-b8 BF16 safetensors to Q4_K/Q8_0/F32 Malm GGUF v3 and verify accuracy.
+[group('models')]
+convert-dspine2 quant="q4_k" min_mb="4.0":
+    uv run --with numpy tools/convert_dspine2.py --self-test
+    uv run --with numpy tools/convert_dspine2.py models/Qwen4-35B-A3B-DSpine2 \
+      --quant "{{quant}}" --min-mb "{{min_mb}}"
+
 # ── install ───────────────────────────────────────────────────────────
 
 # Install an optimized Malm.app to ~/Applications.

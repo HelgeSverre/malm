@@ -72,8 +72,8 @@ static void test_ring(MalmQwen4Engine *e) {
         assert(raw[0] == 0.f);
         assert(raw[(MALM_IDX_RAW_RING + (pos + B) % MALM_IDX_RAW_RING) * 128] == 0.f);
         // The last 64 channels are normalized but do not use rotary embeddings.
-        // Check the output of the downstream pool, including a wrap at slot 511.
-        const float *pool = e->b_idx_k_pool_cache.contents;
+        // Check the output of the downstream FP16 pool, including a wrap at slot 511.
+        const __fp16 *pool = e->b_idx_k_pool_cache.contents;
         for (uint32_t block = pos / 4; block < (pos + B) / 4; block++) {
             size_t start = MALM_IDX_RAW_RING + (block * 4) % MALM_IDX_RAW_RING;
             float ss = 0.f, last = 0.f;
@@ -84,7 +84,7 @@ static void test_ring(MalmQwen4Engine *e) {
                 last = mean;
             }
             float expected = last / sqrtf(ss / 128.f + 1e-6f);
-            assert(fabsf(pool[(e->max_ctx / 4 + block) * 128 + 127] - expected) < 1e-5f);
+            assert(fabsf((float)pool[(e->max_ctx / 4 + block) * 128 + 127] - expected) < 2e-3f);
         }
         if (cases[c][2]) assert(((const float *)e->b_idx_q_rot.contents)[127] > 0.f);
     }
@@ -1153,6 +1153,267 @@ static void test_tool_jump_drafter(void) {
     }
 }
 
+static void cpu_topk512_ref(
+    const float *sb, uint32_t pos, uint32_t *dst, uint32_t *out_len
+) {
+    uint32_t n_vis = (pos + 1u) >> 2;
+    uint32_t out_n = 0;
+    if (n_vis <= MALM_QSA_TOP_BLOCKS) {
+        for (uint32_t p = 0; p <= pos; ++p) dst[out_n++] = p;
+        *out_len = out_n;
+        return;
+    }
+    ScoreIdx heap[MALM_QSA_TOP_BLOCKS];
+    for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) {
+        heap[k].score = sb[k];
+        heap[k].blk = k;
+    }
+    for (int32_t start = (int32_t)(MALM_QSA_TOP_BLOCKS / 2u) - 1; start >= 0; --start) {
+        uint32_t idx = (uint32_t)start;
+        ScoreIdx v = heap[idx];
+        for (;;) {
+            uint32_t lc = (idx << 1) + 1u;
+            if (lc >= MALM_QSA_TOP_BLOCKS) break;
+            uint32_t rc = lc + 1u;
+            uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && score_idx_worse(heap[rc], heap[lc])) ? rc : lc;
+            if (!score_idx_worse(heap[sm], v)) break;
+            heap[idx] = heap[sm];
+            idx = sm;
+        }
+        heap[idx] = v;
+    }
+    for (uint32_t b = MALM_QSA_TOP_BLOCKS; b < n_vis; ++b) {
+        ScoreIdx v = { sb[b], b };
+        if (!score_idx_worse(heap[0], v)) continue;
+        uint32_t idx = 0u;
+        for (;;) {
+            uint32_t lc = (idx << 1) + 1u;
+            if (lc >= MALM_QSA_TOP_BLOCKS) break;
+            uint32_t rc = lc + 1u;
+            uint32_t sm = (rc < MALM_QSA_TOP_BLOCKS && score_idx_worse(heap[rc], heap[lc])) ? rc : lc;
+            if (!score_idx_worse(heap[sm], v)) break;
+            heap[idx] = heap[sm];
+            idx = sm;
+        }
+        heap[idx] = v;
+    }
+    uint32_t chosen[MALM_QSA_TOP_BLOCKS];
+    for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) chosen[k] = heap[k].blk;
+    qsort(chosen, MALM_QSA_TOP_BLOCKS, sizeof(uint32_t), cmp_u32_asc);
+    for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) {
+        uint32_t p0 = chosen[k] * 4u;
+        dst[out_n++] = p0 + 0u; dst[out_n++] = p0 + 1u;
+        dst[out_n++] = p0 + 2u; dst[out_n++] = p0 + 3u;
+    }
+    for (uint32_t p = n_vis * 4u; p <= pos; ++p) dst[out_n++] = p;
+    *out_len = out_n;
+}
+
+static void test_fp16_indexer_and_prefix(MalmQwen4Engine *e) {
+    // 1. Score accuracy vs FP32 reference across vector (B=1,2) and MMA (B=3,7,8,9,256)
+    //    plus strict causal -INFINITY masking across block boundaries.
+    const uint32_t max_b = e->max_ctx >> 2;
+    float *k_f32 = malloc((size_t)max_b * 128u * sizeof(float));
+    assert(k_f32);
+    srand(2026);
+    float *q_ptr = (float *)e->b_idx_q_rot.contents;
+    for (uint32_t h = 0; h < MALM_MAX_BATCH * 4u; ++h) {
+        float ss = 0.0f;
+        for (uint32_t d = 0; d < 128u; ++d) {
+            float v = 2.f * rand() / (float)RAND_MAX - 1.f;
+            q_ptr[h * 128u + d] = v;
+            ss += v * v;
+        }
+        float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+        for (uint32_t d = 0; d < 128u; ++d) q_ptr[h * 128u + d] *= inv;
+    }
+    __fp16 *k_f16 = (__fp16 *)e->b_idx_k_pool_cache.contents;
+    for (uint32_t b = 0; b < max_b; ++b) {
+        float ss = 0.0f;
+        for (uint32_t d = 0; d < 128u; ++d) {
+            float v = 2.f * rand() / (float)RAND_MAX - 1.f;
+            k_f32[b * 128u + d] = v;
+            ss += v * v;
+        }
+        float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
+        for (uint32_t d = 0; d < 128u; ++d) {
+            float v = k_f32[b * 128u + d] * inv;
+            k_f32[b * 128u + d] = v;
+            k_f16[b * 128u + d] = (__fp16)v;
+        }
+    }
+
+    const uint32_t score_cases[][2] = {
+        {2050, 1}, {2050, 2}, {2047, 3}, {2047, 7}, {2045, 9}, {7936, 256}
+    };
+    const float kScale = 1.0f / sqrtf(128.0f);
+    for (size_t c = 0; c < sizeof(score_cases)/sizeof(score_cases[0]); ++c) {
+        uint32_t pos0 = score_cases[c][0], B = score_cases[c][1];
+        uint32_t n_vis_max = (pos0 + B) >> 2;
+        uint32_t params[4] = { pos0, max_b, B, 0u };
+        memset(e->b_idx_scores.contents, 0, (size_t)B * max_b * sizeof(float));
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (B >= 3u) {
+            [enc setComputePipelineState:e->p_qsa_idx_score_mma];
+            [enc setBuffer:e->b_idx_q_rot offset:0 atIndex:0];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:0 atIndex:1];
+            [enc setBuffer:e->b_idx_scores offset:0 atIndex:2];
+            [enc setBytes:params length:sizeof(params) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 63u) / 64u, (B + 7u) / 8u, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            [enc setComputePipelineState:e->p_qsa_idx_score];
+            [enc setBuffer:e->b_idx_q_rot offset:0 atIndex:0];
+            [enc setBuffer:e->b_idx_k_pool_cache offset:0 atIndex:1];
+            [enc setBuffer:e->b_idx_scores offset:0 atIndex:2];
+            [enc setBytes:params length:sizeof(params) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 7u) / 8u, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        finish(cb, enc);
+
+        const float *got = (const float *)e->b_idx_scores.contents;
+        uint32_t check_B = B <= 16u ? B : 4u; // check first 2 + last 2 rows for B=256
+        for (uint32_t ci = 0; ci < check_B; ++ci) {
+            uint32_t bi = (B <= 16u) ? ci : (ci < 2u ? ci : (B - 2u + (ci - 2u)));
+            uint32_t n_vis = (pos0 + bi + 1u) >> 2;
+            for (uint32_t b = 0; b < n_vis_max; ++b) {
+                float gv = got[bi * max_b + b];
+                if (b >= n_vis) {
+                    assert(isinf(gv) && gv < 0.0f);
+                } else {
+                    float total = 0.0f;
+                    for (uint32_t h = 0; h < 4u; ++h) {
+                        float dp = 0.0f;
+                        const float *qh = q_ptr + bi * 512u + h * 128u;
+                        const float *kb = k_f32 + b * 128u;
+                        for (uint32_t d = 0; d < 128u; ++d) dp += qh[d] * kb[d];
+                        if (dp > 0.0f) total += dp;
+                    }
+                    float ref = total * kScale;
+                    float diff = fabsf(gv - ref);
+                    if (!isfinite(diff) || diff > 2.5e-3f) {
+                        fprintf(stderr, "FP16 score mismatch pos0=%u B=%u bi=%u b=%u got=%g ref=%g diff=%g\n",
+                                pos0, B, bi, b, gv, ref, diff);
+                        exit(1);
+                    }
+                }
+            }
+        }
+    }
+    free(k_f32);
+
+    // 2. Exact BIT-IDENTICAL qsa_indexer_topk512_select parity on ties, -0.0f, negatives, odd n_vis!
+    {
+        float *sc = (float *)e->b_idx_scores.contents;
+        const uint32_t test_pos[] = { 2051, 2055, 3110, 8189, 8191 };
+        uint32_t ref_pos[MALM_QSA_MAX_SEL];
+        for (size_t pi = 0; pi < sizeof(test_pos)/sizeof(test_pos[0]); ++pi) {
+            uint32_t pos = test_pos[pi];
+            uint32_t n_vis = (pos + 1u) >> 2;
+            for (int mode = 0; mode < 4; ++mode) {
+                for (uint32_t b = 0; b < n_vis; ++b) {
+                    if (mode == 0) sc[b] = 5.0f * (2.f * rand() / (float)RAND_MAX - 1.f); // distinct mixed signs
+                    else if (mode == 1) sc[b] = (b & 1u) ? -0.0f : +0.0f;                 // all equal +/-0.0f
+                    else if (mode == 2) sc[b] = (b < 450u) ? 9.0f : ((b < 650u) ? 3.5f : 1.0f); // 200-way boundary tie
+                    else sc[b] = (float)(b % 17u) - 8.0f;                                 // many ties + negatives
+                }
+                uint32_t params[4] = { pos, max_b, 1u, 0u };
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:e->p_qsa_idx_topk512];
+                [enc setBuffer:e->b_idx_scores offset:0 atIndex:0];
+                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:1];
+                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:2];
+                [enc setBytes:params length:sizeof(params) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                finish(cb, enc);
+
+                uint32_t ref_len = 0;
+                cpu_topk512_ref(sc, pos, ref_pos, &ref_len);
+                uint32_t got_len = ((const uint32_t *)e->b_idx_sel_len.contents)[0];
+                assert(got_len == ref_len);
+                assert(memcmp(ref_pos, e->b_idx_sel_pos.contents, ref_len * sizeof(uint32_t)) == 0);
+            }
+        }
+    }
+
+    // 3. Prefix cache incremental delta-copy + restore round-trip WITH FP16 idx_k_pool (has_indexer=1)
+    {
+        MalmQwen4Engine *p = [MalmQwen4Engine new];
+        p->device = e->device;
+        p->max_ctx = 4096;
+        p->kv_q8 = 1;
+        p->has_indexer = 1;
+        p->b_gdn_S = alloc_shared(e->device, 1024);
+        p->b_gdn_cstate = alloc_shared(e->device, 256);
+        p->b_ple_hist = alloc_shared(e->device, 256);
+        p->b_mtp_h_pending = alloc_shared(e->device, 256);
+        size_t kv_1l = (size_t)p->max_ctx * 512ULL;
+        size_t sc_1l = (size_t)p->max_ctx * 32ULL;
+        size_t max_blk = (size_t)(p->max_ctx >> 2);
+        size_t pl_1l = max_blk * 128ULL * sizeof(uint16_t);
+        size_t raw_1l = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
+        p->b_K_cache = alloc_shared(e->device, 10 * kv_1l);
+        p->b_V_cache = alloc_shared(e->device, 10 * kv_1l);
+        p->b_K_scales = alloc_shared(e->device, 10 * sc_1l);
+        p->b_V_scales = alloc_shared(e->device, 10 * sc_1l);
+        p->b_mtp_K_cache = alloc_shared(e->device, kv_1l);
+        p->b_mtp_V_cache = alloc_shared(e->device, kv_1l);
+        p->b_mtp_K_scales = alloc_shared(e->device, sc_1l);
+        p->b_mtp_V_scales = alloc_shared(e->device, sc_1l);
+        p->b_idx_k_raw_cache = alloc_shared(e->device, 11 * raw_1l);
+        p->b_idx_k_pool_cache = alloc_shared(e->device, 11 * pl_1l);
+        p->live_tokens = calloc(p->max_ctx, sizeof(uint32_t));
+
+        // Fill deterministic patterns for all 11 layers of FP16 idx_k_pool + idx_k_raw
+        uint8_t *pl_buf = (uint8_t *)p->b_idx_k_pool_cache.contents;
+        for (size_t i = 0; i < 11 * pl_1l; ++i) pl_buf[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+        uint8_t *rw_buf = (uint8_t *)p->b_idx_k_raw_cache.contents;
+        for (size_t i = 0; i < 11 * raw_1l; ++i) rw_buf[i] = (uint8_t)((i * 53u + 7u) & 0xFFu);
+
+        p->live_len = 2501; // 625 complete blocks + 1 trailing raw token
+        for (uint32_t i = 0; i < p->live_len; ++i) p->live_tokens[i] = 5000u + i;
+        save_live_to_prefix_cache(p, 0u, -1);
+        assert(p->prefix_slots[0].len == 2501u);
+        assert(p->prefix_slots[0].cap == 2560u);
+        // Verify exact FP16 idx_k_pool accounting (256 B/block, NOT 512 B/block!)
+        size_t exp_pool_bytes = 11ULL * (2560ULL >> 2) * 128ULL * sizeof(uint16_t);
+        size_t exp_raw_bytes  = 11ULL * 3ULL * 128ULL * sizeof(float);
+        size_t exp_kv_bytes   = 22ULL * 2560ULL * (512ULL + 32ULL);
+        size_t exp_total      = 2560ULL * 4ULL + 1024 + 256 + 256 + 256 + exp_kv_bytes + exp_raw_bytes + exp_pool_bytes;
+        assert(p->prefix_slots[0].bytes_used == exp_total);
+
+        // Incremental delta-copy 2501 -> 2802 (grows cap 2560 -> 2816) with poisoned [0..624] blocks!
+        for (uint32_t i = 2501; i < 2802; ++i) p->live_tokens[i] = 5000u + i;
+        p->live_len = 2802; // 700 complete blocks + 2 trailing raw tokens
+        for (uint32_t l = 0; l < 11u; ++l) {
+            memset(pl_buf + (size_t)l * pl_1l, 0x55, (2501u >> 2) * 128ULL * sizeof(uint16_t));
+        }
+        save_live_to_prefix_cache(p, 0u, -1);
+        assert(p->prefix_slots[0].len == 2802u && p->prefix_slots[0].cap == 2816u && p->prefix_delta_saves == 1u);
+
+        // Poison entire live FP16 pool & raw cache, then restore and verify every single byte!
+        memset(pl_buf, 0xaa, 11 * pl_1l);
+        memset(rw_buf, 0xaa, 11 * raw_1l);
+        restore_prefix_slot(p, 0u);
+        for (uint32_t l = 0; l < 11u; ++l) {
+            size_t n_bytes = (size_t)(2802u >> 2) * 128ULL * sizeof(uint16_t);
+            for (size_t i = 0; i < n_bytes; ++i) {
+                size_t off = (size_t)l * pl_1l + i;
+                assert(pl_buf[off] == (uint8_t)((off * 37u + 13u) & 0xFFu));
+            }
+            size_t tail_off = (size_t)((2802u - 2u) & (MALM_IDX_RAW_RING - 1u)) * 128ULL * sizeof(float);
+            size_t raw_bytes = 2ULL * 128ULL * sizeof(float);
+            for (size_t i = 0; i < raw_bytes; ++i) {
+                size_t off = (size_t)l * raw_1l + tail_off + i;
+                assert(rw_buf[off] == (uint8_t)((off * 53u + 7u) & 0xFFu));
+            }
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -1169,6 +1430,7 @@ int main(void) {
         PIPE(p_qsa_idx_qk_b, qsa_indexer_qk_pool_batch);
         PIPE(p_qsa_idx_pool, qsa_indexer_pool_blocks);
         PIPE(p_qsa_idx_score, qsa_indexer_score_blocks);
+        PIPE(p_qsa_idx_score_mma, qsa_indexer_score_blocks_mma);
         PIPE(p_qsa_idx_topk512, qsa_indexer_topk512_select);
         PIPE(p_qsa_qknorm_rope, qsa_qknorm_rope_kvstore);
         PIPE(p_qsa_qknorm_rope_b, qsa_qknorm_rope_kvstore_batch);
@@ -1204,7 +1466,8 @@ int main(void) {
         BUF(b_idx_q_rot, rows * 512);
         BUF(b_idx_k_raw_tmp, rows * 128);
         BUF(b_idx_k_raw_cache, 2 * MALM_IDX_RAW_RING * 128);
-        BUF(b_idx_k_pool_cache, 2 * blocks * 128);
+        e->b_idx_k_pool_cache = alloc_shared(e->device, 2 * blocks * 128 * sizeof(__fp16));
+        assert(e->b_idx_k_pool_cache);
         BUF(b_idx_scores, rows * blocks);
         BUF(b_idx_sel_pos, rows * MALM_QSA_MAX_SEL);
         BUF(b_idx_sel_len, rows);
@@ -1223,6 +1486,7 @@ int main(void) {
 
         test_mtp_pending_row(e);
         test_ring(e);
+        test_fp16_indexer_and_prefix(e);
         test_kvstore_q8(e);
         test_prefix_cache_q8(e->device);
         test_pso_binary_archive(e->device, e->lib, lib_hash);
@@ -1244,7 +1508,7 @@ int main(void) {
 
         // At 513 visible blocks exactly one of two equal minima must be dropped.
         for (size_t i = 0; i < rows * 512; i++) ((float *)e->b_idx_q_rot.contents)[i] = 1.f;
-        for (size_t i = 0; i < blocks * 128; i++) ((float *)e->b_idx_k_pool_cache.contents)[i] = i < 256 ? 0.f : 1.f;
+        for (size_t i = 0; i < blocks * 128; i++) ((__fp16 *)e->b_idx_k_pool_cache.contents)[i] = i < 256 ? (__fp16)0.f : (__fp16)1.f;
         for (uint32_t b = 1; b <= rows; b++) {
             uint32_t count = qsa_gqa8_splitk_count(b, 8192);
             assert(b * count <= MALM_QSA_PARTIAL_SLOTS);

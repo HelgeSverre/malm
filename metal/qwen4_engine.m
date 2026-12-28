@@ -85,7 +85,7 @@ typedef struct {
     void     *mtp_K_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
     void     *mtp_V_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
     void     *idx_k_raw;       // 11 * 3 * 512 B fixed (trailing unpooled block, max 3 tokens/layer)
-    void     *idx_k_pool[11];  // each (cap >> 2) * 512 B
+    void     *idx_k_pool[11];  // each (cap >> 2) * 256 B (FP16)
 } MalmPrefixSlot;
 
 typedef struct {
@@ -221,6 +221,7 @@ static int cmp_u32_asc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_qsa_idx_qk_b;
     id<MTLComputePipelineState> p_qsa_idx_pool;
     id<MTLComputePipelineState> p_qsa_idx_score;
+    id<MTLComputePipelineState> p_qsa_idx_score_mma;
     id<MTLComputePipelineState> p_qsa_idx_topk512;
     id<MTLComputePipelineState> p_qsa_attn_sparse_b;
     id<MTLComputePipelineState> p_qsa_attn_sparse_gqa8_b;
@@ -1076,7 +1077,7 @@ static void encode_qsa_indexer_update(
         encode_gemm_batch(e, enc, L[20], e->b_cur, 0, e->b_idx_q_raw, 0, 2048u, 512u, B);
     }
     uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
-    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(e->max_ctx / 4u) * 128ULL * sizeof(float);
+    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(e->max_ctx / 4u) * 128ULL * sizeof(uint16_t);
     // Project directly into the ring unless the batch straddles its end.
     const uint32_t first = pos0 & (MALM_IDX_RAW_RING - 1u);
     const bool wraps = first + B > MALM_IDX_RAW_RING;
@@ -1343,15 +1344,24 @@ static void run_qsa_sparse_attention_sync_ex(
     id<MTLCommandBuffer> cb = *cb_io;
     uint32_t max_b = e->max_ctx >> 2;
     uint32_t n_vis_max = (pos0 + B) >> 2;
-    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)max_b * 128ULL * sizeof(float);
+    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)max_b * 128ULL * sizeof(uint16_t);
 
-    uint32_t params[4] = { pos0, max_b, 0u, 0u };
-    [enc setComputePipelineState:e->p_qsa_idx_score];
-    [enc setBuffer:e->b_idx_q_rot        offset:0 atIndex:0];
-    [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:1];
-    [enc setBuffer:e->b_idx_scores       offset:0 atIndex:2];
-    [enc setBytes:params length:sizeof(params) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    uint32_t params[4] = { pos0, max_b, B, 0u };
+    if (B >= 3u && (max_b & 7u) == 0u && e->p_qsa_idx_score_mma) {
+        [enc setComputePipelineState:e->p_qsa_idx_score_mma];
+        [enc setBuffer:e->b_idx_q_rot        offset:0 atIndex:0];
+        [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:1];
+        [enc setBuffer:e->b_idx_scores       offset:0 atIndex:2];
+        [enc setBytes:params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 63u) / 64u, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        [enc setComputePipelineState:e->p_qsa_idx_score];
+        [enc setBuffer:e->b_idx_q_rot        offset:0 atIndex:0];
+        [enc setBuffer:e->b_idx_k_pool_cache offset:k_pool_off atIndex:1];
+        [enc setBuffer:e->b_idx_scores       offset:0 atIndex:2];
+        [enc setBytes:params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 7u) / 8u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
     enc_barrier(enc);
 
     // Sprint L/M Fast Path: 100% GPU-resident Top-512 selection + GQA-8 Shared-KV FlashAttention (ZERO GPU->CPU drain!)
@@ -1719,7 +1729,7 @@ uint64_t malm_qwen4_create(
             @"moe_down_q4_k_noatomic_grouped", @"moe_down_q4_k_sg16_h16_grouped", @"moe_reduce_top8_batch", @"zero_f32_buf",
             @"argmax_vocab_stage1_batch", @"argmax_vocab_stage2_batch", @"mtp_embed_hnorm_concat", @"mtp_embed_hnorm_concat_batch",
             @"moe_fused_gate_up_swiglu_q5_k", @"moe_down_sum_q5_k", @"repack_q6k_to_q4_0_shortlist", @"gemv_q4_0_soa",
-            @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_attn_sparse_batch",
+            @"qsa_indexer_qk_pool_batch", @"qsa_indexer_pool_blocks", @"qsa_indexer_score_blocks", @"qsa_indexer_score_blocks_mma", @"qsa_attn_sparse_batch",
             @"qsa_indexer_topk512_select", @"qsa_attn_sparse_gqa8_batch", @"qsa_attn_sparse_gqa8_splitk",
             @"qsa_attn_causal_gqa8_batch", @"qsa_attn_causal_gqa8_splitk", @"qsa_attn_splitk_reduce",
             // Sprint M: Q8_0 Quantized QSA KV pipelines
@@ -1828,6 +1838,7 @@ uint64_t malm_qwen4_create(
         e->p_qsa_idx_qk_b          = NEXT_PSO();
         e->p_qsa_idx_pool          = NEXT_PSO();
         e->p_qsa_idx_score         = NEXT_PSO();
+        e->p_qsa_idx_score_mma     = NEXT_PSO();
         e->p_qsa_attn_sparse_b     = NEXT_PSO();
         e->p_qsa_idx_topk512       = NEXT_PSO();
         e->p_qsa_attn_sparse_gqa8_b  = NEXT_PSO();
@@ -1947,7 +1958,7 @@ uint64_t malm_qwen4_create(
         e->b_idx_k_raw_tmp    = alloc_shared(e->device, MB * 128 * sizeof(float));
         e->b_idx_q_rot        = alloc_shared(e->device, MB * 512 * sizeof(float));
         e->b_idx_k_raw_cache  = alloc_shared(e->device, 11ULL * (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float));
-        e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)max_blocks * 128ULL * sizeof(float));
+        e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)max_blocks * 128ULL * sizeof(uint16_t));
         e->b_idx_scores       = alloc_shared(e->device, MB * (size_t)max_blocks * sizeof(float));
         e->b_idx_sel_pos      = alloc_shared(e->device, MB * MALM_QSA_MAX_SEL * sizeof(uint32_t));
         e->b_idx_sel_len      = alloc_shared(e->device, MB * sizeof(uint32_t));
@@ -3886,7 +3897,7 @@ static size_t prefix_slot_bytes_for_cap(MalmQwen4Engine *e, uint32_t cap) {
     size_t sc_1l     = e->kv_q8 ? ((size_t)cap * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
     uint32_t has_idx = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
     size_t idx_raw   = has_idx ? (11ULL * 3ULL * 128ULL * sizeof(float)) : 0ULL;
-    size_t idx_pl_1l = has_idx ? ((size_t)(cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+    size_t idx_pl_1l = has_idx ? ((size_t)(cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
     return tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
            22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l;
 }
@@ -3903,7 +3914,7 @@ static int prefix_grow_slot_cap(MalmQwen4Engine *e, MalmPrefixSlot *dst, uint32_
     size_t kv_1l     = (size_t)new_cap * 2ULL * 256ULL * (e->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
     size_t sc_1l     = e->kv_q8 ? ((size_t)new_cap * 2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
     uint32_t has_idx = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
-    size_t idx_pl_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+    size_t idx_pl_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
 
     if (!prefix_realloc_buf((void **)&dst->tokens, tok_bytes)) return 0;
     for (uint32_t l = 0; l < 10u; ++l) {
@@ -3982,7 +3993,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     size_t sc_tok_sz  = e->kv_q8 ? (2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;             // 32 B (Q8) or 0 B (FP16)
     size_t kv_stride  = (size_t)e->max_ctx * kv_tok_sz;
     size_t sc_stride  = (size_t)e->max_ctx * sc_tok_sz;
-    size_t pl_stride  = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+    size_t pl_stride  = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
     size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
     size_t raw_slot_s = 3ULL * 128ULL * sizeof(float);
 
@@ -4104,8 +4115,8 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
             uint32_t old_pool = old_len >> 2;
             uint32_t new_pool = len >> 2;
             if (new_pool > old_pool) {
-                size_t pl_off   = (size_t)old_pool * 128ULL * sizeof(float);
-                size_t pl_delta = (size_t)(new_pool - old_pool) * 128ULL * sizeof(float);
+                size_t pl_off   = (size_t)old_pool * 128ULL * sizeof(uint16_t);
+                size_t pl_delta = (size_t)(new_pool - old_pool) * 128ULL * sizeof(uint16_t);
                 const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
                 for (uint32_t l = 0; l < 11u; ++l) {
                     memcpy((uint8_t *)dst->idx_k_pool[l] + pl_off,
@@ -4142,7 +4153,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     size_t tok_cap_bytes = (size_t)new_cap * sizeof(uint32_t);
     size_t kv_cap_1l     = (size_t)new_cap * kv_tok_sz;
     size_t sc_cap_1l     = (size_t)new_cap * sc_tok_sz;
-    size_t idx_pl_cap_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(float)) : 0ULL;
+    size_t idx_pl_cap_1l = has_idx ? ((size_t)(new_cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
 
     int ok = 1;
     dst->tokens        = (uint32_t *)malloc(tok_cap_bytes);
@@ -4226,7 +4237,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         copied_kv += 11ULL * idx_raw_1l;
     }
     if (has_idx && (len >> 2) > 0u) {
-        size_t idx_pl_1l = (size_t)(len >> 2) * 128ULL * sizeof(float);
+        size_t idx_pl_1l = (size_t)(len >> 2) * 128ULL * sizeof(uint16_t);
         const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
             memcpy(dst->idx_k_pool[l], srcP + (size_t)l * pl_stride, idx_pl_1l);
@@ -4292,8 +4303,8 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     }
     uint32_t n_pool = len >> 2;
     if (src->idx_k_pool[0] && n_pool > 0u) {
-        size_t idx_pl_1l = (size_t)n_pool * 128ULL * sizeof(float);
-        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(float);
+        size_t idx_pl_1l = (size_t)n_pool * 128ULL * sizeof(uint16_t);
+        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
         uint8_t *dstP = (uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
             memcpy(dstP + (size_t)l * pl_stride, src->idx_k_pool[l], idx_pl_1l);
