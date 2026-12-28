@@ -8,7 +8,7 @@ Package {
             c_sources: ["metal/bridge.m", "metal/engram.c", "metal/vision.m", "metal/qwen4_engine.m"]
             include_dirs: ["metal"]
             c_flags: ["-O3", "-fobjc-arc"]
-            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics"]
+            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics", "IOSurface"]
         }
     }
     deps: [Dep { name: "gguf", source: .Blood }]

@@ -158,7 +158,7 @@ uninstall:
 # Compare Metal QSA paths with the per-head reference using synthetic weights.
 [group('test')]
 @test-qsa: metal
-    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -o target/test-qsa
+    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -framework IOSurface -o target/test-qsa
     ./target/test-qsa
 
 # ── bench ─────────────────────────────────────────────────────────────
