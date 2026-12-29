@@ -69,6 +69,7 @@ priv shareable extern service Qwen4Sys {
         metal_ctx: u64,
         slabs: [u64],
         refs: [TensorRefC],
+        shard1_identity: u64,
         shard2_path: [u8],
         shard2_data_offset: u64,
         max_ctx: u32,
@@ -358,6 +359,7 @@ pub fn qwen4_engine_prefill_multimodal(
 pub fn qwen4_engine_create(
     dev: MetalDevice,
     w: LoadedWeights,
+    shard1_identity: u64,
     shard2_path: str,
     shard2_data_offset: u64,
     max_ctx: u32,
@@ -373,6 +375,7 @@ pub fn qwen4_engine_create(
         metal_dev_ctx(dev),
         slab_handles,
         table,
+        shard1_identity,
         s2b,
         shard2_data_offset,
         max_ctx,

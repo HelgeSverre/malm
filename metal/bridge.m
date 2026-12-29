@@ -602,6 +602,47 @@ void malm_io_close(int32_t fd) {
     if (fd >= 0) close(fd);
 }
 
+uint64_t malm_io_file_identity(const uint8_t *path, uint64_t path_len, uint64_t max_header_bytes) {
+    if (!path || path_len == 0 || path_len >= 4096) return 0ULL;
+    char cpath[4096];
+    memcpy(cpath, path, (size_t)path_len);
+    cpath[path_len] = '\0';
+    struct stat st;
+    if (stat(cpath, &st) != 0) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t meta[4] = {
+        (uint64_t)st.st_size,
+        (uint64_t)st.st_ino,
+        (uint64_t)st.st_mtimespec.tv_sec,
+        (uint64_t)st.st_mtimespec.tv_nsec
+    };
+    const uint8_t *mp = (const uint8_t *)meta;
+    for (size_t i = 0; i < sizeof(meta); ++i) {
+        h ^= (uint64_t)mp[i];
+        h *= 1099511628211ULL;
+    }
+    int fd = open(cpath, O_RDONLY);
+    if (fd >= 0) {
+        (void)fcntl(fd, F_NOCACHE, 1);
+        uint64_t lim = (uint64_t)st.st_size;
+        if (max_header_bytes > 0ULL && lim > max_header_bytes) lim = max_header_bytes;
+        uint8_t buf[65536];
+        uint64_t off = 0ULL;
+        while (off < lim) {
+            size_t want = (lim - off < sizeof(buf)) ? (size_t)(lim - off) : sizeof(buf);
+            ssize_t n = pread(fd, buf, want, (off_t)off);
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n; ++i) {
+                h ^= (uint64_t)buf[i];
+                h *= 1099511628211ULL;
+            }
+            off += (uint64_t)n;
+        }
+        close(fd);
+    }
+    return h ? h : 1ULL;
+}
+
 void malm_io_net_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
 }

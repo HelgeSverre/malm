@@ -368,6 +368,7 @@ static int cmp_score_desc(const void *a, const void *b) {
     uint32_t kv_alloc_cap;          // Physical allocated KV/indexer-pool capacity (grows lazily 4K->8K->...->64K)
     uint32_t kv_alloc_invalid;      // 1 if KV buffers were dropped and not yet reallocated
     uint32_t test_fail_kv_alloc_cap;// White-box test hook: fail KV resize when new_cap >= this (0 = off)
+    uint32_t test_force_post_cb_err;// White-box test hook: simulate failed async pending_post_cb (0 = off)
     uint32_t idx_scores_in_heap;    // 1 when b_idx_scores is sub-allocated inside scratch_heap (<=64K)
 
     // Shared 113 MiB MTLHeapTypePlacement for strictly disjoint sublayer prefill scratch
@@ -1216,7 +1217,11 @@ static int malm_qwen4_resize_kv_cap_inner(
         if (e) e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
         return 0;
     }
-    flush_pending_post_cb(e);
+    uint32_t post_err = flush_pending_post_cb(e);
+    if (post_err && preserve_len > 0u) {
+        e->last_error_code = MALM_ERR_GPU_CB;
+        return 0;
+    }
     uint32_t old_cap = engine_kv_cap(e);
     int had_valid = malm_qwen4_kv_buffers_present(e);
     if (had_valid && new_cap == old_cap) {
@@ -1517,50 +1522,84 @@ static uint64_t malm_fnv1a64_u64(uint64_t h, uint64_t v) {
 static uint64_t malm_compute_weight_content_digest(
     const id<MTLBuffer> *slabs,
     uint64_t n_slabs,
+    const MalmTensorRef *refs,
+    uint64_t n_refs,
+    uint64_t shard1_identity,
     const char *shard2_path,
     uint64_t shard2_data_offset,
     uint64_t shard2_file_size
 ) {
     MalmXXH64State st;
-    malm_xxh64_init(&st, 0x4D414C4D57474854ULL);
+    malm_xxh64_init(&st, 0x4D414C4D57474855ULL);
+    malm_xxh64_update(&st, &shard1_identity, sizeof(shard1_identity));
+
+    // 1. Sample 32 evenly-spaced 4 KiB slices across EVERY weight slab (128 KiB/slab)
     const size_t sample_len = 4096ULL;
+    const uint64_t n_slab_samples = 32ULL;
     for (uint64_t si = 0; si < n_slabs; ++si) {
         id<MTLBuffer> buf = slabs[si];
         uint64_t len = buf ? (uint64_t)buf.length : 0ULL;
         malm_xxh64_update(&st, &len, sizeof(len));
         const uint8_t *p = buf ? (const uint8_t *)buf.contents : NULL;
         if (!p || len == 0ULL) continue;
-        if (len <= sample_len) {
+        if (len <= sample_len * n_slab_samples) {
             malm_xxh64_update(&st, p, (size_t)len);
         } else {
-            uint64_t offs[5] = {
-                0ULL,
-                len / 4ULL,
-                len / 2ULL,
-                (len * 3ULL) / 4ULL,
-                len - sample_len
-            };
-            for (int k = 0; k < 5; ++k) {
-                uint64_t off = offs[k];
-                if (off + sample_len > len) off = len - sample_len;
+            uint64_t span = len - sample_len;
+            for (uint64_t k = 0; k < n_slab_samples; ++k) {
+                uint64_t off = (span * k) / (n_slab_samples - 1ULL);
                 malm_xxh64_update(&st, p + off, sample_len);
             }
         }
     }
+
+    // 2. Sample the first 64 bytes of EVERY populated tensor across globals + all 41 layers
+    if (refs && n_refs > 0) {
+        for (uint64_t ri = 0; ri < n_refs; ++ri) {
+            if (refs[ri].elem_type == 0u || refs[ri].slab_idx >= n_slabs) continue;
+            id<MTLBuffer> buf = slabs[refs[ri].slab_idx];
+            if (!buf) continue;
+            uint64_t blen = (uint64_t)buf.length;
+            if (refs[ri].offset >= blen) continue;
+            size_t want = (blen - refs[ri].offset < 64ULL) ? (size_t)(blen - refs[ri].offset) : 64ULL;
+            const uint8_t *p = (const uint8_t *)buf.contents;
+            if (p && want > 0) {
+                malm_xxh64_update(&st, p + refs[ri].offset, want);
+            }
+        }
+    }
+
+    // 3. Mix shard2 file metadata (size/inode/mtime), GGUF header, and 32 strided 4 KiB slices (F_NOCACHE)
     if (shard2_path && shard2_file_size > 0ULL) {
+        struct stat s2st;
+        if (stat(shard2_path, &s2st) == 0) {
+            uint64_t s2meta[4] = {
+                (uint64_t)s2st.st_size,
+                (uint64_t)s2st.st_ino,
+                (uint64_t)s2st.st_mtimespec.tv_sec,
+                (uint64_t)s2st.st_mtimespec.tv_nsec
+            };
+            malm_xxh64_update(&st, s2meta, sizeof(s2meta));
+        }
         int fd = open(shard2_path, O_RDONLY);
         if (fd >= 0) {
             (void)fcntl(fd, F_NOCACHE, 1);
             uint8_t buf[4096];
-            uint64_t offs[4] = {
-                0ULL,
-                shard2_data_offset,
-                shard2_file_size / 2ULL,
-                (shard2_file_size > sample_len) ? (shard2_file_size - sample_len) : 0ULL
-            };
-            for (int k = 0; k < 4; ++k) {
-                uint64_t off = offs[k];
-                if (off >= shard2_file_size) continue;
+            // Hash shard2 GGUF header (up to 256 KiB)
+            uint64_t hdr_lim = (shard2_data_offset > 0ULL && shard2_data_offset < shard2_file_size)
+                ? shard2_data_offset : shard2_file_size;
+            if (hdr_lim > 262144ULL) hdr_lim = 262144ULL;
+            for (uint64_t off = 0ULL; off < hdr_lim; off += sample_len) {
+                size_t want = (hdr_lim - off < sample_len) ? (size_t)(hdr_lim - off) : sample_len;
+                ssize_t nr = pread(fd, buf, want, (off_t)off);
+                if (nr <= 0) break;
+                malm_xxh64_update(&st, buf, (size_t)nr);
+            }
+            // Hash 32 evenly-spaced 4 KiB slices across shard2 data
+            const uint64_t n_s2_samples = 32ULL;
+            uint64_t span = (shard2_file_size > sample_len) ? (shard2_file_size - sample_len) : 0ULL;
+            for (uint64_t k = 0; k < n_s2_samples; ++k) {
+                uint64_t off = (span > 0ULL) ? ((span * k) / (n_s2_samples - 1ULL)) : 0ULL;
                 size_t want = (shard2_file_size - off < sample_len)
                     ? (size_t)(shard2_file_size - off) : sample_len;
                 ssize_t nr = pread(fd, buf, want, (off_t)off);
@@ -2983,6 +3022,7 @@ uint64_t malm_qwen4_create(
     uint64_t metal_ctx_handle,
     const uint64_t *slab_handles, uint64_t n_slabs,
     const MalmTensorRef *refs, uint64_t n_refs,
+    uint64_t shard1_identity,
     const uint8_t *shard2_path, uint64_t shard2_path_len,
     uint64_t shard2_data_offset,
     uint32_t max_ctx,
@@ -3381,7 +3421,8 @@ uint64_t malm_qwen4_create(
             struct stat s2st;
             uint64_t s2_size = (stat(s2path, &s2st) == 0) ? (uint64_t)s2st.st_size : 0ULL;
             uint64_t content_digest = malm_compute_weight_content_digest(
-                e->slabs, e->n_slabs, s2path, shard2_data_offset, s2_size
+                e->slabs, e->n_slabs, e->refs, MALM_TOTAL_TENSOR_SLOTS,
+                shard1_identity, s2path, shard2_data_offset, s2_size
             );
             MalmDiskCacheCompat dc_compat;
             memset(&dc_compat, 0, sizeof(dc_compat));
@@ -4976,8 +5017,8 @@ static int run_mtp_tree_wave_sync(
     // B == 1 passes tok0 via setBytes and never touches b_tokens_in/b_R on CPU, so Wave 0 queues
     // immediately behind any in-flight async pending_post_cb with <0.03 ms DVFS gap!
     if (B >= 2u) {
-        if (e->pending_post_cb) {
-            flush_pending_post_cb(e);
+        if ((e->pending_post_cb || e->test_force_post_cb_err) && flush_pending_post_cb(e)) {
+            return 0;
         }
         memcpy(e->b_tokens_in.contents, wave->tok, (size_t)B * sizeof(uint32_t));
         if (!is_root_wave) {
@@ -5518,7 +5559,19 @@ static void resolve_certified_lm_overflow(
 
 // Drain any in-flight async post-verify state-advance CB before CPU reads/writes shared buffers.
 static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
-    if (!e || !e->pending_post_cb) return 0u;
+    if (!e) return 0u;
+    if (e->test_force_post_cb_err) {
+        e->test_force_post_cb_err = 0u;
+        e->pending_post_cb = nil;
+        e->pending_post_uses_tokens_in = 0u;
+        e->last_cb_error = 1u;
+        e->last_error_code = MALM_ERR_GPU_CB;
+        e->gdn_tape_pending = 0u;
+        e->live_len = 0u;
+        sync_draft_history_reset(e);
+        return 1u;
+    }
+    if (!e->pending_post_cb) return 0u;
     id<MTLCommandBuffer> cb = e->pending_post_cb;
     e->pending_post_cb = nil;
     e->pending_post_uses_tokens_in = 0u;
@@ -5529,6 +5582,7 @@ static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
         fprintf(stderr, "malm_qwen4: async post-verify CB error: %s\n",
                 cb.error.localizedDescription.UTF8String);
         e->last_cb_error = 1u;
+        e->last_error_code = MALM_ERR_GPU_CB;
         e->gdn_tape_pending = 0u;
         e->live_len = 0u;
         sync_draft_history_reset(e);
@@ -5549,7 +5603,10 @@ static void flush_pending_warmup_cb(MalmQwen4Engine *e) {
 // Flush any lazy deferred GDN speculative tape into BF16 b_gdn_S before non-spec step/prefill/snapshot!
 static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
     if (!e) return;
-    flush_pending_post_cb(e);
+    if (flush_pending_post_cb(e)) {
+        e->gdn_tape_pending = 0u;
+        return;
+    }
     if (e->gdn_tape_pending == 0u) return;
     uint32_t n_pend = e->gdn_tape_pending;
     e->gdn_tape_pending = 0u;
@@ -5761,8 +5818,13 @@ static void run_trunk_batch_internal_ex(
     uint64_t *next_wait_out
 ) {
     if (next_wait_out) *next_wait_out = 0ULL;
-    if (e->pending_post_cb && e->pending_post_uses_tokens_in) {
-        flush_pending_post_cb(e);
+    if ((e->pending_post_cb && e->pending_post_uses_tokens_in) || e->test_force_post_cb_err) {
+        if (flush_pending_post_cb(e)) {
+            return;
+        }
+    }
+    if (e->last_cb_error) {
+        return;
     }
     memcpy(e->b_tokens_in.contents, tokens, (size_t)B * sizeof(uint32_t));
 
@@ -6178,7 +6240,6 @@ uint32_t malm_qwen4_prefill_batch(
                 need_df2_tap = 0u;
             }
             e->df_skip_tap_capture = need_df2_tap ? 0u : 1u;
-            e->last_cb_error = 0u;
             run_trunk_batch_internal_ex(
                 e, tokens + done, chunk, p0, logits_mode, 0u,
                 (pending_engram_wait != 0ULL) ? chunk : 0u,
@@ -6200,6 +6261,16 @@ uint32_t malm_qwen4_prefill_batch(
                 uint32_t win_lo = (total_end > MALM_DF2_RING_SIZE) ? (total_end - MALM_DF2_RING_SIZE) : 0u;
                 uint32_t skip = (p0 < win_lo) ? (win_lo - p0) : 0u;
                 dflash2_commit_ctx_sync(e, skip, chunk - skip, p0 + skip);
+                if (e->last_cb_error) {
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                    malm_engram_wait(e->engram);
+                    if (e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+                        (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+                    }
+                    e->live_len = 0u;
+                    sync_draft_history_reset(e);
+                    return 0xFFFFFFFFu;
+                }
             }
 
             if (do_mtp) {
@@ -6898,6 +6969,11 @@ uint32_t malm_qwen4_prefill_cached_ex(
             );
             if (anchor_rc == 0xFFFFFFFFu || anchor_rc == 0xFFFFFFFEu) {
                 e->prefill_min_kv_tokens = 0u;
+                if (anchor_rc == 0xFFFFFFFFu) {
+                    uint32_t err_keep = (e->last_error_code != MALM_ERR_NONE) ? e->last_error_code : MALM_ERR_GPU_CB;
+                    reset_live_state(e);
+                    e->last_error_code = err_keep;
+                }
                 return anchor_rc;
             }
             save_live_to_prefix_cache(e, 1u, -1);
@@ -7004,6 +7080,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t n_img = (uint32_t)n_images;
         MalmImgSpan *spans = (MalmImgSpan *)calloc(n_img, sizeof(MalmImgSpan));
         if (!spans) {
+            e->last_error_code = MALM_ERR_KV_ALLOC;
             if (out_final_kv_len) *out_final_kv_len = 0u;
             return 0xFFFFFFFFu;
         }
@@ -7026,7 +7103,15 @@ uint32_t malm_qwen4_prefill_multimodal(
             if (!malm_vision_encode_url(
                     e->vision_handle, uptr, (size_t)ulen,
                     &spans[i].embd, &spans[i].n_toks, &spans[i].ph, &spans[i].pw, &spans[i].hash)) {
-                fprintf(stderr, "malm_qwen4: vision encode failed for image %u (len=%u)\n", i, ulen);
+                uint32_t ve = malm_vision_last_error(e->vision_handle);
+                if (ve == MALM_VIS_ERR_GPU_CB) {
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                } else if (ve == MALM_VIS_ERR_ALLOC) {
+                    e->last_error_code = MALM_ERR_KV_ALLOC;
+                } else if (ve == MALM_VIS_ERR_IO) {
+                    e->last_error_code = MALM_ERR_INVALID_STATE;
+                }
+                fprintf(stderr, "malm_qwen4: vision encode failed for image %u (len=%u, vis_err=%u)\n", i, ulen, ve);
                 ok_encode = 0u;
                 break;
             }
@@ -7067,6 +7152,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         int32_t  *exp_img_idx = (int32_t *)malloc((size_t)exp_len * sizeof(int32_t));
         uint32_t *exp_img_sub = (uint32_t *)malloc((size_t)exp_len * sizeof(uint32_t));
         if (!exp_tokens || !exp_mrope || !exp_img_idx || !exp_img_sub) {
+            e->last_error_code = MALM_ERR_KV_ALLOC;
             free(exp_tokens); free(exp_mrope); free(exp_img_idx); free(exp_img_sub);
             for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
             free(spans);
@@ -7229,6 +7315,7 @@ uint32_t malm_qwen4_prefill_multimodal(
 
         // Optional system+tools anchor snapshot (strictly before first image)
         uint32_t cancelled = 0u;
+        uint32_t failed = 0u;
         if (eff_sys >= 512u && eff_sys < cur_kv && start_pos < eff_sys &&
             (icur == 0u || eff_sys <= spans[0].start_kv)) {
             e->prefill_min_kv_tokens = cur_kv;
@@ -7238,7 +7325,12 @@ uint32_t malm_qwen4_prefill_multimodal(
             e->prefill_min_kv_tokens = 0u;
             if (anchor_rc == 0xFFFFFFFEu) {
                 cancelled = 1u;
-            } else if (anchor_rc != 0xFFFFFFFFu) {
+            } else if (anchor_rc == 0xFFFFFFFFu) {
+                uint32_t err_keep = (e->last_error_code != MALM_ERR_NONE) ? e->last_error_code : MALM_ERR_GPU_CB;
+                reset_live_state(e);
+                e->last_error_code = err_keep;
+                failed = 1u;
+            } else {
                 save_live_to_prefix_cache(e, 1u, -1);
                 start_pos = eff_sys;
             }
@@ -7248,12 +7340,14 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t mtp_env_disable = (e->env_mtp_k_override == 0) ? 1u : 0u;
         uint32_t need_mtp = malm_hybrid_spec_need_mtp_state(&e->hybrid_spec);
         uint32_t do_mtp = (need_mtp && !mtp_env_disable && (start_pos == 0u || e->mtp_ready)) ? 1u : 0u;
-        uint32_t failed = 0u;
-        if (!cancelled) {
+        if (!cancelled && !failed) {
             int kv_ok = (start_pos == 0u)
                 ? malm_qwen4_fit_kv_cap_reset(e, cur_kv, 0u)
                 : malm_qwen4_ensure_kv_cap(e, cur_kv, start_pos);
-            if (!kv_ok) failed = 1u;
+            if (!kv_ok) {
+                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_KV_ALLOC;
+                failed = 1u;
+            }
         }
 
         uint32_t mm_max_chunk = MALM_MAX_BATCH;
@@ -7306,7 +7400,6 @@ uint32_t malm_qwen4_prefill_multimodal(
             e->df_skip_tap_capture = need_df2_tap ? 0u : 1u;
             e->mrope_active        = 1u;
             e->img_override_active = chunk_has_img;
-            e->last_cb_error       = 0u;
             run_trunk_batch_internal(e, exp_tokens + pos, chunk, pos, logits_mode, 0u, 0u);
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
@@ -7324,6 +7417,17 @@ uint32_t malm_qwen4_prefill_multimodal(
                 uint32_t win_lo = (cur_kv > MALM_DF2_RING_SIZE) ? (cur_kv - MALM_DF2_RING_SIZE) : 0u;
                 uint32_t skip = (pos < win_lo) ? (win_lo - pos) : 0u;
                 dflash2_commit_ctx_sync(e, skip, chunk - skip, pos + skip);
+                if (e->last_cb_error) {
+                    e->last_error_code     = MALM_ERR_GPU_CB;
+                    e->mrope_active        = 0u;
+                    e->img_override_active = 0u;
+                    e->live_len            = 0u;
+                    e->live_img_sig        = 0u;
+                    e->rope_pos_delta      = 0;
+                    sync_draft_history_reset(e);
+                    failed = 1u;
+                    break;
+                }
             }
 
             if (do_mtp) {
@@ -7544,6 +7648,11 @@ uint32_t malm_qwen4_spec_step(
             } else {
                 malm_engram_wait(e->engram);
                 malm_engram_restore_state(e->engram, engram_ckpt);
+                if (e->last_cb_error) {
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                    e->gdn_tape_pending = 0u;
+                    return 0u;
+                }
                 uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
                 if (t == 0xFFFFFFFFu) return 0u;
                 out_tokens[0] = t;
@@ -7580,6 +7689,11 @@ uint32_t malm_qwen4_spec_step(
                 malm_engram_wait(e->engram);
                 malm_engram_restore_state(e->engram, engram_ckpt);
                 e->mtp_ready = 0u;
+                if (e->last_cb_error) {
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                    e->gdn_tape_pending = 0u;
+                    return 0u;
+                }
                 uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
                 if (t == 0xFFFFFFFFu) return 0u;
                 out_tokens[0] = t;
@@ -7635,7 +7749,15 @@ uint32_t malm_qwen4_spec_step(
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                flush_pending_post_cb(e);
+                uint32_t post_err = flush_pending_post_cb(e);
+                if (post_err || e->last_cb_error) {
+                    malm_engram_wait(e->engram);
+                    malm_engram_restore_state(e->engram, engram_ckpt);
+                    e->mtp_ready = 0u;
+                    e->gdn_tape_pending = 0u;
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                    return 0u;
+                }
                 if (cb.error) {
                     fprintf(stderr, "malm_qwen4: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
                     malm_engram_wait(e->engram);
@@ -7706,6 +7828,13 @@ uint32_t malm_qwen4_spec_step(
         if (e->has_dflash2 && !e->df2_shed && e->df_pend_count > 0u) {
             dflash2_flush_pending(e);
         }
+        if (e->last_cb_error) {
+            malm_engram_wait(e->engram);
+            malm_engram_restore_state(e->engram, engram_ckpt);
+            e->gdn_tape_pending = 0u;
+            e->last_error_code = MALM_ERR_GPU_CB;
+            return 0u;
+        }
 
         // 3. Verify all M = K + 1 tokens (Branching Tree for DFlash2 or blk.40 MTP, OR fast straight chain!)
         const uint32_t run_tree_verify = (
@@ -7733,7 +7862,6 @@ uint32_t malm_qwen4_spec_step(
             }
             e->spec_tree_meta = tm;
             e->tree_verify_active = 1u;
-            e->last_cb_error = 0u;
             run_trunk_batch_internal(e, tr.tokens, tr.N, pos, 2u, 1u, 0u);
             e->tree_verify_active = 0u;
             if (e->last_cb_error) {
@@ -7992,7 +8120,6 @@ uint32_t malm_qwen4_spec_step(
 
         // 3. Verify all M = K + 1 tokens in ONE batched 40-layer pass (first `engram_prefetched` rows ALREADY fetched!)
         uint32_t M = K + 1u;
-        e->last_cb_error = 0u;
         run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, engram_prefetched);
         if (e->last_cb_error) {
             e->last_error_code = MALM_ERR_GPU_CB;

@@ -4,6 +4,19 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.8] - 2026-12-29
+
+### Fixed
+- **Airtight Async GPU Error Propagation (`metal/qwen4_engine.m`, `metal/dflash2_driver.h`):** Made `flush_pending_post_cb` return an explicit failure status and record `MALM_ERR_GPU_CB` while invalidating live state and draft history; checked it across `flush_pending_gdn_tape`, KV resizes, batched trunk execution, MTP tree drafting, and DFlash2 draft/commit paths. Removed mid-step `last_cb_error = 0` clears before speculative verification and inside prefill chunk loops so failed async command buffers can never be swallowed or fall back to single-step decode with invalid state.
+- **Multimodal System-Prefix Anchor Failure Handling (`metal/qwen4_engine.m`):** Stopped `malm_qwen4_prefill_multimodal` (and `malm_qwen4_prefill_cached_ex`) from falling through when the system-prefix anchor prefill returns `0xFFFFFFFFu`, preserving `last_error_code`, resetting live GPU state cleanly, and returning `0xFFFFFFFFu` with `out_final_kv_len = 0`.
+- **Engram Zero-Weight Substitution Prevention (`metal/engram.c`):** Added an aligned 8 KiB stack fallback in `read_row_direct` whenever worker/inline scratch allocation is unavailable, stopped spawning degraded `NULL`-scratch workers in `malm_engram_create`, and made `read_row_direct` return an explicit status so failed `pread` rows are counted in `io_errors` and never inserted into the Engram cache as zero weights.
+- **Comprehensive Prefix-Cache Model Content Fingerprint (`metal/bridge.h`, `metal/bridge.m`, `gguf_loader.blood`, `engine.blood`, `metal/qwen4_engine.h`, `metal/qwen4_engine.m`, `main.blood`):** Added `malm_io_file_identity` (`stat` size/inode/mtime + full GGUF header via `F_NOCACHE`) for shard 1 and expanded `malm_compute_weight_content_digest` to mix `shard1_identity`, 32 strided 4 KiB slices per Metal weight slab, the first 64 bytes of every populated tensor across globals and all 41 layers, and shard 2's identity, header, and 32 strided slices.
+- **Vision Error HTTP Status Classification (`metal/vision.h`, `metal/vision.m`, `metal/qwen4_engine.m`):** Distinguished `MALM_VIS_ERR_INVALID_INPUT` (HTTP `400`) from internal `MALM_VIS_ERR_GPU_CB`, `MALM_VIS_ERR_ALLOC`, and `MALM_VIS_ERR_IO` failures (HTTP `500` + error telemetry) via `malm_vision_last_error`.
+- **CLI `malm generate` Error Exit Status & Stderr (`main.blood`):** Extracted `run_generate_cmd` so `defer` cleanup runs on every failure path, wrote all `malm generate` errors to `stderr`, and exited with code `1` instead of `0`.
+
+### Added
+- **Injected-Failure Regression Tests (`server.blood`, `server_tests.blood`, `tests/qsa_test.m`):** Added an end-to-end Blood HTTP/SSE test injecting GPU decode errors (`35` Blood tests total; verifies buffered HTTP `500`, streaming SSE `"finish_reason":"error"` / `"code":"gpu_inference_error"` / `[DONE]`, and `/v1/stats` telemetry) plus Metal/CPU white-box tests for injected async `pending_post_cb` failures, direct multimodal anchor-prefill failure recovery, synthetic 334-tensor `mmproj` Vision error classification, non-zero IQ4_NL Engram reads (`+113.0f` across 0/2/8 threads), and off-grid interior tensor byte-flip fingerprinting.
+
 ## [0.5.7] - 2026-12-29
 
 ### Fixed

@@ -1098,3 +1098,68 @@ priv fn hot_decode_helpers_zero_alloc_check() -> bool {
 test "hot decode math helpers allocate zero heap memory" {
     assert hot_decode_helpers_zero_alloc_check()
 }
+
+test "injected GPU decode errors propagate as HTTP 500, SSE error frames, and error telemetry" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener_with_err(move listener, move state, 0u32, 0u32, MALM_ERR_GPU_CB, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            // 1. Buffered request with injected GPU failure MUST return HTTP 500 (never 200 OK!)
+            let buf_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"fail buffered"}],"stream":false}"#
+            let blen = buf_body.len()
+            let buf_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $blen\r\n\r\n$buf_body"
+            let buf_resp = http_roundtrip_local(port, buf_req)
+            assert buf_resp.contains("500 Internal Server Error")
+            assert buf_resp.contains("\"code\":\"gpu_inference_error\"")
+            assert !buf_resp.contains("200 OK")
+
+            // 2. Streaming request with mid-stream injected GPU failure MUST emit SSE error frame + finish_reason="error"
+            let strm_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"fail stream"}],"stream":true}"#
+            let slen = strm_body.len()
+            let strm_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $slen\r\n\r\n$strm_body"
+            let strm_resp = http_roundtrip_local(port, strm_req)
+            assert strm_resp.contains("200 OK")
+            assert strm_resp.contains("\"finish_reason\":\"error\"")
+            assert strm_resp.contains("\"code\":\"gpu_inference_error\"")
+            assert strm_resp.contains("data: [DONE]")
+            assert !strm_resp.contains("\"finish_reason\":\"stop\"")
+
+            // 3. Telemetry records error finish_reason and server returns cleanly to ready/idle
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+            let st_resp = http_roundtrip_local(port, stats_req)
+            assert st_resp.contains("\"finish_reason\":\"error\"")
+            assert st_resp.contains("\"status\":\"ready\"")
+            assert st_resp.contains("\"active\":false")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}

@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.7"
+pub const MALM_VERSION: str = "0.5.8"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -3813,11 +3813,12 @@ priv fn serve_qwen4_chat_concurrent(
     })
 }
 
-priv fn serve_stub_chat_concurrent(
+priv fn serve_stub_chat_concurrent_ex(
     conn: std.os.Fd,
     parsed: ChatCompletionRequest,
     state_mu: view std.sync.Mutex<ServerState>,
-    delay_ms: u32
+    delay_ms: u32,
+    inject_error_code: u32
 ) needs { std.sys.Net, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
@@ -3912,6 +3913,7 @@ priv fn serve_stub_chat_concurrent(
     let n_think: u64 = 0
     let n_reply: u64 = 0
     let sent: u64 = 0
+    let injected_err = inject_error_code != MALM_ERR_NONE
     if parsed.stream {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
         send_str(conn, sse_head) catch {
@@ -3956,15 +3958,24 @@ priv fn serve_stub_chat_concurrent(
             state_mu.with({ mut st =>
                 st.stats.active_request.output_tokens = sent
             })
+            if injected_err {
+                break
+            }
         }
         if !client_cancelled {
-            let stop_s = if p_tok > 0u64 {
-                sse_stop_line_with_reason_and_usage(req_id, parsed.model, "stop", p_tok, sent)
+            if injected_err {
+                let err_sse = std.bytes.Bytes.with_capacity(256)
+                append_sse_error_chunk(mut err_sse, req_id, json_escape(parsed.model), inject_error_code, p_tok, sent)
+                let _ = try_send_bytes(conn, err_sse.view_of())
             } else {
-                sse_stop_line(req_id, parsed.model)
-            }
-            send_str(conn, stop_s) catch {
-                std.sys.IoError => { client_cancelled = true }
+                let stop_s = if p_tok > 0u64 {
+                    sse_stop_line_with_reason_and_usage(req_id, parsed.model, "stop", p_tok, sent)
+                } else {
+                    sse_stop_line(req_id, parsed.model)
+                }
+                send_str(conn, stop_s) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
             }
         }
     } else {
@@ -3979,15 +3990,21 @@ priv fn serve_stub_chat_concurrent(
                 NetAuxSys.sleep_ms(step_ms)
             }
         }
-        n_think = r_tokens.len()
-        n_reply = tokens.len()
-        sent = n_think + n_reply
-        if !client_cancelled {
-            let reasoning_full = std.text.join(r_tokens, "")
-            let full = std.text.join(tokens, "")
-            let body = completion_json_with_reasoning(req_id, parsed.model, full, reasoning_full, p_tok, sent)
-            send_str(conn, http_json_response("200 OK", body)) catch {
-                std.sys.IoError => { client_cancelled = true }
+        if injected_err {
+            if !client_cancelled {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(inject_error_code)))
+            }
+        } else {
+            n_think = r_tokens.len()
+            n_reply = tokens.len()
+            sent = n_think + n_reply
+            if !client_cancelled {
+                let reasoning_full = std.text.join(r_tokens, "")
+                let full = std.text.join(tokens, "")
+                let body = completion_json_with_reasoning(req_id, parsed.model, full, reasoning_full, p_tok, sent)
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
             }
         }
     }
@@ -3995,7 +4012,7 @@ priv fn serve_stub_chat_concurrent(
     let t_end = std.perf.now_ns()
     let dec_ns = if t_end > t_dec { t_end - t_dec } else { 100000u64 }
     let req_decode_tok_s = compute_decode_tok_s(sent, dec_ns)
-    let fr = if client_cancelled { "cancelled" } else { "stop" }
+    let fr = if client_cancelled { "cancelled" } else if injected_err { "error" } else { "stop" }
 
     state_mu.with({ mut st =>
         st.stats.total_tokens += sent
@@ -4036,11 +4053,12 @@ priv fn serve_stub_chat_concurrent(
     })
 }
 
-pub fn serve_concurrent_stub_on_listener_ex(
+pub fn serve_concurrent_stub_on_listener_with_err(
     move listener: std.os.Fd,
     move state: ServerState,
     delay_ms: u32,
     wake_delay_ms: u32,
+    inject_error_code: u32,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
 ) needs { std.sys.Net, std.tasks.Tasks, NetAuxSys } {
     defer std.sys.Net.close_quiet(move listener)
@@ -4101,7 +4119,7 @@ pub fn serve_concurrent_stub_on_listener_ex(
                                         st.stats_rev += 1u64
                                     })
                                 }
-                                serve_stub_chat_concurrent(c, req, state_mu, delay_ms)
+                                serve_stub_chat_concurrent_ex(c, req, state_mu, delay_ms, inject_error_code)
                                 ensure_active_state_idle(state_mu)
                             }
                             std.sys.Net.close_quiet(move c)
@@ -4154,6 +4172,16 @@ pub fn serve_concurrent_stub_on_listener_ex(
     std.sync.Channel.close_drain(move conn_ch, { move c => std.sys.Net.close_quiet(move c) })
     std.sync.Channel.close_drain(move gpu_ch, drop_gpu_job)
     let _ = std.sync.Mutex.into_inner(move state_mu)
+}
+
+pub fn serve_concurrent_stub_on_listener_ex(
+    move listener: std.os.Fd,
+    move state: ServerState,
+    delay_ms: u32,
+    wake_delay_ms: u32,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+) needs { std.sys.Net, std.tasks.Tasks, NetAuxSys } {
+    serve_concurrent_stub_on_listener_with_err(move listener, move state, delay_ms, wake_delay_ms, MALM_ERR_NONE, stop_flag)
 }
 
 pub fn serve_concurrent_stub_on_listener(

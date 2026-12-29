@@ -5688,9 +5688,37 @@ static void test_engram_thread_and_inline_fallback(void) {
     char tmpl[] = "/tmp/malm-engram-test-XXXXXX";
     int fd = mkstemp(tmpl);
     assert(fd >= 0);
-    uint8_t zeros[4096];
-    memset(zeros, 0, sizeof(zeros));
-    assert(write(fd, zeros, sizeof(zeros)) == (ssize_t)sizeof(zeros));
+
+    // Compute exact 16 Engram row IDs for initial token 10u (prev = [-1, -1] -> EOS cut)
+    static const uint64_t kMul[3] = { 23703573157769ULL, 20109073645365ULL, 8052911324071ULL };
+    static const uint64_t kVoc[16] = {
+        10000019ULL, 10000079ULL, 10000103ULL, 10000121ULL,
+        10000139ULL, 10000141ULL, 10000169ULL, 10000189ULL,
+        10000223ULL, 10000229ULL, 10000247ULL, 10000253ULL,
+        10000261ULL, 10000271ULL, 10000303ULL, 10000339ULL
+    };
+    static const uint64_t kOff[16] = {
+        0ULL, 10000019ULL, 20000098ULL, 30000201ULL,
+        40000322ULL, 50000461ULL, 60000602ULL, 70000771ULL,
+        80000960ULL, 90001183ULL, 100001412ULL, 110001659ULL,
+        120001912ULL, 130002173ULL, 140002444ULL, 150002747ULL
+    };
+    uint64_t m2 = (10ULL * kMul[0]) ^ (248044ULL * kMul[1]);
+    uint64_t m3 = m2 ^ (248044ULL * kMul[2]);
+    // Build a 72-byte IQ4_NL row with d = 1.0h (0x3C00) and all nibbles = 15 (+113) -> every float = +113.0f!
+    uint8_t row72[72];
+    for (int blk = 0; blk < 4; ++blk) {
+        row72[blk * 18 + 0] = 0x00u;
+        row72[blk * 18 + 1] = 0x3Cu;
+        memset(row72 + blk * 18 + 2, 0xFF, 16);
+    }
+    // Sparse file write at the exact 16 row offsets for token 10u (only ~64 KiB physical disk on APFS!)
+    for (int g = 0; g < 8; ++g) {
+        uint64_t r0 = (m2 % kVoc[g]) + kOff[g];
+        uint64_t r1 = (m3 % kVoc[8 + g]) + kOff[8 + g];
+        assert(pwrite(fd, row72, 72, (off_t)(r0 * 72ULL)) == 72);
+        assert(pwrite(fd, row72, 72, (off_t)(r1 * 72ULL)) == 72);
+    }
     close(fd);
 
     const char *modes[] = { "0", "2", "8" };
@@ -5703,18 +5731,26 @@ static void test_engram_thread_and_inline_fallback(void) {
         MalmEngramPager *p = malm_engram_create(tmpl, 0ULL, 1024ULL * 1024ULL);
         assert(p != NULL);
         int done = 0;
-        memset(out, 0x55, sizeof(out));
-        malm_engram_fetch_batch_async(p, toks, 2u, out, engram_test_done_cb, &done);
+        memset(out, 0, sizeof(out));
+        malm_engram_fetch_batch_async(p, toks, 1u, out, engram_test_done_cb, &done);
         malm_engram_wait(p);
         assert(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 1);
+        // Every element of token 0's 16x128=2048 embedding MUST equal +113.0f (never zero-substituted!)
+        for (int j = 0; j < 2048; ++j) {
+            assert(fabsf(out[j] - 113.0f) < 1e-3f);
+        }
 
+        malm_engram_reset(p);
         malm_engram_fetch_tree_async(p, toks, parents, 2u, out, engram_test_done_cb, &done);
         malm_engram_wait(p);
         assert(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 2);
+        for (int j = 0; j < 2048; ++j) {
+            assert(fabsf(out[j] - 113.0f) < 1e-3f);
+        }
 
         uint64_t hits = 0, misses = 0;
         malm_engram_stats(p, &hits, &misses);
-        assert(hits + misses > 0ULL);
+        assert(hits >= 16ULL && misses >= 16ULL);
         malm_engram_destroy(p);
     }
     unsetenv("MALM_ENGRAM_THREADS");
@@ -5840,18 +5876,215 @@ static void test_kv_alloc_failure_recovery_and_odd_stride(id<MTLDevice> dev, id<
         assert(malm_qwen4_kv_buffers_present(fe) == 1);
     }
 
-    // 3. Issue 9: Identical-size Metal weight slabs with a single byte flipped yield different fingerprints
+    // 3. Issue 9: Identical-size Metal weight slabs with a single interior tensor byte flipped
+    //    (at an offset NOT hit by slab stride sampling) or different shard1_identity yield different digests!
     {
-        id<MTLBuffer> s0 = alloc_shared(dev, 65536ULL);
-        id<MTLBuffer> s1 = alloc_shared(dev, 65536ULL);
-        memset(s0.contents, 0x11, 65536ULL);
-        memset(s1.contents, 0x22, 65536ULL);
+        size_t slen = 512ULL * 1024ULL;
+        id<MTLBuffer> s0 = alloc_shared(dev, slen);
+        id<MTLBuffer> s1 = alloc_shared(dev, slen);
+        memset(s0.contents, 0x11, slen);
+        memset(s1.contents, 0x22, slen);
         id<MTLBuffer> slabs[2] = { s0, s1 };
-        uint64_t d1 = malm_compute_weight_content_digest(slabs, 2u, NULL, 0ULL, 0ULL);
-        ((uint8_t *)s0.contents)[32768] ^= 0x01u;
-        uint64_t d2 = malm_compute_weight_content_digest(slabs, 2u, NULL, 0ULL, 0ULL);
+        MalmTensorRef refs[4];
+        memset(refs, 0, sizeof(refs));
+        refs[0].slab_idx = 0u; refs[0].elem_type = 13u; refs[0].offset = 7777ULL; // off-grid interior tensor!
+        refs[1].slab_idx = 1u; refs[1].elem_type = 23u; refs[1].offset = 12345ULL;
+
+        uint64_t d1 = malm_compute_weight_content_digest(slabs, 2u, refs, 4u, 0xAAAULL, NULL, 0ULL, 0ULL);
+        ((uint8_t *)s0.contents)[7777ULL + 17ULL] ^= 0x01u;
+        uint64_t d2 = malm_compute_weight_content_digest(slabs, 2u, refs, 4u, 0xAAAULL, NULL, 0ULL, 0ULL);
         assert(d1 != d2);
+        uint64_t d3 = malm_compute_weight_content_digest(slabs, 2u, refs, 4u, 0xAABULL, NULL, 0ULL, 0ULL);
+        assert(d2 != d3);
     }
+
+    // 4. Async pending_post_cb GPU error MUST NEVER be cleared or swallowed in step / spec_step!
+    {
+        MalmQwen4Engine *ae = [MalmQwen4Engine new];
+        ae->device = dev;
+        ae->queue = queue;
+        ae->max_ctx = 4096u;
+        ae->kv_alloc_cap = 4096u;
+        ae->has_indexer = 0u;
+        ae->has_mtp = 0u;
+        ae->is_resident = 1u;
+        size_t kv0 = 4096ULL * 512ULL, sc0 = 4096ULL * 32ULL;
+        ae->b_K_cache = alloc_shared(dev, 10ULL * kv0);
+        ae->b_V_cache = alloc_shared(dev, 10ULL * kv0);
+        ae->b_K_scales = alloc_shared(dev, 10ULL * sc0);
+        ae->b_V_scales = alloc_shared(dev, 10ULL * sc0);
+        ae->b_mtp_K_cache = alloc_shared(dev, kv0);
+        ae->b_mtp_V_cache = alloc_shared(dev, kv0);
+        ae->b_mtp_K_scales = alloc_shared(dev, sc0);
+        ae->b_mtp_V_scales = alloc_shared(dev, sc0);
+        ae->b_tokens_in = alloc_shared(dev, 64);
+        ae->live_tokens = (uint32_t *)calloc(ae->max_ctx, sizeof(uint32_t));
+        ae->live_len = 16u;
+        uint64_t ah = (uint64_t)(uintptr_t)(__bridge void *)ae;
+
+        // 4a. Injected post_cb error during single-step path -> returns 0xFFFFFFFFu + MALM_ERR_GPU_CB
+        ae->test_force_post_cb_err = 1u;
+        assert(malm_qwen4_step(ah, 42u, 16u, 1u) == 0xFFFFFFFFu);
+        assert(malm_qwen4_last_error(ah) == MALM_ERR_GPU_CB);
+        assert(ae->live_len == 0u);
+
+        // 4b. Injected post_cb error during spec_step (SAM fast-draft -> run_trunk_batch_internal verify path!)
+        ae->has_mtp = 1u;
+        ae->mtp_ready = 1u;
+        ae->live_len = 24u;
+        for (uint32_t i = 0u; i < 24u; ++i) ae->live_tokens[i] = 100u + (i % 10u);
+        malm_sam_init(&ae->sam, ae->max_ctx);
+        for (uint32_t i = 0u; i < 24u; ++i) malm_sam_extend(&ae->sam, ae->live_tokens[i], i);
+        ae->test_force_post_cb_err = 1u;
+        uint32_t out_toks[8] = {0};
+        assert(malm_qwen4_spec_step(ah, ae->live_tokens[23], 24u, 4u, out_toks, 8u) == 0u);
+        assert(malm_qwen4_last_error(ah) == MALM_ERR_GPU_CB);
+        assert(ae->live_len == 0u);
+    }
+}
+
+static void write_u32_le(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void write_u64_le(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void write_gguf_tensor_entry(FILE *f, const char *name) {
+    uint64_t nlen = (uint64_t)strlen(name);
+    write_u64_le(f, nlen);
+    fwrite(name, 1, (size_t)nlen, f);
+    write_u32_le(f, 1u);   // ndims = 1
+    write_u64_le(f, 64u);  // nelem = 64
+    write_u32_le(f, 0u);   // F32
+    write_u64_le(f, 0ULL); // offset = 0
+}
+
+static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // Build a valid minimal 334-tensor synthetic mmproj GGUF in /tmp
+    char tmpl[] = "/tmp/malm-mmproj-test-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "wb");
+    assert(f != NULL);
+    write_u32_le(f, 0x46554747u); // "GGUF"
+    write_u32_le(f, 3u);          // v3
+    write_u64_le(f, 334ULL);      // 10 global + 27 * 12 per-layer
+    write_u64_le(f, 0ULL);        // 0 KV pairs
+    static const char *globals[10] = {
+        "v.patch_embd.weight", "v.patch_embd.weight.1", "v.patch_embd.bias",
+        "v.position_embd.weight", "v.post_ln.weight", "v.post_ln.bias",
+        "mm.0.weight", "mm.0.bias", "mm.2.weight", "mm.2.bias"
+    };
+    static const char *lsuf[12] = {
+        "ln1.weight", "ln1.bias", "attn_qkv.weight", "attn_qkv.bias",
+        "attn_out.weight", "attn_out.bias", "ln2.weight", "ln2.bias",
+        "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias"
+    };
+    for (int i = 0; i < 10; ++i) write_gguf_tensor_entry(f, globals[i]);
+    for (int li = 0; li < 27; ++li) {
+        for (int s = 0; s < 12; ++s) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "v.blk.%d.%s", li, lsuf[s]);
+            write_gguf_tensor_entry(f, nm);
+        }
+    }
+    uint8_t pad[4096];
+    memset(pad, 0, sizeof(pad));
+    fwrite(pad, 1, sizeof(pad), f);
+    fclose(f);
+
+    uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
+    uint64_t vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, tmpl);
+    assert(vh != 0ULL);
+
+    const char *valid_png_uri =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    // 0. Direct multimodal system-prefix anchor prefill failure test:
+    //    Encode valid 1x1 PNG against synthetic mmproj, enter sys_prefix_len=520 anchor prefill,
+    //    fail anchor prefill via KV alloc injection -> MUST reset live state (zeroing b_ple_hist),
+    //    preserve MALM_ERR_KV_ALLOC, and return 0xFFFFFFFFu + out_kv=0 without falling through!
+    {
+        MalmQwen4Engine *ae = [MalmQwen4Engine new];
+        ae->device = dev;
+        ae->queue = queue;
+        ae->max_ctx = 4096u;
+        ae->kv_alloc_cap = 0u;
+        ae->is_resident = 1u;
+        ae->vision_handle = vh;
+        ae->live_tokens = (uint32_t *)calloc(ae->max_ctx, sizeof(uint32_t));
+        ae->live_len = 12u;
+        ae->b_ple_hist = alloc_shared(dev, 64);
+        ae->b_gdn_S = alloc_shared(dev, 64);
+        ae->b_gdn_cstate = alloc_shared(dev, 64);
+        ae->b_mtp_h_pending = alloc_shared(dev, 64);
+        memset(ae->b_ple_hist.contents, 0xAB, 64);
+        ae->test_fail_kv_alloc_cap = 1u;
+
+        uint32_t mtoks[600];
+        for (uint32_t i = 0u; i < 600u; ++i) mtoks[i] = 10u + (i % 17u);
+        mtoks[550] = 248056u; // <|image_pad|> strictly after sys_prefix_len=520
+        uint32_t ulen = (uint32_t)strlen(valid_png_uri);
+        uint32_t out_kv = 777u;
+        uint64_t aeh = (uint64_t)(uintptr_t)(__bridge void *)ae;
+
+        assert(malm_qwen4_prefill_multimodal(
+            aeh, mtoks, 600u, 520u,
+            (const uint8_t *)valid_png_uri, ulen, &ulen, 1u, 1u, &out_kv
+        ) == 0xFFFFFFFFu);
+        assert(out_kv == 0u);
+        assert(ae->live_len == 0u);
+        assert(((uint8_t *)ae->b_ple_hist.contents)[0] == 0u);
+        assert(malm_qwen4_last_error(aeh) == MALM_ERR_KV_ALLOC);
+        free(ae->live_tokens);
+        ae->live_tokens = NULL;
+        ae->vision_handle = 0ULL;
+    }
+
+    // Re-create vision handle with unlinked mmproj so LRU cache is empty and valid PNG hits MALM_VIS_ERR_IO
+    malm_vision_destroy(vh);
+    vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, tmpl);
+    assert(vh != 0ULL);
+    unlink(tmpl);
+
+    float *embd = NULL;
+    uint32_t ntok = 0, ph = 0, pw = 0;
+    uint64_t vhash = 0;
+
+    // 1. Invalid image path -> MALM_VIS_ERR_INVALID_INPUT (maps to HTTP 400)
+    const char *bad_url = "/tmp/malm-nonexistent-image-999999.png";
+    assert(malm_vision_encode_url(vh, bad_url, strlen(bad_url), &embd, &ntok, &ph, &pw, &vhash) == 0);
+    assert(malm_vision_last_error(vh) == MALM_VIS_ERR_INVALID_INPUT);
+
+    // 2. Valid 1x1 PNG data URI with missing mmproj file -> MALM_VIS_ERR_IO (maps to HTTP 500, NOT 400!)
+    assert(malm_vision_encode_url(vh, valid_png_uri, strlen(valid_png_uri), &embd, &ntok, &ph, &pw, &vhash) == 0);
+    assert(malm_vision_last_error(vh) == MALM_VIS_ERR_IO);
+
+    // 3. Verify malm_qwen4_prefill_multimodal maps MALM_VIS_ERR_IO -> MALM_ERR_INVALID_STATE (500)
+    //    and MALM_VIS_ERR_INVALID_INPUT -> MALM_ERR_NONE (400)!
+    MalmQwen4Engine *me = [MalmQwen4Engine new];
+    me->device = dev;
+    me->queue = queue;
+    me->max_ctx = 4096u;
+    me->kv_alloc_cap = 4096u;
+    me->is_resident = 1u;
+    me->vision_handle = vh;
+    uint64_t mh = (uint64_t)(uintptr_t)(__bridge void *)me;
+    uint32_t toks[4] = { 1u, 248056u, 2u, 3u };
+    uint32_t out_kv = 99u;
+
+    uint32_t ulen_bad = (uint32_t)strlen(bad_url);
+    assert(malm_qwen4_prefill_multimodal(
+        mh, toks, 4u, 0u, (const uint8_t *)bad_url, ulen_bad, &ulen_bad, 1u, 1u, &out_kv
+    ) == 0xFFFFFFFFu);
+    assert(out_kv == 0u);
+    assert(malm_qwen4_last_error(mh) == MALM_ERR_NONE);
+
+    uint32_t ulen_io = (uint32_t)strlen(valid_png_uri);
+    assert(malm_qwen4_prefill_multimodal(
+        mh, toks, 4u, 0u, (const uint8_t *)valid_png_uri, ulen_io, &ulen_io, 1u, 1u, &out_kv
+    ) == 0xFFFFFFFFu);
+    assert(out_kv == 0u);
+    assert(malm_qwen4_last_error(mh) == MALM_ERR_INVALID_STATE);
+
+    malm_vision_destroy(vh);
+    me->vision_handle = 0ULL;
 }
 
 int main(void) {
@@ -5993,6 +6226,7 @@ int main(void) {
         test_scratch_heap_aliasing(e->device, e->queue, e->lib);
         test_lazy_kv_growth(e->device, e->queue);
         test_kv_alloc_failure_recovery_and_odd_stride(e->device, e->queue);
+        test_vision_errors_and_multimodal_anchor_failure(e->device, e->queue, e->lib);
         test_residency_toggle(e->device, e->queue, e->lib);
         test_sprint_u_prefill_outlier_parity(e);
         test_sprint_u_agx_micro_opts(e);

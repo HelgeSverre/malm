@@ -51,6 +51,7 @@ int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache
 int64_t malm_io_file_size(int32_t fd);
 int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len);
 void    malm_io_close(int32_t fd);
+uint64_t malm_io_file_identity(const uint8_t *path, uint64_t path_len, uint64_t max_header_bytes);
 
 void    malm_io_net_ignore_sigpipe(void);
 int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms);

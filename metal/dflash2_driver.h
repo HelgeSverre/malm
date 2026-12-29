@@ -193,12 +193,18 @@ static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint3
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    flush_pending_post_cb(e);
-    if (!cb.error) {
+    uint32_t post_err = flush_pending_post_cb(e);
+    if (!cb.error && !post_err) {
         e->df_ring_len = pos0 + n_rows;
         e->df_pend_count = 0u;
     } else {
-        fprintf(stderr, "malm_dflash2: ctx KV commit CB error: %s\n", cb.error.localizedDescription.UTF8String);
+        if (post_err) {
+            e->last_cb_error = 1u;
+            e->last_error_code = MALM_ERR_GPU_CB;
+        }
+        if (cb.error) {
+            fprintf(stderr, "malm_dflash2: ctx KV commit CB error: %s\n", cb.error.localizedDescription.UTF8String);
+        }
     }
 }
 
@@ -214,6 +220,10 @@ static void dflash2_prefix_slot_save(MalmQwen4Engine *e, MalmPrefixSlot *dst) {
         return;
     }
     dflash2_flush_pending(e);
+    if (e->last_cb_error || e->df_pend_count > 0u) {
+        dst->df_valid = 0u;
+        return;
+    }
     size_t rb = dflash2_ring_bytes();
     if (!dst->df_K_ring) dst->df_K_ring = malloc(rb);
     if (!dst->df_V_ring) dst->df_V_ring = malloc(rb);
@@ -624,7 +634,10 @@ static int encode_dflash2_draft_round(
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
-    flush_pending_post_cb(e);
+    uint32_t post_err = flush_pending_post_cb(e);
+    if (post_err) {
+        return 0;
+    }
     if (cb.error) {
         fprintf(stderr, "malm_dflash2: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
         return 0;

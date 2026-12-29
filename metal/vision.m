@@ -73,6 +73,7 @@ typedef struct {
 
     uint64_t lru_clock;
     VisCacheEntry cache[VIS_CACHE_SLOTS];
+    uint32_t last_error;
 }
 @end
 
@@ -338,18 +339,36 @@ static NSData *vis_load_image_data(const char *url, size_t url_len) {
 }
 
 // Decode & resize image via ImageIO/CoreGraphics directly into a shared RGBA8 MTLBuffer (0 CPU copy!)
-static id<MTLBuffer> vis_decode_to_rgba_buf(id<MTLDevice> dev, NSData *imgData, uint32_t max_pixels, uint32_t *out_H, uint32_t *out_W) {
-    if (!imgData || imgData.length == 0) return nil;
+static id<MTLBuffer> vis_decode_to_rgba_buf(
+    id<MTLDevice> dev,
+    NSData *imgData,
+    uint32_t max_pixels,
+    uint32_t *out_H,
+    uint32_t *out_W,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = MALM_VIS_ERR_NONE;
+    if (!imgData || imgData.length == 0) {
+        if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
+        return nil;
+    }
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)imgData, NULL);
-    if (!src) return nil;
+    if (!src) {
+        if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
+        return nil;
+    }
     CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
     CFRelease(src);
-    if (!cgImg) return nil;
+    if (!cgImg) {
+        if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
+        return nil;
+    }
 
     size_t orig_w = CGImageGetWidth(cgImg);
     size_t orig_h = CGImageGetHeight(cgImg);
     if (orig_w == 0 || orig_h == 0) {
         CGImageRelease(cgImg);
+        if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
         return nil;
     }
 
@@ -382,6 +401,7 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(id<MTLDevice> dev, NSData *imgData, 
     id<MTLBuffer> b_rgba = [dev newBufferWithLength:(size_t)tw * (size_t)th * 4u options:MTLResourceStorageModeShared];
     if (!b_rgba) {
         CGImageRelease(cgImg);
+        if (out_err) *out_err = MALM_VIS_ERR_ALLOC;
         return nil;
     }
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -393,6 +413,7 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(id<MTLDevice> dev, NSData *imgData, 
     CGColorSpaceRelease(cs);
     if (!ctx) {
         CGImageRelease(cgImg);
+        if (out_err) *out_err = MALM_VIS_ERR_ALLOC;
         return nil;
     }
     // White background so transparent PNGs render cleanly
@@ -495,6 +516,12 @@ static void vis_enc_gemm_staged(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+uint32_t malm_vision_last_error(uint64_t vis_handle) {
+    if (!vis_handle) return MALM_VIS_ERR_NONE;
+    MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+    return v->last_error;
+}
+
 uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels) {
     if (!url || url_len == 0) return 0ULL;
     @autoreleasepool {
@@ -517,9 +544,11 @@ int malm_vision_encode_url(
     if (!vis_handle || !url || url_len == 0 || !out_embd || !out_n_tokens || !out_ph || !out_pw) return 0;
     @autoreleasepool {
         MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+        v->last_error = MALM_VIS_ERR_NONE;
 
         NSData *imgData = vis_load_image_data(url, url_len);
         if (!imgData || imgData.length == 0) {
+            v->last_error = MALM_VIS_ERR_INVALID_INPUT;
             fprintf(stderr, "malm_vision: failed to load image data (len=%zu)\n", url_len);
             return 0;
         }
@@ -540,7 +569,10 @@ int malm_vision_encode_url(
                 v->cache[i].lru_tick = ++v->lru_clock;
                 size_t bytes = (size_t)v->cache[i].n_tokens * VIS_OUT_DIM * sizeof(float);
                 float *copy = (float *)malloc(bytes);
-                if (!copy) return 0;
+                if (!copy) {
+                    v->last_error = MALM_VIS_ERR_ALLOC;
+                    return 0;
+                }
                 memcpy(copy, v->cache[i].embd, bytes);
                 *out_embd     = copy;
                 *out_n_tokens = v->cache[i].n_tokens;
@@ -550,9 +582,10 @@ int malm_vision_encode_url(
             }
         }
 
-        uint32_t H = 0, W = 0;
-        id<MTLBuffer> b_img = vis_decode_to_rgba_buf(v->device, imgData, max_pixels, &H, &W);
+        uint32_t H = 0, W = 0, dec_err = MALM_VIS_ERR_NONE;
+        id<MTLBuffer> b_img = vis_decode_to_rgba_buf(v->device, imgData, max_pixels, &H, &W, &dec_err);
         if (!b_img) {
+            v->last_error = (dec_err != MALM_VIS_ERR_NONE) ? dec_err : MALM_VIS_ERR_INVALID_INPUT;
             fprintf(stderr, "malm_vision: failed to decode image via ImageIO\n");
             return 0;
         }
@@ -569,6 +602,7 @@ int malm_vision_encode_url(
         // and ~6 ms parallel NVMe pread per layer overlaps 100% behind ~10 ms GPU layer compute!
         int mfd = open(v->mmproj_path, O_RDONLY);
         if (mfd < 0) {
+            v->last_error = MALM_VIS_ERR_IO;
             fprintf(stderr, "malm_vision: failed to open %s\n", v->mmproj_path);
             return 0;
         }
@@ -586,6 +620,7 @@ int malm_vision_encode_url(
         id<MTLBuffer> b_tmp = [v->device newBufferWithLength:big_tmp_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_out = [v->device newBufferWithLength:(size_t)n_tokens * VIS_OUT_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         if (!b_stg || !b_img || !b_x || !b_act || !b_tmp || !b_out) {
+            v->last_error = MALM_VIS_ERR_ALLOC;
             close(mfd);
             return 0;
         }
@@ -600,6 +635,7 @@ int malm_vision_encode_url(
             const int patch_ids[4] = { 0, 1, 2, 3 };
             uint64_t po[4];
             if (!vis_stage_tensors_pread(mfd, v->data_off, v->slots, patch_ids, 4, stg_ptr, 0, kStageHalf, po)) {
+                v->last_error = MALM_VIS_ERR_IO;
                 close(mfd); return 0;
             }
             id<MTLCommandBuffer> cb = [v->queue commandBuffer];
@@ -627,6 +663,7 @@ int malm_vision_encode_url(
             if (prev_cb[half_idx]) {
                 [prev_cb[half_idx] waitUntilCompleted];
                 if (prev_cb[half_idx].error) {
+                    v->last_error = MALM_VIS_ERR_GPU_CB;
                     fprintf(stderr, "malm_vision: async CB error before layer %u: %s\n", il, prev_cb[half_idx].error.localizedDescription.UTF8String);
                     close(mfd); return 0;
                 }
@@ -643,6 +680,7 @@ int malm_vision_encode_url(
             uint64_t o[VIS_LAYER_STRIDE];
             if (!vis_stage_tensors_pread(mfd, v->data_off, v->slots, lids, VIS_LAYER_STRIDE, stg_ptr, base_off, lim, o)) {
                 if (prev_cb[half_idx ^ 1u]) [prev_cb[half_idx ^ 1u] waitUntilCompleted];
+                v->last_error = MALM_VIS_ERR_IO;
                 close(mfd); return 0;
             }
 
@@ -679,6 +717,7 @@ int malm_vision_encode_url(
             if (prev_cb[hi]) {
                 [prev_cb[hi] waitUntilCompleted];
                 if (prev_cb[hi].error) {
+                    v->last_error = MALM_VIS_ERR_GPU_CB;
                     fprintf(stderr, "malm_vision: ViT tail CB error: %s\n", prev_cb[hi].error.localizedDescription.UTF8String);
                     close(mfd); return 0;
                 }
@@ -692,6 +731,7 @@ int malm_vision_encode_url(
             const int mids[6] = { 4, 5, 6, 7, 8, 9 };
             uint64_t mo[6];
             if (!vis_stage_tensors_pread(mfd, v->data_off, v->slots, mids, 6, stg_ptr, 0, kStageCap, mo)) {
+                v->last_error = MALM_VIS_ERR_IO;
                 close(mfd); return 0;
             }
             id<MTLCommandBuffer> cb = [v->queue commandBuffer];
@@ -703,6 +743,7 @@ int malm_vision_encode_url(
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.error) {
+                v->last_error = MALM_VIS_ERR_GPU_CB;
                 fprintf(stderr, "malm_vision: merger CB error: %s\n", cb.error.localizedDescription.UTF8String);
                 close(mfd); return 0;
             }
@@ -718,7 +759,10 @@ int malm_vision_encode_url(
 
         size_t out_bytes = (size_t)n_tokens * VIS_OUT_DIM * sizeof(float);
         float *res = (float *)malloc(out_bytes);
-        if (!res) return 0;
+        if (!res) {
+            v->last_error = MALM_VIS_ERR_ALLOC;
+            return 0;
+        }
         memcpy(res, b_out.contents, out_bytes);
 
         // Store in LRU cache

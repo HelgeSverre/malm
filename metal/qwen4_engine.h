@@ -60,6 +60,7 @@ uint64_t malm_qwen4_create(
     uint64_t metal_ctx_handle,
     const uint64_t *slab_handles, uint64_t n_slabs,
     const MalmTensorRef *refs, uint64_t n_refs,
+    uint64_t shard1_identity,
     const uint8_t *shard2_path, uint64_t shard2_path_len,
     uint64_t shard2_data_offset,
     uint32_t max_ctx,

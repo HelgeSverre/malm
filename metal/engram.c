@@ -154,6 +154,7 @@ struct MalmEngramPager {
     EngramUniqJob  uniq_jobs[ENGRAM_MAX_MISSES];
     float *cur_dst;
     uint8_t uniq_raw[ENGRAM_MAX_MISSES][72];
+    uint8_t uniq_ok[ENGRAM_MAX_MISSES];
     atomic_int remaining_workers;
     int active_workers;
     int job_complete;
@@ -162,6 +163,7 @@ struct MalmEngramPager {
 
     uint64_t hits;
     uint64_t misses;
+    uint64_t io_errors;
 };
 
 static int cmp_miss_item(const void *a, const void *b) {
@@ -235,21 +237,20 @@ static void cache_insert(MalmEngramPager *p, uint32_t row_id, const uint8_t *raw
     memcpy(way[victim].data, raw72, 72);
 }
 
-static void read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
+static int read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
     uint64_t byte_off = data_offset + (uint64_t)row_id * ENGRAM_ROW_BYTES;
-    if (!scratch) {
-        memset(dst72, 0, ENGRAM_ROW_BYTES);
-        return;
-    }
+    _Alignas(4096) uint8_t stack_buf[8192];
+    uint8_t *buf = scratch ? scratch : stack_buf;
     uint64_t aligned = byte_off & ~4095ULL;
     uint64_t lead = byte_off - aligned;
     size_t read_len = (lead + ENGRAM_ROW_BYTES <= 4096ULL) ? 4096ULL : 8192ULL;
-    ssize_t n = pread(fd, scratch, read_len, (off_t)aligned);
+    ssize_t n = pread(fd, buf, read_len, (off_t)aligned);
     if (n >= (ssize_t)(lead + ENGRAM_ROW_BYTES)) {
-        memcpy(dst72, scratch + lead, ENGRAM_ROW_BYTES);
-    } else {
-        memset(dst72, 0, ENGRAM_ROW_BYTES);
+        memcpy(dst72, buf + lead, ENGRAM_ROW_BYTES);
+        return 1;
     }
+    memset(dst72, 0, ENGRAM_ROW_BYTES);
+    return 0;
 }
 
 static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int nworkers, uint8_t *scratch) {
@@ -283,8 +284,10 @@ static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int n
                     uint64_t rel = roff - a_start;
                     if (nr >= (ssize_t)(rel + ENGRAM_ROW_BYTES)) {
                         memcpy(p->uniq_raw[r], scratch + rel, ENGRAM_ROW_BYTES);
+                        p->uniq_ok[r] = 1u;
                     } else {
                         memset(p->uniq_raw[r], 0, ENGRAM_ROW_BYTES);
+                        p->uniq_ok[r] = 0u;
                     }
                     float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
                     dequant_iq4_nl_row(p->uniq_raw[r], first_dst);
@@ -297,7 +300,7 @@ static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int n
             }
         }
         EngramUniqJob job = p->uniq_jobs[u];
-        read_row_direct(p->fd, p->data_offset, job.row_id, scratch, p->uniq_raw[u]);
+        p->uniq_ok[u] = (uint8_t)read_row_direct(p->fd, p->data_offset, job.row_id, scratch, p->uniq_raw[u]);
         float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
         dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
         for (int k = 1; k < job.count; ++k) {
@@ -335,7 +338,11 @@ static void *engram_worker_fn(void *arg) {
                     p->on_done(p->on_done_ctx);
                 }
                 for (int u = 0; u < ucount; ++u) {
-                    cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
+                    if (p->uniq_ok[u]) {
+                        cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
+                    } else {
+                        p->io_errors++;
+                    }
                 }
                 pthread_mutex_lock(&p->mu);
                 p->job_complete = 1;
@@ -414,6 +421,9 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
         p->wargs[wid].worker_id = wid;
         if (posix_memalign((void **)&p->wargs[wid].scratch, 16384, ENGRAM_RUN_SCRATCH) != 0) {
             p->wargs[wid].scratch = NULL;
+            fprintf(stderr, "malm_engram: scratch alloc failed for worker %d; running with %d worker(s)\n",
+                    wid, p->num_threads);
+            break;
         }
         int rc = pthread_create(&p->threads[wid], &attr, engram_worker_fn, &p->wargs[wid]);
         if (rc != 0) {
@@ -519,7 +529,11 @@ static void engram_dispatch_misses(
         engram_process_worker_slice(p, 0, 1, p->inline_scratch);
         if (on_done) on_done(on_done_ctx);
         for (int u = 0; u < ucount; ++u) {
-            cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
+            if (p->uniq_ok[u]) {
+                cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
+            } else {
+                p->io_errors++;
+            }
         }
         return;
     }
