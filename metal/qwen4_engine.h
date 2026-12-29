@@ -214,6 +214,15 @@ uint32_t malm_qwen4_dvfs_warmup_async(uint64_t eng_handle, uint32_t hint_bytes);
 uint64_t malm_qwen4_metal_allocated_bytes(uint64_t eng_handle);
 uint32_t malm_qwen4_idle_unpin_sec(void);
 
+// Explicit engine error codes cleared on each step/prefill/spec_step call.
+#define MALM_ERR_NONE          0u
+#define MALM_ERR_GPU_CB        1u
+#define MALM_ERR_KV_ALLOC      2u
+#define MALM_ERR_CTX_EXHAUSTED 3u
+#define MALM_ERR_INVALID_STATE 4u
+
+uint32_t malm_qwen4_last_error(uint64_t eng_handle);
+
 #ifdef __cplusplus
 }
 #endif

@@ -5642,10 +5642,225 @@ static void test_sprint_u_mtp_tree(
     }
 }
 
+static void engram_test_done_cb(void *ctx) {
+    int *flag = (int *)ctx;
+    __atomic_fetch_add(flag, 1, __ATOMIC_RELEASE);
+}
+
+static void test_vision_content_hash(void) {
+    char tmpl[] = "/tmp/malm-vis-hash-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    const char *payload_a = "PNG_FAKE_IMAGE_CONTENT_A_0001";
+    assert(write(fd, payload_a, strlen(payload_a)) == (ssize_t)strlen(payload_a));
+    close(fd);
+
+    uint64_t h_a1 = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
+    uint64_t h_a2 = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
+    uint64_t h_mp = malm_vision_content_hash_url(tmpl, strlen(tmpl), 262144u);
+    assert(h_a1 != 0ULL && h_a1 == h_a2);
+    assert(h_mp != 0ULL && h_mp != h_a1);
+
+    // Overwrite the EXACT same file path with different bytes -> hash MUST change!
+    FILE *f = fopen(tmpl, "wb");
+    assert(f != NULL);
+    const char *payload_b = "PNG_FAKE_IMAGE_CONTENT_B_9999";
+    assert(fwrite(payload_b, 1, strlen(payload_b), f) == strlen(payload_b));
+    fclose(f);
+
+    uint64_t h_b = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
+    assert(h_b != 0ULL && h_b != h_a1);
+
+    unlink(tmpl);
+}
+
+static void test_engram_thread_and_inline_fallback(void) {
+    char tmpl[] = "/tmp/malm-engram-test-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    uint8_t zeros[4096];
+    memset(zeros, 0, sizeof(zeros));
+    assert(write(fd, zeros, sizeof(zeros)) == (ssize_t)sizeof(zeros));
+    close(fd);
+
+    const char *modes[] = { "0", "2", "8" };
+    float out[2048 * 2];
+    const uint32_t toks[2] = { 10u, 20u };
+    const int32_t parents[2] = { -1, 0 };
+
+    for (size_t mi = 0; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+        setenv("MALM_ENGRAM_THREADS", modes[mi], 1);
+        MalmEngramPager *p = malm_engram_create(tmpl, 0ULL, 1024ULL * 1024ULL);
+        assert(p != NULL);
+        int done = 0;
+        memset(out, 0x55, sizeof(out));
+        malm_engram_fetch_batch_async(p, toks, 2u, out, engram_test_done_cb, &done);
+        malm_engram_wait(p);
+        assert(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 1);
+
+        malm_engram_fetch_tree_async(p, toks, parents, 2u, out, engram_test_done_cb, &done);
+        malm_engram_wait(p);
+        assert(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 2);
+
+        uint64_t hits = 0, misses = 0;
+        malm_engram_stats(p, &hits, &misses);
+        assert(hits + misses > 0ULL);
+        malm_engram_destroy(p);
+    }
+    unsetenv("MALM_ENGRAM_THREADS");
+    unlink(tmpl);
+}
+
+static void test_model_content_fingerprint_cpu(void) {
+    uint64_t slab_sizes[2] = { 65536ULL, 65536ULL };
+    MalmTensorRef refs[4];
+    memset(refs, 0, sizeof(refs));
+    refs[0].slab_idx = 0u; refs[0].elem_type = 13u; refs[0].offset = 256ULL;
+    refs[1].slab_idx = 1u; refs[1].elem_type = 23u; refs[1].offset = 1024ULL;
+
+    uint64_t fp1 = malm_disk_cache_compute_model_fingerprint_ex(
+        slab_sizes, 2u, refs, sizeof(refs), 4096ULL, 131072ULL, 0x1111222233334444ULL
+    );
+    uint64_t fp2 = malm_disk_cache_compute_model_fingerprint_ex(
+        slab_sizes, 2u, refs, sizeof(refs), 4096ULL, 131072ULL, 0x1111222233334445ULL
+    );
+    assert(fp1 != fp2);
+}
+
+static void test_kv_alloc_failure_recovery_and_odd_stride(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    // 1. Issue 8: Non-multiple-of-4 max_ctx (5001) must use identical engine_idx_pool_blocks stride
+    //    across resize, allocation, and runtime reads (no layer shift corruption!).
+    {
+        MalmQwen4Engine *oe = [MalmQwen4Engine new];
+        oe->device = dev;
+        oe->queue = queue;
+        oe->max_ctx = 5001u;
+        oe->has_indexer = 1u;
+        oe->has_mtp = 1u;
+        oe->is_resident = 1u;
+        oe->kv_alloc_cap = malm_initial_kv_cap(oe->max_ctx);
+        assert(oe->kv_alloc_cap == 4096u);
+
+        size_t kv0 = (size_t)oe->kv_alloc_cap * 512ULL;
+        size_t sc0 = (size_t)oe->kv_alloc_cap * 32ULL;
+        uint32_t blk0 = engine_idx_pool_blocks(oe->kv_alloc_cap);
+        assert(blk0 == 1024u);
+        size_t pl0 = (size_t)blk0 * 256ULL;
+        oe->b_K_cache          = alloc_shared(dev, 10ULL * kv0);
+        oe->b_V_cache          = alloc_shared(dev, 10ULL * kv0);
+        oe->b_K_scales         = alloc_shared(dev, 10ULL * sc0);
+        oe->b_V_scales         = alloc_shared(dev, 10ULL * sc0);
+        oe->b_mtp_K_cache      = alloc_shared(dev, kv0);
+        oe->b_mtp_V_cache      = alloc_shared(dev, kv0);
+        oe->b_mtp_K_scales     = alloc_shared(dev, sc0);
+        oe->b_mtp_V_scales     = alloc_shared(dev, sc0);
+        oe->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl0);
+
+        for (uint32_t l = 0u; l < 11u; ++l) {
+            uint16_t *pl = (uint16_t *)((uint8_t *)oe->b_idx_k_pool_cache.contents + (size_t)l * pl0);
+            pl[0] = (uint16_t)(0x3100u + l);
+            pl[(size_t)(blk0 - 1u) * 128ULL + 127u] = (uint16_t)(0x6200u + l);
+        }
+
+        assert(malm_qwen4_ensure_kv_cap(oe, 5001u, 4096u) == 1);
+        assert(oe->kv_alloc_cap == 5001u);
+        uint32_t blk1 = engine_idx_pool_blocks(engine_kv_cap(oe));
+        assert(blk1 == 1250u);
+        size_t pl1 = (size_t)blk1 * 256ULL;
+        assert(oe->b_idx_k_pool_cache.length == 11ULL * pl1);
+        for (uint32_t l = 0u; l < 11u; ++l) {
+            const uint16_t *pl = (const uint16_t *)((const uint8_t *)oe->b_idx_k_pool_cache.contents + (size_t)l * pl1);
+            assert(pl[0] == (uint16_t)(0x3100u + l));
+            assert(pl[(size_t)(blk0 - 1u) * 128ULL + 127u] == (uint16_t)(0x6200u + l));
+        }
+
+        // Issues 1 & 4: step and spec_step reject pos >= max_ctx cleanly instead of clamping!
+        uint64_t oe_h = (uint64_t)(uintptr_t)(__bridge void *)oe;
+        assert(malm_qwen4_step(oe_h, 42u, 5001u, 1u) == 0xFFFFFFFFu);
+        assert(malm_qwen4_last_error(oe_h) == MALM_ERR_CTX_EXHAUSTED);
+        uint32_t dummy_out[8] = {0};
+        assert(malm_qwen4_spec_step(oe_h, 42u, 5001u, 4u, dummy_out, 8u) == 0u);
+        assert(malm_qwen4_last_error(oe_h) == MALM_ERR_CTX_EXHAUSTED);
+    }
+
+    // 2. Issue 3: Cold KV resize failure must invalidate stale cap and recover cleanly to init_cap
+    {
+        MalmQwen4Engine *fe = [MalmQwen4Engine new];
+        fe->device = dev;
+        fe->queue = queue;
+        fe->max_ctx = 65536u;
+        fe->has_indexer = 1u;
+        fe->has_mtp = 1u;
+        fe->is_resident = 1u;
+        fe->kv_alloc_cap = 4096u;
+        size_t kv0 = 4096ULL * 512ULL, sc0 = 4096ULL * 32ULL, pl0 = 1024ULL * 256ULL;
+        fe->b_K_cache          = alloc_shared(dev, 10ULL * kv0);
+        fe->b_V_cache          = alloc_shared(dev, 10ULL * kv0);
+        fe->b_K_scales         = alloc_shared(dev, 10ULL * sc0);
+        fe->b_V_scales         = alloc_shared(dev, 10ULL * sc0);
+        fe->b_mtp_K_cache      = alloc_shared(dev, kv0);
+        fe->b_mtp_V_cache      = alloc_shared(dev, kv0);
+        fe->b_mtp_K_scales     = alloc_shared(dev, sc0);
+        fe->b_mtp_V_scales     = alloc_shared(dev, sc0);
+        fe->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl0);
+
+        // 2a. Fail 32K cold resize while 4K recovery succeeds -> returns 0, engine stays usable at 4K!
+        fe->test_fail_kv_alloc_cap = 32768u;
+        assert(malm_qwen4_fit_kv_cap_reset(fe, 30000u, 0u) == 0);
+        assert(fe->last_error_code == MALM_ERR_KV_ALLOC);
+        assert(fe->kv_alloc_invalid == 0u);
+        assert(engine_kv_cap(fe) == 4096u);
+        assert(malm_qwen4_kv_buffers_present(fe) == 1);
+
+        // 2b. Fail ALL allocations (including 4K recovery) -> kv_alloc_invalid=1, engine_kv_cap=0,
+        //     subsequent capacity checks MUST NOT pass while buffers are nil!
+        fe->test_fail_kv_alloc_cap = 1u;
+        assert(malm_qwen4_fit_kv_cap_reset(fe, 30000u, 0u) == 0);
+        assert(fe->last_error_code == MALM_ERR_KV_ALLOC);
+        assert(fe->kv_alloc_invalid == 1u);
+        assert(engine_kv_cap(fe) == 0u);
+        assert(malm_qwen4_kv_buffers_present(fe) == 0);
+        assert(malm_qwen4_ensure_kv_cap(fe, 100u, 0u) == 0);
+
+        // 2c. Once pressure lifts, engine recovers cleanly to 4K on the next request
+        fe->test_fail_kv_alloc_cap = 0u;
+        assert(malm_qwen4_ensure_kv_cap(fe, 100u, 0u) == 1);
+        assert(fe->kv_alloc_invalid == 0u);
+        assert(engine_kv_cap(fe) == 4096u);
+        assert(malm_qwen4_kv_buffers_present(fe) == 1);
+    }
+
+    // 3. Issue 9: Identical-size Metal weight slabs with a single byte flipped yield different fingerprints
+    {
+        id<MTLBuffer> s0 = alloc_shared(dev, 65536ULL);
+        id<MTLBuffer> s1 = alloc_shared(dev, 65536ULL);
+        memset(s0.contents, 0x11, 65536ULL);
+        memset(s1.contents, 0x22, 65536ULL);
+        id<MTLBuffer> slabs[2] = { s0, s1 };
+        uint64_t d1 = malm_compute_weight_content_digest(slabs, 2u, NULL, 0ULL, 0ULL);
+        ((uint8_t *)s0.contents)[32768] ^= 0x01u;
+        uint64_t d2 = malm_compute_weight_content_digest(slabs, 2u, NULL, 0ULL, 0ULL);
+        assert(d1 != d2);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
+        // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
+        test_tool_jump_drafter();
+        test_sprint_s_prefix_disk_cache();
+        test_vision_content_hash();
+        test_engram_thread_and_inline_fallback();
+        test_model_content_fingerprint_cpu();
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            puts("CPU white-box tests (tool jump, NVMe prefix disk cache, vision content hash, Engram pool/inline fallback, model fingerprint) passed (no Metal GPU device in this environment; skipping GPU shader tests)");
+            return 0;
+        }
+
         MalmQwen4Engine *e = [MalmQwen4Engine new];
-        e->device = MTLCreateSystemDefaultDevice();
+        e->device = dev;
         e->queue = [e->device newCommandQueue];
         uint64_t lib_hash = 0ULL;
         e->lib = load_kernels_library_ex(e->device, &lib_hash);
@@ -5717,7 +5932,6 @@ int main(void) {
         test_prefix_cache_q8(e->device);
         test_pso_binary_archive(e->device, e->lib, lib_hash);
         test_gdn_replay_and_fusions(e);
-        test_tool_jump_drafter();
         test_certified_lm_head(e);
         test_vision_mrope_and_override(e);
 
@@ -5759,7 +5973,6 @@ int main(void) {
         test_sprint_s_topk64k(e);
         test_sprint_s_mma_prefill(e, k_q8, v_q8, k_sc, v_sc);
         test_sprint_s_verify_and_tree_q8(e, k_q8, v_q8, k_sc, v_sc);
-        test_sprint_s_prefix_disk_cache();
 
         test_sprint_t_dense_decode(e);
         test_sprint_t_moe_prefill(e);
@@ -5769,6 +5982,7 @@ int main(void) {
         test_telemetry_and_prefix_cache_clear(e->device);
         test_scratch_heap_aliasing(e->device, e->queue, e->lib);
         test_lazy_kv_growth(e->device, e->queue);
+        test_kv_alloc_failure_recovery_and_odd_stride(e->device, e->queue);
         test_residency_toggle(e->device, e->queue, e->lib);
         test_sprint_u_prefill_outlier_parity(e);
         test_sprint_u_agx_micro_opts(e);

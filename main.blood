@@ -255,7 +255,7 @@ priv fn resolve_dflash2_path(args: Vec<str>) -> (Option<str>, bool) needs { IoSy
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B, vision mmproj, and natively convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local OpenAI-compatible HTTP/SSE server\n             [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
+        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B (UD-IQ4_XS), vision mmproj, and convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local OpenAI-compatible HTTP/SSE server\n             [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
     )?
 }
 
@@ -638,12 +638,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     0u64
                 }
 
+                let gen_ctx_cap: u64 = 8192u64
                 let gen_ids: Vec<u32> = []
                 let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
                 let max_draft_cap: u64 = if qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
                 let utf8_dec = stream_utf8_new()
                 let t_dec = std.perf.now_ns()
                 let done_gen = false
+                let gen_err_code: u32 = MALM_ERR_NONE
                 // Emit first token predicted from prompt
                 if max_new > 0 && next_tok != 0xFFFFFFFFu32 && next_tok != tok.eos_id && next_tok != tok.pad_id {
                     gen_ids.push(next_tok)
@@ -656,19 +658,38 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                         }
                     }
                 } else {
+                    if next_tok == 0xFFFFFFFFu32 {
+                        let ec = qwen4_engine_last_error(eng)
+                        gen_err_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    }
                     done_gen = true
                 }
                 while !done_gen && gen_ids.len() < max_new {
-                    let rem = max_new - gen_ids.len()
-                    let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
+                    let (can_step, hit_ctx, want_draft) = compute_decode_step_draft(
+                        gen_ids.len(), max_new, pos.to_u64(), gen_ctx_cap, max_draft_cap
+                    )
+                    if !can_step {
+                        let _ = hit_ctx
+                        break
+                    }
                     let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
                     if n_emit == 0u32 {
+                        let ec = qwen4_engine_last_error(eng)
+                        if ec != MALM_ERR_CTX_EXHAUSTED {
+                            gen_err_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                        }
                         break
                     }
                     pos += n_emit
                     for k in 0..n_emit.to_u64() {
                         let t_out = spec_buf[k]
-                        if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id || gen_ids.len() >= max_new {
+                        if t_out == 0xFFFFFFFFu32 {
+                            let ec = qwen4_engine_last_error(eng)
+                            gen_err_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                            done_gen = true
+                            break
+                        }
+                        if t_out == tok.eos_id || t_out == tok.pad_id || gen_ids.len() >= max_new {
                             done_gen = true
                             break
                         }
@@ -684,6 +705,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                             }
                         }
                     }
+                }
+                if gen_err_code != MALM_ERR_NONE {
+                    let (emsg, _) = engine_error_details(gen_err_code)
+                    std.sys.Stdio.write_out("\n[malm] error: $emsg\n")?
                 }
                 let tail = stream_utf8_flush(mut utf8_dec)
                 if !tail.is_empty() {

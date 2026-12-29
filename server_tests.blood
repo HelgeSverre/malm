@@ -895,3 +895,206 @@ test "residency request parsing and clamping" {
     assert !u4
     assert i4 is .Some(0u64)
 }
+
+test "context window limits generation steps and detects exhaustion" {
+    // Normal decode with plenty of room: full draft window
+    let (ok1, ctx1, d1) = compute_decode_step_draft(0u64, 2048u64, 100u64, 4096u64, 7u64)
+    assert ok1 && !ctx1 && d1 == 7u32
+
+    // Remaining context smaller than max_draft_cap: clamp draft so pos + draft < ctx_cap
+    let (ok2, ctx2, d2) = compute_decode_step_draft(10u64, 2048u64, 4093u64, 4096u64, 7u64)
+    assert ok2 && !ctx2 && d2 == 2u32
+
+    // Exactly 1 KV slot left (pos == ctx_cap - 1): single non-speculative step
+    let (ok3, ctx3, d3) = compute_decode_step_draft(10u64, 2048u64, 4095u64, 4096u64, 7u64)
+    assert ok3 && !ctx3 && d3 == 0u32
+
+    // Context exhausted (pos == ctx_cap): stop and flag hit_context_limit
+    let (ok4, ctx4, d4) = compute_decode_step_draft(10u64, 2048u64, 4096u64, 4096u64, 7u64)
+    assert !ok4 && ctx4 && d4 == 0u32
+
+    // Token budget exhausted before context: stop without context flag
+    let (ok5, ctx5, d5) = compute_decode_step_draft(64u64, 64u64, 100u64, 4096u64, 7u64)
+    assert !ok5 && !ctx5 && d5 == 0u32
+}
+
+test "incomplete XML tool calls are rejected and mid-call truncation reports length" {
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}"#,
+    ]
+
+    // Missing </parameter> and </function> -> MUST return None
+    let trunc_param = "\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=content>\npartial body"
+    assert parse_qwen4_tool_call(trunc_param, tools, "call_1") is .None
+
+    // Closed parameter but missing </function> -> MUST return None
+    let trunc_fn = "\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n"
+    assert parse_qwen4_tool_call(trunc_fn, tools, "call_2") is .None
+
+    // Truncated parameter tag name -> MUST return None
+    let trunc_tag = "\n<function=write_file>\n<parameter=path"
+    assert parse_qwen4_tool_call(trunc_tag, tools, "call_3") is .None
+
+    // Complete tool call whose parameter value itself contains literal </function> -> MUST succeed
+    let nested_xml = "\n<function=write_file>\n<parameter=path>\nparser.txt\n</parameter>\n<parameter=content>\n</function> inside value\n</parameter>\n</function>\n"
+    let .Some(tc) = parse_qwen4_tool_call(nested_xml, tools, "call_4") else {
+        assert false
+        return
+    }
+    assert tc.name == "write_file"
+    assert tc.arguments.contains("</function> inside value")
+
+    // Zero-parameter complete tool call -> MUST succeed
+    let no_params = "\n<function=ping>\n</function>\n"
+    let .Some(tc_ping) = parse_qwen4_tool_call(no_params, tools, "call_5") else {
+        assert false
+        return
+    }
+    assert tc_ping.name == "ping" && tc_ping.arguments == "{}"
+
+    // Mid-call truncation overrides prior complete tool calls with finish_reason="length"
+    assert resolve_finish_reason_for(FinishOutcome { tool_call_count: 0u64, hit_length: true, truncated_mid_tool_call: true, engine_error: false }) == "length"
+    assert resolve_finish_reason_for(FinishOutcome { tool_call_count: 1u64, hit_length: true, truncated_mid_tool_call: true, engine_error: false }) == "length"
+    assert resolve_finish_reason_for(FinishOutcome { tool_call_count: 1u64, hit_length: true, truncated_mid_tool_call: false, engine_error: false }) == "tool_calls"
+    assert resolve_finish_reason_for(FinishOutcome { tool_call_count: 1u64, hit_length: false, truncated_mid_tool_call: false, engine_error: true }) == "error"
+}
+
+test "engine errors format HTTP 500 JSON and SSE error frames" {
+    let kv_json = engine_error_json(MALM_ERR_KV_ALLOC)
+    assert kv_json.contains("\"type\":\"server_error\"")
+    assert kv_json.contains("\"code\":\"kv_allocation_failed\"")
+
+    let gpu_json = engine_error_json(MALM_ERR_GPU_CB)
+    assert gpu_json.contains("\"type\":\"server_error\"")
+    assert gpu_json.contains("\"code\":\"gpu_inference_error\"")
+
+    let sse = std.bytes.Bytes.with_capacity(512)
+    append_sse_error_chunk(mut sse, 9u64, "qwen4-35b-a3b", MALM_ERR_GPU_CB, 128u64, 7u64)
+    let sse_str = sse.to_str() catch { std.Malformed => "ERR:malformed" }
+    assert sse_str.contains("\"finish_reason\":\"error\"")
+    assert sse_str.contains("\"code\":\"gpu_inference_error\"")
+    assert sse_str.contains("\"completion_tokens\":7")
+    assert sse_str.contains("data: [DONE]")
+}
+
+test "residency transitions and client disconnect during GPU wake-up recover to idle" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener_ex(move listener, move state, 20u32, 140u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+
+            // 1. Live POST /v1/residency unpins GPU and updates idle_unpin_sec
+            let res_body = r#"{"resident":false,"idle_unpin_sec":15}"#
+            let rlen = res_body.len()
+            let res_req = "POST /v1/residency HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $rlen\r\n\r\n$res_body"
+            let res_resp = http_roundtrip_local(port, res_req)
+            assert res_resp.contains("200 OK")
+            assert res_resp.contains("\"resident\":false")
+            assert res_resp.contains("\"idle_unpin_sec\":15")
+
+            let st0 = http_roundtrip_local(port, stats_req)
+            assert st0.contains("\"resident\":false")
+            assert st0.contains("\"idle_unpin_sec\":15")
+
+            // 2. Send chat request while unpinned, verify waking state, then drop connection MID-WAKE
+            let chat_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"wake cancel"}],"stream":false}"#
+            let blen = chat_body.len()
+            let chat_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $blen\r\n\r\n$chat_body"
+            let wake_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+                std.sys.IoError => {
+                    assert false
+                    return
+                }
+            }
+            let chat_bytes: [u8] = chat_req
+            let _ = try { std.sys.Net.send(wake_fd, chat_bytes)?; true } catch { std.sys.IoError => false }
+
+            let saw_waking = false
+            for _ in 0..20 {
+                NetAuxSys.sleep_ms(10u32)
+                let st_w = http_roundtrip_local(port, stats_req)
+                if st_w.contains("\"stage\":\"waking\"") && st_w.contains("\"active\":true") {
+                    saw_waking = true
+                    break
+                }
+            }
+            assert saw_waking
+
+            // Disconnect client while GPU is still waking
+            std.sys.Net.close_quiet(move wake_fd)
+            NetAuxSys.sleep_ms(220u32)
+
+            // Engine MUST return to ready/idle (never stuck in waking!) and stay resident
+            let st_after = http_roundtrip_local(port, stats_req)
+            assert st_after.contains("\"status\":\"ready\"")
+            assert st_after.contains("\"active\":false")
+            assert st_after.contains("\"stage\":\"idle\"")
+            assert st_after.contains("\"resident\":true")
+            assert st_after.contains("\"queued_requests\":0")
+
+            // 3. Subsequent chat request succeeds normally
+            let ok_resp = http_roundtrip_local(port, chat_req)
+            assert ok_resp.contains("200 OK") && ok_resp.contains("chat.completion")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "fetch rejects unsupported quantizations up front" {
+    provide { IoSys } {
+        // flags = 8 (dry-run): unsupported quant must fail cleanly without hitting network
+        let rc_bad = io_fetch_models("/tmp", "Q4_K_M", 8u32)
+        assert rc_bad != 0
+        let rc_ok = io_fetch_models("/tmp", "UD-IQ4_XS", 8u32)
+        assert rc_ok == 0
+    }
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn hot_decode_helpers_zero_alloc_check() -> bool {
+    let (ok, ctx_full, draft) = compute_decode_step_draft(12u64, 2048u64, 512u64, 65536u64, 7u64)
+    let fr = resolve_finish_reason_for(FinishOutcome {
+        tool_call_count: 0u64,
+        hit_length: false,
+        truncated_mid_tool_call: false,
+        engine_error: false,
+    })
+    let tps = compute_decode_tok_s(64u64, 500000000u64)
+    let step_tps = compute_tokens_per_step(23u64, 5u64)
+    let cold_tps = compute_cold_prefill_tok_s(1000u64, 500u64, 500000000u64, 0.0)
+    ok && !ctx_full && draft == 7u32 && fr == "stop" && tps > 100.0 && step_tps > 4.0 && cold_tps > 900.0
+}
+
+test "hot decode math helpers allocate zero heap memory" {
+    assert hot_decode_helpers_zero_alloc_check()
+}

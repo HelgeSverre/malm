@@ -292,12 +292,22 @@ void malm_vision_destroy(uint64_t vis_handle) {
     }
 }
 
-static uint64_t vis_fnv1a64(const void *data, size_t len) {
+static uint64_t vis_fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
-    uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; ++i) {
         h ^= (uint64_t)p[i];
         h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t vis_hash_image_content(const void *bytes, size_t len, uint32_t max_pixels) {
+    uint64_t h = 14695981039346656037ULL;
+    h = vis_fnv1a64_bytes(h, &max_pixels, sizeof(max_pixels));
+    uint64_t n = (uint64_t)len;
+    h = vis_fnv1a64_bytes(h, &n, sizeof(n));
+    if (bytes && len > 0) {
+        h = vis_fnv1a64_bytes(h, bytes, len);
     }
     return h ? h : 1ULL;
 }
@@ -485,6 +495,15 @@ static void vis_enc_gemm_staged(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels) {
+    if (!url || url_len == 0) return 0ULL;
+    @autoreleasepool {
+        NSData *imgData = vis_load_image_data(url, url_len);
+        if (!imgData || imgData.length == 0) return 0ULL;
+        return vis_hash_image_content(imgData.bytes, (size_t)imgData.length, max_pixels);
+    }
+}
+
 int malm_vision_encode_url(
     uint64_t vis_handle,
     const char *url,
@@ -498,7 +517,21 @@ int malm_vision_encode_url(
     if (!vis_handle || !url || url_len == 0 || !out_embd || !out_n_tokens || !out_ph || !out_pw) return 0;
     @autoreleasepool {
         MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
-        uint64_t hash = vis_fnv1a64(url, url_len);
+
+        NSData *imgData = vis_load_image_data(url, url_len);
+        if (!imgData || imgData.length == 0) {
+            fprintf(stderr, "malm_vision: failed to load image data (len=%zu)\n", url_len);
+            return 0;
+        }
+
+        uint32_t max_pixels = VIS_DEFAULT_MAX_PIXELS;
+        const char *env_mp = getenv("MALM_VISION_MAX_PIXELS");
+        if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
+
+        // Hash actual image content bytes (+ max_pixels) rather than the file path / URL string,
+        // so overwriting an image at the same path always invalidates both the ViT LRU cache
+        // and the downstream multimodal LLM prefix cache!
+        uint64_t hash = vis_hash_image_content(imgData.bytes, (size_t)imgData.length, max_pixels);
         if (out_hash) *out_hash = hash;
 
         // Check in-memory LRU encoded-image cache (instant multi-turn follow-ups!)
@@ -516,16 +549,6 @@ int malm_vision_encode_url(
                 return 1;
             }
         }
-
-        NSData *imgData = vis_load_image_data(url, url_len);
-        if (!imgData) {
-            fprintf(stderr, "malm_vision: failed to load image data (len=%zu)\n", url_len);
-            return 0;
-        }
-
-        uint32_t max_pixels = VIS_DEFAULT_MAX_PIXELS;
-        const char *env_mp = getenv("MALM_VISION_MAX_PIXELS");
-        if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
 
         uint32_t H = 0, W = 0;
         id<MTLBuffer> b_img = vis_decode_to_rgba_buf(v->device, imgData, max_pixels, &H, &W);

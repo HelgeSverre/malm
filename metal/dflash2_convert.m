@@ -935,25 +935,6 @@ static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
     return 0;
 }
 
-static NSArray<NSString *> *df2_discover_quant_files_api(NSString *quant) {
-    NSString *apiUrl = [NSString stringWithFormat:
-        @"https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/main/%@", quant];
-    NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:apiUrl]];
-    if (!data) return nil;
-    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![parsed isKindOfClass:[NSArray class]]) return nil;
-    NSMutableArray<NSString *> *files = [NSMutableArray array];
-    for (id item in (NSArray *)parsed) {
-        if (![item isKindOfClass:[NSDictionary class]]) continue;
-        NSString *p = item[@"path"];
-        if ([p isKindOfClass:[NSString class]] && [p hasSuffix:@".gguf"]) {
-            [files addObject:p];
-        }
-    }
-    [files sortUsingSelector:@selector(compare:)];
-    return files.count > 0 ? files : nil;
-}
-
 // flags:
 //   bit 0 (1): skip Vision (mmproj-F16.gguf)
 //   bit 1 (2): skip DFlash2
@@ -983,9 +964,19 @@ int32_t malm_io_fetch_models(
             ? [[NSString alloc] initWithBytes:quant_bytes length:(NSUInteger)quant_len encoding:NSUTF8StringEncoding]
             : @"UD-IQ4_XS";
 
+        // Malm's fused Metal 3.1 kernels & auto-discovery are specialized for UD-IQ4_XS.
+        // Reject unsupported quant names up front rather than downloading 20+ GB that cannot be served.
+        if (![quant isEqualToString:@"UD-IQ4_XS"]) {
+            fprintf(stderr,
+                    "malm fetch: unsupported quant '%s' — Malm's fused Metal 3.1 kernels require UD-IQ4_XS\n",
+                    quant.UTF8String);
+            return -21;
+        }
+
         NSString *modelDir  = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B"];
         NSString *dflashDir = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B-DFlash2"];
         NSString *dflashOut = [dflashDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
+        NSString *dflashSt  = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
 
         // Default to built-in macOS curl (zero duplicate ~/.cache/huggingface/xet bloat,
         // half the CPU, atomic .part resume). Opt into `hf` via MALM_FETCH_BACKEND=hf
@@ -1034,9 +1025,12 @@ int32_t malm_io_fetch_models(
                 if (df2_nonempty_file(dflashOut)) {
                     printf("  [2] DFlash2 already present at %s (would skip)\n", dflashOut.UTF8String);
                 } else {
+                    BOOL stExists = df2_nonempty_file(dflashSt);
                     printf("  [2] incoai/Qwen4-35B-A3B-DFlash2 -> native Q4_K/Q8_0 GGUF at %s%s\n",
                            dflashOut.UTF8String,
-                           keepSafetensors ? "" : " (cleans up model.safetensors after convert)");
+                           (keepSafetensors || stExists)
+                               ? " (preserves model.safetensors)"
+                               : " (cleans up downloaded model.safetensors after convert)");
                 }
             }
             fflush(stdout);
@@ -1068,20 +1062,10 @@ int32_t malm_io_fetch_models(
             int rc = df2_run_tool_env(hfCliExe, args, hfNoXetEnv);
             if (rc != 0) return rc;
         } else {
-            NSArray<NSString *> *shardRelPaths = nil;
-            if ([quant isEqualToString:@"UD-IQ4_XS"]) {
-                shardRelPaths = @[
-                    @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
-                    @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
-                ];
-            } else {
-                shardRelPaths = df2_discover_quant_files_api(quant);
-                if (!shardRelPaths) {
-                    fprintf(stderr, "malm fetch: could not list files for quant '%s'; install `hf` (`brew install hf`) or use default UD-IQ4_XS\n",
-                            quant.UTF8String);
-                    return -20;
-                }
-            }
+            NSArray<NSString *> *shardRelPaths = @[
+                @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+            ];
             for (NSString *rel in shardRelPaths) {
                 int rc = df2_curl_file(@"unsloth/Qwen4-35B-A3B-GGUF", rel, modelDir);
                 if (rc != 0) return rc;
@@ -1100,28 +1084,41 @@ int32_t malm_io_fetch_models(
             } else {
                 [fm createDirectoryAtPath:dflashDir withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *cfgPath = [dflashDir stringByAppendingPathComponent:@"config.json"];
-                NSString *stPath  = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
-                if (!df2_nonempty_file(cfgPath) || !df2_nonempty_file(stPath)) {
+                NSString *stPath  = dflashSt;
+                BOOL cfgExistedBefore = df2_nonempty_file(cfgPath);
+                BOOL stExistedBefore  = df2_nonempty_file(stPath);
+                BOOL downloadedSt     = NO;
+                if (!cfgExistedBefore || !stExistedBefore) {
                     if (hfExe) {
-                        int rc = df2_run_tool_env(hfExe, @[
-                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
-                            @"--include", @"config.json",
-                            @"--include", @"model.safetensors",
-                            @"--local-dir", dflashDir
-                        ], hfNoXetEnv);
+                        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2"
+                        ]];
+                        if (!cfgExistedBefore) [args addObjectsFromArray:@[@"--include", @"config.json"]];
+                        if (!stExistedBefore)  [args addObjectsFromArray:@[@"--include", @"model.safetensors"]];
+                        [args addObjectsFromArray:@[@"--local-dir", dflashDir]];
+                        int rc = df2_run_tool_env(hfExe, args, hfNoXetEnv);
                         if (rc != 0) return rc;
+                        if (!stExistedBefore && df2_nonempty_file(stPath)) downloadedSt = YES;
                     } else if (hfCliExe) {
-                        int rc = df2_run_tool_env(hfCliExe, @[
-                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
-                            @"--include", @"config.json", @"model.safetensors",
-                            @"--local-dir", dflashDir
-                        ], hfNoXetEnv);
+                        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2", @"--include"
+                        ]];
+                        if (!cfgExistedBefore) [args addObject:@"config.json"];
+                        if (!stExistedBefore)  [args addObject:@"model.safetensors"];
+                        [args addObjectsFromArray:@[@"--local-dir", dflashDir]];
+                        int rc = df2_run_tool_env(hfCliExe, args, hfNoXetEnv);
                         if (rc != 0) return rc;
+                        if (!stExistedBefore && df2_nonempty_file(stPath)) downloadedSt = YES;
                     } else {
-                        int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"config.json", dflashDir);
-                        if (rc != 0) return rc;
-                        rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"model.safetensors", dflashDir);
-                        if (rc != 0) return rc;
+                        if (!cfgExistedBefore) {
+                            int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"config.json", dflashDir);
+                            if (rc != 0) return rc;
+                        }
+                        if (!stExistedBefore) {
+                            int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"model.safetensors", dflashDir);
+                            if (rc != 0) return rc;
+                            downloadedSt = YES;
+                        }
                     }
                 }
                 const char *dStr = dflashDir.UTF8String;
@@ -1132,10 +1129,13 @@ int32_t malm_io_fetch_models(
                     0u
                 );
                 if (cv != 0) return cv;
-                if (!keepSafetensors) {
+                if (downloadedSt && !keepSafetensors) {
                     unlink(stPath.UTF8String);
                     printf("malm fetch: removed temporary %s (pass --keep-safetensors to retain)\n",
                            stPath.UTF8String);
+                    fflush(stdout);
+                } else if (stExistedBefore && !keepSafetensors) {
+                    printf("malm fetch: kept pre-existing %s\n", stPath.UTF8String);
                     fflush(stdout);
                 }
             }

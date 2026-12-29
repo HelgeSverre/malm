@@ -457,16 +457,17 @@ static inline void malm_prefix_snapshot_free(MalmPrefixSnapshot *s) {
     memset(s, 0, sizeof(*s));
 }
 
-static inline uint64_t malm_disk_cache_compute_model_fingerprint(
+static inline uint64_t malm_disk_cache_compute_model_fingerprint_ex(
     const uint64_t *slab_sizes,
     uint64_t n_slabs,
     const void *refs,
     size_t refs_bytes,
     uint64_t shard2_data_offset,
-    uint64_t shard2_file_size
+    uint64_t shard2_file_size,
+    uint64_t content_digest
 ) {
     MalmXXH64State st;
-    malm_xxh64_init(&st, 0x4D414C4D4D4F4445ULL);
+    malm_xxh64_init(&st, 0x4D414C4D4D4F4446ULL);
     malm_xxh64_update(&st, &n_slabs, sizeof(n_slabs));
     if (slab_sizes && n_slabs > 0) {
         malm_xxh64_update(&st, slab_sizes, (size_t)n_slabs * sizeof(uint64_t));
@@ -476,7 +477,21 @@ static inline uint64_t malm_disk_cache_compute_model_fingerprint(
     }
     malm_xxh64_update(&st, &shard2_data_offset, sizeof(shard2_data_offset));
     malm_xxh64_update(&st, &shard2_file_size, sizeof(shard2_file_size));
+    malm_xxh64_update(&st, &content_digest, sizeof(content_digest));
     return malm_xxh64_digest(&st);
+}
+
+static inline uint64_t malm_disk_cache_compute_model_fingerprint(
+    const uint64_t *slab_sizes,
+    uint64_t n_slabs,
+    const void *refs,
+    size_t refs_bytes,
+    uint64_t shard2_data_offset,
+    uint64_t shard2_file_size
+) {
+    return malm_disk_cache_compute_model_fingerprint_ex(
+        slab_sizes, n_slabs, refs, refs_bytes, shard2_data_offset, shard2_file_size, 0ULL
+    );
 }
 
 static inline uint64_t malm_dc_compute_compat_hash(const MalmDiskCacheCompat *c) {

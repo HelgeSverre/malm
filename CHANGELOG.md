@@ -4,6 +4,21 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - 2026-12-29
+
+### Fixed
+- **Strict Context-Window Enforcement (`server.blood`, `main.blood`, `metal/qwen4_engine.m`):** Bounded decode steps and speculative draft lengths against the actual post-prefill context position (`pos` vs `ctx_cap`, including expanded multimodal tokens), returning `finish_reason: "length"` when exhausted and removing the silent `pos = max_ctx - 1` KV overwrite in `malm_qwen4_step`.
+- **Complete XML Tool-Call Validation (`server.blood`):** Required closing `</parameter>` and `</function>` tags in `parse_qwen4_tool_call` (while preserving literal `</function>` inside parameter values), stopped parsing unfinished `<tool_call>` blocks at EOF/truncation, and ensured token/context exhaustion mid-call reports `finish_reason: "length"` instead of emitting truncated tool arguments.
+- **KV Allocation Failure Invalidation & Recovery (`metal/qwen4_engine.m`):** Explicitly tracked KV buffer validity (`kv_alloc_invalid`), invalidated capacity before releasing old buffers on cold resizes, and added automatic fallback recovery to the baseline 4K KV tier on allocation failure so subsequent requests or prefix restores can never touch `nil` buffers.
+- **GPU & Engine Error Propagation (`metal/qwen4_engine.h`, `metal/qwen4_engine.m`, `engine.blood`, `server.blood`, `MalmClient.swift`):** Exposed explicit `MALM_ERR_*` engine error codes via `malm_qwen4_last_error`; prefill and decode GPU/KV failures now surface HTTP `500` or SSE `"error"` / `finish_reason: "error"` frames, record `finish_reason: "error"` in telemetry, and display the failure in `Malm.app` instead of masquerading as `finish_reason: "stop"`.
+- **GPU Wake-Up Cancellation Cleanup (`server.blood`):** Guaranteed active-request reset back to `"ready"`/`"idle"` on every exit path after entering `"waking"`, preventing `Malm.app` from getting stuck busy when a client disconnects mid-wake.
+- **Pre-Existing `model.safetensors` Preservation & Quant Alignment (`metal/dflash2_convert.m`, `metal/qwen4_engine.m`):** Only delete `model.safetensors` after DFlash2 conversion when `malm fetch` downloaded it in the current run; reject unsupported `--quant` values up front (`UD-IQ4_XS` required by the fused Metal 3.1 kernels) and validate core tensor `elem_type`s in `malm_qwen4_create`.
+- **Vision Content Hashing, Odd `--ctx` Strides, Prefix Model Fingerprint & Engram Thread Safety (`metal/vision.m`, `metal/qwen4_engine.m`, `metal/prefix_disk_cache.h`, `metal/engram.c`):** Hashed loaded image bytes + `max_pixels` instead of file paths in the Vision LRU cache; unified QSA indexer pool strides on `cap >> 2` (fixing non-multiple-of-4 `--ctx` values like `5001`); mixed sampled weight-slab and shard-2 content digests into the NVMe prefix-cache model fingerprint; checked `pthread_create` return values in Engram with safe worker-count clamping and a 0-thread synchronous inline fallback.
+- **Safe Chat History Persistence (`app/Sources/MalmApp/MalmClient.swift`):** Backed up unreadable or schema-incompatible `chats.json` files to `chats.backup-<timestamp>.json` (and blocked overwrites if backup fails) instead of silently replacing history on the next save.
+
+### Added
+- **Expanded Regression & CI Coverage (`server_tests.blood`, `tests/qsa_test.m`, `.github/workflows/ci.yml`):** Added 6 Blood tests (`34` total, including live `POST /v1/residency` state transitions, mid-wake disconnect recovery, incomplete tool-call rejection, context-window draft bounds, error payloads, `--quant` validation, and a `@budget(max_heap_allocs: 0, runtime: true)` hot-path regression check), added white-box tests in `tests/qsa_test.m` for KV alloc recovery, odd `--ctx 5001` strides, vision content hashing, Engram thread/inline fallback, and weight content fingerprinting, and executed `./target/test-qsa` in CI.
+
 ## [0.5.6] - 2026-12-29
 
 ### Added

@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.6"
+pub const MALM_VERSION: str = "0.5.7"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -835,8 +835,22 @@ priv fn strip_single_edge_newlines(s: str) -> str {
     s[start..end].clone()
 }
 
+priv fn trim_leading_ascii_ws(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    let bs: [u8] = s
+    while start < end && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 10u8 || bs[start] == 13u8) {
+        start += 1
+    }
+    if start == 0u64 {
+        return s.clone()
+    }
+    s[start..end].clone()
+}
+
 pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Option<ToolCall> {
     let fn_tag = "<function="
+    let fn_end_tag = "</function>"
     let fn_pos = xml_body.find(fn_tag) catch { NotFound => return .None }
     let after_fn = xml_body[(fn_pos + fn_tag.len())..xml_body.len()].clone()
     let fn_gt = after_fn.find(">") catch { NotFound => return .None }
@@ -851,44 +865,54 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
     let rest = after_fn[(fn_gt + 1)..after_fn.len()].clone()
     let p_tag = "<parameter="
     let p_end_tag = "</parameter>"
+    let closed_fn = false
 
     loop {
-        let p_pos = rest.find(p_tag) catch { NotFound => break }
-        let after_p = rest[(p_pos + p_tag.len())..rest.len()].clone()
-        let p_gt = after_p.find(">") catch { NotFound => break }
-        let p_name = after_p[0..p_gt].trim().clone()
-        let val_start = after_p[(p_gt + 1)..after_p.len()].clone()
-        let p_end = val_start.find(p_end_tag) catch { NotFound => val_start.len() }
-        let raw_val = strip_single_edge_newlines(val_start[0..p_end].clone())
-
-        if !p_name.is_empty() {
-            if n_params > 0 {
-                args_buf.push_str(",")
-            }
-            let ek = json_escape(p_name)
-            args_buf.push_str("\"$ek\":")
-            let schema_t = lookup_tool_param_type(tools, fn_name, p_name)
-            let trimmed_v = raw_val.trim()
-            let emit_raw = if schema_t == "integer" || schema_t == "number" || schema_t == "boolean" || schema_t == "array" || schema_t == "object" {
-                is_valid_json_value(trimmed_v)
-            } else if schema_t == "string" {
-                false
-            } else {
-                (trimmed_v.starts_with("{") || trimmed_v.starts_with("[")) && is_valid_json_value(trimmed_v)
-            }
-            if emit_raw {
-                args_buf.push_str(trimmed_v)
-            } else {
-                let ev = json_escape(raw_val)
-                args_buf.push_str("\"$ev\"")
-            }
-            n_params += 1
-        }
-
-        if p_end + p_end_tag.len() >= val_start.len() {
+        let trimmed = trim_leading_ascii_ws(rest)
+        if trimmed.starts_with(fn_end_tag) {
+            closed_fn = true
             break
         }
+        if !trimmed.starts_with(p_tag) {
+            return .None
+        }
+        let after_p = trimmed[p_tag.len()..trimmed.len()].clone()
+        let p_gt = after_p.find(">") catch { NotFound => return .None }
+        let p_name = after_p[0..p_gt].trim().clone()
+        if p_name.is_empty() {
+            return .None
+        }
+        let val_start = after_p[(p_gt + 1)..after_p.len()].clone()
+        let p_end = val_start.find(p_end_tag) catch { NotFound => return .None }
+        let raw_val = strip_single_edge_newlines(val_start[0..p_end].clone())
+
+        if n_params > 0 {
+            args_buf.push_str(",")
+        }
+        let ek = json_escape(p_name)
+        args_buf.push_str("\"$ek\":")
+        let schema_t = lookup_tool_param_type(tools, fn_name, p_name)
+        let trimmed_v = raw_val.trim()
+        let emit_raw = if schema_t == "integer" || schema_t == "number" || schema_t == "boolean" || schema_t == "array" || schema_t == "object" {
+            is_valid_json_value(trimmed_v)
+        } else if schema_t == "string" {
+            false
+        } else {
+            (trimmed_v.starts_with("{") || trimmed_v.starts_with("[")) && is_valid_json_value(trimmed_v)
+        }
+        if emit_raw {
+            args_buf.push_str(trimmed_v)
+        } else {
+            let ev = json_escape(raw_val)
+            args_buf.push_str("\"$ev\"")
+        }
+        n_params += 1
+
         rest = val_start[(p_end + p_end_tag.len())..val_start.len()].clone()
+    }
+
+    if !closed_fn {
+        return .None
     }
 
     args_buf.push_str("}")
@@ -2024,14 +2048,96 @@ pub fn sse_stop_line(req_id: u64, model: str) -> str {
     "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 }
 
-pub fn resolve_finish_reason(tool_call_count: u64, hit_length: bool) -> str {
-    if tool_call_count > 0 {
+@derive(Copy)
+pub struct FinishOutcome {
+    pub tool_call_count: u64
+    pub hit_length: bool
+    pub truncated_mid_tool_call: bool
+    pub engine_error: bool
+}
+
+pub fn resolve_finish_reason_for(outcome: FinishOutcome) -> str {
+    if outcome.engine_error {
+        "error"
+    } else if outcome.truncated_mid_tool_call {
+        "length"
+    } else if outcome.tool_call_count > 0 {
         "tool_calls"
-    } else if hit_length {
+    } else if outcome.hit_length {
         "length"
     } else {
         "stop"
     }
+}
+
+pub fn resolve_finish_reason(tool_call_count: u64, hit_length: bool) -> str {
+    resolve_finish_reason_for(FinishOutcome {
+        tool_call_count,
+        hit_length,
+        truncated_mid_tool_call: false,
+        engine_error: false,
+    })
+}
+
+pub fn compute_decode_step_draft(
+    sent: u64,
+    max_new: u64,
+    pos: u64,
+    ctx_cap: u64,
+    max_draft_cap: u64
+) -> (bool, bool, u32) {
+    if sent >= max_new {
+        return (false, false, 0u32)
+    }
+    if pos >= ctx_cap {
+        return (false, true, 0u32)
+    }
+    let rem_budget = max_new - sent
+    let rem_ctx = ctx_cap - pos
+    let eff_rem = if rem_ctx < rem_budget { rem_ctx } else { rem_budget }
+    let want_draft: u32 = if eff_rem > max_draft_cap {
+        max_draft_cap.to_u32()
+    } else if eff_rem > 1u64 {
+        (eff_rem - 1u64).to_u32()
+    } else {
+        0u32
+    }
+    (true, false, want_draft)
+}
+
+pub fn engine_error_details(err_code: u32) -> (str, str) {
+    if err_code == MALM_ERR_KV_ALLOC {
+        ("KV cache allocation failed under GPU memory pressure", "kv_allocation_failed")
+    } else if err_code == MALM_ERR_CTX_EXHAUSTED {
+        ("prompt or generation exceeded context window", "context_length_exceeded")
+    } else if err_code == MALM_ERR_INVALID_STATE {
+        ("inference engine is in an invalid state", "engine_invalid_state")
+    } else {
+        ("Metal GPU inference failed during generation", "gpu_inference_error")
+    }
+}
+
+pub fn engine_error_json(err_code: u32) -> str {
+    let (msg, code) = engine_error_details(err_code)
+    let em = json_escape(msg)
+    let ec = json_escape(code)
+    let err_type = if err_code == MALM_ERR_CTX_EXHAUSTED { "invalid_request_error" } else { "server_error" }
+    "{\"error\":{\"message\":\"$em\",\"type\":\"$err_type\",\"code\":\"$ec\"}}"
+}
+
+pub fn append_sse_error_chunk(
+    mut out: std.bytes.Bytes,
+    req_id: u64,
+    escaped_model: str,
+    err_code: u32,
+    prompt_tokens: u64,
+    completion_tokens: u64
+) {
+    let (msg, code) = engine_error_details(err_code)
+    let em = json_escape(msg)
+    let ec = json_escape(code)
+    let total = prompt_tokens + completion_tokens
+    out.push_str("data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}],\"error\":{\"message\":\"$em\",\"type\":\"server_error\",\"code\":\"$ec\"},\"usage\":{\"prompt_tokens\":$prompt_tokens,\"completion_tokens\":$completion_tokens,\"total_tokens\":$total}}\n\ndata: [DONE]\n\n")
 }
 
 pub fn compute_decode_tok_s(decoded_tokens: u64, decode_ns: u64) -> f64 {
@@ -2405,6 +2511,38 @@ priv fn reset_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
         st.stats.active_request = make_idle_active_request()
         st.active_started_ns = 0u64
         st.active_in_prefill_call = false
+        st.stats_rev += 1u64
+    })
+}
+
+priv fn ensure_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
+    state_mu.with({ mut st =>
+        if st.stats.active_request.active || st.stats.status != "ready" || st.active_started_ns != 0u64 {
+            st.stats.status = "ready"
+            st.stats.active_request = make_idle_active_request()
+            st.active_started_ns = 0u64
+            st.active_in_prefill_call = false
+            st.stats_rev += 1u64
+        }
+    })
+}
+
+priv fn begin_waking_state(state_mu: view std.sync.Mutex<ServerState>, prompt_tokens: u64, t_wake0: u64) {
+    state_mu.with({ mut st =>
+        st.stats.status = "waking"
+        st.active_started_ns = t_wake0
+        st.active_in_prefill_call = false
+        st.stats.active_request = ActiveRequestStat {
+            active: true,
+            stage: "waking",
+            prompt_tokens,
+            cached_tokens: 0,
+            cache_source: "cold",
+            output_tokens: 0,
+            live_decode_tok_s: 0.0,
+            elapsed_ms: 0.0,
+            drafter: "none",
+        }
         st.stats_rev += 1u64
     })
 }
@@ -2905,6 +3043,7 @@ priv fn serve_qwen4_chat_concurrent(
 ) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+        reset_active_state_idle(state_mu)
         return
     }
 
@@ -2926,6 +3065,7 @@ priv fn serve_qwen4_chat_concurrent(
     if prompt_ids.len() >= ctx_cap {
         let err_resp = http_json_response("400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}")
         let _ = try_send_str(conn, err_resp)
+        reset_active_state_idle(state_mu)
         return
     }
 
@@ -3033,9 +3173,53 @@ priv fn serve_qwen4_chat_concurrent(
         return
     }
     if next_tok == 0xFFFFFFFFu32 {
-        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
-        let _ = try_send_str(conn, err_resp)
-        reset_active_state_idle(state_mu)
+        let err_code = qwen4_engine_last_error_raw(eng_raw)
+        if err_code == MALM_ERR_GPU_CB || err_code == MALM_ERR_KV_ALLOC || err_code == MALM_ERR_INVALID_STATE {
+            let err_resp = http_json_response("500 Internal Server Error", engine_error_json(err_code))
+            let _ = try_send_str(conn, err_resp)
+            let p_tok_e = if prog.prompt_tokens > 0u32 { prog.prompt_tokens.to_u64() } else { prompt_ids.len() }
+            let snap_e = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+            let q_now = queued.load(std.sync.Ordering.Acquire)
+            let ttft_e = (wake_ns + pre_ns).to_f64() / 1000000.0
+            state_mu.with({ mut st =>
+                apply_engine_telemetry_to_state(mut st, snap_e, prog, q_now, t_first, true)
+                push_recent_request(
+                    mut st,
+                    RequestStat {
+                        id: req_id,
+                        prompt_tokens: p_tok_e,
+                        output_tokens: 0u64,
+                        ttft_ms: ttft_e,
+                        prefill_tok_s: 0.0,
+                        decode_tok_s: 0.0,
+                        mtp_accept_rate: 0.0,
+                        engram_hit_rate: st.stats.engram_hit_rate,
+                        drafting_enabled: false,
+                        cached_tokens,
+                        cache_source: cache_source_str.clone(),
+                        cold_prefill_tok_s: 0.0,
+                        tokens_per_step: 0.0,
+                        drafter_used: "none",
+                        finish_reason: "error",
+                        requested_max_tokens: max_new,
+                        thinking_tokens: 0u64,
+                        reply_tokens: 0u64,
+                        tool_call_count: 0u64,
+                        image_count: req_image_count,
+                        vision_ms,
+                    }
+                )
+                st.stats.status = "ready"
+                st.stats.active_request = make_idle_active_request()
+                st.active_started_ns = 0u64
+                st.active_in_prefill_call = false
+                st.stats_rev += 1u64
+            })
+        } else {
+            let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
+            let _ = try_send_str(conn, err_resp)
+            reset_active_state_idle(state_mu)
+        }
         return
     }
 
@@ -3076,6 +3260,10 @@ priv fn serve_qwen4_chat_concurrent(
     let req_decode_tok_s: f64 = 0.0
     let client_cancelled = false
     let done_gen = false
+    let hit_context_limit = false
+    let engine_error = false
+    let engine_error_code: u32 = MALM_ERR_NONE
+    let truncated_mid_tool_call = false
 
     if parsed.stream {
         let escaped_model = json_escape(parsed.model)
@@ -3083,6 +3271,7 @@ priv fn serve_qwen4_chat_concurrent(
         let sse_reason_pre = "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\""
         let sse_buf = std.bytes.Bytes.with_capacity(2048)
         sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+        let headers_sent = false
         let vision_note_sent = false
         let in_tool_call = false
         let tool_call_dec = stream_utf8_new()
@@ -3092,11 +3281,17 @@ priv fn serve_qwen4_chat_concurrent(
         let have_pending = true
         let last_stat_update_ns: u64 = 0u64
 
-        while !client_cancelled && !done_gen && sent < max_new {
+        while !client_cancelled && !done_gen && !engine_error && sent < max_new {
             if have_pending {
                 have_pending = false
                 let t_out = pending_tok
-                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
                     done_gen = true
                     break
                 }
@@ -3158,6 +3353,7 @@ priv fn serve_qwen4_chat_concurrent(
                         break
                     }
                 }
+                headers_sent = true
                 sse_buf.clear()
                 next_tok = t_out
                 last_stat_update_ns = std.perf.now_ns()
@@ -3170,14 +3366,28 @@ priv fn serve_qwen4_chat_concurrent(
                 client_cancelled = true
                 break
             }
+            let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
+                sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+            )
+            if !can_step {
+                if ctx_full {
+                    hit_context_limit = true
+                }
+                break
+            }
             if !decode_started {
                 decode_started = true
                 t_dec = std.perf.now_ns()
             }
-            let rem_toks = max_new - sent
-            let want_draft: u32 = if rem_toks > max_draft_cap { max_draft_cap.to_u32() } else if rem_toks > 1u64 { (rem_toks - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
+                let ec = qwen4_engine_last_error_raw(eng_raw)
+                if ec == MALM_ERR_CTX_EXHAUSTED {
+                    hit_context_limit = true
+                } else {
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                }
                 break
             }
             decode_rounds += 1
@@ -3186,7 +3396,13 @@ priv fn serve_qwen4_chat_concurrent(
             sse_buf.clear()
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
-                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
                     done_gen = true
                     break
                 }
@@ -3257,11 +3473,12 @@ priv fn serve_qwen4_chat_concurrent(
                         break
                     }
                 }
+                headers_sent = true
                 sse_buf.clear()
             }
             if !client_cancelled {
                 let now_step = std.perf.now_ns()
-                if done_gen || now_step < last_stat_update_ns || (now_step - last_stat_update_ns) >= 25000000u64 {
+                if done_gen || engine_error || now_step < last_stat_update_ns || (now_step - last_stat_update_ns) >= 25000000u64 {
                     last_stat_update_ns = now_step
                     let live_tps = if now_step > t_dec { compute_decode_tok_s(decoded_toks, now_step - t_dec) } else { 0.0 }
                     let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
@@ -3285,31 +3502,45 @@ priv fn serve_qwen4_chat_concurrent(
         if decode_started && t_dec_end > t_dec {
             req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
         }
+        let hit_length_now = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
+        if in_tool_call && hit_length_now {
+            truncated_mid_tool_call = true
+        }
         if !client_cancelled {
-            // If loop exited before flushing headers (e.g. immediate EOS), sse_buf still holds headers!
-            let end_r = stream_utf8_flush(mut reason_dec)
-            if !end_r.is_empty() {
-                append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, end_r)
-            }
-            let end_c = stream_utf8_flush(mut content_dec)
-            if !end_c.is_empty() {
-                append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, end_c)
-            }
-            if in_tool_call && tool_call_dec.pending.len() > 0 {
-                let xml_s = stream_utf8_flush(mut tool_call_dec)
-                let cid = "call_malm_${req_id}_${tool_call_count}"
-                if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                    append_sse_tool_call_chunk(mut sse_buf, req_id, escaped_model, tool_call_count, tc)
-                    tool_call_count += 1
+            if engine_error {
+                if !headers_sent {
+                    let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(engine_error_code)))
+                } else {
+                    sse_buf.clear()
+                    append_sse_error_chunk(mut sse_buf, req_id, escaped_model, engine_error_code, prompt_tok_count, sent)
+                    std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                        std.sys.IoError => { client_cancelled = true }
+                    }
                 }
-            }
-            if needs_vision_note && !vision_note_sent {
-                append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
-            }
-            let finish_reason = resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
-            append_sse_stop_chunk(mut sse_buf, req_id, escaped_model, finish_reason, prompt_tok_count, sent)
-            std.sys.Net.send(conn, sse_buf.view_of()) catch {
-                std.sys.IoError => { client_cancelled = true }
+            } else {
+                // If loop exited before flushing headers (e.g. immediate EOS), sse_buf still holds headers!
+                let end_r = stream_utf8_flush(mut reason_dec)
+                if !end_r.is_empty() {
+                    append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, end_r)
+                }
+                let end_c = stream_utf8_flush(mut content_dec)
+                if !end_c.is_empty() {
+                    append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, end_c)
+                }
+                // Never parse or emit an unfinished <tool_call> block without </tool_call>.
+                if needs_vision_note && !vision_note_sent {
+                    append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
+                }
+                let finish_reason = resolve_finish_reason_for(FinishOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    truncated_mid_tool_call,
+                    engine_error: false,
+                })
+                append_sse_stop_chunk(mut sse_buf, req_id, escaped_model, finish_reason, prompt_tok_count, sent)
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
             }
         }
     } else {
@@ -3325,10 +3556,16 @@ priv fn serve_qwen4_chat_concurrent(
             }
         }
         let have_first = true
-        while !client_cancelled && !done_gen && sent < max_new {
+        while !client_cancelled && !done_gen && !engine_error && sent < max_new {
             if have_first {
                 have_first = false
-                if next_tok == 0xFFFFFFFFu32 || next_tok == tok.eos_id || next_tok == tok.pad_id {
+                if next_tok == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if next_tok == tok.eos_id || next_tok == tok.pad_id {
                     done_gen = true
                     break
                 }
@@ -3373,14 +3610,28 @@ priv fn serve_qwen4_chat_concurrent(
                 client_cancelled = true
                 break
             }
+            let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
+                sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+            )
+            if !can_step {
+                if ctx_full {
+                    hit_context_limit = true
+                }
+                break
+            }
             if !decode_started {
                 decode_started = true
                 t_dec = std.perf.now_ns()
             }
-            let rem = max_new - sent
-            let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
             let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
+                let ec = qwen4_engine_last_error_raw(eng_raw)
+                if ec == MALM_ERR_CTX_EXHAUSTED {
+                    hit_context_limit = true
+                } else {
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                }
                 break
             }
             decode_rounds += 1
@@ -3388,7 +3639,13 @@ priv fn serve_qwen4_chat_concurrent(
             pos += n_emit
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
-                if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
                     done_gen = true
                     break
                 }
@@ -3454,21 +3711,28 @@ priv fn serve_qwen4_chat_concurrent(
         if decode_started && t_dec_end > t_dec {
             req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
         }
-        if in_tool_call && tool_call_dec.pending.len() > 0 {
-            let xml_s = stream_utf8_flush(mut tool_call_dec)
-            let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
-            if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                tool_calls_out.push(tc)
-            }
+        // Never parse or emit an unfinished <tool_call> block without </tool_call>.
+        let hit_length_now = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
+        if in_tool_call && hit_length_now {
+            truncated_mid_tool_call = true
         }
         tool_call_count = tool_calls_out.len()
         if !client_cancelled {
-            let full_reasoning = stream_utf8_flush(mut reasoning_dec)
-            let full_text = stream_utf8_flush(mut content_dec)
-            let finish_reason = resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
-            let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, finish_reason, prompt_tok_count, sent)
-            send_str(conn, http_json_response("200 OK", body)) catch {
-                std.sys.IoError => { client_cancelled = true }
+            if engine_error {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(engine_error_code)))
+            } else {
+                let full_reasoning = stream_utf8_flush(mut reasoning_dec)
+                let full_text = stream_utf8_flush(mut content_dec)
+                let finish_reason = resolve_finish_reason_for(FinishOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    truncated_mid_tool_call,
+                    engine_error: false,
+                })
+                let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, finish_reason, prompt_tok_count, sent)
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
             }
         }
     }
@@ -3476,7 +3740,13 @@ priv fn serve_qwen4_chat_concurrent(
     let final_finish_reason = if client_cancelled {
         "cancelled"
     } else {
-        resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
+        let hit_length_final = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
+        resolve_finish_reason_for(FinishOutcome {
+            tool_call_count,
+            hit_length: hit_length_final,
+            truncated_mid_tool_call,
+            engine_error,
+        })
     }
     let snap1 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
     let mdraft1 = snap1.mtp_drafted
@@ -3551,6 +3821,7 @@ priv fn serve_stub_chat_concurrent(
 ) needs { std.sys.Net, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+        reset_active_state_idle(state_mu)
         return
     }
     let t0 = std.perf.now_ns()
@@ -3765,10 +4036,11 @@ priv fn serve_stub_chat_concurrent(
     })
 }
 
-pub fn serve_concurrent_stub_on_listener(
+pub fn serve_concurrent_stub_on_listener_ex(
     move listener: std.os.Fd,
     move state: ServerState,
     delay_ms: u32,
+    wake_delay_ms: u32,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
 ) needs { std.sys.Net, std.tasks.Tasks, NetAuxSys } {
     defer std.sys.Net.close_quiet(move listener)
@@ -3815,7 +4087,23 @@ pub fn serve_concurrent_stub_on_listener(
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     match move conn {
                         .Some(c) => {
-                            serve_stub_chat_concurrent(c, req, state_mu, delay_ms)
+                            let raw_fd = c.borrow().raw_fd()
+                            if NetAuxSys.peer_closed(raw_fd) == 0i32 {
+                                let was_unpinned = state_mu.with({ st => !st.stats.resident })
+                                if was_unpinned {
+                                    let t_wake0 = std.perf.now_ns()
+                                    begin_waking_state(state_mu, 1u64, t_wake0)
+                                    if wake_delay_ms > 0u32 {
+                                        NetAuxSys.sleep_ms(wake_delay_ms)
+                                    }
+                                    state_mu.with({ mut st =>
+                                        st.stats.resident = true
+                                        st.stats_rev += 1u64
+                                    })
+                                }
+                                serve_stub_chat_concurrent(c, req, state_mu, delay_ms)
+                                ensure_active_state_idle(state_mu)
+                            }
                             std.sys.Net.close_quiet(move c)
                         }
                         .None => {}
@@ -3866,6 +4154,15 @@ pub fn serve_concurrent_stub_on_listener(
     std.sync.Channel.close_drain(move conn_ch, { move c => std.sys.Net.close_quiet(move c) })
     std.sync.Channel.close_drain(move gpu_ch, drop_gpu_job)
     let _ = std.sync.Mutex.into_inner(move state_mu)
+}
+
+pub fn serve_concurrent_stub_on_listener(
+    move listener: std.os.Fd,
+    move state: ServerState,
+    delay_ms: u32,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+) needs { std.sys.Net, std.tasks.Tasks, NetAuxSys } {
+    serve_concurrent_stub_on_listener_ex(move listener, move state, delay_ms, 0u32, stop_flag)
 }
 
 pub fn run_server_stub(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, NetAuxSys } fails { std.sys.IoError } {
@@ -4032,23 +4329,7 @@ pub fn run_server_live(
                                 let t_wake0 = std.perf.now_ns()
                                 let wake_ns: u64 = 0u64
                                 if !qwen4_engine_is_resident_raw(eng_raw) {
-                                    state_mu.with({ mut st =>
-                                        st.stats.status = "waking"
-                                        st.active_started_ns = t_wake0
-                                        st.active_in_prefill_call = false
-                                        st.stats.active_request = ActiveRequestStat {
-                                            active: true,
-                                            stage: "waking",
-                                            prompt_tokens: prompt_ids.len(),
-                                            cached_tokens: 0,
-                                            cache_source: "cold",
-                                            output_tokens: 0,
-                                            live_decode_tok_s: 0.0,
-                                            elapsed_ms: 0.0,
-                                            drafter: "none",
-                                        }
-                                        st.stats_rev += 1u64
-                                    })
+                                    begin_waking_state(state_mu, prompt_ids.len(), t_wake0)
                                     qwen4_engine_set_resident_raw(eng_raw, true)
                                     let t_wake1 = std.perf.now_ns()
                                     if t_wake1 > t_wake0 {
@@ -4064,6 +4345,7 @@ pub fn run_server_live(
                                     })
                                 }
                                 serve_qwen4_chat_concurrent(c, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
+                                ensure_active_state_idle(state_mu)
                                 let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                                 if alloc_after > 0u64 {
                                     state_mu.with({ mut st =>

@@ -67,11 +67,12 @@ jobs:
           xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
           xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
 
-      - name: Compile Metal white-box test binary
+      - name: Compile and run Metal white-box test binary
         run: |
           xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m \
             -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -framework IOSurface \
             -o target/test-qsa
+          ./target/test-qsa
 
       - name: Build release engine and Malm.app bundle
         run: |

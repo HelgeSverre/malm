@@ -365,7 +365,9 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLBuffer> b_mtp_K_scales;   // 1 blk.40 QSA layer (half[kv_alloc_cap, 2, 8])
     id<MTLBuffer> b_mtp_V_scales;
     uint32_t max_ctx;               // Logical maximum context (e.g. 65536)
-    uint32_t kv_alloc_cap;          // Physical allocated KV/indexer-pool capacity (grows lazily 16K->32K->64K)
+    uint32_t kv_alloc_cap;          // Physical allocated KV/indexer-pool capacity (grows lazily 4K->8K->...->64K)
+    uint32_t kv_alloc_invalid;      // 1 if KV buffers were dropped and not yet reallocated
+    uint32_t test_fail_kv_alloc_cap;// White-box test hook: fail KV resize when new_cap >= this (0 = off)
     uint32_t idx_scores_in_heap;    // 1 when b_idx_scores is sub-allocated inside scratch_heap (<=64K)
 
     // Shared 113 MiB MTLHeapTypePlacement for strictly disjoint sublayer prefill scratch
@@ -432,6 +434,7 @@ static int cmp_score_desc(const void *a, const void *b) {
     uint32_t      prefill_min_kv_tokens;
     uint32_t      mtp_ready;
     uint32_t      last_cb_error;
+    uint32_t      last_error_code;
     uint64_t      mtp_drafted;
     uint64_t      mtp_accepted;
 
@@ -769,7 +772,19 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
 #define MALM_SCRATCH_HEAP_BYTES (MALM_SCRATCH_HEAP_MIB * 1024ULL * 1024ULL)
 
 static inline uint32_t engine_kv_cap(const MalmQwen4Engine *e) {
-    return (e && e->kv_alloc_cap > 0u) ? e->kv_alloc_cap : (e ? e->max_ctx : 0u);
+    if (!e || e->kv_alloc_invalid) return 0u;
+    return (e->kv_alloc_cap > 0u) ? e->kv_alloc_cap : e->max_ctx;
+}
+
+static inline uint32_t engine_idx_pool_blocks(uint32_t cap) {
+    return cap >> 2;
+}
+
+static inline int malm_qwen4_kv_buffers_present(const MalmQwen4Engine *e) {
+    return (e && !e->kv_alloc_invalid &&
+            e->b_K_cache && e->b_V_cache && e->b_K_scales && e->b_V_scales &&
+            e->b_mtp_K_cache && e->b_mtp_V_cache && e->b_mtp_K_scales && e->b_mtp_V_scales &&
+            (!e->has_indexer || e->b_idx_k_pool_cache)) ? 1 : 0;
 }
 
 static inline uint32_t malm_initial_kv_cap(uint32_t max_ctx) {
@@ -1190,16 +1205,21 @@ static void malm_qwen4_set_cert_lm_shed(MalmQwen4Engine *e, uint32_t shed, uint3
 // Sheds DFlash2 (>8K, -224 MiB) and CertLM Q4_0 sketch (>24K on <=24 GiB working-set Macs, -274 MiB)
 // BEFORE allocating larger KV, and restores them AFTER shrinking back so active wired RAM stays safely
 // below the 21,845 MiB IOGPU cap across EVERY context tier!
-static int malm_qwen4_resize_kv_cap(
+static int malm_qwen4_resize_kv_cap_inner(
     MalmQwen4Engine *e,
     uint32_t new_cap,
     uint32_t preserve_len,
-    uint32_t defer_cert_rebuild
+    uint32_t defer_cert_rebuild,
+    int allow_recover
 ) {
-    if (!e || new_cap == 0u || new_cap > e->max_ctx) return 0;
+    if (!e || new_cap == 0u || new_cap > e->max_ctx) {
+        if (e) e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
+        return 0;
+    }
     flush_pending_post_cb(e);
     uint32_t old_cap = engine_kv_cap(e);
-    if (new_cap == old_cap) {
+    int had_valid = malm_qwen4_kv_buffers_present(e);
+    if (had_valid && new_cap == old_cap) {
         if (new_cap <= 24576u && (e->cert_lm_shed || e->cert_lm_needs_rebuild)) {
             malm_qwen4_set_cert_lm_shed(e, 0u, defer_cert_rebuild);
         }
@@ -1210,7 +1230,7 @@ static int malm_qwen4_resize_kv_cap(
     }
 
     int growing = (new_cap > old_cap) ? 1 : 0;
-    uint32_t copy_len = preserve_len;
+    uint32_t copy_len = had_valid ? preserve_len : 0u;
     if (copy_len > old_cap) copy_len = old_cap;
     if (copy_len > new_cap) copy_len = new_cap;
 
@@ -1228,18 +1248,32 @@ static int malm_qwen4_resize_kv_cap(
     size_t new_kv_1l = (size_t)new_cap * 2ULL * 256ULL * sizeof(int8_t);
     size_t old_sc_1l = (size_t)old_cap * 2ULL * 8ULL * sizeof(uint16_t);
     size_t new_sc_1l = (size_t)new_cap * 2ULL * 8ULL * sizeof(uint16_t);
-    uint32_t old_blocks = (old_cap + 3u) >> 2;
-    uint32_t new_blocks = (new_cap + 3u) >> 2;
+    uint32_t old_blocks = engine_idx_pool_blocks(old_cap);
+    uint32_t new_blocks = engine_idx_pool_blocks(new_cap);
     size_t old_pl_1l = (size_t)old_blocks * 128ULL * sizeof(uint16_t);
     size_t new_pl_1l = (size_t)new_blocks * 128ULL * sizeof(uint16_t);
+    size_t new_pl_bytes = (new_blocks > 0u) ? (11ULL * new_pl_1l) : 256ULL;
 
-    size_t need_scores = (size_t)MALM_MAX_BATCH * (size_t)new_blocks * sizeof(float);
-    int scores_grow = (e->b_idx_scores && need_scores > (size_t)e->b_idx_scores.length) ? 1 : 0;
-    int scores_reheap = (!e->idx_scores_in_heap && e->scratch_heap && need_scores <= 64ULL * 1024ULL * 1024ULL) ? 1 : 0;
+    size_t score_blocks = (new_blocks > 0u) ? (size_t)new_blocks : 1ULL;
+    size_t need_scores = (size_t)MALM_MAX_BATCH * score_blocks * sizeof(float);
+    int had_scores = (e->b_idx_scores != nil) ? 1 : 0;
+    int scores_grow = (had_scores && need_scores > (size_t)e->b_idx_scores.length) ? 1 : 0;
+    int scores_reheap = (!e->idx_scores_in_heap && e->scratch_heap && need_scores <= 64ULL * 1024ULL * 1024ULL && had_scores) ? 1 : 0;
+    // If a prior failed cold resize dropped b_idx_scores (e->b_idx_scores == nil), re-allocate it on recovery!
+    int scores_restore_heap = (!had_scores && e->scratch_heap && need_scores <= 64ULL * 1024ULL * 1024ULL) ? 1 : 0;
+    int scores_restore_shared = (!had_scores && !scores_restore_heap && e->has_indexer && e->b_idx_sel_pos != nil) ? 1 : 0;
+    int want_scores_shared = (scores_grow || scores_restore_shared) ? 1 : 0;
+    int want_scores_heap = (!want_scores_shared && (scores_reheap || scores_restore_heap)) ? 1 : 0;
 
     // 2. When copy_len == 0 (cold prefill, slot restore, or idle shrink), release old KV buffers FIRST
-    //    so old + new KV NEVER overlap in wired memory!
+    //    so old + new KV NEVER overlap in wired memory! Invalidate capacity BEFORE dropping buffers so
+    //    an allocation failure never leaves stale kv_alloc_cap pointing at nil buffers.
+    int dropped_old = 0;
     if (copy_len == 0u) {
+        e->kv_alloc_cap = 0u;
+        e->kv_alloc_invalid = 1u;
+        e->live_len = 0u;
+        dropped_old = 1;
         @autoreleasepool {
             if (@available(macOS 15.0, *)) {
                 if (e->engine_rset) {
@@ -1248,7 +1282,7 @@ static int malm_qwen4_resize_kv_cap(
                         e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
                         e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
                         e->b_idx_k_pool_cache,
-                        ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
+                        ((want_scores_shared || want_scores_heap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
                     };
                     for (size_t i = 0; i < sizeof(old_bufs) / sizeof(old_bufs[0]); ++i) {
                         if (old_bufs[i]) [rset removeAllocation:old_bufs[i]];
@@ -1259,28 +1293,48 @@ static int malm_qwen4_resize_kv_cap(
             e->b_K_cache = nil; e->b_V_cache = nil; e->b_K_scales = nil; e->b_V_scales = nil;
             e->b_mtp_K_cache = nil; e->b_mtp_V_cache = nil; e->b_mtp_K_scales = nil; e->b_mtp_V_scales = nil;
             e->b_idx_k_pool_cache = nil;
-            if ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) {
+            if ((want_scores_shared || want_scores_heap) && !e->idx_scores_in_heap) {
                 e->b_idx_scores = nil;
             }
         }
     }
 
-    id<MTLBuffer> nK   = alloc_shared(e->device, 10ULL * new_kv_1l);
-    id<MTLBuffer> nV   = alloc_shared(e->device, 10ULL * new_kv_1l);
-    id<MTLBuffer> nKs  = alloc_shared(e->device, 10ULL * new_sc_1l);
-    id<MTLBuffer> nVs  = alloc_shared(e->device, 10ULL * new_sc_1l);
-    id<MTLBuffer> nmK  = alloc_shared(e->device, new_kv_1l);
-    id<MTLBuffer> nmV  = alloc_shared(e->device, new_kv_1l);
-    id<MTLBuffer> nmKs = alloc_shared(e->device, new_sc_1l);
-    id<MTLBuffer> nmVs = alloc_shared(e->device, new_sc_1l);
-    id<MTLBuffer> nPl  = alloc_shared(e->device, 11ULL * new_pl_1l);
-    id<MTLBuffer> nScores = scores_grow
-        ? alloc_shared(e->device, need_scores)
-        : (scores_reheap ? heap_buf(e->scratch_heap, 0ULL, 64ULL * 1024ULL * 1024ULL) : nil);
+    int sim_fail = (e->test_fail_kv_alloc_cap > 0u && new_cap >= e->test_fail_kv_alloc_cap) ? 1 : 0;
+    id<MTLBuffer> nK = nil, nV = nil, nKs = nil, nVs = nil;
+    id<MTLBuffer> nmK = nil, nmV = nil, nmKs = nil, nmVs = nil;
+    id<MTLBuffer> nPl = nil, nScores = nil;
 
-    if (!nK || !nV || !nKs || !nVs || !nmK || !nmV || !nmKs || !nmVs || !nPl ||
-        ((scores_grow || scores_reheap) && !nScores)) {
+    if (!sim_fail) {
+        nK   = alloc_shared(e->device, 10ULL * new_kv_1l);
+        nV   = alloc_shared(e->device, 10ULL * new_kv_1l);
+        nKs  = alloc_shared(e->device, 10ULL * new_sc_1l);
+        nVs  = alloc_shared(e->device, 10ULL * new_sc_1l);
+        nmK  = alloc_shared(e->device, new_kv_1l);
+        nmV  = alloc_shared(e->device, new_kv_1l);
+        nmKs = alloc_shared(e->device, new_sc_1l);
+        nmVs = alloc_shared(e->device, new_sc_1l);
+        nPl  = alloc_shared(e->device, new_pl_bytes);
+        nScores = want_scores_shared
+            ? alloc_shared(e->device, need_scores)
+            : (want_scores_heap ? heap_buf(e->scratch_heap, 0ULL, 64ULL * 1024ULL * 1024ULL) : nil);
+    }
+
+    if (sim_fail || !nK || !nV || !nKs || !nVs || !nmK || !nmV || !nmKs || !nmVs || !nPl ||
+        ((want_scores_shared || want_scores_heap) && !nScores)) {
+        nK = nil; nV = nil; nKs = nil; nVs = nil;
+        nmK = nil; nmV = nil; nmKs = nil; nmVs = nil;
+        nPl = nil; nScores = nil;
         fprintf(stderr, "malm_qwen4: KV resize %u -> %u failed (Metal alloc)\n", old_cap, new_cap);
+        if (dropped_old && allow_recover) {
+            uint32_t init_cap = malm_initial_kv_cap(e->max_ctx);
+            if (init_cap > 0u && init_cap < new_cap) {
+                if (malm_qwen4_resize_kv_cap_inner(e, init_cap, 0u, 1u, 0)) {
+                    fprintf(stderr, "malm_qwen4: recovered KV cache to %u tokens after failed resize to %u\n",
+                            init_cap, new_cap);
+                }
+            }
+        }
+        e->last_error_code = MALM_ERR_KV_ALLOC;
         return 0;
     }
 
@@ -1315,7 +1369,7 @@ static int malm_qwen4_resize_kv_cap(
             memcpy(nmKs.contents, e->b_mtp_K_scales.contents, copy_sc);
             memcpy(nmVs.contents, e->b_mtp_V_scales.contents, copy_sc);
         }
-        uint32_t copy_blocks = copy_len >> 2;
+        uint32_t copy_blocks = engine_idx_pool_blocks(copy_len);
         if (copy_blocks > old_blocks) copy_blocks = old_blocks;
         if (copy_blocks > new_blocks) copy_blocks = new_blocks;
         if (copy_blocks > 0u && e->b_idx_k_pool_cache) {
@@ -1336,7 +1390,7 @@ static int malm_qwen4_resize_kv_cap(
                         e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
                         e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
                         e->b_idx_k_pool_cache,
-                        ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
+                        ((want_scores_shared || want_scores_heap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
                     };
                     for (size_t i = 0; i < sizeof(old_bufs) / sizeof(old_bufs[0]); ++i) {
                         if (old_bufs[i]) [rset removeAllocation:old_bufs[i]];
@@ -1347,7 +1401,7 @@ static int malm_qwen4_resize_kv_cap(
             e->b_K_cache = nil; e->b_V_cache = nil; e->b_K_scales = nil; e->b_V_scales = nil;
             e->b_mtp_K_cache = nil; e->b_mtp_V_cache = nil; e->b_mtp_K_scales = nil; e->b_mtp_V_scales = nil;
             e->b_idx_k_pool_cache = nil;
-            if ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) {
+            if ((want_scores_shared || want_scores_heap) && !e->idx_scores_in_heap) {
                 e->b_idx_scores = nil;
             }
         }
@@ -1362,10 +1416,10 @@ static int malm_qwen4_resize_kv_cap(
     e->b_mtp_K_scales     = nmKs;
     e->b_mtp_V_scales     = nmVs;
     e->b_idx_k_pool_cache = nPl;
-    if (scores_grow) {
+    if (want_scores_shared) {
         e->b_idx_scores = nScores;
         e->idx_scores_in_heap = 0u;
-    } else if (scores_reheap) {
+    } else if (want_scores_heap) {
         e->b_idx_scores = nScores;
         e->idx_scores_in_heap = 1u;
     }
@@ -1376,7 +1430,7 @@ static int malm_qwen4_resize_kv_cap(
             id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
             id<MTLBuffer> new_bufs[] = {
                 nK, nV, nKs, nVs, nmK, nmV, nmKs, nmVs, nPl,
-                scores_grow ? nScores : nil
+                want_scores_shared ? nScores : nil
             };
             for (size_t i = 0; i < sizeof(new_bufs) / sizeof(new_bufs[0]); ++i) {
                 if (new_bufs[i]) [rset addAllocation:new_bufs[i]];
@@ -1389,6 +1443,7 @@ static int malm_qwen4_resize_kv_cap(
     }
 
     e->kv_alloc_cap = new_cap;
+    e->kv_alloc_invalid = 0u;
 
     // 4. Restore optional sketch/drafter AFTER shrinking large KV so active wired RAM stays flat!
     if (!growing) {
@@ -1409,19 +1464,34 @@ static int malm_qwen4_resize_kv_cap(
     return 1;
 }
 
+static int malm_qwen4_resize_kv_cap(
+    MalmQwen4Engine *e,
+    uint32_t new_cap,
+    uint32_t preserve_len,
+    uint32_t defer_cert_rebuild
+) {
+    return malm_qwen4_resize_kv_cap_inner(e, new_cap, preserve_len, defer_cert_rebuild, 1);
+}
+
 static int malm_qwen4_ensure_kv_cap(MalmQwen4Engine *e, uint32_t needed_tokens, uint32_t preserve_len) {
     if (!e) return 0;
-    if (needed_tokens == 0u) return 1;
-    if (needed_tokens > e->max_ctx) return 0;
+    if (needed_tokens == 0u) return malm_qwen4_kv_buffers_present(e) ? 1 : malm_qwen4_resize_kv_cap(e, malm_initial_kv_cap(e->max_ctx), 0u, 0u);
+    if (needed_tokens > e->max_ctx) {
+        e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
+        return 0;
+    }
     uint32_t old_cap = engine_kv_cap(e);
-    if (needed_tokens <= old_cap) return 1;
+    if (malm_qwen4_kv_buffers_present(e) && needed_tokens <= old_cap) return 1;
     uint32_t new_cap = malm_kv_cap_for_tokens(e->max_ctx, needed_tokens);
     return malm_qwen4_resize_kv_cap(e, new_cap, preserve_len, 0u);
 }
 
 static int malm_qwen4_fit_kv_cap_reset(MalmQwen4Engine *e, uint32_t needed_tokens, uint32_t defer_cert_rebuild) {
     if (!e) return 0;
-    if (needed_tokens > e->max_ctx) return 0;
+    if (needed_tokens > e->max_ctx) {
+        e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
+        return 0;
+    }
     uint32_t target_cap = malm_kv_cap_for_tokens(e->max_ctx, needed_tokens);
     return malm_qwen4_resize_kv_cap(e, target_cap, 0u, defer_cert_rebuild);
 }
@@ -1442,6 +1512,67 @@ static uint64_t malm_fnv1a64_str(uint64_t h, const char *s) {
 
 static uint64_t malm_fnv1a64_u64(uint64_t h, uint64_t v) {
     return malm_fnv1a64_bytes(h, &v, sizeof(v));
+}
+
+static uint64_t malm_compute_weight_content_digest(
+    const id<MTLBuffer> *slabs,
+    uint64_t n_slabs,
+    const char *shard2_path,
+    uint64_t shard2_data_offset,
+    uint64_t shard2_file_size
+) {
+    MalmXXH64State st;
+    malm_xxh64_init(&st, 0x4D414C4D57474854ULL);
+    const size_t sample_len = 4096ULL;
+    for (uint64_t si = 0; si < n_slabs; ++si) {
+        id<MTLBuffer> buf = slabs[si];
+        uint64_t len = buf ? (uint64_t)buf.length : 0ULL;
+        malm_xxh64_update(&st, &len, sizeof(len));
+        const uint8_t *p = buf ? (const uint8_t *)buf.contents : NULL;
+        if (!p || len == 0ULL) continue;
+        if (len <= sample_len) {
+            malm_xxh64_update(&st, p, (size_t)len);
+        } else {
+            uint64_t offs[5] = {
+                0ULL,
+                len / 4ULL,
+                len / 2ULL,
+                (len * 3ULL) / 4ULL,
+                len - sample_len
+            };
+            for (int k = 0; k < 5; ++k) {
+                uint64_t off = offs[k];
+                if (off + sample_len > len) off = len - sample_len;
+                malm_xxh64_update(&st, p + off, sample_len);
+            }
+        }
+    }
+    if (shard2_path && shard2_file_size > 0ULL) {
+        int fd = open(shard2_path, O_RDONLY);
+        if (fd >= 0) {
+            (void)fcntl(fd, F_NOCACHE, 1);
+            uint8_t buf[4096];
+            uint64_t offs[4] = {
+                0ULL,
+                shard2_data_offset,
+                shard2_file_size / 2ULL,
+                (shard2_file_size > sample_len) ? (shard2_file_size - sample_len) : 0ULL
+            };
+            for (int k = 0; k < 4; ++k) {
+                uint64_t off = offs[k];
+                if (off >= shard2_file_size) continue;
+                size_t want = (shard2_file_size - off < sample_len)
+                    ? (size_t)(shard2_file_size - off) : sample_len;
+                ssize_t nr = pread(fd, buf, want, (off_t)off);
+                if (nr > 0) {
+                    malm_xxh64_update(&st, &off, sizeof(off));
+                    malm_xxh64_update(&st, buf, (size_t)nr);
+                }
+            }
+            close(fd);
+        }
+    }
+    return malm_xxh64_digest(&st);
 }
 
 static uint64_t malm_hash_file_fingerprint(const char *path) {
@@ -2162,7 +2293,7 @@ static void encode_qsa_indexer_update(
         encode_gemm_batch(e, enc, L[20], e->b_cur, 0, e->b_idx_q_raw, 0, 2048u, 512u, B);
     }
     uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
-    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(engine_kv_cap(e) >> 2) * 128ULL * sizeof(uint16_t);
+    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)engine_idx_pool_blocks(engine_kv_cap(e)) * 128ULL * sizeof(uint16_t);
     // Project directly into the ring unless the batch straddles its end.
     const uint32_t first = pos0 & (MALM_IDX_RAW_RING - 1u);
     const bool wraps = first + B > MALM_IDX_RAW_RING;
@@ -2413,7 +2544,7 @@ static void run_qsa_sparse_attention_sync_ex(
     (void)cb_io;
     (void)L;
     id<MTLComputeCommandEncoder> enc = *enc_io;
-    uint32_t max_b = engine_kv_cap(e) >> 2;
+    uint32_t max_b = engine_idx_pool_blocks(engine_kv_cap(e));
     uint32_t tree_prefix = (e->tree_verify_active && pos0 > 0u) ? 1u : 0u;
     uint32_t n_vis_max = tree_prefix ? (pos0 >> 2) : ((pos0 + B) >> 2);
     uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)max_b * 128ULL * sizeof(uint16_t);
@@ -2871,6 +3002,22 @@ uint64_t malm_qwen4_create(
         memcpy(s2path, shard2_path, (size_t)shard2_path_len);
         s2path[shard2_path_len] = '\0';
 
+        // Validate fused UD-IQ4_XS kernel quant expectations up front so incompatible quants fail cleanly.
+        if (refs[0].elem_type != 13u) {
+            fprintf(stderr, "malm_qwen4: unsupported token_embd quant type %u (expected Q5_K=13 from UD-IQ4_XS)\n",
+                    refs[0].elem_type);
+            return 0;
+        }
+        for (uint32_t il = 0u; il < MALM_NUM_LAYERS; ++il) {
+            const MalmTensorRef *L = &refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
+            if (L[7].elem_type != 23u || L[8].elem_type != 23u || L[9].elem_type != 12u) {
+                fprintf(stderr,
+                        "malm_qwen4: unsupported MoE quant types at layer %u (gate=%u up=%u down=%u; expected IQ4_XS=23, IQ4_XS=23, Q4_K=12 from UD-IQ4_XS)\n",
+                        il, L[7].elem_type, L[8].elem_type, L[9].elem_type);
+                return 0;
+            }
+        }
+
         MalmEngramPager *engram = malm_engram_create(s2path, shard2_data_offset, engram_cache_bytes);
         if (!engram) return 0;
 
@@ -3180,9 +3327,19 @@ uint64_t malm_qwen4_create(
             e->b_mtp_V_scales = alloc_shared(e->device, sc_1layer);
         }
 
-        uint32_t init_blocks = (e->kv_alloc_cap + 3u) >> 2;
+        uint32_t init_blocks = engine_idx_pool_blocks(e->kv_alloc_cap);
+        size_t init_pl_bytes = (init_blocks > 0u) ? (11ULL * (size_t)init_blocks * 128ULL * sizeof(uint16_t)) : 256ULL;
         e->b_idx_k_raw_cache  = alloc_shared(e->device, 11ULL * (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float));
-        e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)init_blocks * 128ULL * sizeof(uint16_t));
+        e->b_idx_k_pool_cache = alloc_shared(e->device, init_pl_bytes);
+        if (!e->b_K_cache || !e->b_V_cache || !e->b_K_scales || !e->b_V_scales ||
+            !e->b_mtp_K_cache || !e->b_mtp_V_cache || !e->b_mtp_K_scales || !e->b_mtp_V_scales ||
+            !e->b_idx_k_raw_cache || !e->b_idx_k_pool_cache) {
+            fprintf(stderr, "malm_qwen4: initial KV cache allocation failed (init_cap=%u)\n", e->kv_alloc_cap);
+            malm_engram_destroy(e->engram);
+            e->engram = NULL;
+            return 0;
+        }
+        e->kv_alloc_invalid = 0u;
 
         // Tiny persistent MoE control/worklist buffers (<64 KiB total)
         e->b_router_scratch  = alloc_shared(e->device, (MALM_MAX_SPEC_M * 256u + 16u) * sizeof(uint32_t));
@@ -3223,10 +3380,13 @@ uint64_t malm_qwen4_create(
             }
             struct stat s2st;
             uint64_t s2_size = (stat(s2path, &s2st) == 0) ? (uint64_t)s2st.st_size : 0ULL;
+            uint64_t content_digest = malm_compute_weight_content_digest(
+                e->slabs, e->n_slabs, s2path, shard2_data_offset, s2_size
+            );
             MalmDiskCacheCompat dc_compat;
             memset(&dc_compat, 0, sizeof(dc_compat));
-            dc_compat.model_fingerprint = malm_disk_cache_compute_model_fingerprint(
-                slab_sizes, e->n_slabs, e->refs, sizeof(e->refs), shard2_data_offset, s2_size
+            dc_compat.model_fingerprint = malm_disk_cache_compute_model_fingerprint_ex(
+                slab_sizes, e->n_slabs, e->refs, sizeof(e->refs), shard2_data_offset, s2_size, content_digest
             );
             dc_compat.kv_q8       = 1u;
             dc_compat.gdn_bf16    = 1u;
@@ -4907,7 +5067,7 @@ static int run_mtp_tree_wave_sync(
             enc_barrier(enc);
             // Rotate Q_idx ONLY (group 0, exact pos0 + depth[bi]) without mutating K_raw / K_pool!
             uint64_t k_raw_off  = 10ULL * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
-            uint64_t k_pool_off = 10ULL * (uint64_t)(engine_kv_cap(e) >> 2) * 128ULL * sizeof(uint16_t);
+            uint64_t k_pool_off = 10ULL * (uint64_t)engine_idx_pool_blocks(engine_kv_cap(e)) * 128ULL * sizeof(uint16_t);
             for (uint32_t bi = 0u; bi < B; ++bi) {
                 uint32_t rpos = pos0 + wave->depth[bi];
                 [enc setComputePipelineState:e->p_qsa_idx_qk_b];
@@ -5422,6 +5582,7 @@ static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
     if (cb.error) {
         fprintf(stderr, "malm_qwen4: flush_pending_gdn_tape CB error: %s\n", cb.error.localizedDescription.UTF8String);
         e->last_cb_error = 1u;
+        e->last_error_code = MALM_ERR_GPU_CB;
     }
 }
 
@@ -5430,15 +5591,26 @@ static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
 // ============================================================================
 
 uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, uint32_t compute_logits) {
-    if (!eng_handle) return 0;
+    if (!eng_handle) return 0xFFFFFFFFu;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
+        e->last_cb_error = 0u;
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
         flush_pending_gdn_tape(e);
-        if (pos >= e->max_ctx) pos = e->max_ctx - 1u;
+        if (e->last_cb_error) {
+            e->last_error_code = MALM_ERR_GPU_CB;
+            return 0xFFFFFFFFu;
+        }
+        if (pos >= e->max_ctx) {
+            e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
+            fprintf(stderr, "malm_qwen4: step pos=%u >= max_ctx=%u\n", pos, e->max_ctx);
+            return 0xFFFFFFFFu;
+        }
         if (!malm_qwen4_ensure_kv_cap(e, pos + 1u, pos)) {
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_KV_ALLOC;
             return 0xFFFFFFFFu;
         }
 
@@ -5536,6 +5708,7 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         malm_engram_wait(e->engram);
         if (cb.error) {
             e->last_cb_error = 1u;
+            e->last_error_code = MALM_ERR_GPU_CB;
             e->live_len = 0u;
             sync_draft_history_reset(e);
             fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
@@ -5543,7 +5716,10 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         }
         if (compute_logits && e->use_certified_lm && e->temperature <= 0.0f) {
             resolve_certified_lm_overflow(e, e->b_cur, 0ULL, 1u);
-            if (e->last_cb_error) return 0xFFFFFFFFu;
+            if (e->last_cb_error) {
+                e->last_error_code = MALM_ERR_GPU_CB;
+                return 0xFFFFFFFFu;
+            }
         }
         e->mtp_ready = 0u; // single-step does not advance blk.40 KV cache
         if (e->has_dflash2 && !e->df2_shed) {
@@ -5937,15 +6113,24 @@ uint32_t malm_qwen4_prefill_batch(
     malm_ensure_interactive_qos();
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
+        e->last_cb_error = 0u;
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
         flush_pending_gdn_tape(e);
         flush_pending_warmup_cb(e);
         if (e->has_dflash2 && !e->df2_shed) dflash2_flush_pending(e);
+        if (e->last_cb_error) {
+            e->last_error_code = MALM_ERR_GPU_CB;
+            e->live_len = 0u;
+            sync_draft_history_reset(e);
+            return 0xFFFFFFFFu;
+        }
         if ((uint64_t)pos0 + n_tokens > (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
                     pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
+            e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
             e->live_len = 0u;
             sync_draft_history_reset(e);
             return 0xFFFFFFFFu;
@@ -5956,6 +6141,7 @@ uint32_t malm_qwen4_prefill_batch(
             ? malm_qwen4_fit_kv_cap_reset(e, fit_tokens, 0u)
             : malm_qwen4_ensure_kv_cap(e, fit_tokens, pos0);
         if (!kv_ok) {
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_KV_ALLOC;
             e->live_len = 0u;
             sync_draft_history_reset(e);
             return 0xFFFFFFFFu;
@@ -6001,6 +6187,7 @@ uint32_t malm_qwen4_prefill_batch(
             );
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
+                e->last_error_code = MALM_ERR_GPU_CB;
                 malm_engram_wait(e->engram);
                 if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
                     (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
@@ -6189,6 +6376,7 @@ static int prefix_evict_until_fits(
 
 static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor, int32_t protected_slot) {
     if (!e->live_tokens || e->live_len < 64u || e->live_len > e->max_ctx || e->last_cb_error) return;
+    if (!malm_qwen4_kv_buffers_present(e)) return;
     flush_pending_gdn_tape(e);
     if (e->last_cb_error) return;
     uint32_t len = e->live_len;
@@ -6218,7 +6406,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     size_t sc_tok_sz  = 2ULL * 8ULL * sizeof(uint16_t);   // 32 B/tok (Q8_0_v2)
     size_t kv_stride  = (size_t)kv_cap * kv_tok_sz;
     size_t sc_stride  = (size_t)kv_cap * sc_tok_sz;
-    size_t pl_stride  = (size_t)(kv_cap >> 2) * 128ULL * sizeof(uint16_t);
+    size_t pl_stride  = (size_t)engine_idx_pool_blocks(kv_cap) * 128ULL * sizeof(uint16_t);
     size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
     size_t raw_slot_s = 3ULL * 128ULL * sizeof(float);
 
@@ -6505,6 +6693,10 @@ static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx,
     if (!malm_qwen4_fit_kv_cap_reset(e, want, 0u)) {
         return 0;
     }
+    if (!malm_qwen4_kv_buffers_present(e)) {
+        e->last_error_code = MALM_ERR_INVALID_STATE;
+        return 0;
+    }
     uint32_t kv_cap = engine_kv_cap(e);
     size_t kv_1l = (size_t)len * 2ULL * 256ULL * sizeof(int8_t);
     size_t kv_stride = (size_t)kv_cap * 2ULL * 256ULL * sizeof(int8_t);
@@ -6553,7 +6745,7 @@ static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx,
     uint32_t n_pool = len >> 2;
     if (src->idx_k_pool[0] && n_pool > 0u) {
         size_t idx_pl_1l = (size_t)n_pool * 128ULL * sizeof(uint16_t);
-        size_t pl_stride = (size_t)(kv_cap >> 2) * 128ULL * sizeof(uint16_t);
+        size_t pl_stride = (size_t)engine_idx_pool_blocks(kv_cap) * 128ULL * sizeof(uint16_t);
         uint8_t *dstP = (uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
             memcpy(dstP + (size_t)l * pl_stride, src->idx_k_pool[l], idx_pl_1l);
@@ -6785,15 +6977,23 @@ uint32_t malm_qwen4_prefill_multimodal(
     }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
+        e->last_cb_error = 0u;
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
         flush_pending_gdn_tape(e);
+        if (e->last_cb_error) {
+            e->last_error_code = MALM_ERR_GPU_CB;
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
+        }
         if (n_images == 0 || !img_urls_packed || !img_url_lens || !e->vision_handle) {
             if (out_final_kv_len) *out_final_kv_len = (uint32_t)n_tokens;
             return malm_qwen4_prefill_cached_ex(eng_handle, tokens, n_tokens, sys_prefix_len, compute_last_logits);
         }
         if (!malm_qwen4_ensure_vision_scratch(e)) {
+            e->last_error_code = MALM_ERR_KV_ALLOC;
             if (out_final_kv_len) *out_final_kv_len = 0u;
             return 0xFFFFFFFFu;
         }
@@ -6854,6 +7054,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         if (exp_len == 0u || exp_len > (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: multimodal prompt (%llu tokens) exceeds max_ctx=%u\n",
                     (unsigned long long)exp_len, e->max_ctx);
+            e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
             for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
             free(spans);
             if (out_final_kv_len) *out_final_kv_len = 0u;
@@ -7109,6 +7310,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             run_trunk_batch_internal(e, exp_tokens + pos, chunk, pos, logits_mode, 0u, 0u);
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
+                e->last_error_code     = MALM_ERR_GPU_CB;
                 e->mrope_active        = 0u;
                 e->img_override_active = 0u;
                 e->live_len            = 0u;
@@ -7200,8 +7402,14 @@ uint32_t malm_qwen4_spec_step(
     malm_ensure_interactive_qos();
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
+        e->last_cb_error = 0u;
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
+        }
+        if (pos >= e->max_ctx) {
+            e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
+            return 0u;
         }
 
         // Cached env overrides for spec-off / cap benchmarking:
@@ -7242,6 +7450,7 @@ uint32_t malm_qwen4_spec_step(
             tree_max_nodes = MALM_MAX_SPEC_M;
         }
         if (!malm_qwen4_ensure_kv_cap(e, pos + tree_max_nodes, pos)) {
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_KV_ALLOC;
             return 0u;
         }
 
@@ -7528,6 +7737,7 @@ uint32_t malm_qwen4_spec_step(
             run_trunk_batch_internal(e, tr.tokens, tr.N, pos, 2u, 1u, 0u);
             e->tree_verify_active = 0u;
             if (e->last_cb_error) {
+                e->last_error_code = MALM_ERR_GPU_CB;
                 e->gdn_tape_pending = 0u;
                 malm_engram_restore_state(e->engram, engram_ckpt);
                 return 0u;
@@ -7666,7 +7876,7 @@ uint32_t malm_qwen4_spec_step(
             if (e->has_indexer && e->max_ctx > 2051u && tot_b > first_b) {
                 if (need_compact) enc_barrier(penc);
                 uint32_t n_pool = tot_b - first_b;
-                uint32_t max_b = engine_kv_cap(e) >> 2;
+                uint32_t max_b = engine_idx_pool_blocks(engine_kv_cap(e));
                 for (uint32_t ql = 0u; ql < 10u; ++ql) {
                     uint32_t il = ql * 4u + 3u;
                     const MalmTensorRef *Lq = &e->refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
@@ -7785,6 +7995,7 @@ uint32_t malm_qwen4_spec_step(
         e->last_cb_error = 0u;
         run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, engram_prefetched);
         if (e->last_cb_error) {
+            e->last_error_code = MALM_ERR_GPU_CB;
             e->gdn_tape_pending = 0u;
             malm_engram_restore_state(e->engram, engram_ckpt);
             return 0u;
@@ -8317,4 +8528,10 @@ uint32_t malm_qwen4_idle_unpin_sec(void) {
     if (endp == env || v < 0) return 60u;
     if (v > 86400) return 86400u;
     return (uint32_t)v;
+}
+
+uint32_t malm_qwen4_last_error(uint64_t eng_handle) {
+    if (!eng_handle) return MALM_ERR_INVALID_STATE;
+    MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+    return e->last_error_code;
 }

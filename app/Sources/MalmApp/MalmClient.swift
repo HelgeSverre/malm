@@ -829,8 +829,18 @@ private struct StreamChunk: Decodable {
             case completionTokens = "completion_tokens"
         }
     }
-    let choices: [Choice]
+    struct StreamError: Decodable {
+        let message: String?
+        let type: String?
+        let code: String?
+    }
+    let choices: [Choice]?
     let usage: Usage?
+    let error: StreamError?
+}
+
+private struct ErrorEnvelope: Decodable {
+    let error: StreamChunk.StreamError?
 }
 
 private struct InlineThinkParser {
@@ -940,6 +950,7 @@ final class MalmStore {
     var activeChatID: UUID
     var turns: [ChatTurn] = []
     var chatTitle: String = "New chat"
+    private var chatPersistenceBlocked = false
 
     // Live generation state
     var isGenerating = false {
@@ -1821,10 +1832,36 @@ final class MalmStore {
 
     private func loadSavedChats() {
         let url = Self.chatsFileURL
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([ChatSession].self, from: data)
-        else { return }
-        savedChats = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            chatPersistenceBlocked = false
+            return
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode([ChatSession].self, from: data)
+            savedChats = decoded.sorted { $0.updatedAt > $1.updatedAt }
+            chatPersistenceBlocked = false
+        } catch {
+            // Never silently overwrite an unreadable or newer-schema chats.json on the next save.
+            // Move it aside into a timestamped backup first; if moving fails, block overwrites.
+            let dir = url.deletingLastPathComponent()
+            let stamp = Int(Date().timeIntervalSince1970)
+            var backupURL = dir.appending(path: "chats.backup-\(stamp).json")
+            var suffix = 1
+            while fm.fileExists(atPath: backupURL.path) {
+                backupURL = dir.appending(path: "chats.backup-\(stamp)-\(suffix).json")
+                suffix += 1
+            }
+            do {
+                try fm.moveItem(at: url, to: backupURL)
+                chatPersistenceBlocked = false
+                fputs("Malm: unreadable chats.json backed up to \(backupURL.lastPathComponent) (\(error.localizedDescription))\n", stderr)
+            } catch {
+                chatPersistenceBlocked = true
+                fputs("Malm: unreadable chats.json could not be backed up; disabling chat overwrite (\(error.localizedDescription))\n", stderr)
+            }
+        }
     }
 
     private func persistCurrentChat() {
@@ -1844,6 +1881,7 @@ final class MalmStore {
         if savedChats.count > 30 {
             savedChats = Array(savedChats.prefix(30))
         }
+        guard !chatPersistenceBlocked else { return }
         if let data = try? JSONEncoder().encode(savedChats) {
             try? data.write(to: Self.chatsFileURL, options: .atomic)
         }
@@ -1877,7 +1915,9 @@ final class MalmStore {
         activeChatID = UUID()
         turns = []
         chatTitle = "New chat"
-        try? FileManager.default.removeItem(at: Self.chatsFileURL)
+        if !chatPersistenceBlocked {
+            try? FileManager.default.removeItem(at: Self.chatsFileURL)
+        }
     }
 
     // MARK: - Chat Streaming
@@ -2013,6 +2053,7 @@ final class MalmStore {
             var replyCount = 0
             var inlineParser = InlineThinkParser()
             var streamFinishReason: String?
+            var streamErrorMessage: String?
             var streamUsagePromptTokens: Int?
             var streamUsageCompletionTokens: Int?
 
@@ -2090,8 +2131,21 @@ final class MalmStore {
 
                 let (bytes, resp) = try await URLSession.shared.bytes(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    var errDetail = "Engine returned an error"
+                    var errBytes = Data()
+                    for try await byte in bytes {
+                        errBytes.append(byte)
+                        if errBytes.count >= 4096 { break }
+                    }
+                    if let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: errBytes),
+                       let msg = env.error?.message, !msg.isEmpty {
+                        errDetail = msg
+                    } else if let http = resp as? HTTPURLResponse {
+                        errDetail = "Engine returned HTTP \(http.statusCode)"
+                    }
                     if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                        turns[idx].errorMessage = "Engine returned an error"
+                        turns[idx].errorMessage = errDetail
+                        turns[idx].finishReason = "error"
                     }
                     isGenerating = false
                     streamingPhase = nil
@@ -2114,9 +2168,17 @@ final class MalmStore {
                         if let pt = usage.promptTokens, pt > 0 { streamUsagePromptTokens = pt }
                         if let ct = usage.completionTokens, ct > 0 { streamUsageCompletionTokens = ct }
                     }
-                    guard let choice = chunk.choices.first else { continue }
+                    if let err = chunk.error {
+                        streamErrorMessage = err.message ?? "Engine inference failed"
+                        streamFinishReason = "error"
+                        break
+                    }
+                    guard let choice = chunk.choices?.first else { continue }
                     if let fr = choice.finishReason, !fr.isEmpty {
                         streamFinishReason = fr
+                        if fr == "error" && streamErrorMessage == nil {
+                            streamErrorMessage = "Metal GPU inference failed during generation"
+                        }
                     }
                     let delta = choice.delta
                     var immediateFlush = false
@@ -2204,6 +2266,9 @@ final class MalmStore {
                         updated.wasStopped = true
                         updated.finishReason = "cancelled"
                         updated.mtpAcceptRate = nil
+                    } else if let errMsg = streamErrorMessage {
+                        updated.errorMessage = errMsg
+                        updated.finishReason = "error"
                     } else {
                         let totalOut = streamUsageCompletionTokens ?? (thinkingCount + replyCount)
                         updated.finishReason = streamFinishReason

@@ -30,4 +30,8 @@ int malm_vision_encode_url(
     uint64_t *out_hash
 );
 
+// Compute canonical content hash for an image URL/path (hashes loaded image bytes + max_pixels).
+// Returns 0 if the image data cannot be loaded.
+uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels);
+
 #endif

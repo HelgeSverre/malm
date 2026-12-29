@@ -94,6 +94,7 @@ priv shareable extern service Qwen4Sys {
     fn dvfs_warmup_async(eng: u64, hint_bytes: u32) -> u32 = "malm_qwen4_dvfs_warmup_async"
     fn metal_allocated_bytes(eng: u64) -> u64 = "malm_qwen4_metal_allocated_bytes"
     fn idle_unpin_sec() -> u32 = "malm_qwen4_idle_unpin_sec"
+    fn last_error(eng: u64) -> u32 = "malm_qwen4_last_error"
     fn attach_dflash2(eng: u64, dflash_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dflash2"
     fn has_dflash2(eng: u64) -> u32 = "malm_qwen4_has_dflash2"
     fn attach_vision(eng: u64, mmproj_path: [u8]) -> u32 = "malm_qwen4_attach_vision"
@@ -118,6 +119,12 @@ pub const LAYER_STRIDE: u64 = 24
 pub const NUM_LAYERS: u64 = 40
 pub const TOTAL_LAYERS: u64 = 41
 pub const TOTAL_TENSOR_SLOTS: u64 = 24 + 41 * 24
+
+pub const MALM_ERR_NONE: u32 = 0u32
+pub const MALM_ERR_GPU_CB: u32 = 1u32
+pub const MALM_ERR_KV_ALLOC: u32 = 2u32
+pub const MALM_ERR_CTX_EXHAUSTED: u32 = 3u32
+pub const MALM_ERR_INVALID_STATE: u32 = 4u32
 
 priv fn lookup_ref(w: LoadedWeights, name: str) -> TensorRefC fails { EngineError } {
     let .Some(idx) = w.index.get_cloned(name) else {
@@ -582,4 +589,16 @@ pub fn qwen4_engine_metal_allocated_bytes_raw(eng_h: u64) -> u64 needs { Qwen4Sy
 
 pub fn qwen4_engine_idle_unpin_sec() -> u64 needs { Qwen4Sys } {
     Qwen4Sys.idle_unpin_sec().to_u64()
+}
+
+pub fn qwen4_engine_last_error_raw(eng_h: u64) -> u32 needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.last_error(eng_h)
+    } else {
+        MALM_ERR_INVALID_STATE
+    }
+}
+
+pub fn qwen4_engine_last_error(eng: Qwen4EngineHandle) -> u32 needs { Qwen4Sys } {
+    Qwen4Sys.last_error(eng.handle)
 }

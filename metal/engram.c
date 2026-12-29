@@ -136,9 +136,11 @@ struct MalmEngramPager {
     // 2-token sequence history for n-gram window
     int32_t prev_tok[2]; // prev_tok[0] = t_{i-2}, prev_tok[1] = t_{i-1}
 
-    // Persistent 8-thread pool
+    // Persistent worker pool (up to ENGRAM_THREADS; gracefully degrades down to 0/inline if pthread_create fails)
+    int num_threads;
     pthread_t threads[ENGRAM_THREADS];
     EngramWorkerArg wargs[ENGRAM_THREADS];
+    uint8_t *inline_scratch;
     pthread_mutex_t mu;
     pthread_cond_t  cv_work;
     pthread_cond_t  cv_done;
@@ -250,6 +252,61 @@ static void read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8
     }
 }
 
+static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int nworkers, uint8_t *scratch) {
+    int ucount = p->uniq_count;
+    // Contiguous LBA range per worker for NVMe locality + 64 KiB coalesced pread runs!
+    int start = (ucount * worker_id) / nworkers;
+    int end   = (ucount * (worker_id + 1)) / nworkers;
+    for (int u = start; u < end; ) {
+        if (scratch && (u + 1 < end)) {
+            uint64_t off0 = p->data_offset + (uint64_t)p->uniq_jobs[u].row_id * ENGRAM_ROW_BYTES;
+            uint64_t a_start = off0 & ~4095ULL;
+            uint64_t a_end   = (off0 + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
+            int run_end = u + 1;
+            while (run_end < end) {
+                uint64_t noff = p->data_offset + (uint64_t)p->uniq_jobs[run_end].row_id * ENGRAM_ROW_BYTES;
+                uint64_t n_end = (noff + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
+                // Coalesce if gap <= 16 KiB and total aligned run <= 64 KiB
+                if (noff <= a_end + 16384ULL && (n_end - a_start) <= ENGRAM_RUN_SCRATCH) {
+                    if (n_end > a_end) a_end = n_end;
+                    run_end++;
+                } else {
+                    break;
+                }
+            }
+            if (run_end > u + 1) {
+                size_t read_len = (size_t)(a_end - a_start);
+                ssize_t nr = pread(p->fd, scratch, read_len, (off_t)a_start);
+                for (int r = u; r < run_end; ++r) {
+                    EngramUniqJob job = p->uniq_jobs[r];
+                    uint64_t roff = p->data_offset + (uint64_t)job.row_id * ENGRAM_ROW_BYTES;
+                    uint64_t rel = roff - a_start;
+                    if (nr >= (ssize_t)(rel + ENGRAM_ROW_BYTES)) {
+                        memcpy(p->uniq_raw[r], scratch + rel, ENGRAM_ROW_BYTES);
+                    } else {
+                        memset(p->uniq_raw[r], 0, ENGRAM_ROW_BYTES);
+                    }
+                    float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
+                    dequant_iq4_nl_row(p->uniq_raw[r], first_dst);
+                    for (int k = 1; k < job.count; ++k) {
+                        memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
+                    }
+                }
+                u = run_end;
+                continue;
+            }
+        }
+        EngramUniqJob job = p->uniq_jobs[u];
+        read_row_direct(p->fd, p->data_offset, job.row_id, scratch, p->uniq_raw[u]);
+        float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
+        dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
+        for (int k = 1; k < job.count; ++k) {
+            memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
+        }
+        u++;
+    }
+}
+
 static void *engram_worker_fn(void *arg) {
     EngramWorkerArg *wa = (EngramWorkerArg *)arg;
     MalmEngramPager *p = wa->pager;
@@ -270,57 +327,7 @@ static void *engram_worker_fn(void *arg) {
         pthread_mutex_unlock(&p->mu);
 
         if (wa->worker_id < nworkers) {
-            // Contiguous LBA range per worker for NVMe locality + 64 KiB coalesced pread runs!
-            int start = (ucount * wa->worker_id) / nworkers;
-            int end   = (ucount * (wa->worker_id + 1)) / nworkers;
-            for (int u = start; u < end; ) {
-                if (wa->scratch && (u + 1 < end)) {
-                    uint64_t off0 = p->data_offset + (uint64_t)p->uniq_jobs[u].row_id * ENGRAM_ROW_BYTES;
-                    uint64_t a_start = off0 & ~4095ULL;
-                    uint64_t a_end   = (off0 + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
-                    int run_end = u + 1;
-                    while (run_end < end) {
-                        uint64_t noff = p->data_offset + (uint64_t)p->uniq_jobs[run_end].row_id * ENGRAM_ROW_BYTES;
-                        uint64_t n_end = (noff + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
-                        // Coalesce if gap <= 16 KiB and total aligned run <= 64 KiB
-                        if (noff <= a_end + 16384ULL && (n_end - a_start) <= ENGRAM_RUN_SCRATCH) {
-                            if (n_end > a_end) a_end = n_end;
-                            run_end++;
-                        } else {
-                            break;
-                        }
-                    }
-                    if (run_end > u + 1) {
-                        size_t read_len = (size_t)(a_end - a_start);
-                        ssize_t nr = pread(p->fd, wa->scratch, read_len, (off_t)a_start);
-                        for (int r = u; r < run_end; ++r) {
-                            EngramUniqJob job = p->uniq_jobs[r];
-                            uint64_t roff = p->data_offset + (uint64_t)job.row_id * ENGRAM_ROW_BYTES;
-                            uint64_t rel = roff - a_start;
-                            if (nr >= (ssize_t)(rel + ENGRAM_ROW_BYTES)) {
-                                memcpy(p->uniq_raw[r], wa->scratch + rel, ENGRAM_ROW_BYTES);
-                            } else {
-                                memset(p->uniq_raw[r], 0, ENGRAM_ROW_BYTES);
-                            }
-                            float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
-                            dequant_iq4_nl_row(p->uniq_raw[r], first_dst);
-                            for (int k = 1; k < job.count; ++k) {
-                                memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
-                            }
-                        }
-                        u = run_end;
-                        continue;
-                    }
-                }
-                EngramUniqJob job = p->uniq_jobs[u];
-                read_row_direct(p->fd, p->data_offset, job.row_id, wa->scratch, p->uniq_raw[u]);
-                float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
-                dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
-                for (int k = 1; k < job.count; ++k) {
-                    memcpy(p->cur_dst + p->miss_items[job.start_idx + k].dst_off, first_dst, 128 * sizeof(float));
-                }
-                u++;
-            }
+            engram_process_worker_slice(p, wa->worker_id, nworkers, wa->scratch);
 
             if (atomic_fetch_sub_explicit(&p->remaining_workers, 1, memory_order_acq_rel) == 1) {
                 // Signal GPU MTLSharedEvent BEFORE cache_insert so Layer 1 compute overlaps LFU-LRU cache updates!
@@ -389,15 +396,41 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
 #ifdef __APPLE__
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
-    for (int i = 0; i < ENGRAM_THREADS; ++i) {
-        p->wargs[i].pager = p;
-        p->wargs[i].worker_id = i;
-        if (posix_memalign((void **)&p->wargs[i].scratch, 16384, ENGRAM_RUN_SCRATCH) != 0) {
-            p->wargs[i].scratch = NULL;
+    int target_threads = ENGRAM_THREADS;
+    const char *env_thr = getenv("MALM_ENGRAM_THREADS");
+    if (env_thr && env_thr[0] != '\0') {
+        char *endp = NULL;
+        long v = strtol(env_thr, &endp, 10);
+        if (endp != env_thr && v >= 0) {
+            if (v > ENGRAM_THREADS) v = ENGRAM_THREADS;
+            target_threads = (int)v;
         }
-        pthread_create(&p->threads[i], &attr, engram_worker_fn, &p->wargs[i]);
+    }
+
+    p->num_threads = 0;
+    for (int i = 0; i < target_threads; ++i) {
+        int wid = p->num_threads;
+        p->wargs[wid].pager = p;
+        p->wargs[wid].worker_id = wid;
+        if (posix_memalign((void **)&p->wargs[wid].scratch, 16384, ENGRAM_RUN_SCRATCH) != 0) {
+            p->wargs[wid].scratch = NULL;
+        }
+        int rc = pthread_create(&p->threads[wid], &attr, engram_worker_fn, &p->wargs[wid]);
+        if (rc != 0) {
+            fprintf(stderr, "malm_engram: pthread_create failed for worker %d (err=%d); running with %d worker(s)\n",
+                    wid, rc, p->num_threads);
+            free(p->wargs[wid].scratch);
+            p->wargs[wid].scratch = NULL;
+            break;
+        }
+        p->num_threads++;
     }
     pthread_attr_destroy(&attr);
+    if (p->num_threads == 0) {
+        if (posix_memalign((void **)&p->inline_scratch, 16384, ENGRAM_RUN_SCRATCH) != 0) {
+            p->inline_scratch = NULL;
+        }
+    }
     return p;
 }
 
@@ -408,10 +441,11 @@ void malm_engram_destroy(MalmEngramPager *p) {
     p->shutdown = 1;
     pthread_cond_broadcast(&p->cv_work);
     pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < ENGRAM_THREADS; ++i) {
+    for (int i = 0; i < p->num_threads; ++i) {
         pthread_join(p->threads[i], NULL);
         free(p->wargs[i].scratch);
     }
+    free(p->inline_scratch);
     pthread_mutex_destroy(&p->mu);
     pthread_cond_destroy(&p->cv_work);
     pthread_cond_destroy(&p->cv_done);
@@ -448,6 +482,62 @@ void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]) {
     malm_engram_wait(p);
     p->prev_tok[0] = prev_in[0];
     p->prev_tok[1] = prev_in[1];
+}
+
+static void engram_dispatch_misses(
+    MalmEngramPager *p,
+    int mcount,
+    float * __restrict dst_f32,
+    void (*on_done)(void *),
+    void *on_done_ctx
+) {
+    if (mcount == 0) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+
+    // Sort by row_id (ascending NVMe file offset) & deduplicate identical misses within the batch!
+    if (mcount > 1) {
+        qsort(p->miss_items, (size_t)mcount, sizeof(EngramMissItem), cmp_miss_item);
+    }
+    int ucount = 0;
+    for (int i = 0; i < mcount; ) {
+        uint32_t r = p->miss_items[i].row_id;
+        int j = i + 1;
+        while (j < mcount && p->miss_items[j].row_id == r) j++;
+        p->uniq_jobs[ucount].row_id    = r;
+        p->uniq_jobs[ucount].start_idx = i;
+        p->uniq_jobs[ucount].count     = j - i;
+        ucount++;
+        i = j;
+    }
+
+    if (p->num_threads <= 0) {
+        p->miss_count = mcount;
+        p->uniq_count = ucount;
+        p->cur_dst = dst_f32;
+        engram_process_worker_slice(p, 0, 1, p->inline_scratch);
+        if (on_done) on_done(on_done_ctx);
+        for (int u = 0; u < ucount; ++u) {
+            cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
+        }
+        return;
+    }
+
+    int nworkers = (ucount < p->num_threads) ? ucount : p->num_threads;
+
+    pthread_mutex_lock(&p->mu);
+    p->miss_count = mcount;
+    p->uniq_count = ucount;
+    p->active_workers = nworkers;
+    p->cur_dst = dst_f32;
+    p->on_done = on_done;
+    p->on_done_ctx = on_done_ctx;
+    atomic_store_explicit(&p->remaining_workers, nworkers, memory_order_release);
+    p->job_complete = 0;
+    p->job_gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
 }
 
 void malm_engram_fetch_batch_async(
@@ -503,41 +593,7 @@ void malm_engram_fetch_batch_async(
         }
     }
 
-    if (mcount == 0) {
-        if (on_done) on_done(on_done_ctx);
-        return;
-    }
-
-    // Sort by row_id (ascending NVMe file offset) & deduplicate identical misses within the batch!
-    if (mcount > 1) {
-        qsort(p->miss_items, (size_t)mcount, sizeof(EngramMissItem), cmp_miss_item);
-    }
-    int ucount = 0;
-    for (int i = 0; i < mcount; ) {
-        uint32_t r = p->miss_items[i].row_id;
-        int j = i + 1;
-        while (j < mcount && p->miss_items[j].row_id == r) j++;
-        p->uniq_jobs[ucount].row_id    = r;
-        p->uniq_jobs[ucount].start_idx = i;
-        p->uniq_jobs[ucount].count     = j - i;
-        ucount++;
-        i = j;
-    }
-
-    int nworkers = (ucount < ENGRAM_THREADS) ? ucount : ENGRAM_THREADS;
-
-    pthread_mutex_lock(&p->mu);
-    p->miss_count = mcount;
-    p->uniq_count = ucount;
-    p->active_workers = nworkers;
-    p->cur_dst = dst_f32;
-    p->on_done = on_done;
-    p->on_done_ctx = on_done_ctx;
-    atomic_store_explicit(&p->remaining_workers, nworkers, memory_order_release);
-    p->job_complete = 0;
-    p->job_gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
+    engram_dispatch_misses(p, mcount, dst_f32, on_done, on_done_ctx);
 }
 
 void malm_engram_fetch_async(
@@ -615,39 +671,7 @@ void malm_engram_fetch_tree_async(
         }
     }
 
-    if (mcount == 0) {
-        if (on_done) on_done(on_done_ctx);
-        return;
-    }
-    if (mcount > 1) {
-        qsort(p->miss_items, (size_t)mcount, sizeof(EngramMissItem), cmp_miss_item);
-    }
-    int ucount = 0;
-    for (int i = 0; i < mcount; ) {
-        uint32_t r = p->miss_items[i].row_id;
-        int j = i + 1;
-        while (j < mcount && p->miss_items[j].row_id == r) j++;
-        p->uniq_jobs[ucount].row_id    = r;
-        p->uniq_jobs[ucount].start_idx = i;
-        p->uniq_jobs[ucount].count     = j - i;
-        ucount++;
-        i = j;
-    }
-
-    int nworkers = (ucount < ENGRAM_THREADS) ? ucount : ENGRAM_THREADS;
-
-    pthread_mutex_lock(&p->mu);
-    p->miss_count = mcount;
-    p->uniq_count = ucount;
-    p->active_workers = nworkers;
-    p->cur_dst = dst_f32;
-    p->on_done = on_done;
-    p->on_done_ctx = on_done_ctx;
-    atomic_store_explicit(&p->remaining_workers, nworkers, memory_order_release);
-    p->job_complete = 0;
-    p->job_gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
+    engram_dispatch_misses(p, mcount, dst_f32, on_done, on_done_ctx);
 }
 
 void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out) {
