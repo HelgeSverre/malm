@@ -23,7 +23,7 @@ Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3
 ## Benchmarks (`Apple M2 Max · 32 GB`)
 
 <p align="center">
-  <img src="assets/benchmarks.png" alt="Malm vs llama.cpp 1.2.0 matched benchmark leaderboard on Apple M2 Max 32 GB (Qwen4-35B-A3B UD-IQ4_XS)" width="100%" />
+  <img src="assets/benchmarks.svg" alt="Malm vs llama.cpp 1.2.0 matched benchmark leaderboard on Apple M2 Max 32 GB (Qwen4-35B-A3B UD-IQ4_XS)" width="100%" />
 </p>
 
 ### Head-to-Head on Identical Hardware and GGUF
@@ -55,6 +55,10 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 | Strata ([source](https://github.com/Niko1221/Strata/issues/8487)) | M2 Max 38c · 96 GB · `UD-IQ4_XS` | 48.7–53.3 | 898 @ 4K |
 
 ### System Telemetry
+
+<p align="center">
+  <img src="assets/memory-residency.svg" alt="Malm 32 GB Unified Memory Budget and 3 s Idle Unpin" width="100%" />
+</p>
 
 | Metric | Measured | Notes |
 | --- | ---: | --- |
@@ -112,6 +116,7 @@ open ~/Applications/Malm.app  # launch menubar app + local API server on 127.0.0
 | `just test` | Run the Blood unit test suite (`25` tests, including `VERSION` sync, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
 | `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
+| `just visuals` | Regenerate data-driven README SVGs (`assets/benchmarks.svg`, `assets/memory-residency.svg`, `assets/pipeline.svg`) from `docs/benchmarks/benchmarks.json` |
 | `tools/bench-qsa.sh <base-dir> target` | Interleaved A/B benchmark and byte-exact output comparison between two builds |
 | `just bump <version>` | Update `VERSION`, `package.blood`, and `server.blood` (`MALM_VERSION`) together |
 | `just package` | Sign and archive `Malm.app` with Developer ID (no notarization) |
@@ -279,6 +284,10 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 
 ## Techniques
 
+<p align="center">
+  <img src="assets/pipeline.svg" alt="Malm End-to-End Inference Pipeline" width="100%" />
+</p>
+
 | Area | Technique | Implementation | Impact |
 | --- | --- | --- | --- |
 | **Memory & Startup** | Zero-GPU unpinned boot (`queue=nil`, `resident=false`), `3 s` idle unpin (`endResidency` + queue drop + `MTLPurgeableStateEmpty`/`Volatile` scratch), and `RO MAP_SHARED` zero-copy `mmap` | `metal/bridge.m`, `metal/qwen4_engine.m`, `server.blood` | `1.1–1.3 s` boot (`0` startup jetsam kills); frees **`~20.6 GiB`** wired RAM + AGX spill pool idle (`232–280 ms` warm wake, `0` WindowServer OOMs) |
@@ -320,7 +329,7 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 - `app/` — Native Swift macOS menubar monitor & multimodal chat app (`no.helgesverre.malm`)
 - `packaging/` — Homebrew cask template (`packaging/malm.rb`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and benchmarks (`docs/benchmarks/`)
-- `tools/` — `convert_dflash2.py`, `bundle.sh`, `release.sh`, and `bench-qsa.{m,sh}`
+- `tools/` — `convert_dflash2.py`, `generate_visuals.py`, `bundle.sh`, `release.sh`, and `bench-qsa.{m,sh}`
 - `probes/` — Gitignored scratch directory for isolated GPU/CPU microbenchmarks and tests
 
 ---

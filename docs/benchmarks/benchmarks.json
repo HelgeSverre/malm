@@ -1,0 +1,71 @@
+{
+  "meta": {
+    "brand": "malm",
+    "version": "v0.5.0",
+    "host_version": "v0.5.2",
+    "model": "Qwen4-35B-A3B",
+    "quant": "UD-IQ4_XS",
+    "hardware": "Apple M2 Max · 38c GPU · 32 GB",
+    "os": "macOS 15.6",
+    "ctx": "64K QSA (stock wired cap)",
+    "kernels": 165,
+    "source_doc": "docs/benchmarks/2026-12-29-sprint-u.md"
+  },
+  "headlines": [
+    { "value": "203.5", "label": "tok/s mean", "accent": true },
+    { "value": "1,282", "label": "tok/s prefill", "accent": false },
+    { "value": "4.44×", "label": "vs llama.cpp", "accent": true }
+  ],
+  "gorilla_decode": [
+    { "name": "Malm v0.5.0", "sub": "DFlash2 + Hybrid MTP", "value": 203.5, "mult": "4.44×", "malm": true, "primary": true },
+    { "name": "Malm v0.4.0", "sub": "Sprint T baseline", "value": 187.8, "mult": "4.10×", "malm": true, "primary": false },
+    { "name": "Malm v0.5.0", "sub": "blk.40 MTP tree", "value": 176.9, "mult": "3.86×", "malm": true, "primary": false },
+    { "name": "llama-server 1.2.0", "sub": "--spec-type draft-mtp", "value": 63.7, "mult": "1.39×", "malm": false, "primary": false },
+    { "name": "llama-server 1.2.0", "sub": "Spec OFF (-fa on)", "value": 45.8, "mult": "1.00×", "malm": false, "primary": false }
+  ],
+  "cold_prefill": [
+    { "name": "Malm · 18K", "sub": "64K ctx · Q8_0_v2 KV", "value": 1282, "mult": "2.70×", "malm": true, "primary": true },
+    { "name": "Malm · 36K", "sub": "40K KV · 0 OOMs", "value": 1272, "mult": "2.68×", "malm": true, "primary": false },
+    { "name": "Malm · 4K", "sub": "4K KV · default", "value": 1203, "mult": "2.54×", "malm": true, "primary": false },
+    { "name": "llama-server · 18K", "sub": "Spec OFF: 474 · MTP: 458", "value": 474, "mult": "1.00×", "malm": false, "primary": false }
+  ],
+  "per_prompt": [
+    { "name": "edit", "malm": 241.1, "llama": 70.2 },
+    { "name": "math", "malm": 240.1, "llama": 68.5 },
+    { "name": "sql", "malm": 222.4, "llama": 65.8 },
+    { "name": "json", "malm": 213.2, "llama": 62.1 },
+    { "name": "code", "malm": 200.8, "llama": 62.5 },
+    { "name": "prose", "malm": 103.5, "llama": 53.5 }
+  ],
+  "memory": {
+    "wired_cap_mib": 21845,
+    "wired_cap_gib": 21.33,
+    "active_total_mib": 20342,
+    "headroom_mib": 1503,
+    "idle_wired_mib": 0,
+    "freed_gib": 20.6,
+    "idle_unpin_sec": 3,
+    "wake_ms": "232–280",
+    "segments": [
+      { "label": "35B MoE + MTP mmap slabs", "mib": 19556, "color": "#E85312" },
+      { "label": "CertLM Q4_0", "mib": 274, "color": "#F47213" },
+      { "label": "DFlash2", "mib": 224, "color": "#F88716" },
+      { "label": "Aliased scratch", "mib": 113, "color": "#FBBF24" },
+      { "label": "GDN + 4K Q8 KV", "mib": 175, "color": "#FDE047" }
+    ]
+  },
+  "pipeline": {
+    "subtitle": "Blood 0.0.26 host → Metal 3.1 compute → NVMe SSD",
+    "nodes": [
+      { "title": "Blood 0.0.26 Host", "sub": "32 HTTP workers · Keep-Alive", "stat": "51 µs stats · 2.7 ms host Δ", "accent": false },
+      { "title": "Serialized GPU Lane", "sub": "110 ms boot · 3 s idle unpin", "stat": "0 MiB wired idle · 120 Hz UI", "accent": false },
+      { "title": "40L Hybrid Backbone", "sub": "30 GDN (WY-32) + 10 QSA (64K)", "stat": "165 Metal 3.1 kernels", "accent": true },
+      { "title": "Hybrid Speculation", "sub": "DFlash2 ≤2K ↔ blk.40 MTP >2K", "stat": "203.5 mean · 326.1 peak", "accent": true }
+    ],
+    "engram": {
+      "title": "Async NVMe Engram",
+      "sub": "20.5B PLE · 8 USER_INIT threads",
+      "stat": "0 ms stall on chunk 1+"
+    }
+  }
+}

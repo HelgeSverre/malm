@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 206" width="960" height="206" role="img" aria-label="Malm End-to-End Inference Pipeline">
+  <defs>
+    <linearGradient id="ip-ember" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#AA1B17"/>
+      <stop offset="45%" stop-color="#E85312"/>
+      <stop offset="85%" stop-color="#F88716"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <linearGradient id="ip-ember-soft" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#AA1B17" stop-opacity="0.72"/>
+      <stop offset="65%" stop-color="#E85312" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#F88716" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="ip-ember-v" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#AA1B17"/>
+      <stop offset="55%" stop-color="#E85312"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <radialGradient id="ip-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FDE047" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#F88716" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#E85312" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ip-top-rule" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#AA1B17" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#E85312" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#FBBF24" stop-opacity="0.85"/>
+      <stop offset="82%" stop-color="#E85312" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#AA1B17" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="205" rx="12" fill="#08080A" stroke="#1C1C22"/>
+  <rect x="1" y="1" width="958" height="1.2" fill="url(#ip-top-rule)"/>
+  <text x="28" y="34" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" letter-spacing="0.4">INFERENCE PIPELINE · END-TO-END ARCHITECTURE</text>
+  <text x="932" y="34" text-anchor="end" fill="#63636E" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5">Blood 0.0.26 host → Metal 3.1 compute → NVMe SSD</text>
+  <rect x="28" y="56" width="206" height="114" rx="9" fill="#0E0E12" stroke="#1C1C22"/>
+  <text x="42" y="78" fill="#63636E" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">01</text>
+  <text x="42" y="98" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Blood 0.0.26 Host</text>
+  <text x="42" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">32 HTTP workers · Keep-Alive</text>
+  <line x1="42" y1="134" x2="220" y2="134" stroke="#15151A"/>
+  <text x="42" y="154" fill="#A1A1AA" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">51 µs stats · 2.7 ms host Δ</text>
+  <line x1="237" y1="113.0" x2="256" y2="113.0" stroke="#52525B" stroke-width="1.4"/>
+  <polygon points="260,113.0 254,109.5 254,116.5" fill="#52525B"/>
+  <rect x="264" y="56" width="206" height="114" rx="9" fill="#0E0E12" stroke="#1C1C22"/>
+  <text x="278" y="78" fill="#63636E" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">02</text>
+  <text x="278" y="98" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Serialized GPU Lane</text>
+  <text x="278" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">110 ms boot · 3 s idle unpin</text>
+  <line x1="278" y1="134" x2="456" y2="134" stroke="#15151A"/>
+  <text x="278" y="154" fill="#A1A1AA" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">0 MiB wired idle · 120 Hz UI</text>
+  <line x1="473" y1="113.0" x2="492" y2="113.0" stroke="#E85312" stroke-width="1.4"/>
+  <polygon points="496,113.0 490,109.5 490,116.5" fill="#F88716"/>
+  <rect x="500" y="56" width="206" height="114" rx="9" fill="#0E0E12" stroke="#3F2117"/>
+  <rect x="512" y="56" width="182" height="1.5" fill="url(#ip-ember)"/>
+  <text x="514" y="78" fill="#F88716" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">03</text>
+  <text x="514" y="98" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">40L Hybrid Backbone</text>
+  <text x="514" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">30 GDN (WY-32) + 10 QSA (64K)</text>
+  <line x1="514" y1="134" x2="692" y2="134" stroke="#15151A"/>
+  <text x="514" y="154" fill="#FBBF24" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">165 Metal 3.1 kernels</text>
+  <line x1="709" y1="113.0" x2="728" y2="113.0" stroke="#E85312" stroke-width="1.4"/>
+  <polygon points="732,113.0 726,109.5 726,116.5" fill="#F88716"/>
+  <rect x="736" y="56" width="196" height="114" rx="9" fill="#0E0E12" stroke="#3F2117"/>
+  <rect x="748" y="56" width="172" height="1.5" fill="url(#ip-ember)"/>
+  <text x="750" y="78" fill="#F88716" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">04</text>
+  <text x="750" y="98" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Hybrid Speculation</text>
+  <text x="750" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">DFlash2 ≤2K ↔ blk.40 MTP &gt;2K</text>
+  <line x1="750" y1="134" x2="918" y2="134" stroke="#15151A"/>
+  <text x="750" y="154" fill="#FBBF24" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">203.5 mean · 326.1 peak</text>
+  <circle cx="34" cy="187" r="2.8" fill="#F88716"/>
+  <text x="44" y="191" fill="#63636E" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8">Overlapped async with Layer 0: <tspan fill="#A1A1AA">Async NVMe Engram</tspan> · 20.5B PLE · 8 USER_INIT threads · <tspan fill="#FBBF24">0 ms stall on chunk 1+</tspan></text>
+</svg>

@@ -150,6 +150,11 @@ uninstall:
 @profile *args:
     blood profile malm.main "$@"
 
+# Regenerate data-driven README SVGs from docs/benchmarks/benchmarks.json.
+[group('bench')]
+@visuals:
+    python3 tools/generate_visuals.py
+
 # ── release ───────────────────────────────────────────────────────────
 
 # Bump Malm version across VERSION, package.blood, and server.blood.
