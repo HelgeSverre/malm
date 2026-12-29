@@ -1710,10 +1710,10 @@ final class MalmStore {
             }
         }
         let candidates = [
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/malm-release"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/malm"),
-            URL(fileURLWithPath: "/Users/helge/code/malm/target/malm-release"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/debug/malm"),
             URL(fileURLWithPath: "/Users/helge/code/malm/target/malm"),
+            URL(fileURLWithPath: "/Users/helge/code/malm/target/debug/malm"),
         ]
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }

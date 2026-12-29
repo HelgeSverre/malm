@@ -75,6 +75,6 @@ jobs:
 
       - name: Build release engine and Malm.app bundle
         run: |
-          BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm-release
+          BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm
           swift build --package-path app -c release
           tools/bundle.sh release

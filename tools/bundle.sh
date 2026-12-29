@@ -45,10 +45,10 @@ IDENTIFIER="no.helgesverre.malm"
 
 if [[ "$CONFIG" == "release" ]]; then
   SWIFT_BIN="app/.build/release/Malm"
-  ENGINE_BIN="target/malm-release"
+  ENGINE_BIN="target/malm"
 else
   SWIFT_BIN="app/.build/debug/Malm"
-  ENGINE_BIN="target/malm"
+  ENGINE_BIN="target/debug/malm"
 fi
 
 [[ -x "$SWIFT_BIN" ]] || { print -u2 "missing $SWIFT_BIN"; exit 1; }

@@ -20,12 +20,13 @@ default:
 # Build the development Blood engine binary + Metal shader library.
 [group('build')]
 @build: metal
-    blood build malm.main -o target/malm
+    mkdir -p target/debug
+    blood build malm.main -o target/debug/malm
 
 # Build the M2-native optimized Blood engine binary (opt 3 + thin LTO).
 [group('build')]
 @release-build: metal
-    BLOOD_CPU="${BLOOD_CPU:-native}" blood build malm.main --opt 3 --lto thin -o target/malm-release
+    BLOOD_CPU="${BLOOD_CPU:-native}" blood build malm.main --opt 3 --lto thin -o target/malm
 
 # Build the development Malm.app bundle (Swift menubar/chat + engine).
 [group('build')]
@@ -53,7 +54,7 @@ clean:
 
 # Start the local OpenAI-compatible HTTP server on 127.0.0.1:<port>.
 [group('run')]
-@serve port="7420": build
+@serve port="7420": release-build
     ./target/malm serve --port "{{port}}"
 
 # Launch the development Malm.app menubar & chat app.
@@ -64,7 +65,7 @@ clean:
 # Inspect one or more GGUF files (metadata, quant breakdown, M2 Max slab plan).
 [group('run')]
 @inspect *paths: build
-    ./target/malm inspect "$@"
+    ./target/debug/malm inspect "$@"
 
 # Raise macOS Metal wired memory cap (default 26 GiB for 32 GB M2 Max).
 [group('run')]

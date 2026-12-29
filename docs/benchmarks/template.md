@@ -2,7 +2,7 @@
 
 - **Date:** YYYY-MM-DD
 - **Commit:** `<git rev-parse --short HEAD>`
-- **Binary SHA-256:** `<shasum -a 256 target/malm-release>`
+- **Binary SHA-256:** `<shasum -a 256 target/malm>`
 - **Toolchain:** `blood <version>`, `BLOOD_CPU=native --opt 3 --lto thin`, Xcode/Metal `<version>`
 - **Hardware:** MacBook Pro `Mac14,6` — Apple M2 Max (38-core GPU, 32 GB LPDDR5 @ 400 GB/s), macOS `<version>`
 - **System State:** AC power, `iogpu.wired_limit_mb=<value>`

@@ -10,7 +10,7 @@ Current reference baseline: [`2026-12-29-sprint-t-v0.3.0.md`](2026-12-29-sprint-
 
 ## Measurement Protocol
 
-1. **Freeze the binary:** build with `just release-build` (`BLOOD_CPU=native --opt 3 --lto thin`), record git SHA and `shasum -a 256 target/malm-release`.
+1. **Freeze the binary:** build with `just release-build` (`BLOOD_CPU=native --opt 3 --lto thin`), record git SHA and `shasum -a 256 target/malm`.
 2. **Quiet machine:** run one heavy job at a time; plug into AC power; close GPU-heavy apps; record `sysctl iogpu.wired_limit_mb`.
 3. **Warmup + interleaved rounds:** discard 1 warmup generation, then run at least 5 timed rounds (or compare two builds/metallibs with `just bench-qsa <baseline.metallib>` and `tools/bench-qsa.sh <baseline-dir> target`). Report **median**, **p95**, and **min/max**.
 4. **Fixed prompt suite:** measure prefill at `512`, `4096`, `16384`–`18432`, and `32768`+ tokens and decode of `256` tokens (`temperature=0`, fixed seed) so results are deterministic and apples-to-apples.

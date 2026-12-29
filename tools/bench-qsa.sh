@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compare two frozen release directories, each containing malm-release and
+# Compare two frozen release directories, each containing malm and
 # malm.metallib. Run from the repo root with the model already downloaded.
 set -euo pipefail
 
@@ -18,7 +18,13 @@ echo "Saving logs to $out"
 for version in base new; do
     if [[ $version == base ]]; then src=$1; else src=$2; fi
     mkdir -p "$out/$version/target"
-    cp "$src/malm-release" "$src/malm.metallib" "$out/$version/"
+    if [[ -x "$src/malm" ]]; then
+        bin="$src/malm"
+    else
+        bin="$src/malm-release"
+    fi
+    cp "$bin" "$out/$version/malm"
+    cp "$src/malm.metallib" "$out/$version/"
     cp "$src/malm.metallib" "$out/$version/target/"
     shasum -a 256 "$out/$version"/malm*
 done
@@ -37,7 +43,7 @@ for count in 512 2083 4096; do
             prefix="$out/$version/pp$count-ab$round"
             (
                 cd "$out/$version"
-                MALM_GPU_TIME=1 /usr/bin/time -l ./malm-release generate "${shards[@]}" "$prompt" 256
+                MALM_GPU_TIME=1 /usr/bin/time -l ./malm generate "${shards[@]}" "$prompt" 256
             ) > "$prefix.txt" 2> "$prefix.log"
             if ! grep -Fq "prefill=${count}tok" "$prefix.txt" || grep -Eiq 'failed|error|Insufficient' "$prefix.log"; then
                 echo "Invalid run, see $prefix.log" >&2
