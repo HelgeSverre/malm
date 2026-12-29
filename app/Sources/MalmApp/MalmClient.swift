@@ -780,6 +780,57 @@ struct ChatTurn: Identifiable, Codable, Equatable, Sendable {
         self.requestedMaxTokens = requestedMaxTokens
     }
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case userPrompt
+        case attachedFiles
+        case reasoning
+        case content
+        case promptTokens
+        case thinkingTokens
+        case replyTokens
+        case ttftSeconds
+        case thinkingSeconds
+        case decodeTokS
+        case mtpAcceptRate
+        case draftingOff
+        case wasStopped
+        case hitReplyLimit
+        case errorMessage
+        case cachedTokens
+        case cacheSource
+        case tokensPerStep
+        case drafterUsed
+        case finishReason
+        case requestedMaxTokens
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        userPrompt = try c.decode(String.self, forKey: .userPrompt)
+        attachedFiles = try c.decodeIfPresent([AttachedTextFile].self, forKey: .attachedFiles) ?? []
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
+        thinkingTokens = try c.decodeIfPresent(Int.self, forKey: .thinkingTokens) ?? 0
+        replyTokens = try c.decodeIfPresent(Int.self, forKey: .replyTokens) ?? 0
+        ttftSeconds = try c.decodeIfPresent(Double.self, forKey: .ttftSeconds)
+        thinkingSeconds = try c.decodeIfPresent(Double.self, forKey: .thinkingSeconds)
+        decodeTokS = try c.decodeIfPresent(Double.self, forKey: .decodeTokS)
+        mtpAcceptRate = try c.decodeIfPresent(Double.self, forKey: .mtpAcceptRate)
+        draftingOff = try c.decodeIfPresent(Bool.self, forKey: .draftingOff) ?? false
+        wasStopped = try c.decodeIfPresent(Bool.self, forKey: .wasStopped) ?? false
+        hitReplyLimit = try c.decodeIfPresent(Bool.self, forKey: .hitReplyLimit) ?? false
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        cachedTokens = try c.decodeIfPresent(Int.self, forKey: .cachedTokens)
+        cacheSource = try c.decodeIfPresent(String.self, forKey: .cacheSource)
+        tokensPerStep = try c.decodeIfPresent(Double.self, forKey: .tokensPerStep)
+        drafterUsed = try c.decodeIfPresent(String.self, forKey: .drafterUsed)
+        finishReason = try c.decodeIfPresent(String.self, forKey: .finishReason)
+        requestedMaxTokens = try c.decodeIfPresent(Int.self, forKey: .requestedMaxTokens)
+    }
+
     var totalOutputTokens: Int {
         thinkingTokens + replyTokens
     }
@@ -812,7 +863,7 @@ private struct StreamChunk: Decodable {
                 case reasoningContent = "reasoning_content"
             }
         }
-        let delta: Delta
+        let delta: Delta?
         let finishReason: String?
 
         enum CodingKeys: String, CodingKey {
@@ -834,6 +885,7 @@ private struct StreamChunk: Decodable {
         let type: String?
         let code: String?
     }
+    let id: String?
     let choices: [Choice]?
     let usage: Usage?
     let error: StreamError?
@@ -951,6 +1003,7 @@ final class MalmStore {
     var turns: [ChatTurn] = []
     var chatTitle: String = "New chat"
     private var chatPersistenceBlocked = false
+    private var pendingStartupToast: String?
 
     // Live generation state
     var isGenerating = false {
@@ -989,8 +1042,11 @@ final class MalmStore {
     private var tickTask: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var residencyTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
     @ObservationIgnored private var menuBarAnimTask: Task<Void, Never>?
     private var daemonProcess: Process?
+    private var stoppingProcess: Process?
     private var didAutoStart = false
 
     // MARK: - Computed Properties
@@ -1387,6 +1443,10 @@ final class MalmStore {
         isMainWindowVisible = visible
         if visible {
             startPolling(immediate: true)
+            if let startupToast = pendingStartupToast {
+                pendingStartupToast = nil
+                showToast(startupToast)
+            }
         }
     }
 
@@ -1405,7 +1465,7 @@ final class MalmStore {
         if activeInFlight {
             return .seconds(1)
         }
-        return engineMode.isUp ? .seconds(5) : .seconds(8)
+        return engineMode.isUp ? .seconds(4) : .seconds(8)
     }
 
     private func startTicker() {
@@ -1448,32 +1508,48 @@ final class MalmStore {
         didAutoStart = true
         Task {
             await refreshStats()
-            if !engineMode.isUp && engineMode != .loading && daemonProcess == nil {
+            if !engineMode.isUp && engineMode != .loading && daemonProcess == nil && stopTask == nil {
                 startEngine()
             }
         }
     }
 
-    func refreshStats() async {
-        // Check if owned daemon died unexpectedly while loading or running
-        if let proc = daemonProcess, !proc.isRunning {
-            let status = proc.terminationStatus
-            daemonProcess = nil
-            isManagingDaemon = false
-            engineStartedAt = nil
-            if engineMode == .loading {
-                loadingStartedAt = nil
-                engineMode = .failed("Engine exited during startup (status \(status)).")
-                return
-            }
-        }
-
+    private func fetchStatsData() async throws -> (Data, URLResponse) {
         let url = baseURL.appending(path: "v1/stats")
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
+        do {
+            return try await URLSession.shared.data(for: req)
+        } catch let urlErr as URLError where urlErr.code == .networkConnectionLost {
+            // Retry once on a fresh socket if the server closed a Keep-Alive connection mid-poll.
+            return try await URLSession.shared.data(for: req)
+        }
+    }
+
+    func refreshStats() async {
+        // While intentionally stopping our daemon, keep state .stopped until it actually exits.
+        if let stopping = stoppingProcess {
+            if !stopping.isRunning {
+                finishStoppingDaemon(stopping)
+            }
+            return
+        }
+
+        // Check if owned daemon died unexpectedly while loading or running
+        if let proc = daemonProcess, !proc.isRunning {
+            handleUnexpectedDaemonExit(proc, status: proc.terminationStatus)
+            return
+        }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await fetchStatsData()
+            guard !Task.isCancelled else { return }
+            if let stopping = stoppingProcess {
+                if !stopping.isRunning {
+                    finishStoppingDaemon(stopping)
+                }
+                return
+            }
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
                 if engineMode != .loading {
                     engineMode = .stopped
@@ -1509,6 +1585,12 @@ final class MalmStore {
 
             ingestRequests(from: decoded)
         } catch let urlErr as URLError {
+            if let stopping = stoppingProcess {
+                if !stopping.isRunning {
+                    finishStoppingDaemon(stopping)
+                }
+                return
+            }
             // TRAP FIX from docs/design/README.md:
             // The engine serves one connection at a time, so /v1/stats times out during a reply.
             // Treat a timeout as busy (answering), NOT stopped. Treat refused connection as stopped.
@@ -1524,15 +1606,30 @@ final class MalmStore {
                     }
                     engineMode = .answering
                 }
-            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
+            case .networkConnectionLost:
+                if let proc = daemonProcess {
+                    if !proc.isRunning {
+                        handleUnexpectedDaemonExit(proc, status: proc.terminationStatus)
+                        return
+                    }
+                    // Owned daemon is still alive; don't transition to .stopped on a transient connection drop.
+                    return
+                }
+                if engineMode == .loading || isGenerating {
+                    return
+                }
+                if case .failed = engineMode {
+                    return
+                }
+                busyStartedAt = nil
+                engineMode = .stopped
+            case .cannotConnectToHost, .cannotFindHost:
+                if let proc = daemonProcess, !proc.isRunning {
+                    handleUnexpectedDaemonExit(proc, status: proc.terminationStatus)
+                    return
+                }
                 if engineMode == .loading {
                     // Wait while daemon starts listening
-                    if let proc = daemonProcess, !proc.isRunning {
-                        daemonProcess = nil
-                        isManagingDaemon = false
-                        loadingStartedAt = nil
-                        engineMode = .failed("Engine process exited before listening.")
-                    }
                     return
                 }
                 if isGenerating {
@@ -1545,12 +1642,26 @@ final class MalmStore {
                 busyStartedAt = nil
                 engineMode = .stopped
             default:
+                if let proc = daemonProcess, !proc.isRunning {
+                    handleUnexpectedDaemonExit(proc, status: proc.terminationStatus)
+                    return
+                }
                 if engineMode != .loading && !isGenerating {
                     if case .failed = engineMode { return }
                     engineMode = .stopped
                 }
             }
         } catch {
+            if let stopping = stoppingProcess {
+                if !stopping.isRunning {
+                    finishStoppingDaemon(stopping)
+                }
+                return
+            }
+            if let proc = daemonProcess, !proc.isRunning {
+                handleUnexpectedDaemonExit(proc, status: proc.terminationStatus)
+                return
+            }
             if engineMode != .loading && !isGenerating {
                 if case .failed = engineMode { return }
                 engineMode = .stopped
@@ -1559,16 +1670,22 @@ final class MalmStore {
     }
 
     private func ingestRequests(from decoded: EngineStats) {
+        if decoded.totalRequests < lastObservedTotalRequests {
+            seenRequestTimes.removeAll()
+        }
         let now = Date()
         if let recent = decoded.recentRequests {
             if recent.isEmpty {
+                seenRequestTimes.removeAll()
                 lastObservedTotalRequests = decoded.totalRequests
                 lastObservedTotalTokens = decoded.totalTokens
                 return
             }
+            var activeIDs = Set<UInt64>(minimumCapacity: recent.count)
             var updated: [RequestRecord] = []
             updated.reserveCapacity(recent.count)
             for item in recent {
+                activeIDs.insert(item.id)
                 let ts = seenRequestTimes[item.id] ?? now
                 seenRequestTimes[item.id] = ts
                 updated.append(RequestRecord(
@@ -1595,8 +1712,7 @@ final class MalmStore {
                     visionMs: item.visionMs ?? 0
                 ))
             }
-            // Merge by ID so historical requests from prior runs before restart remain if IDs reset?
-            // If engine restarted with total_requests smaller than our max ID, start fresh or replace with current session list.
+            seenRequestTimes = seenRequestTimes.filter { activeIDs.contains($0.key) }
             requests = updated
             lastObservedTotalRequests = decoded.totalRequests
             lastObservedTotalTokens = decoded.totalTokens
@@ -1629,6 +1745,8 @@ final class MalmStore {
             if requests.count > 96 {
                 requests.removeFirst(requests.count - 96)
             }
+            let activeIDs = Set(requests.map(\.id))
+            seenRequestTimes = seenRequestTimes.filter { activeIDs.contains($0.key) }
         }
         lastObservedTotalRequests = decoded.totalRequests
         lastObservedTotalTokens = decoded.totalTokens
@@ -1643,29 +1761,69 @@ final class MalmStore {
         return idleUnpinSec
     }
 
+    private func applyResidencyResponse(_ res: ResidencyResponse) {
+        guard var current = stats else { return }
+        if let idle = res.idleUnpinSec {
+            current.idleUnpinSec = idle
+        }
+        if let resident = res.resident {
+            current.resident = resident
+        }
+        if let alloc = res.allocatedMib {
+            current.allocatedMib = alloc
+        }
+        stats = current
+    }
+
     func updateIdleUnpinSec(_ seconds: Int) {
         let clamped = max(0, min(86400, seconds))
         idleUnpinSec = clamped
+        residencyTask?.cancel()
+        residencyTask = nil
         guard engineMode.isUp else { return }
-        Task { [weak self] in
+        guard let body = try? JSONSerialization.data(withJSONObject: ["idle_unpin_sec": clamped]) else {
+            showToast("Failed to encode idle unpin setting")
+            return
+        }
+        residencyTask = Task { [weak self] in
             guard let self else { return }
             let url = self.baseURL.appending(path: "v1/residency")
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.timeoutInterval = 15
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["idle_unpin_sec": clamped])
+            req.httpBody = body
             do {
-                let (_, resp) = try await URLSession.shared.data(for: req)
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard !Task.isCancelled else { return }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode
+                    self.showToast(code.map { "Failed to update idle unpin (HTTP \($0))" } ?? "Failed to update idle unpin")
+                    return
+                }
+                if let decoded = try? JSONDecoder().decode(ResidencyResponse.self, from: data) {
+                    self.applyResidencyResponse(decoded)
+                    if self.stats == nil {
+                        await self.refreshStats()
+                    }
+                } else {
                     await self.refreshStats()
                 }
-            } catch {}
+            } catch {
+                let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+                guard !cancelled else { return }
+                self.showToast("Could not update idle unpin: \(error.localizedDescription)")
+            }
         }
     }
 
     func unpinGPU() {
         guard engineMode.isUp, !isUpdatingResidency, !isBusy else { return }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["resident": false]) else {
+            showToast("Failed to encode unpin request")
+            return
+        }
+        let prevAllocMib = stats?.allocatedMib
         isUpdatingResidency = true
         Task { [weak self] in
             guard let self else { return }
@@ -1675,17 +1833,37 @@ final class MalmStore {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.timeoutInterval = 30
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["resident": false])
+            req.httpBody = body
             do {
-                let (_, resp) = try await URLSession.shared.data(for: req)
+                let (data, resp) = try await URLSession.shared.data(for: req)
                 guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    self.showToast("Failed to unpin GPU")
+                    let code = (resp as? HTTPURLResponse)?.statusCode
+                    self.showToast(code.map { "Failed to unpin GPU (HTTP \($0))" } ?? "Failed to unpin GPU")
                     return
                 }
-                self.showToast("GPU unpinned (~20.6 GiB freed)")
+                let decoded = try? JSONDecoder().decode(ResidencyResponse.self, from: data)
+                if let decoded {
+                    self.applyResidencyResponse(decoded)
+                }
+                if decoded?.resident == false {
+                    if let before = prevAllocMib, let after = decoded?.allocatedMib, before > after {
+                        let freedGib = Double(before - after) / 1024.0
+                        if freedGib >= 0.1 {
+                            self.showToast(String(format: "GPU unpinned (%.1f GiB freed)", freedGib))
+                        } else {
+                            self.showToast("GPU unpinned")
+                        }
+                    } else {
+                        self.showToast("GPU unpinned")
+                    }
+                } else if decoded?.resident == true {
+                    self.showToast("GPU remained pinned")
+                } else {
+                    self.showToast("Failed to confirm GPU unpin")
+                }
                 await self.refreshStats()
             } catch {
-                self.showToast("Could not unpin GPU")
+                self.showToast("Could not unpin GPU: \(error.localizedDescription)")
             }
         }
     }
@@ -1741,13 +1919,24 @@ final class MalmStore {
     func toggleEngine() {
         if engineMode.isUp {
             stopEngine()
-        } else if engineMode != .loading {
+        } else if engineMode != .loading && stopTask == nil {
             startEngine()
         }
     }
 
     func startEngine() {
         guard engineMode != .loading else { return }
+        if stopTask != nil || stoppingProcess != nil {
+            showToast("Engine is still stopping…")
+            return
+        }
+        if let existing = daemonProcess {
+            if existing.isRunning {
+                return
+            }
+            daemonProcess = nil
+            isManagingDaemon = false
+        }
         guard let binary = locateMalmBinary() else {
             engineMode = .failed("malm binary not found. Run just build, then start the engine again.")
             return
@@ -1762,10 +1951,20 @@ final class MalmStore {
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] exitedProc in
+            let pid = exitedProc.processIdentifier
+            let status = exitedProc.terminationStatus
+            Task { @MainActor [weak self] in
+                self?.handleDaemonTerminated(pid: pid, status: status)
+            }
+        }
         do {
             try proc.run()
             daemonProcess = proc
             isManagingDaemon = true
+            seenRequestTimes.removeAll()
+            lastObservedTotalRequests = 0
+            lastObservedTotalTokens = 0
             loadingStartedAt = Date()
             busyStartedAt = nil
             engineMode = .loading
@@ -1779,29 +1978,123 @@ final class MalmStore {
         if isGenerating {
             cancelGeneration()
         }
-        if let proc = daemonProcess, proc.isRunning {
-            proc.terminate()
+        seenRequestTimes.removeAll()
+        lastObservedTotalRequests = 0
+        lastObservedTotalTokens = 0
+        if stopTask != nil {
+            return
         }
-        daemonProcess = nil
-        isManagingDaemon = false
+        guard let proc = daemonProcess else {
+            isManagingDaemon = false
+            engineStartedAt = nil
+            loadingStartedAt = nil
+            busyStartedAt = nil
+            engineMode = .stopped
+            return
+        }
+
+        stoppingProcess = proc
         engineStartedAt = nil
         loadingStartedAt = nil
         busyStartedAt = nil
         engineMode = .stopped
+
+        if !proc.isRunning {
+            finishStoppingDaemon(proc)
+            return
+        }
+
+        proc.terminate()
+        stopTask = Task { [weak self] in
+            let deadline = ContinuousClock.now + .seconds(3)
+            while proc.isRunning && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+                if Task.isCancelled { return }
+            }
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+                let killDeadline = ContinuousClock.now + .seconds(2)
+                while proc.isRunning && ContinuousClock.now < killDeadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if Task.isCancelled { return }
+                }
+            }
+            guard let self else { return }
+            self.finishStoppingDaemon(proc)
+        }
+    }
+
+    private func handleDaemonTerminated(pid: Int32, status: Int32) {
+        if let stopping = stoppingProcess, stopping.processIdentifier == pid {
+            finishStoppingDaemon(stopping)
+            return
+        }
+        guard let proc = daemonProcess, proc.processIdentifier == pid else { return }
+        handleUnexpectedDaemonExit(proc, status: status)
+    }
+
+    private func finishStoppingDaemon(_ proc: Process) {
+        guard stoppingProcess === proc || daemonProcess === proc else { return }
+        if stoppingProcess === proc {
+            stoppingProcess = nil
+            stopTask?.cancel()
+            stopTask = nil
+        }
+        if daemonProcess === proc {
+            daemonProcess = nil
+            isManagingDaemon = false
+        }
+        engineStartedAt = nil
+        loadingStartedAt = nil
+        busyStartedAt = nil
+        if engineMode != .loading {
+            engineMode = .stopped
+        }
+    }
+
+    private func handleUnexpectedDaemonExit(_ proc: Process, status: Int32) {
+        guard daemonProcess === proc, stoppingProcess !== proc else { return }
+        let previousMode = engineMode
+        daemonProcess = nil
+        isManagingDaemon = false
+        engineStartedAt = nil
+        busyStartedAt = nil
+        if previousMode == .loading {
+            loadingStartedAt = nil
+            engineMode = .failed("Engine exited during startup (status \(status)).")
+        } else if (previousMode == .ready || previousMode == .answering) && status != 0 {
+            engineMode = .failed("Engine exited unexpectedly (status \(status))")
+        } else if case .failed = previousMode {
+            // Preserve existing failure message
+        } else {
+            engineMode = .stopped
+        }
     }
 
     func shutdownOwnedDaemon() {
         menuBarAnimTask?.cancel()
         menuBarAnimTask = nil
         menuBarAnimFrame = 0
-        if let proc = daemonProcess, proc.isRunning {
-            proc.terminate()
+        stopTask?.cancel()
+        stopTask = nil
+        var terminatedPIDs = Set<Int32>()
+        for proc in [daemonProcess, stoppingProcess].compactMap({ $0 }) {
+            let pid = proc.processIdentifier
+            guard pid <= 0 || terminatedPIDs.insert(pid).inserted else { continue }
+            if proc.isRunning {
+                proc.terminate()
+            }
         }
         daemonProcess = nil
+        stoppingProcess = nil
+        isManagingDaemon = false
     }
 
     var canStopEngine: Bool {
-        isManagingDaemon && engineMode.isUp
+        isManagingDaemon && engineMode.isUp && stoppingProcess == nil
     }
 
     private func locateMalmBinary() -> URL? {
@@ -1856,9 +2149,21 @@ final class MalmStore {
             do {
                 try fm.moveItem(at: url, to: backupURL)
                 chatPersistenceBlocked = false
+                let msg = "Unreadable chat history backed up to \(backupURL.lastPathComponent)"
+                if isMainWindowVisible {
+                    showToast(msg)
+                } else {
+                    pendingStartupToast = msg
+                }
                 fputs("Malm: unreadable chats.json backed up to \(backupURL.lastPathComponent) (\(error.localizedDescription))\n", stderr)
             } catch {
                 chatPersistenceBlocked = true
+                let msg = "Chat history unreadable; saving paused to avoid overwriting"
+                if isMainWindowVisible {
+                    showToast(msg)
+                } else {
+                    pendingStartupToast = msg
+                }
                 fputs("Malm: unreadable chats.json could not be backed up; disabling chat overwrite (\(error.localizedDescription))\n", stderr)
             }
         }
@@ -1882,8 +2187,14 @@ final class MalmStore {
             savedChats = Array(savedChats.prefix(30))
         }
         guard !chatPersistenceBlocked else { return }
-        if let data = try? JSONEncoder().encode(savedChats) {
-            try? data.write(to: Self.chatsFileURL, options: .atomic)
+        do {
+            let url = Self.chatsFileURL
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(savedChats)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            fputs("Malm: failed to persist chats.json (\(error.localizedDescription))\n", stderr)
+            showToast("Could not save chat history")
         }
     }
 
@@ -1929,17 +2240,30 @@ final class MalmStore {
         return draftTok + fileTok + sysTok
     }
 
+    private static func parseMalmRequestID(_ rawID: String?) -> UInt64? {
+        guard let rawID, rawID.hasPrefix("chatcmpl-malm-") else { return nil }
+        return UInt64(rawID.dropFirst("chatcmpl-malm-".count))
+    }
+
     func cancelGeneration() {
+        let wasGenerating = isGenerating || activeTurnID != nil
         streamTask?.cancel()
         streamTask = nil
         if let tid = activeTurnID, let idx = turns.firstIndex(where: { $0.id == tid }) {
             turns[idx].wasStopped = true
+            turns[idx].finishReason = "cancelled"
             turns[idx].mtpAcceptRate = nil
         }
         isGenerating = false
         streamingPhase = nil
         activeTurnID = nil
-        persistCurrentChat()
+        if wasGenerating {
+            busyStartedAt = nil
+            if engineMode == .answering {
+                engineMode = .ready
+            }
+            persistCurrentChat()
+        }
         Task {
             await refreshStats()
         }
@@ -1952,6 +2276,7 @@ final class MalmStore {
         let promptEst = conversationBaseTokens + estimateDraftTokens(draft: trimmed, files: files)
         guard promptEst < contextLimit else { return }
 
+        let previousChatTitle = chatTitle
         if turns.isEmpty {
             if !trimmed.isEmpty {
                 let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
@@ -1967,6 +2292,7 @@ final class MalmStore {
         let reqEffort = reasoningEffort
         let preRequestID = requests.last?.id ?? 0
 
+        let chatID = activeChatID
         let turnID = UUID()
         let newTurn = ChatTurn(
             id: turnID,
@@ -2038,9 +2364,20 @@ final class MalmStore {
             "reasoning_effort": reqEffort.rawValue,
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+            if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                turns.remove(at: idx)
+            }
+            if turns.isEmpty {
+                chatTitle = previousChatTitle
+            }
             isGenerating = false
             streamingPhase = nil
             activeTurnID = nil
+            busyStartedAt = nil
+            if engineMode == .answering {
+                engineMode = .ready
+            }
+            showToast("Could not encode chat request")
             return
         }
 
@@ -2052,6 +2389,8 @@ final class MalmStore {
             var thinkingCount = 0
             var replyCount = 0
             var inlineParser = InlineThinkParser()
+            var sawDone = false
+            var parsedReqID: UInt64?
             var streamFinishReason: String?
             var streamErrorMessage: String?
             var streamUsagePromptTokens: Int?
@@ -2075,14 +2414,15 @@ final class MalmStore {
 
             @MainActor
             func flushPending(force: Bool = false) {
+                let isCurrent = (activeTurnID == turnID)
                 let hasDelta = !pendingReasoning.isEmpty || !pendingContent.isEmpty
-                    || pendingPhase != streamingPhase
+                    || (isCurrent && pendingPhase != streamingPhase)
                     || pendingTTFT != nil
                 guard hasDelta || force else { return }
-                if !force && lastFlush.duration(to: .now) < flushInterval && pendingPhase == streamingPhase && pendingTTFT == nil {
+                if !force && lastFlush.duration(to: .now) < flushInterval && (!isCurrent || pendingPhase == streamingPhase) && pendingTTFT == nil {
                     return
                 }
-                if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                if activeChatID == chatID, let idx = turns.firstIndex(where: { $0.id == turnID }) {
                     var updated = turns[idx]
                     if !pendingReasoning.isEmpty {
                         updated.reasoning += pendingReasoning
@@ -2106,7 +2446,7 @@ final class MalmStore {
                     }
                     turns[idx] = updated
                 }
-                if streamingPhase != pendingPhase {
+                if isCurrent && streamingPhase != pendingPhase {
                     streamingPhase = pendingPhase
                 }
                 lastFlush = ContinuousClock.now
@@ -2116,7 +2456,7 @@ final class MalmStore {
             let elapsedUpdater = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(100))
-                    guard let self, !Task.isCancelled else { break }
+                    guard let self, !Task.isCancelled, self.activeTurnID == turnID else { break }
                     self.liveElapsedSeconds = secs(since: start)
                 }
             }
@@ -2134,36 +2474,54 @@ final class MalmStore {
                     var errDetail = "Engine returned an error"
                     var errBytes = Data()
                     for try await byte in bytes {
+                        if Task.isCancelled { break }
                         errBytes.append(byte)
                         if errBytes.count >= 4096 { break }
                     }
-                    if let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: errBytes),
-                       let msg = env.error?.message, !msg.isEmpty {
-                        errDetail = msg
-                    } else if let http = resp as? HTTPURLResponse {
-                        errDetail = "Engine returned HTTP \(http.statusCode)"
+                    if !Task.isCancelled {
+                        if let env = try? JSONDecoder().decode(ErrorEnvelope.self, from: errBytes),
+                           let msg = env.error?.message, !msg.isEmpty {
+                            errDetail = msg
+                        } else if let http = resp as? HTTPURLResponse {
+                            errDetail = "Engine returned HTTP \(http.statusCode)"
+                        }
+                        if activeChatID == chatID, let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                            turns[idx].errorMessage = errDetail
+                            turns[idx].finishReason = "error"
+                        }
                     }
-                    if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                        turns[idx].errorMessage = errDetail
-                        turns[idx].finishReason = "error"
+                    if activeTurnID == turnID {
+                        isGenerating = false
+                        streamingPhase = nil
+                        activeTurnID = nil
+                        busyStartedAt = nil
+                        if engineMode == .answering {
+                            engineMode = .ready
+                        }
+                        streamTask = nil
+                        if activeChatID == chatID {
+                            persistCurrentChat()
+                        }
+                        await refreshStats()
                     }
-                    isGenerating = false
-                    streamingPhase = nil
-                    activeTurnID = nil
-                    persistCurrentChat()
-                    await refreshStats()
                     return
                 }
 
                 for try await line in bytes.lines {
                     if Task.isCancelled { break }
                     guard line.hasPrefix("data: ") else { continue }
-                    let jsonStr = String(line.dropFirst(6))
-                    if jsonStr == "[DONE]" { break }
+                    let jsonStr = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                    if jsonStr == "[DONE]" {
+                        sawDone = true
+                        break
+                    }
                     guard let data = jsonStr.data(using: .utf8),
                           let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data)
                     else { continue }
 
+                    if parsedReqID == nil, let reqID = Self.parseMalmRequestID(chunk.id) {
+                        parsedReqID = reqID
+                    }
                     if let usage = chunk.usage {
                         if let pt = usage.promptTokens, pt > 0 { streamUsagePromptTokens = pt }
                         if let ct = usage.completionTokens, ct > 0 { streamUsageCompletionTokens = ct }
@@ -2180,7 +2538,7 @@ final class MalmStore {
                             streamErrorMessage = "Metal GPU inference failed during generation"
                         }
                     }
-                    let delta = choice.delta
+                    guard let delta = choice.delta else { continue }
                     var immediateFlush = false
 
                     if let rPiece = delta.reasoningContent, !rPiece.isEmpty {
@@ -2248,86 +2606,142 @@ final class MalmStore {
                     flushPending(force: immediateFlush)
                 }
 
-                // Flush inline parser tail + any remaining coalesced deltas
-                let tail = inlineParser.flush()
-                if !tail.reasoning.isEmpty { pendingReasoning += tail.reasoning }
-                if !tail.content.isEmpty { pendingContent += tail.content }
-                flushPending(force: true)
+                // Flush inline parser tail + any remaining coalesced deltas (skip if superseded by cancellation)
+                if !Task.isCancelled || activeTurnID == turnID {
+                    let tail = inlineParser.flush()
+                    if !tail.reasoning.isEmpty { pendingReasoning += tail.reasoning }
+                    if !tail.content.isEmpty { pendingContent += tail.content }
+                    flushPending(force: true)
 
-                if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                    var updated = turns[idx]
-                    if let pt = streamUsagePromptTokens, pt > 0 {
-                        updated.promptTokens = pt
-                    }
-                    if let ts = thinkingStartInstant, !updated.reasoning.isEmpty, updated.thinkingSeconds == nil {
-                        updated.thinkingSeconds = secs(since: ts)
-                    }
-                    if Task.isCancelled {
-                        updated.wasStopped = true
-                        updated.finishReason = "cancelled"
-                        updated.mtpAcceptRate = nil
-                    } else if let errMsg = streamErrorMessage {
-                        updated.errorMessage = errMsg
-                        updated.finishReason = "error"
-                    } else {
-                        let totalOut = streamUsageCompletionTokens ?? (thinkingCount + replyCount)
-                        updated.finishReason = streamFinishReason
-                        if totalOut == 0 && updated.errorMessage == nil {
-                            updated.errorMessage = "No tokens returned"
-                        } else if streamFinishReason == "length" || (streamFinishReason == nil && totalOut >= reqMaxTokens) {
-                            updated.hitReplyLimit = true
-                            updated.finishReason = "length"
+                    if activeChatID == chatID, let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                        var updated = turns[idx]
+                        if let pt = streamUsagePromptTokens, pt > 0 {
+                            updated.promptTokens = pt
                         }
+                        if let ts = thinkingStartInstant, !updated.reasoning.isEmpty, updated.thinkingSeconds == nil {
+                            updated.thinkingSeconds = secs(since: ts)
+                        }
+                        if Task.isCancelled {
+                            updated.wasStopped = true
+                            updated.finishReason = "cancelled"
+                            updated.mtpAcceptRate = nil
+                        } else if let errMsg = streamErrorMessage {
+                            updated.errorMessage = errMsg
+                            updated.finishReason = "error"
+                        } else if !sawDone && streamFinishReason == nil {
+                            updated.errorMessage = "Connection closed before response finished"
+                            updated.finishReason = "error"
+                        } else {
+                            let totalOut = streamUsageCompletionTokens ?? (thinkingCount + replyCount)
+                            updated.finishReason = streamFinishReason
+                            if totalOut == 0 && updated.errorMessage == nil {
+                                updated.errorMessage = "No tokens returned"
+                            } else if streamFinishReason == "length" || (streamFinishReason == nil && totalOut >= reqMaxTokens) {
+                                updated.hitReplyLimit = true
+                                updated.finishReason = "length"
+                            }
+                        }
+                        turns[idx] = updated
                     }
-                    turns[idx] = updated
                 }
             } catch {
-                flushPending(force: true)
-                if !Task.isCancelled {
-                    if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                        turns[idx].errorMessage = error.localizedDescription
-                    }
+                let cancelledError = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+                if activeTurnID == turnID {
+                    flushPending(force: true)
+                }
+                if !cancelledError, activeChatID == chatID, let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                    turns[idx].errorMessage = error.localizedDescription
+                    turns[idx].finishReason = "error"
                 }
             }
 
             let wasCancelled = Task.isCancelled
-            isGenerating = false
-            streamingPhase = nil
-            activeTurnID = nil
+            let isOwnedTurn = (activeTurnID == turnID)
+            if isOwnedTurn {
+                isGenerating = false
+                streamingPhase = nil
+                activeTurnID = nil
+                busyStartedAt = nil
+                if engineMode == .answering {
+                    engineMode = .ready
+                }
+                streamTask = nil
+                if activeChatID == chatID {
+                    persistCurrentChat()
+                }
+            }
+
+            guard isOwnedTurn else { return }
 
             await refreshStats()
 
+            if !wasCancelled, let reqID = parsedReqID,
+               stats?.recentRequests?.contains(where: { $0.id == reqID }) != true
+            {
+                try? await Task.sleep(for: .milliseconds(40))
+                await refreshStats()
+            }
+
             // Adopt authoritative engine stats after reply finishes (trap fix from docs/design/README.md)
-            if !wasCancelled, let s = stats, let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                if turns[idx].errorMessage == nil {
-                    var updated = turns[idx]
+            if !wasCancelled,
+               activeChatID == chatID,
+               let s = stats,
+               let idx = turns.firstIndex(where: { $0.id == turnID }),
+               turns[idx].errorMessage == nil
+            {
+                var updated = turns[idx]
+                let matchedStat: EngineRequestStat?
+                if let reqID = parsedReqID {
+                    matchedStat = s.recentRequests?.first(where: { $0.id == reqID })
+                } else if let last = s.recentRequests?.last, last.id > preRequestID {
+                    matchedStat = last
+                } else {
+                    matchedStat = nil
+                }
+
+                if let reqStat = matchedStat {
+                    // Authoritative per-request stats: preserve nil decodeTokS on 1-token prefill-only replies
+                    updated.decodeTokS = reqStat.decodeTokS > 0 ? reqStat.decodeTokS : nil
+                    if reqStat.ttftMs > 0 {
+                        updated.ttftSeconds = reqStat.ttftMs / 1000.0
+                    }
+                    if reqStat.promptTokens > 0 {
+                        updated.promptTokens = Int(reqStat.promptTokens)
+                    }
+                    if reqStat.cacheSource != nil || (reqStat.cachedTokens ?? 0) > 0 {
+                        updated.cachedTokens = Int(reqStat.cachedTokens ?? 0)
+                        updated.cacheSource = reqStat.cacheSource
+                    }
+                    if let tps = reqStat.tokensPerStep, tps > 0 {
+                        updated.tokensPerStep = tps
+                    }
+                    if let drafter = reqStat.drafterUsed, !drafter.isEmpty {
+                        updated.drafterUsed = drafter
+                    }
+                    if let fr = reqStat.finishReason, !fr.isEmpty {
+                        updated.finishReason = fr
+                        if fr == "length" {
+                            updated.hitReplyLimit = true
+                        }
+                    }
+                    if let rMax = reqStat.requestedMaxTokens, rMax > 0 {
+                        updated.requestedMaxTokens = Int(rMax)
+                    }
+                    if reqStat.draftingEnabled {
+                        updated.draftingOff = false
+                        updated.mtpAcceptRate = reqStat.mtpAcceptRate
+                    } else {
+                        updated.draftingOff = false
+                        updated.mtpAcceptRate = nil
+                    }
+                } else if parsedReqID == nil {
                     if let lastReq = requests.last, lastReq.id > preRequestID {
-                        // Authoritative per-request stats: preserve nil decodeTokS on 1-token prefill-only replies
                         updated.decodeTokS = lastReq.decodeTokS > 0 ? lastReq.decodeTokS : nil
                         if lastReq.ttftSeconds > 0 {
                             updated.ttftSeconds = lastReq.ttftSeconds
                         }
                         if lastReq.promptTokens > 0 {
                             updated.promptTokens = lastReq.promptTokens
-                        }
-                        if lastReq.cacheSource != nil || lastReq.cachedTokens > 0 {
-                            updated.cachedTokens = lastReq.cachedTokens
-                            updated.cacheSource = lastReq.cacheSource
-                        }
-                        if lastReq.tokensPerStep > 0 {
-                            updated.tokensPerStep = lastReq.tokensPerStep
-                        }
-                        if let drafter = lastReq.drafterUsed, !drafter.isEmpty {
-                            updated.drafterUsed = drafter
-                        }
-                        if let fr = lastReq.finishReason, !fr.isEmpty {
-                            updated.finishReason = fr
-                            if fr == "length" {
-                                updated.hitReplyLimit = true
-                            }
-                        }
-                        if lastReq.requestedMaxTokens > 0 {
-                            updated.requestedMaxTokens = lastReq.requestedMaxTokens
                         }
                         if let pct = lastReq.acceptPercent {
                             updated.draftingOff = false
@@ -2346,11 +2760,12 @@ final class MalmStore {
                         updated.draftingOff = false
                         updated.mtpAcceptRate = s.mtpAcceptRate
                     }
-                    turns[idx] = updated
+                }
+                turns[idx] = updated
+                if activeTurnID == nil {
+                    persistCurrentChat()
                 }
             }
-
-            persistCurrentChat()
         }
     }
 }

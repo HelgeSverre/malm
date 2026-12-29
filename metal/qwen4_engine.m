@@ -3555,6 +3555,14 @@ uint32_t malm_qwen4_attach_dflash2(
             e->has_dflash2 = 1u;
             dflash2_reset_live(e);
             malm_hybrid_spec_init(&e->hybrid_spec, e->has_dflash2, e->has_mtp);
+            if (e->disk_cache) {
+                id<MTLBuffer> df_slabs[1] = { slab };
+                uint64_t df_fp = malm_compute_weight_content_digest(
+                    df_slabs, 1u, e->dflash_refs, MALM_DFLASH2_TOTAL_SLOTS,
+                    (uint64_t)slab.length, NULL, 0ULL, 0ULL
+                );
+                malm_disk_cache_set_dflash2_fingerprint(e->disk_cache, df_fp);
+            }
             return 1u;
         }
         e->has_dflash2 = 0u;
@@ -5652,12 +5660,28 @@ static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
         fprintf(stderr, "malm_qwen4: flush_pending_gdn_tape CB error: %s\n", cb.error.localizedDescription.UTF8String);
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
+        e->live_len = 0u;
+        e->live_img_sig = 0u;
+        sync_draft_history_reset(e);
     }
 }
 
 // ============================================================================
 // Public Entry Point 1: Single-Token Decode Step
 // ============================================================================
+
+static void invalidate_live_state_on_spec_error(MalmQwen4Engine *e, const int32_t engram_ckpt[2]) {
+    if (!e) return;
+    malm_engram_wait(e->engram);
+    malm_engram_restore_state(e->engram, engram_ckpt);
+    e->gdn_tape_pending = 0u;
+    e->mtp_ready = 0u;
+    e->live_len = 0u;
+    e->live_img_sig = 0u;
+    e->rope_pos_delta = 0;
+    sync_draft_history_reset(e);
+    if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+}
 
 static int engine_check_engram_io_error(MalmQwen4Engine *e) {
     if (!e || !e->engram) return 0;
@@ -5898,6 +5922,10 @@ static void run_trunk_batch_internal_ex(
         } else {
             malm_engram_wait(e->engram);
             e->ple_event.signaledValue = wait_val;
+        }
+        if (engine_check_engram_io_error(e)) {
+            malm_engram_wait(e->engram);
+            return;
         }
     }
 
@@ -6911,6 +6939,13 @@ uint32_t malm_qwen4_prefill_cached_ex(
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
+        // Drain any trailing async post-verify CB from the PREVIOUS request before inspecting live_len!
+        // If that trailing CB errored, discard the previous request's stale live GPU state cleanly so
+        // this new request restores from a clean RAM/NVMe slot or cold-prefills instead of failing.
+        if (flush_pending_post_cb(e)) {
+            reset_live_state(e);
+            e->last_error_code = MALM_ERR_NONE;
+        }
         uint32_t start_pos = 0u;
         set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, 0.0);
 
@@ -7118,11 +7153,17 @@ uint32_t malm_qwen4_prefill_multimodal(
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
-        flush_pending_gdn_tape(e);
-        if (e->last_cb_error) {
-            e->last_error_code = MALM_ERR_GPU_CB;
-            if (out_final_kv_len) *out_final_kv_len = 0u;
-            return 0xFFFFFFFFu;
+        // Drain any trailing async post-verify CB from the PREVIOUS request: if it errored,
+        // discard the stale live state cleanly so this new multimodal request can proceed safely.
+        if (flush_pending_post_cb(e)) {
+            reset_live_state(e);
+            e->last_error_code = MALM_ERR_NONE;
+        } else {
+            flush_pending_gdn_tape(e);
+            if (e->last_cb_error) {
+                reset_live_state(e);
+                e->last_error_code = MALM_ERR_NONE;
+            }
         }
         if (n_images == 0 || !img_urls_packed || !img_url_lens || !e->vision_handle) {
             if (out_final_kv_len) *out_final_kv_len = (uint32_t)n_tokens;
@@ -7196,7 +7237,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                 exp_len += 1u;
             }
         }
-        if (exp_len == 0u || exp_len > (uint64_t)e->max_ctx) {
+        if (exp_len == 0u || exp_len >= (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: multimodal prompt (%llu tokens) exceeds max_ctx=%u\n",
                     (unsigned long long)exp_len, e->max_ctx);
             e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
@@ -7464,6 +7505,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
                 if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+                malm_engram_wait(e->engram);
                 e->mrope_active        = 0u;
                 e->img_override_active = 0u;
                 e->live_len            = 0u;
@@ -7478,7 +7520,8 @@ uint32_t malm_qwen4_prefill_multimodal(
                 uint32_t skip = (pos < win_lo) ? (win_lo - pos) : 0u;
                 dflash2_commit_ctx_sync(e, skip, chunk - skip, pos + skip);
                 if (e->last_cb_error) {
-                    e->last_error_code     = MALM_ERR_GPU_CB;
+                    if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+                    malm_engram_wait(e->engram);
                     e->mrope_active        = 0u;
                     e->img_override_active = 0u;
                     e->live_len            = 0u;
@@ -7710,8 +7753,7 @@ uint32_t malm_qwen4_spec_step(
                 malm_engram_wait(e->engram);
                 malm_engram_restore_state(e->engram, engram_ckpt);
                 if (e->last_cb_error) {
-                    e->last_error_code = MALM_ERR_GPU_CB;
-                    e->gdn_tape_pending = 0u;
+                    invalidate_live_state_on_spec_error(e, engram_ckpt);
                     return 0u;
                 }
                 uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
@@ -7751,8 +7793,7 @@ uint32_t malm_qwen4_spec_step(
                 malm_engram_restore_state(e->engram, engram_ckpt);
                 e->mtp_ready = 0u;
                 if (e->last_cb_error) {
-                    e->last_error_code = MALM_ERR_GPU_CB;
-                    e->gdn_tape_pending = 0u;
+                    invalidate_live_state_on_spec_error(e, engram_ckpt);
                     return 0u;
                 }
                 uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
@@ -7812,11 +7853,7 @@ uint32_t malm_qwen4_spec_step(
                 [cb waitUntilCompleted];
                 uint32_t post_err = flush_pending_post_cb(e);
                 if (post_err || e->last_cb_error) {
-                    malm_engram_wait(e->engram);
-                    malm_engram_restore_state(e->engram, engram_ckpt);
-                    e->mtp_ready = 0u;
-                    e->gdn_tape_pending = 0u;
-                    e->last_error_code = MALM_ERR_GPU_CB;
+                    invalidate_live_state_on_spec_error(e, engram_ckpt);
                     return 0u;
                 }
                 if (cb.error) {
@@ -7890,10 +7927,7 @@ uint32_t malm_qwen4_spec_step(
             dflash2_flush_pending(e);
         }
         if (e->last_cb_error) {
-            malm_engram_wait(e->engram);
-            malm_engram_restore_state(e->engram, engram_ckpt);
-            e->gdn_tape_pending = 0u;
-            e->last_error_code = MALM_ERR_GPU_CB;
+            invalidate_live_state_on_spec_error(e, engram_ckpt);
             return 0u;
         }
 
@@ -7926,9 +7960,7 @@ uint32_t malm_qwen4_spec_step(
             run_trunk_batch_internal(e, tr.tokens, tr.N, pos, 2u, 1u, 0u);
             e->tree_verify_active = 0u;
             if (e->last_cb_error) {
-                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
-                e->gdn_tape_pending = 0u;
-                malm_engram_restore_state(e->engram, engram_ckpt);
+                invalidate_live_state_on_spec_error(e, engram_ckpt);
                 return 0u;
             }
             e->gdn_tape_pending = 0u;
@@ -8183,9 +8215,7 @@ uint32_t malm_qwen4_spec_step(
         uint32_t M = K + 1u;
         run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, engram_prefetched);
         if (e->last_cb_error) {
-            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
-            e->gdn_tape_pending = 0u;
-            malm_engram_restore_state(e->engram, engram_ckpt);
+            invalidate_live_state_on_spec_error(e, engram_ckpt);
             return 0u;
         }
         // Previous step's pending GDN tape was folded & committed into b_gdn_S during verify!

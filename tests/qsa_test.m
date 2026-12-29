@@ -2182,6 +2182,7 @@ static void test_sprint_s_prefix_disk_cache(void) {
     MalmDiskCache *dc = NULL;
     assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
     assert(dc != NULL);
+    malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF200001ULL);
 
     // Build synthetic 259-token (odd len % 4 == 3) Q8_0 + BF16 GDN + Indexer + DFlash2 snapshot
     const uint32_t len = 259u, cap = 512u;
@@ -2226,8 +2227,9 @@ static void test_sprint_s_prefix_disk_cache(void) {
     malm_disk_cache_free(dc);
     dc = NULL;
 
-    // Cold restart: re-open directory and verify bit-exact prefix load
+    // Cold restart: re-open directory and verify bit-exact prefix load with matching DFlash2 fingerprint
     assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
+    malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF200001ULL);
     uint32_t query[280];
     for (uint32_t i = 0u; i < len; ++i) query[i] = s.tokens[i];
     for (uint32_t i = len; i < 280u; ++i) query[i] = 99999u + i;
@@ -2248,6 +2250,68 @@ static void test_sprint_s_prefix_disk_cache(void) {
     assert(memcmp(loaded.idx_k_pool[10], s.idx_k_pool[10], (size_t)(len >> 2) * 256ULL) == 0);
     assert(memcmp(loaded.df_K_ring, s.df_K_ring, MALM_DC_DF_RING_BYTES) == 0);
     malm_prefix_snapshot_free(&loaded);
+
+    // Swapping DFlash2 drafter weights MUST drop stale df_K_ring/df_V_ring while keeping trunk KV!
+    malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF200002ULL);
+    memset(&loaded, 0, sizeof(loaded));
+    assert(malm_disk_cache_find_and_load_ex(dc, query, 280u, 279u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_OK);
+    assert(loaded.len == len && loaded.df_valid == 0u && loaded.df_ring_len == 0u);
+    assert(loaded.df_K_ring == NULL && loaded.df_V_ring == NULL);
+    malm_prefix_snapshot_free(&loaded);
+
+    // Ghost index eviction + fallback: save a shorter 128-token prefix, delete the 259-token file
+    // externally, and verify find_and_load_ex evicts the ghost entry and loads the 128-token entry!
+    s.len = 128u;
+    s.df_valid = 0u;
+    s.df_ring_len = 0u;
+    assert(malm_disk_cache_save(dc, &s) == MALM_DISK_CACHE_OK);
+    char del_path[512];
+    snprintf(del_path, sizeof(del_path), "%s/%s", tmpdir, m.filename);
+    assert(unlink(del_path) == 0);
+    memset(&loaded, 0, sizeof(loaded));
+    assert(malm_disk_cache_find_and_load_ex(dc, query, 280u, 279u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_OK);
+    assert(loaded.len == 128u);
+    malm_prefix_snapshot_free(&loaded);
+    s.len = len;
+
+    // Unsigned underflow check: sd->disk_size > total_file_size MUST fail validation as CORRUPT!
+    {
+        uint8_t bad_hdr_blk[MALM_DISK_CACHE_PAGE_SIZE];
+        memset(bad_hdr_blk, 0, sizeof(bad_hdr_blk));
+        MalmDiskCacheHeader bh;
+        memset(&bh, 0, sizeof(bh));
+        bh.magic             = MALM_DISK_CACHE_MAGIC;
+        bh.version           = MALM_DISK_CACHE_VERSION;
+        bh.header_size       = (uint32_t)sizeof(MalmDiskCacheHeader);
+        bh.model_fingerprint = compat.model_fingerprint;
+        bh.compat_hash       = dc->compat_hash;
+        bh.kv_q8             = compat.kv_q8;
+        bh.gdn_bf16          = compat.gdn_bf16;
+        bh.has_indexer       = compat.has_indexer;
+        bh.has_mtp           = compat.has_mtp;
+        bh.ctx_cap           = compat.ctx_cap;
+        bh.n_qsa_layers      = MALM_DISK_CACHE_MAX_QSA_LAYERS;
+        bh.n_gdn_layers      = MALM_DISK_CACHE_MAX_GDN_LAYERS;
+        bh.n_tokens          = 4u;
+        bh.cap               = 256u;
+        bh.n_sections        = 1u;
+        bh.tokens_offset     = (uint64_t)sizeof(MalmDiskCacheHeader);
+        bh.payload_offset    = MALM_DISK_CACHE_PAGE_SIZE;
+        bh.total_file_size   = MALM_DISK_CACHE_PAGE_SIZE * 2ULL;
+        bh.sections[0].section_id  = MALM_DC_SEC_GDN_S;
+        bh.sections[0].file_offset = MALM_DISK_CACHE_PAGE_SIZE;
+        bh.sections[0].raw_size    = 0xFFFFFFFFFFFFF000ULL;
+        bh.sections[0].disk_size   = 0xFFFFFFFFFFFFF000ULL;
+        uint32_t dummy_toks[4] = { 1u, 2u, 3u, 4u };
+        bh.token_hash = malm_xxh64(dummy_toks, sizeof(dummy_toks), 0x4D414C4D544F4B31ULL);
+        memcpy(bad_hdr_blk, &bh, sizeof(bh));
+        memcpy(bad_hdr_blk + bh.tokens_offset, dummy_toks, sizeof(dummy_toks));
+        uint64_t hck = malm_xxh64(bad_hdr_blk, MALM_DISK_CACHE_PAGE_SIZE, 0x4D414C4D48445231ULL);
+        memcpy(bad_hdr_blk + offsetof(MalmDiskCacheHeader, header_checksum), &hck, sizeof(hck));
+        assert(malm_dc_validate_header_block(
+            bad_hdr_blk, MALM_DISK_CACHE_PAGE_SIZE, bh.total_file_size, &dc->compat, dc->compat_hash
+        ) == MALM_DISK_CACHE_ERR_CORRUPT);
+    }
     malm_disk_cache_free(dc);
 
     // Compat mismatch check (FP16 / different model must reject Q8_0 v2 disk cache entry!)
@@ -3263,6 +3327,7 @@ static void test_telemetry_and_prefix_cache_clear(id<MTLDevice> dev) {
     MalmDiskCache *dc = NULL;
     assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
     assert(dc != NULL);
+    malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF200001ULL);
 
     // Build synthetic snapshot and save to disk cache
     uint32_t len = 128u;
@@ -5992,22 +6057,35 @@ static void test_kv_alloc_failure_recovery_and_odd_stride(id<MTLDevice> dev, id<
         assert(ae->df_ring_len == 0u);
         assert(ae->df_pend_count == 0u);
 
-        // 4d. Engram disk read failure MUST be caught by run_trunk_batch_internal_ex / engine_check_engram_io_error!
+        // 4d. Engram disk read failure inside malm_qwen4_spec_step linear verify MUST propagate
+        //     MALM_ERR_INVALID_STATE AND invalidate live_len + gdn_tape_pending + mtp_ready so
+        //     no subsequent request can reuse inconsistent GDN/KV state!
         char ebad[] = "/tmp/malm-engram-eng-err-XXXXXX";
         int efd = mkstemp(ebad);
         assert(efd >= 0);
         close(efd);
+        setenv("MALM_ENGRAM_THREADS", "0", 1); // synchronous inline so pread error fires immediately
         ae->engram = malm_engram_create(ebad, 0ULL, 1024ULL * 1024ULL);
+        unsetenv("MALM_ENGRAM_THREADS");
         assert(ae->engram != NULL);
-        ae->b_emb_ple = alloc_shared(dev, 2048ULL * sizeof(float));
+        ae->b_emb_ple = alloc_shared(dev, 8ULL * 2048ULL * sizeof(float));
+        ae->has_dflash2 = 0u;
+        ae->has_mtp = 1u;
+        ae->mtp_ready = 1u;
+        ae->gdn_tape_pending = 2u;
+        ae->live_len = 24u;
+        ae->sam_hits = 0u;
+        for (uint32_t i = 0u; i < 24u; ++i) ae->live_tokens[i] = 100u + (i % 10u);
+        malm_sam_rebuild(&ae->sam, ae->live_tokens, 24u);
         ae->last_cb_error = 0u;
         ae->last_error_code = MALM_ERR_NONE;
-        ae->engram_err_seen = malm_engram_io_errors(ae->engram);
-        malm_engram_fetch_async(ae->engram, 10u, (float *)ae->b_emb_ple.contents, NULL, NULL);
-        uint32_t vtoks[2] = { 10u, 11u };
-        run_trunk_batch_internal_ex(ae, vtoks, 2u, 0u, 0u, 0u, 1u, 0ULL, NULL, 0u, NULL);
-        assert(ae->last_cb_error == 1u);
-        assert(ae->last_error_code == MALM_ERR_INVALID_STATE);
+        uint32_t e_out[8] = {0};
+        assert(malm_qwen4_spec_step(ah, 100u + (24u % 10u), 24u, 4u, e_out, 8u) == 0u);
+        assert(ae->sam_hits == 1u); // proves SAM drafted and entered linear verify path
+        assert(malm_qwen4_last_error(ah) == MALM_ERR_INVALID_STATE);
+        assert(ae->gdn_tape_pending == 0u);
+        assert(ae->live_len == 0u);  // MUST NOT retain live_len after discarding gdn_tape_pending!
+        assert(ae->mtp_ready == 0u);
         malm_engram_destroy(ae->engram);
         ae->engram = NULL;
         unlink(ebad);
@@ -6055,6 +6133,9 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
             write_gguf_tensor_entry(f, nm);
         }
     }
+    long hdr_end = ftell(f);
+    assert(hdr_end > 0);
+    off_t tensor_data_off = ((off_t)hdr_end + 31) & ~(off_t)31;
     uint8_t pad[4096];
     memset(pad, 0, sizeof(pad));
     fwrite(pad, 1, sizeof(pad), f);
@@ -6125,36 +6206,43 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
         ae->vision_handle = 0ULL;
     }
 
-    // 0b. Replacing mmproj weight bytes (identical file size + layout) MUST change mmproj_fingerprint
-    //     and out_hash for the exact same image so stale multimodal prefixes are never reused!
+    // 0b. Replacing actual declared tensor payload bytes in mmproj (identical file size + layout)
+    //     MUST hot-reload the live MalmVisionEncoder (flushing stale LRU cache & updating out_hash)
+    //     AND match a freshly initialized encoder so stale multimodal prefixes are never reused!
     {
-        float *e1 = NULL, *e2 = NULL;
-        uint32_t nt1 = 0, ph1 = 0, pw1 = 0, nt2 = 0, ph2 = 0, pw2 = 0;
-        uint64_t h1 = 0ULL, h2 = 0ULL;
+        float *e1 = NULL, *e_live = NULL, *e2 = NULL;
+        uint32_t nt1 = 0, ph1 = 0, pw1 = 0, nt_l = 0, ph_l = 0, pw_l = 0, nt2 = 0, ph2 = 0, pw2 = 0;
+        uint64_t h1 = 0ULL, h_live = 0ULL, h2 = 0ULL;
         uint64_t fp1 = malm_vision_fingerprint(vh);
         assert(fp1 != 0ULL);
         assert(malm_vision_encode_url(vh, valid_png_uri, strlen(valid_png_uri), &e1, &nt1, &ph1, &pw1, &h1) == 1);
         free(e1);
 
-        // Flip 1 byte in the tensor payload region of tmpl without changing file size
+        // Flip 1 byte strictly inside the declared 256-byte tensor payload [tensor_data_off .. +256)
         int wfd = open(tmpl, O_RDWR);
         assert(wfd >= 0);
-        struct stat st;
-        assert(fstat(wfd, &st) == 0 && st.st_size > 256);
+        off_t flip_off = tensor_data_off + 16;
         uint8_t b = 0;
-        off_t flip_off = st.st_size - 64;
         assert(pread(wfd, &b, 1, flip_off) == 1);
         b ^= 0x5Au;
         assert(pwrite(wfd, &b, 1, flip_off) == 1);
         close(wfd);
 
+        // Live hot-reload on the EXISTING vh handle (even though valid_png_uri was in LRU cache!)
+        assert(malm_vision_encode_url(vh, valid_png_uri, strlen(valid_png_uri), &e_live, &nt_l, &ph_l, &pw_l, &h_live) == 1);
+        free(e_live);
+        uint64_t fp_live = malm_vision_fingerprint(vh);
+        assert(fp_live != 0ULL && fp_live != fp1);
+        assert(h_live != h1);
+
+        // Fresh handle MUST compute the exact same updated fingerprint and out_hash
         uint64_t vh2 = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, tmpl);
         assert(vh2 != 0ULL);
         uint64_t fp2 = malm_vision_fingerprint(vh2);
-        assert(fp2 != 0ULL && fp2 != fp1);
+        assert(fp2 == fp_live);
         assert(malm_vision_encode_url(vh2, valid_png_uri, strlen(valid_png_uri), &e2, &nt2, &ph2, &pw2, &h2) == 1);
         free(e2);
-        assert(h2 != h1);
+        assert(h2 == h_live);
         malm_vision_destroy(vh2);
     }
 
@@ -6203,6 +6291,24 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
     ) == 0xFFFFFFFFu);
     assert(out_kv == 0u);
     assert(malm_qwen4_last_error(mh) == MALM_ERR_INVALID_STATE);
+
+    // 4. Corrupt mmproj with duplicate tensor names MUST be rejected by malm_vision_create
+    {
+        char dup_tmpl[] = "/tmp/malm-mmproj-dup-XXXXXX";
+        int dfd = mkstemp(dup_tmpl);
+        assert(dfd >= 0);
+        FILE *df = fdopen(dfd, "wb");
+        assert(df != NULL);
+        write_u32_le(df, 0x46554747u);
+        write_u32_le(df, 3u);
+        write_u64_le(df, 334ULL);
+        write_u64_le(df, 0ULL);
+        for (int i = 0; i < 334; ++i) write_gguf_tensor_entry(df, "v.patch_embd.weight");
+        fwrite(pad, 1, sizeof(pad), df);
+        fclose(df);
+        assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, dup_tmpl) == 0ULL);
+        unlink(dup_tmpl);
+    }
 
     malm_vision_destroy(vh);
     me->vision_handle = 0ULL;

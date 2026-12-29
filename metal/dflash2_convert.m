@@ -167,11 +167,46 @@ static uint32_t df2_choose_ggml_type(NSString *name, NSString *srcDtype, const u
     return DF2_GGML_F32;
 }
 
-static uint64_t df2_payload_size(uint64_t n_elems, uint32_t ggml_type) {
-    if (ggml_type == DF2_GGML_F32 || ggml_type == DF2_GGML_I32) return n_elems * 4u;
-    if (ggml_type == DF2_GGML_Q8_0) return (n_elems / 32u) * 34u;
-    if (ggml_type == DF2_GGML_Q4_K) return (n_elems / 256u) * 144u;
+static uint64_t df2_dtype_elem_bytes(NSString *dtype) {
+    if ([dtype isEqualToString:@"BF16"] || [dtype isEqualToString:@"F16"]) return 2u;
+    if ([dtype isEqualToString:@"F32"]  || [dtype isEqualToString:@"I32"]) return 4u;
+    if ([dtype isEqualToString:@"I64"]) return 8u;
     return 0u;
+}
+
+static BOOL df2_parse_json_u64(id obj, uint64_t *outVal, BOOL allowZero) {
+    if (![obj isKindOfClass:[NSNumber class]]) return NO;
+    if (CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) return NO;
+    NSNumber *num = (NSNumber *)obj;
+    const char *t = num.objCType;
+    if (!t) return NO;
+    if (t[0] == 'f' || t[0] == 'd') {
+        double dv = num.doubleValue;
+        if (!isfinite(dv) || dv < 0.0 || dv > 9007199254740992.0 || floor(dv) != dv) {
+            return NO;
+        }
+    }
+    if ([num compare:@(0)] == NSOrderedAscending) return NO;
+    uint64_t v = num.unsignedLongLongValue;
+    if ([num compare:[NSNumber numberWithUnsignedLongLong:v]] != NSOrderedSame) return NO;
+    if (!allowZero && v == 0u) return NO;
+    *outVal = v;
+    return YES;
+}
+
+static BOOL df2_payload_size_checked(uint64_t n_elems, uint32_t ggml_type, uint64_t *outBytes) {
+    if (ggml_type == DF2_GGML_F32 || ggml_type == DF2_GGML_I32) {
+        return !__builtin_mul_overflow(n_elems, (uint64_t)4u, outBytes);
+    }
+    if (ggml_type == DF2_GGML_Q8_0) {
+        if ((n_elems % 32u) != 0u) return NO;
+        return !__builtin_mul_overflow(n_elems / 32u, (uint64_t)34u, outBytes);
+    }
+    if (ggml_type == DF2_GGML_Q4_K) {
+        if ((n_elems % 256u) != 0u) return NO;
+        return !__builtin_mul_overflow(n_elems / 256u, (uint64_t)144u, outBytes);
+    }
+    return NO;
 }
 
 // Encode one 32-float block to 34-byte Q8_0 (exact match to metal/kernels.metal)
@@ -414,11 +449,19 @@ int32_t malm_io_convert_dflash2(
         NSString *inDir = [[NSString alloc] initWithBytes:in_dir_bytes
                                                    length:(NSUInteger)in_dir_len
                                                  encoding:NSUTF8StringEncoding];
+        if (!inDir) {
+            fprintf(stderr, "malm convert-dflash2: invalid UTF-8 input directory\n");
+            return -1;
+        }
         NSString *outPath = nil;
         if (out_path_bytes && out_path_len > 0) {
             outPath = [[NSString alloc] initWithBytes:out_path_bytes
                                                length:(NSUInteger)out_path_len
                                              encoding:NSUTF8StringEncoding];
+            if (!outPath) {
+                fprintf(stderr, "malm convert-dflash2: invalid UTF-8 output path\n");
+                return -1;
+            }
         } else {
             outPath = [inDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
         }
@@ -446,7 +489,7 @@ int32_t malm_io_convert_dflash2(
             return -4;
         }
         struct stat stStat;
-        if (fstat(stFd, &stStat) != 0 || stStat.st_size < 16) {
+        if (fstat(stFd, &stStat) != 0 || !S_ISREG(stStat.st_mode) || stStat.st_size < 16) {
             close(stFd);
             fprintf(stderr, "malm convert-dflash2: invalid safetensors size\n");
             return -5;
@@ -461,7 +504,7 @@ int32_t malm_io_convert_dflash2(
 
         uint64_t hdrLen = 0;
         memcpy(&hdrLen, stMap, sizeof(hdrLen));
-        if (hdrLen == 0 || 8u + hdrLen > (uint64_t)stSize) {
+        if (hdrLen == 0u || hdrLen > (uint64_t)stSize - 8u) {
             munmap((void *)stMap, stSize);
             fprintf(stderr, "malm convert-dflash2: corrupt safetensors header\n");
             return -7;
@@ -478,8 +521,19 @@ int32_t malm_io_convert_dflash2(
         }
 
         NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:stHeader.count];
-        for (NSString *k in stHeader) {
-            if (![k isEqualToString:@"__metadata__"]) [names addObject:k];
+        for (id k in stHeader) {
+            if (![k isKindOfClass:[NSString class]]) {
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: non-string key in safetensors header\n");
+                return -8;
+            }
+            NSString *ks = (NSString *)k;
+            if (![ks isEqualToString:@"__metadata__"]) [names addObject:ks];
+        }
+        if (names.count == 0) {
+            munmap((void *)stMap, stSize);
+            fprintf(stderr, "malm convert-dflash2: no tensors in safetensors header\n");
+            return -8;
         }
         [names sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
             int c = strcmp(a.UTF8String, b.UTF8String);
@@ -496,53 +550,143 @@ int32_t malm_io_convert_dflash2(
         uint64_t curOff = 0u;
         for (NSUInteger i = 0; i < nTensors; i++) {
             NSString *name = names[i];
-            NSDictionary *entry = stHeader[name];
-            NSString *dtype = entry[@"dtype"];
-            NSArray<NSNumber *> *shapeArr = entry[@"shape"];
-            NSArray<NSNumber *> *offArr   = entry[@"data_offsets"];
-            if (![dtype isKindOfClass:[NSString class]] ||
-                ![shapeArr isKindOfClass:[NSArray class]] ||
-                ![offArr isKindOfClass:[NSArray class]] ||
-                shapeArr.count == 0 || shapeArr.count > 4 || offArr.count != 2) {
+            id rawEntry = stHeader[name];
+            if (![rawEntry isKindOfClass:[NSDictionary class]]) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: malformed tensor entry for %s\n", name.UTF8String);
+                return -10;
+            }
+            NSDictionary *entry = (NSDictionary *)rawEntry;
+            id rawDtype = entry[@"dtype"];
+            id rawShape = entry[@"shape"];
+            id rawOff   = entry[@"data_offsets"];
+            if (![rawDtype isKindOfClass:[NSString class]] ||
+                ![rawShape isKindOfClass:[NSArray class]] ||
+                ![rawOff isKindOfClass:[NSArray class]]) {
                 free(plan);
                 munmap((void *)stMap, stSize);
                 fprintf(stderr, "malm convert-dflash2: malformed tensor metadata for %s\n", name.UTF8String);
                 return -10;
             }
+            NSString *dtype = (NSString *)rawDtype;
+            NSArray *shapeArr = (NSArray *)rawShape;
+            NSArray *offArr = (NSArray *)rawOff;
+            if (shapeArr.count == 0 || shapeArr.count > 4 || offArr.count != 2) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: invalid tensor shape/offsets count for %s\n", name.UTF8String);
+                return -10;
+            }
+
+            uint64_t srcElemBytes = df2_dtype_elem_bytes(dtype);
+            if (srcElemBytes == 0u) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: unsupported dtype %s for %s\n",
+                        dtype.UTF8String, name.UTF8String);
+                return -10;
+            }
+
             Df2PlanItem *it = &plan[i];
             it->name = name;
             it->srcDtype = dtype;
             it->ndim = (uint32_t)shapeArr.count;
+
+            uint64_t srcElems = 1u;
             for (uint32_t d = 0; d < it->ndim; d++) {
-                it->srcShape[d] = [shapeArr[d] unsignedLongLongValue];
-                it->shape[d] = it->srcShape[d];
-            }
-            it->isCodebook = df2_is_codebook(name);
-            if (it->isCodebook) {
-                if (it->ndim != 2u ||
-                    DF2_NARROW_SPEC_START + DF2_NARROW_SPEC_COUNT > it->srcShape[0]) {
+                uint64_t dim = 0u;
+                if (!df2_parse_json_u64(shapeArr[d], &dim, NO)) {
                     free(plan);
                     munmap((void *)stMap, stSize);
-                    fprintf(stderr, "malm convert-dflash2: unexpected codebook shape for %s\n", name.UTF8String);
+                    fprintf(stderr, "malm convert-dflash2: invalid shape dim for %s\n", name.UTF8String);
+                    return -10;
+                }
+                it->srcShape[d] = dim;
+                it->shape[d] = dim;
+                if (__builtin_mul_overflow(srcElems, dim, &srcElems)) {
+                    free(plan);
+                    munmap((void *)stMap, stSize);
+                    fprintf(stderr, "malm convert-dflash2: source element count overflow for %s\n", name.UTF8String);
+                    return -10;
+                }
+            }
+
+            uint64_t srcBytes = 0u;
+            if (__builtin_mul_overflow(srcElems, srcElemBytes, &srcBytes)) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: source byte size overflow for %s\n", name.UTF8String);
+                return -10;
+            }
+
+            if (!df2_parse_json_u64(offArr[0], &it->srcOff0, YES) ||
+                !df2_parse_json_u64(offArr[1], &it->srcOff1, YES)) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: invalid data_offsets for %s\n", name.UTF8String);
+                return -12;
+            }
+            if (it->srcOff0 > it->srcOff1 ||
+                it->srcOff1 > (uint64_t)stSize - dataBase ||
+                (it->srcOff1 - it->srcOff0) != srcBytes) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: out-of-range or mismatched tensor offset for %s\n",
+                        name.UTF8String);
+                return -12;
+            }
+
+            it->isCodebook = df2_is_codebook(name);
+            if (it->isCodebook) {
+                BOOL isFloatDtype = [dtype isEqualToString:@"BF16"] ||
+                                    [dtype isEqualToString:@"F16"] ||
+                                    [dtype isEqualToString:@"F32"];
+                if (!isFloatDtype ||
+                    it->ndim != 2u ||
+                    it->srcShape[0] < (uint64_t)(DF2_NARROW_SPEC_START + DF2_NARROW_SPEC_COUNT) ||
+                    it->srcShape[1] == 0u) {
+                    free(plan);
+                    munmap((void *)stMap, stSize);
+                    fprintf(stderr, "malm convert-dflash2: unexpected codebook shape/dtype for %s\n", name.UTF8String);
                     return -11;
                 }
                 it->shape[0] = (uint64_t)(DF2_NARROW_BASE_VOCAB + DF2_NARROW_SPEC_COUNT);
             }
+
             uint64_t ne = 1u;
-            for (uint32_t d = 0; d < it->ndim; d++) ne *= it->shape[d];
+            for (uint32_t d = 0; d < it->ndim; d++) {
+                if (__builtin_mul_overflow(ne, it->shape[d], &ne)) {
+                    free(plan);
+                    munmap((void *)stMap, stSize);
+                    fprintf(stderr, "malm convert-dflash2: target element count overflow for %s\n", name.UTF8String);
+                    return -10;
+                }
+            }
             it->nElems = ne;
             it->ggmlType = df2_choose_ggml_type(name, dtype, it->shape, it->ndim);
-            it->byteLen = df2_payload_size(ne, it->ggmlType);
-            curOff = df2_align_up(curOff, DF2_GGUF_ALIGN);
-            it->dstOffset = curOff;
-            curOff += it->byteLen;
-            it->srcOff0 = [offArr[0] unsignedLongLongValue];
-            it->srcOff1 = [offArr[1] unsignedLongLongValue];
-            if (dataBase + it->srcOff1 > (uint64_t)stSize || it->srcOff1 < it->srcOff0) {
+
+            uint64_t workBytes = 0u;
+            if (__builtin_mul_overflow(ne, (uint64_t)sizeof(float), &workBytes) ||
+                !df2_payload_size_checked(ne, it->ggmlType, &it->byteLen)) {
                 free(plan);
                 munmap((void *)stMap, stSize);
-                fprintf(stderr, "malm convert-dflash2: out-of-range tensor offset for %s\n", name.UTF8String);
-                return -12;
+                fprintf(stderr, "malm convert-dflash2: target byte size overflow for %s\n", name.UTF8String);
+                return -10;
+            }
+            if (curOff > UINT64_MAX - (DF2_GGUF_ALIGN - 1u)) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: output offset overflow for %s\n", name.UTF8String);
+                return -10;
+            }
+            curOff = df2_align_up(curOff, DF2_GGUF_ALIGN);
+            it->dstOffset = curOff;
+            if (__builtin_add_overflow(curOff, it->byteLen, &curOff)) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: output byte size overflow for %s\n", name.UTF8String);
+                return -10;
             }
         }
 
@@ -560,9 +704,19 @@ int32_t malm_io_convert_dflash2(
         if ([dfl[@"target_layer_ids"] isKindOfClass:[NSArray class]]) {
             NSArray *arr = dfl[@"target_layer_ids"];
             if (arr.count > 0 && arr.count <= 16) {
-                nTargetIds = (uint64_t)arr.count;
+                uint32_t tmpIds[16];
+                BOOL allValid = YES;
                 for (NSUInteger k = 0; k < arr.count; k++) {
-                    targetIds[k] = [arr[k] unsignedIntValue];
+                    uint64_t tid = 0u;
+                    if (!df2_parse_json_u64(arr[k], &tid, YES) || tid > UINT32_MAX) {
+                        allValid = NO;
+                        break;
+                    }
+                    tmpIds[k] = (uint32_t)tid;
+                }
+                if (allValid) {
+                    nTargetIds = (uint64_t)arr.count;
+                    memcpy(targetIds, tmpIds, (size_t)nTargetIds * sizeof(uint32_t));
                 }
             }
         }
@@ -629,7 +783,7 @@ int32_t malm_io_convert_dflash2(
                                                        attributes:nil
                                                             error:nil];
         }
-        NSString *tmpPath = [outPath stringByAppendingString:@".tmp"];
+        NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", outPath, (int)getpid()];
         int outFd = open(tmpPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (outFd < 0) {
             free(plan);
@@ -663,8 +817,11 @@ int32_t malm_io_convert_dflash2(
                 int32_t *outI32 = (int32_t *)malloc((size_t)(nElems * 4u));
                 if (!outI32) { ok = NO; break; }
                 if ([it->srcDtype isEqualToString:@"I64"]) {
-                    const int64_t *s64 = (const int64_t *)srcRaw;
-                    for (uint64_t k = 0; k < nElems; k++) outI32[k] = (int32_t)s64[k];
+                    for (uint64_t k = 0; k < nElems; k++) {
+                        int64_t v = 0;
+                        memcpy(&v, srcRaw + k * sizeof(int64_t), sizeof(v));
+                        outI32[k] = (int32_t)v;
+                    }
                 } else {
                     memcpy(outI32, srcRaw, (size_t)(nElems * 4u));
                 }
@@ -695,38 +852,53 @@ int32_t malm_io_convert_dflash2(
                 uint64_t specStart = DF2_NARROW_SPEC_START;
                 uint64_t specRows = DF2_NARROW_SPEC_COUNT;
                 if (isBF16) {
-                    const uint16_t *s16 = (const uint16_t *)srcRaw;
-                    for (uint64_t k = 0; k < baseRows * cols; k++) {
-                        fbuf[k] = df2_bf16_bits_to_f32(s16[k]);
+                    uint64_t baseCount = baseRows * cols;
+                    uint64_t specCount = specRows * cols;
+                    for (uint64_t k = 0; k < baseCount; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcRaw + k * sizeof(uint16_t), sizeof(bits));
+                        fbuf[k] = df2_bf16_bits_to_f32(bits);
                     }
-                    const uint16_t *s16_spec = s16 + specStart * cols;
-                    float *dstSpec = fbuf + baseRows * cols;
-                    for (uint64_t k = 0; k < specRows * cols; k++) {
-                        dstSpec[k] = df2_bf16_bits_to_f32(s16_spec[k]);
+                    const uint8_t *srcSpec = srcRaw + (specStart * cols) * sizeof(uint16_t);
+                    float *dstSpec = fbuf + baseCount;
+                    for (uint64_t k = 0; k < specCount; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcSpec + k * sizeof(uint16_t), sizeof(bits));
+                        dstSpec[k] = df2_bf16_bits_to_f32(bits);
                     }
                 } else if (isF16) {
-                    const uint16_t *s16 = (const uint16_t *)srcRaw;
-                    for (uint64_t k = 0; k < baseRows * cols; k++) {
-                        fbuf[k] = df2_f16_bits_to_f32(s16[k]);
+                    uint64_t baseCount = baseRows * cols;
+                    uint64_t specCount = specRows * cols;
+                    for (uint64_t k = 0; k < baseCount; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcRaw + k * sizeof(uint16_t), sizeof(bits));
+                        fbuf[k] = df2_f16_bits_to_f32(bits);
                     }
-                    const uint16_t *s16_spec = s16 + specStart * cols;
-                    float *dstSpec = fbuf + baseRows * cols;
-                    for (uint64_t k = 0; k < specRows * cols; k++) {
-                        dstSpec[k] = df2_f16_bits_to_f32(s16_spec[k]);
+                    const uint8_t *srcSpec = srcRaw + (specStart * cols) * sizeof(uint16_t);
+                    float *dstSpec = fbuf + baseCount;
+                    for (uint64_t k = 0; k < specCount; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcSpec + k * sizeof(uint16_t), sizeof(bits));
+                        dstSpec[k] = df2_f16_bits_to_f32(bits);
                     }
                 } else {
-                    const float *sf = (const float *)srcRaw;
-                    memcpy(fbuf, sf, (size_t)(baseRows * cols * sizeof(float)));
-                    memcpy(fbuf + baseRows * cols, sf + specStart * cols,
+                    memcpy(fbuf, srcRaw, (size_t)(baseRows * cols * sizeof(float)));
+                    memcpy(fbuf + baseRows * cols, srcRaw + (specStart * cols) * sizeof(float),
                            (size_t)(specRows * cols * sizeof(float)));
                 }
             } else {
                 if (isBF16) {
-                    const uint16_t *s16 = (const uint16_t *)srcRaw;
-                    for (uint64_t k = 0; k < nElems; k++) fbuf[k] = df2_bf16_bits_to_f32(s16[k]);
+                    for (uint64_t k = 0; k < nElems; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcRaw + k * sizeof(uint16_t), sizeof(bits));
+                        fbuf[k] = df2_bf16_bits_to_f32(bits);
+                    }
                 } else if (isF16) {
-                    const uint16_t *s16 = (const uint16_t *)srcRaw;
-                    for (uint64_t k = 0; k < nElems; k++) fbuf[k] = df2_f16_bits_to_f32(s16[k]);
+                    for (uint64_t k = 0; k < nElems; k++) {
+                        uint16_t bits = 0;
+                        memcpy(&bits, srcRaw + k * sizeof(uint16_t), sizeof(bits));
+                        fbuf[k] = df2_f16_bits_to_f32(bits);
+                    }
                 } else {
                     memcpy(fbuf, srcRaw, (size_t)(nElems * sizeof(float)));
                 }
@@ -794,7 +966,17 @@ int32_t malm_io_convert_dflash2(
             free(fbuf);
         }
 
-        close(outFd);
+        if (ok && fsync(outFd) != 0) {
+            fprintf(stderr, "malm convert-dflash2: fsync failed for %s: %s\n",
+                    tmpPath.UTF8String, strerror(errno));
+            ok = NO;
+        }
+        int closeRc = close(outFd);
+        if (ok && closeRc != 0) {
+            fprintf(stderr, "malm convert-dflash2: close failed for %s: %s\n",
+                    tmpPath.UTF8String, strerror(errno));
+            ok = NO;
+        }
         free(plan);
         munmap((void *)stMap, stSize);
 
@@ -891,14 +1073,109 @@ static uint64_t df2_available_bytes(NSString *path) {
     return (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
 }
 
-static BOOL df2_nonempty_file(NSString *path) {
+typedef enum {
+    DF2_FILE_ANY = 0,
+    DF2_FILE_GGUF,
+    DF2_FILE_SAFETENSORS,
+} Df2FileKind;
+
+static Df2FileKind df2_file_kind_for_path(NSString *path) {
+    NSString *lower = path.lowercaseString;
+    if ([lower hasSuffix:@".gguf"]) return DF2_FILE_GGUF;
+    if ([lower hasSuffix:@".safetensors"]) return DF2_FILE_SAFETENSORS;
+    return DF2_FILE_ANY;
+}
+
+static BOOL df2_read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (n == 0) return NO;
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return YES;
+}
+
+static BOOL df2_valid_file_as(NSString *path, Df2FileKind kind) {
+    int fd = open(path.UTF8String, O_RDONLY);
+    if (fd < 0) return NO;
     struct stat st;
-    return (stat(path.UTF8String, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return NO;
+    }
+    BOOL ok = YES;
+    if (kind == DF2_FILE_GGUF) {
+        if (st.st_size < 24) {
+            ok = NO;
+        } else {
+            uint8_t hdr[4];
+            ok = df2_read_exact(fd, hdr, sizeof(hdr));
+            if (ok) {
+                uint32_t magic = 0;
+                memcpy(&magic, hdr, sizeof(magic));
+                ok = (magic == DF2_GGUF_MAGIC);
+            }
+        }
+    } else if (kind == DF2_FILE_SAFETENSORS) {
+        if (st.st_size < 16) {
+            ok = NO;
+        } else {
+            uint8_t hdr[9];
+            ok = df2_read_exact(fd, hdr, sizeof(hdr));
+            if (ok) {
+                uint64_t hdrLen = 0;
+                memcpy(&hdrLen, hdr, sizeof(hdrLen));
+                ok = (hdrLen > 0u && hdrLen <= (uint64_t)st.st_size - 8u && hdr[8] == '{');
+            }
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static BOOL df2_valid_file(NSString *path) {
+    return df2_valid_file_as(path, df2_file_kind_for_path(path));
+}
+
+static BOOL df2_file_exists(NSString *path) {
+    struct stat st;
+    return (stat(path.UTF8String, &st) == 0 && S_ISREG(st.st_mode));
+}
+
+static BOOL df2_touch_marker(NSString *path) {
+    int fd = open(path.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return NO;
+    BOOL ok = df2_write_all(fd, "1\n", 2);
+    if (close(fd) != 0) ok = NO;
+    return ok;
+}
+
+static NSMutableArray<NSString *> *df2_build_curl_args(NSString *url, NSString *partPath, BOOL allowResume) {
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"-fL"];
+    if (allowResume) {
+        [args addObjectsFromArray:@[@"-C", @"-"]];
+    }
+    [args addObjectsFromArray:@[@"--retry", @"3", @"--retry-delay", @"2", @"--progress-bar"]];
+    NSString *hfToken = NSProcessInfo.processInfo.environment[@"HF_TOKEN"];
+    if (hfToken.length > 0) {
+        [args addObject:@"-H"];
+        [args addObject:[NSString stringWithFormat:@"Authorization: Bearer %@", hfToken]];
+    }
+    [args addObjectsFromArray:@[@"-o", partPath, url]];
+    return args;
 }
 
 static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
     NSString *destPath = [destDir stringByAppendingPathComponent:relPath];
-    if (df2_nonempty_file(destPath)) {
+    Df2FileKind kind = df2_file_kind_for_path(destPath);
+    if (df2_valid_file_as(destPath, kind)) {
         printf("malm fetch: already present %s\n", destPath.UTF8String);
         fflush(stdout);
         return 0;
@@ -913,20 +1190,26 @@ static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
     printf("malm fetch: downloading %s -> %s\n", relPath.UTF8String, destPath.UTF8String);
     fflush(stdout);
 
-    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
-        @"-fL", @"-C", @"-", @"--retry", @"3", @"--retry-delay", @"2", @"--progress-bar"
-    ]];
-    NSString *hfToken = NSProcessInfo.processInfo.environment[@"HF_TOKEN"];
-    if (hfToken.length > 0) {
-        [args addObject:@"-H"];
-        [args addObject:[NSString stringWithFormat:@"Authorization: Bearer %@", hfToken]];
+    struct stat partSt;
+    BOOL partExistedBefore = (lstat(partPath.UTF8String, &partSt) == 0);
+    int rc = df2_run_tool(@"/usr/bin/curl", df2_build_curl_args(url, partPath, YES));
+    if ((rc == 22 || rc == 33) &&
+        (partExistedBefore || (stat(partPath.UTF8String, &partSt) == 0 && partSt.st_size > 0))) {
+        fprintf(stderr,
+                "malm fetch: curl range/resume error (%d) with %s; removing partial file and retrying from byte 0\n",
+                rc, partPath.UTF8String);
+        unlink(partPath.UTF8String);
+        rc = df2_run_tool(@"/usr/bin/curl", df2_build_curl_args(url, partPath, NO));
     }
-    [args addObjectsFromArray:@[@"-o", partPath, url]];
-
-    int rc = df2_run_tool(@"/usr/bin/curl", args);
     if (rc != 0) {
         fprintf(stderr, "malm fetch: curl failed (%d) for %s\n", rc, url.UTF8String);
         return rc;
+    }
+    if (!df2_valid_file_as(partPath, kind)) {
+        fprintf(stderr, "malm fetch: downloaded file %s failed header validation; removing corrupt file\n",
+                partPath.UTF8String);
+        unlink(partPath.UTF8String);
+        return -22;
     }
     if (rename(partPath.UTF8String, destPath.UTF8String) != 0) {
         fprintf(stderr, "malm fetch: rename failed for %s: %s\n", destPath.UTF8String, strerror(errno));
@@ -956,13 +1239,26 @@ int32_t malm_io_fetch_models(
             destRoot = [[NSString alloc] initWithBytes:dest_dir_bytes
                                                 length:(NSUInteger)dest_dir_len
                                               encoding:NSUTF8StringEncoding];
+            if (!destRoot) {
+                fprintf(stderr, "malm fetch: invalid UTF-8 destination directory\n");
+                return -20;
+            }
         } else {
             destRoot = [NSHomeDirectory() stringByAppendingPathComponent:
                         @"Library/Application Support/Malm/models"];
         }
-        NSString *quant = (quant_bytes && quant_len > 0)
-            ? [[NSString alloc] initWithBytes:quant_bytes length:(NSUInteger)quant_len encoding:NSUTF8StringEncoding]
-            : @"UD-IQ4_XS";
+        NSString *quant = nil;
+        if (quant_bytes && quant_len > 0) {
+            quant = [[NSString alloc] initWithBytes:quant_bytes
+                                             length:(NSUInteger)quant_len
+                                           encoding:NSUTF8StringEncoding];
+            if (!quant) {
+                fprintf(stderr, "malm fetch: invalid UTF-8 quant name\n");
+                return -21;
+            }
+        } else {
+            quant = @"UD-IQ4_XS";
+        }
 
         // Malm's fused Metal 3.1 kernels & auto-discovery are specialized for UD-IQ4_XS.
         // Reject unsupported quant names up front rather than downloading 20+ GB that cannot be served.
@@ -973,10 +1269,11 @@ int32_t malm_io_fetch_models(
             return -21;
         }
 
-        NSString *modelDir  = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B"];
-        NSString *dflashDir = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B-DFlash2"];
-        NSString *dflashOut = [dflashDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
-        NSString *dflashSt  = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
+        NSString *modelDir       = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B"];
+        NSString *dflashDir      = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B-DFlash2"];
+        NSString *dflashOut      = [dflashDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
+        NSString *dflashSt       = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
+        NSString *dflashStMarker = [dflashDir stringByAppendingPathComponent:@".malm-fetch-temp-safetensors"];
 
         // Default to built-in macOS curl (zero duplicate ~/.cache/huggingface/xet bloat,
         // half the CPU, atomic .part resume). Opt into `hf` via MALM_FETCH_BACKEND=hf
@@ -1003,13 +1300,13 @@ int32_t malm_io_fetch_models(
                             @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"];
             NSString *s2 = [modelDir stringByAppendingPathComponent:
                             @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"];
-            if (!df2_nonempty_file(s1)) needBytes += 20500000000ull;
-            if (!df2_nonempty_file(s2)) needBytes += 11500000000ull;
+            if (!df2_valid_file(s1)) needBytes += 20500000000ull;
+            if (!df2_valid_file(s2)) needBytes += 11500000000ull;
         }
-        if (!noVision && !df2_nonempty_file([modelDir stringByAppendingPathComponent:@"mmproj-F16.gguf"])) {
+        if (!noVision && !df2_valid_file([modelDir stringByAppendingPathComponent:@"mmproj-F16.gguf"])) {
             needBytes += 900000000ull;
         }
-        if (!noDflash && !df2_nonempty_file(dflashOut)) {
+        if (!noDflash && !df2_valid_file(dflashOut)) {
             needBytes += 1050000000ull; // 790 MB safetensors + 202 MB GGUF peak during conversion
         }
         uint64_t availBytes = df2_available_bytes(destRoot);
@@ -1022,13 +1319,15 @@ int32_t malm_io_fetch_models(
             printf("  [1] unsloth/Qwen4-35B-A3B-GGUF (%s/*.gguf%s) -> %s\n",
                    quant.UTF8String, noVision ? "" : ", mmproj-F16.gguf", modelDir.UTF8String);
             if (!noDflash) {
-                if (df2_nonempty_file(dflashOut)) {
+                if (df2_valid_file(dflashOut)) {
                     printf("  [2] DFlash2 already present at %s (would skip)\n", dflashOut.UTF8String);
                 } else {
-                    BOOL stExists = df2_nonempty_file(dflashSt);
+                    BOOL stValid = df2_valid_file(dflashSt);
+                    BOOL markerExists = df2_file_exists(dflashStMarker);
+                    BOOL ownedByFetch = (!stValid || markerExists);
                     printf("  [2] incoai/Qwen4-35B-A3B-DFlash2 -> native Q4_K/Q8_0 GGUF at %s%s\n",
                            dflashOut.UTF8String,
-                           (keepSafetensors || stExists)
+                           (keepSafetensors || !ownedByFetch)
                                ? " (preserves model.safetensors)"
                                : " (cleans up downloaded model.safetensors after convert)");
                 }
@@ -1078,46 +1377,58 @@ int32_t malm_io_fetch_models(
 
         // 2. Download & natively convert DFlash2 (unless --no-dflash or already converted)
         if (!noDflash) {
-            if (df2_nonempty_file(dflashOut)) {
+            if (df2_valid_file(dflashOut)) {
                 printf("malm fetch: DFlash2 already present (%s)\n", dflashOut.UTF8String);
                 fflush(stdout);
             } else {
                 [fm createDirectoryAtPath:dflashDir withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *cfgPath = [dflashDir stringByAppendingPathComponent:@"config.json"];
-                NSString *stPath  = dflashSt;
-                BOOL cfgExistedBefore = df2_nonempty_file(cfgPath);
-                BOOL stExistedBefore  = df2_nonempty_file(stPath);
-                BOOL downloadedSt     = NO;
-                if (!cfgExistedBefore || !stExistedBefore) {
+                NSString *cfgPath      = [dflashDir stringByAppendingPathComponent:@"config.json"];
+                NSString *stPath       = dflashSt;
+                NSString *stMarkerPath = dflashStMarker;
+                BOOL cfgValidBefore    = df2_valid_file(cfgPath);
+                BOOL stValidBefore     = df2_valid_file(stPath);
+                BOOL markerExisted     = df2_file_exists(stMarkerPath);
+                BOOL ownedByFetch      = (!stValidBefore || markerExisted);
+
+                if (!cfgValidBefore || !stValidBefore) {
                     if (hfExe) {
+                        if (!stValidBefore && !df2_touch_marker(stMarkerPath)) {
+                            fprintf(stderr, "malm fetch: warning: cannot create temp marker %s: %s\n",
+                                    stMarkerPath.UTF8String, strerror(errno));
+                        }
                         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
                             @"download", @"incoai/Qwen4-35B-A3B-DFlash2"
                         ]];
-                        if (!cfgExistedBefore) [args addObjectsFromArray:@[@"--include", @"config.json"]];
-                        if (!stExistedBefore)  [args addObjectsFromArray:@[@"--include", @"model.safetensors"]];
+                        if (!cfgValidBefore) [args addObjectsFromArray:@[@"--include", @"config.json"]];
+                        if (!stValidBefore)  [args addObjectsFromArray:@[@"--include", @"model.safetensors"]];
                         [args addObjectsFromArray:@[@"--local-dir", dflashDir]];
                         int rc = df2_run_tool_env(hfExe, args, hfNoXetEnv);
                         if (rc != 0) return rc;
-                        if (!stExistedBefore && df2_nonempty_file(stPath)) downloadedSt = YES;
                     } else if (hfCliExe) {
+                        if (!stValidBefore && !df2_touch_marker(stMarkerPath)) {
+                            fprintf(stderr, "malm fetch: warning: cannot create temp marker %s: %s\n",
+                                    stMarkerPath.UTF8String, strerror(errno));
+                        }
                         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
                             @"download", @"incoai/Qwen4-35B-A3B-DFlash2", @"--include"
                         ]];
-                        if (!cfgExistedBefore) [args addObject:@"config.json"];
-                        if (!stExistedBefore)  [args addObject:@"model.safetensors"];
+                        if (!cfgValidBefore) [args addObject:@"config.json"];
+                        if (!stValidBefore)  [args addObject:@"model.safetensors"];
                         [args addObjectsFromArray:@[@"--local-dir", dflashDir]];
                         int rc = df2_run_tool_env(hfCliExe, args, hfNoXetEnv);
                         if (rc != 0) return rc;
-                        if (!stExistedBefore && df2_nonempty_file(stPath)) downloadedSt = YES;
                     } else {
-                        if (!cfgExistedBefore) {
+                        if (!cfgValidBefore) {
                             int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"config.json", dflashDir);
                             if (rc != 0) return rc;
                         }
-                        if (!stExistedBefore) {
+                        if (!stValidBefore) {
+                            if (!df2_touch_marker(stMarkerPath)) {
+                                fprintf(stderr, "malm fetch: warning: cannot create temp marker %s: %s\n",
+                                        stMarkerPath.UTF8String, strerror(errno));
+                            }
                             int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"model.safetensors", dflashDir);
                             if (rc != 0) return rc;
-                            downloadedSt = YES;
                         }
                     }
                 }
@@ -1129,12 +1440,17 @@ int32_t malm_io_fetch_models(
                     0u
                 );
                 if (cv != 0) return cv;
-                if (downloadedSt && !keepSafetensors) {
-                    unlink(stPath.UTF8String);
-                    printf("malm fetch: removed temporary %s (pass --keep-safetensors to retain)\n",
-                           stPath.UTF8String);
-                    fflush(stdout);
-                } else if (stExistedBefore && !keepSafetensors) {
+                if (ownedByFetch) {
+                    if (!keepSafetensors) {
+                        unlink(stPath.UTF8String);
+                        unlink(stMarkerPath.UTF8String);
+                        printf("malm fetch: removed temporary %s (pass --keep-safetensors to retain)\n",
+                               stPath.UTF8String);
+                        fflush(stdout);
+                    } else {
+                        unlink(stMarkerPath.UTF8String);
+                    }
+                } else if (!keepSafetensors) {
                     printf("malm fetch: kept pre-existing %s\n", stPath.UTF8String);
                     fflush(stdout);
                 }

@@ -217,8 +217,8 @@ test "qwen4 anti-injection prevents special tokens inside user text and prompt t
     let tools: Vec<str> = [
         r#"{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}}"#,
     ]
-    let (ids1, sys_len1, hints1) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high")
-    let (ids2, sys_len2, hints2) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high")
+    let (ids1, sys_len1, hints1) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high", false)
+    let (ids2, sys_len2, hints2) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high", false)
     assert sys_len1 > 0u32 && sys_len1.to_u64() < ids1.len()
     assert sys_len1 == sys_len2
     assert ids1.len() == ids2.len()
@@ -874,26 +874,47 @@ test "fetch and convert-dflash2 CLI flag parsing" {
     assert f3 == 0u32
 }
 
-test "residency request parsing and clamping" {
+test "residency request parsing, clamping, and strict validation" {
     let b1: [u8] = r#"{"resident":false}"#
-    let (u1, i1) = parse_residency_request_bytes(b1)
+    let (u1, i1) = parse_residency_request_bytes(b1) catch { std.json.Bad => { assert false; return } }
     assert u1
     assert i1 is .None
 
     let b2: [u8] = r#"{"idle_unpin_sec":60}"#
-    let (u2, i2) = parse_residency_request_bytes(b2)
+    let (u2, i2) = parse_residency_request_bytes(b2) catch { std.json.Bad => { assert false; return } }
     assert !u2
     assert i2 is .Some(60u64)
 
     let b3: [u8] = r#"{"resident":false,"idle_unpin_sec":999999}"#
-    let (u3, i3) = parse_residency_request_bytes(b3)
+    let (u3, i3) = parse_residency_request_bytes(b3) catch { std.json.Bad => { assert false; return } }
     assert u3
     assert i3 is .Some(86400u64)
 
     let b4: [u8] = r#"{"idle_unpin_sec":0}"#
-    let (u4, i4) = parse_residency_request_bytes(b4)
+    let (u4, i4) = parse_residency_request_bytes(b4) catch { std.json.Bad => { assert false; return } }
     assert !u4
     assert i4 is .Some(0u64)
+
+    let bad_inputs: Vec<str> = [
+        "{bad json",
+        r#"{"resident":false,"#,
+        r#"{"resident":false} trailing"#,
+        "[1,2]",
+        "null",
+        r#"{"idle_unpin_sec":-1}"#,
+        r#"{"idle_unpin_sec":1.5}"#,
+        r#"{"idle_unpin_sec":"60"}"#,
+        r#"{"resident":"false"}"#,
+        r#"{"resident":false,"idle_unpin_sec":-5}"#,
+    ]
+    for bad in bad_inputs {
+        let bs: [u8] = bad
+        let ok = try {
+            let _ = parse_residency_request_bytes(bs)?
+            true
+        } catch { std.json.Bad => false }
+        assert !ok
+    }
 }
 
 test "context window limits generation steps and detects exhaustion" {
@@ -1153,6 +1174,236 @@ test "injected GPU decode errors propagate as HTTP 500, SSE error frames, and er
             assert st_resp.contains("\"finish_reason\":\"error\"")
             assert st_resp.contains("\"status\":\"ready\"")
             assert st_resp.contains("\"active\":false")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "overflow-safe digit, content-length, and chunked body parsers do not trap" {
+    let u64_max = 18446744073709551615u64
+    assert parse_u64_digits("0") == 0u64
+    assert parse_u64_digits("18446744073709551615") == u64_max
+    assert parse_u64_digits("18446744073709551616") == u64_max
+    assert parse_u64_digits("99999999999999999999") == u64_max
+
+    let head_huge = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 99999999999999999999"
+    let .Some((_, _, _, _, _, cl_huge, _)) = parse_http_head_bytes(head_huge) else {
+        assert false
+        return
+    }
+    assert cl_huge == u64_max
+
+    let head_max = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 18446744073709551615"
+    let .Some((_, _, _, _, _, cl_max, _)) = parse_http_head_bytes(head_max) else {
+        assert false
+        return
+    }
+    assert cl_max == u64_max
+
+    let chunk_u64_max: [u8] = "ffffffffffffffff\r\n"
+    match decode_chunked_body_to_vec(chunk_u64_max) {
+        .Malformed => {}
+        .Incomplete | .Complete { body: _, consumed: _ } => {
+            assert false
+        }
+    }
+
+    // Chunk larger than 128 MiB cap is rejected as Malformed without overflowing
+    let chunk_over_cap: [u8] = "8000001\r\nabc"
+    match decode_chunked_body_to_vec(chunk_over_cap) {
+        .Malformed => {}
+        .Incomplete | .Complete { body: _, consumed: _ } => {
+            assert false
+        }
+    }
+
+    // Chunk within 128 MiB cap with incomplete payload returns Incomplete safely
+    let chunk_valid_incomplete: [u8] = "1000000\r\nabc"
+    match decode_chunked_body_to_vec(chunk_valid_incomplete) {
+        .Incomplete => {}
+        .Malformed | .Complete { body: _, consumed: _ } => {
+            assert false
+        }
+    }
+}
+
+test "is_valid_json_value rejects trailing tokens and parse_qwen4_tool_call handles embedded </parameter>" {
+    assert is_valid_json_value("42")
+    assert is_valid_json_value("[1, 2]")
+    assert is_valid_json_value("{\"a\":1}")
+    assert is_valid_json_value("true")
+    assert !is_valid_json_value("42 ms")
+    assert !is_valid_json_value("[1,2] extra")
+    assert !is_valid_json_value("[1,2][3,4]")
+    assert !is_valid_json_value("{\"a\":1} junk")
+    assert !is_valid_json_value("")
+
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"timeout":{"type":"integer"},"items":{"type":"array"},"code":{"type":"string"},"note":{"type":"string"}}}}}"#,
+    ]
+    let xml_trailing = "\n<function=run>\n<parameter=timeout>\n42 ms\n</parameter>\n<parameter=items>\n[1,2] extra\n</parameter>\n</function>\n"
+    let .Some(tc_tr) = parse_qwen4_tool_call(xml_trailing, tools, "call_tr") else {
+        assert false
+        return
+    }
+    assert tc_tr.arguments == r#"{"timeout":"42 ms","items":"[1,2] extra"}"#
+    assert is_valid_json_value(tc_tr.arguments)
+
+    // Literal </parameter> inside parameter values must not prematurely split the parameter
+    let xml_embedded = "\n<function=run>\n<parameter=code>\nlet tag = \"</parameter>\";\n</parameter>\n<parameter=note>\nsee </parameter> above\n</parameter>\n</function>\n"
+    let .Some(tc_emb) = parse_qwen4_tool_call(xml_embedded, tools, "call_emb") else {
+        assert false
+        return
+    }
+    assert tc_emb.arguments.contains(r#"let tag = \"</parameter>\";"#)
+    assert tc_emb.arguments.contains("see </parameter> above")
+    assert is_valid_json_value(tc_emb.arguments)
+}
+
+test "json_escape escapes backspace, form-feed, and all control chars below 0x20" {
+    let raw = std.bytes.Bytes.with_capacity(16)
+    raw.push_byte(8u8)   // \b
+    raw.push_byte(12u8)  // \f
+    raw.push_byte(0u8)   // \u0000
+    raw.push_byte(27u8)  // \u001b
+    raw.push_byte(1u8)   // \u0001
+    raw.push_byte(31u8)  // \u001f
+    raw.push_byte(65u8)  // A
+    let s = raw.to_str() catch { std.Malformed => { assert false; return } }
+    let escaped = json_escape(s)
+    assert escaped == "\\b\\f\\u0000\\u001b\\u0001\\u001fA"
+}
+
+test "decode token state counts special tokens toward max_tokens and never drops malformed or unclosed tool calls" {
+    let tok = make_test_qwen4_tokenizer()
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}"#,
+    ]
+
+    // 1. Special tokens (THINK_START, THINK_END, TOOL_CALL_END) always advance sent
+    let st1 = buffered_decode_new(true)
+    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_START_ID, false)
+    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_END_ID, true)
+    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_END_ID, true)
+    assert st1.sent == 3u64
+    assert st1.thinking_tokens == 2u64
+    assert st1.reply_tokens == 1u64
+    assert st1.decoded_toks == 2u64
+
+    // 2. Malformed <tool_call>...</tool_call> falls back to assistant content instead of dropping
+    let st2 = buffered_decode_new(false)
+    buffered_decode_push_token(mut st2, tok, tools, 2u64, QWEN4_TOOL_CALL_START_ID, false)
+    for id in tokenizer_encode(tok, "oops", false) {
+        buffered_decode_push_token(mut st2, tok, tools, 2u64, id, true)
+    }
+    buffered_decode_push_token(mut st2, tok, tools, 2u64, QWEN4_TOOL_CALL_END_ID, true)
+    assert !st2.in_tool_call
+    assert st2.tool_calls_out.len() == 0u64
+    assert st2.sent == 6u64
+    assert stream_utf8_flush(mut st2.content_dec) == "<tool_call>oops</tool_call>"
+
+    // 3. Unclosed <tool_call> at EOS flushes buffered text to assistant content
+    let st3 = buffered_decode_new(false)
+    buffered_decode_push_token(mut st3, tok, tools, 3u64, QWEN4_TOOL_CALL_START_ID, false)
+    for id in tokenizer_encode(tok, "partial", false) {
+        buffered_decode_push_token(mut st3, tok, tools, 3u64, id, true)
+    }
+    assert st3.in_tool_call
+    buffered_decode_finish_eos(mut st3)
+    assert !st3.in_tool_call
+    assert stream_utf8_flush(mut st3.content_dec) == "<tool_call>partial"
+
+    // 4. Nested <tool_call> while already in_tool_call flushes prior buffer before starting the next
+    let st4 = buffered_decode_new(false)
+    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_START_ID, false)
+    for id in tokenizer_encode(tok, "\n<function=ping>\n</function>\n", false) {
+        buffered_decode_push_token(mut st4, tok, tools, 4u64, id, true)
+    }
+    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in tokenizer_encode(tok, "bad2", false) {
+        buffered_decode_push_token(mut st4, tok, tools, 4u64, id, true)
+    }
+    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_END_ID, true)
+    assert !st4.in_tool_call
+    assert st4.tool_calls_out.len() == 1u64
+    assert st4.tool_calls_out[0].name == "ping"
+    assert stream_utf8_flush(mut st4.content_dec) == "<tool_call>bad2</tool_call>"
+}
+
+test "no-vision omits vision placeholder tokens while vision_ready includes them" {
+    let tok = make_test_qwen4_tokenizer()
+    let scaffold = make_prompt_scaffold(tok)
+    let cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let msgs_img: Vec<ChatMessage> = [
+        ChatMessage {
+            role: "user",
+            content: "describe",
+            image_count: 1,
+            image_urls: ["data:image/png;base64,AAA="],
+        },
+    ]
+    let msgs_txt: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "describe" },
+    ]
+    let (ids_no_vis, _, _) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs_img, [], "off", false)
+    let (ids_txt, _, _) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs_txt, [], "off", false)
+    let (ids_vis, _, _) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs_img, [], "off", true)
+    assert ids_no_vis.len() == ids_txt.len()
+    assert ids_vis.len() == ids_no_vis.len() + scaffold.vision_toks.len()
+    let _ = std.sync.Mutex.into_inner(move cache_mu)
+}
+
+test "http server returns 413 on huge Content-Length and 400 on invalid residency JSON" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let req_413_huge = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 99999999999999999999\r\n\r\n"
+            let resp_413_huge = http_roundtrip_local(port, req_413_huge)
+            assert resp_413_huge.contains("413 Payload Too Large")
+
+            let req_413_max = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 18446744073709551615\r\n\r\n"
+            let resp_413_max = http_roundtrip_local(port, req_413_max)
+            assert resp_413_max.contains("413 Payload Too Large")
+
+            let bad_res_body = r#"{"resident":false,"idle_unpin_sec":-5}"#
+            let brlen = bad_res_body.len()
+            let req_bad_res = "POST /v1/residency HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $brlen\r\n\r\n$bad_res_body"
+            let resp_bad_res = http_roundtrip_local(port, req_bad_res)
+            assert resp_bad_res.contains("400 Bad Request")
+
+            // Earlier valid field ("resident": false) must NOT have been applied!
+            let st_resp = http_roundtrip_local(port, "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            assert st_resp.contains("\"resident\":true")
 
             std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
             let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")

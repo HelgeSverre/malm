@@ -75,10 +75,34 @@ typedef struct {
     VisCacheEntry cache[VIS_CACHE_SLOTS];
     uint32_t last_error;
     uint64_t mmproj_fingerprint;
+    uint64_t mmproj_size;
+    uint64_t mmproj_ino;
+    int64_t  mmproj_mtime_sec;
+    int64_t  mmproj_mtime_nsec;
 }
 @end
 
 static uint64_t vis_fnv1a64_bytes(uint64_t h, const void *data, size_t len);
+
+static void vis_clear_cache(MalmVisionEncoder *v) {
+    if (!v) return;
+    for (uint32_t i = 0; i < VIS_CACHE_SLOTS; ++i) {
+        free(v->cache[i].embd);
+        v->cache[i].embd = NULL;
+        v->cache[i].hash = 0ULL;
+        v->cache[i].lru_tick = 0ULL;
+        v->cache[i].n_tokens = 0u;
+        v->cache[i].ph = 0u;
+        v->cache[i].pw = 0u;
+    }
+}
+
+static int vis_stat_matches(const MalmVisionEncoder *v, const struct stat *st) {
+    return (uint64_t)st->st_size == v->mmproj_size &&
+           (uint64_t)st->st_ino == v->mmproj_ino &&
+           (int64_t)st->st_mtimespec.tv_sec == v->mmproj_mtime_sec &&
+           (int64_t)st->st_mtimespec.tv_nsec == v->mmproj_mtime_nsec;
+}
 
 @implementation MalmVisionEncoder
 @end
@@ -177,18 +201,25 @@ static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_T
         r.p += nlen;
 
         uint32_t nd = vr_u32(&r);
-        if (!vr_need(&r, (size_t)nd * 8 + 12)) return 0;
+        if (nd == 0u || nd > 8u || !vr_need(&r, (size_t)nd * 8 + 12)) return 0;
         uint64_t nelem = 1u;
         for (uint32_t d = 0u; d < nd; ++d) {
-            nelem *= vr_u64(&r);
+            uint64_t dim = vr_u64(&r);
+            if (dim == 0u || __builtin_mul_overflow(nelem, dim, &nelem)) return 0;
         }
         uint32_t ttype = vr_u32(&r);
         uint64_t off   = vr_u64(&r);
         int sl = vis_map_slot(name);
         if (sl >= 0) {
-            uint64_t esz = (ttype == 0u) ? 4u : ((ttype == 1u) ? 2u : 4u);
+            if (slots[sl].present) {
+                fprintf(stderr, "malm_vision: duplicate tensor %s\n", name);
+                return 0;
+            }
+            uint64_t esz = (ttype == 0u) ? 4u : ((ttype == 1u || ttype == 30u) ? 2u : 4u);
+            uint64_t nbytes = 0u;
+            if (__builtin_mul_overflow(nelem, esz, &nbytes) || nbytes == 0u) return 0;
             slots[sl].offset    = off;
-            slots[sl].nbytes    = nelem * esz;
+            slots[sl].nbytes    = nbytes;
             slots[sl].elem_type = ttype;
             slots[sl].present   = 1;
             mapped++;
@@ -196,9 +227,23 @@ static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_T
     }
     uint64_t hdr_end = (uint64_t)(r.p - base);
     *out_data_off = (hdr_end + 31ull) & ~31ull;
+    if (*out_data_off > (uint64_t)fsize) {
+        fprintf(stderr, "malm_vision: data_off %llu exceeds file size %zu\n",
+                (unsigned long long)*out_data_off, fsize);
+        return 0;
+    }
     if (mapped != VIS_TOTAL_SLOTS) {
         fprintf(stderr, "malm_vision: expected %d tensors, mapped %d\n", VIS_TOTAL_SLOTS, mapped);
         return 0;
+    }
+    uint64_t payload_bytes = (uint64_t)fsize - *out_data_off;
+    for (int sl = 0; sl < VIS_TOTAL_SLOTS; ++sl) {
+        if (!slots[sl].present ||
+            slots[sl].offset > payload_bytes ||
+            slots[sl].nbytes > payload_bytes - slots[sl].offset) {
+            fprintf(stderr, "malm_vision: tensor slot %d out of file bounds\n", sl);
+            return 0;
+        }
     }
     return 1;
 }
@@ -223,6 +268,80 @@ static id<MTLComputePipelineState> vis_make_pso(id<MTLDevice> dev, id<MTLLibrary
     return pso;
 }
 
+static int vis_reload_mmproj_from_fd(MalmVisionEncoder *v, int fd, const struct stat *st) {
+    if (!v || fd < 0 || !st || st->st_size < 1024) return 0;
+    size_t fsize = (size_t)st->st_size;
+    size_t page = (size_t)getpagesize();
+    size_t map_sz = (fsize + page - 1u) & ~(page - 1u);
+    void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
+    if (mapped == MAP_FAILED) return 0;
+
+    VisSlot tmp_slots[VIS_TOTAL_SLOTS];
+    uint64_t tmp_data_off = 0ULL;
+    int parsed_ok = vis_parse_gguf((const uint8_t *)mapped, fsize, tmp_slots, &tmp_data_off);
+    uint64_t fp = 0ULL;
+    if (parsed_ok) {
+        // Mix mmproj file identity + GGUF header + every tensor's leading bytes + 32 strided 4 KiB slices
+        // into mmproj_fingerprint so replacing mmproj invalidates multimodal RAM & NVMe prefix caches.
+        fp = 14695981039346656037ULL;
+        uint64_t meta[5] = {
+            (uint64_t)st->st_size,
+            (uint64_t)st->st_ino,
+            (uint64_t)st->st_mtimespec.tv_sec,
+            (uint64_t)st->st_mtimespec.tv_nsec,
+            tmp_data_off
+        };
+        fp = vis_fnv1a64_bytes(fp, meta, sizeof(meta));
+        const uint8_t *base = (const uint8_t *)mapped;
+        size_t hdr_len = (size_t)((tmp_data_off < 262144ULL) ? tmp_data_off : 262144ULL);
+        if (hdr_len > fsize) hdr_len = fsize;
+        fp = vis_fnv1a64_bytes(fp, base, hdr_len);
+        for (int si = 0; si < VIS_TOTAL_SLOTS; ++si) {
+            uint64_t toff = tmp_data_off + tmp_slots[si].offset;
+            if (toff < (uint64_t)fsize) {
+                size_t avail = fsize - (size_t)toff;
+                size_t n = (avail < 64u) ? avail : 64u;
+                fp = vis_fnv1a64_bytes(fp, base + toff, n);
+            }
+        }
+        const size_t kSlice = 4096u;
+        const uint32_t kSamples = 32u;
+        if (fsize <= kSlice) {
+            fp = vis_fnv1a64_bytes(fp, base, fsize);
+        } else {
+            uint64_t max_off = (uint64_t)(fsize - kSlice);
+            for (uint32_t k = 0u; k < kSamples; ++k) {
+                size_t off = (size_t)((max_off * (uint64_t)k) / (uint64_t)(kSamples - 1u));
+                fp = vis_fnv1a64_bytes(fp, base + off, kSlice);
+            }
+        }
+        if (!fp) fp = 1ULL;
+    }
+    munmap(mapped, map_sz);
+    if (!parsed_ok) return 0;
+
+    memcpy(v->slots, tmp_slots, sizeof(v->slots));
+    v->data_off          = tmp_data_off;
+    v->map_sz            = map_sz;
+    v->mmproj_fingerprint = fp;
+    v->mmproj_size       = (uint64_t)st->st_size;
+    v->mmproj_ino        = (uint64_t)st->st_ino;
+    v->mmproj_mtime_sec  = (int64_t)st->st_mtimespec.tv_sec;
+    v->mmproj_mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+    vis_clear_cache(v);
+    return 1;
+}
+
+static int vis_reload_mmproj_from_path(MalmVisionEncoder *v) {
+    if (!v || !v->mmproj_path) return 0;
+    int fd = open(v->mmproj_path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    int ok = (fstat(fd, &st) == 0) ? vis_reload_mmproj_from_fd(v, fd, &st) : 0;
+    close(fd);
+    return ok;
+}
+
 uint64_t malm_vision_create(
     uint64_t dev_handle,
     void    *mtl_library_ptr,
@@ -238,14 +357,6 @@ uint64_t malm_vision_create(
             close(fd);
             return 0ULL;
         }
-        size_t fsize = (size_t)st.st_size;
-        size_t page = (size_t)getpagesize();
-        size_t map_sz = (fsize + page - 1u) & ~(page - 1u);
-        void *mapped = mmap(NULL, map_sz, PROT_READ, MAP_SHARED, fd, 0);
-        if (mapped == MAP_FAILED) {
-            close(fd);
-            return 0ULL;
-        }
 
         id<MTLDevice> dev = (__bridge id<MTLDevice>)(void *)(uintptr_t)dev_handle;
         id<MTLLibrary> lib = (__bridge id<MTLLibrary>)mtl_library_ptr;
@@ -256,47 +367,8 @@ uint64_t malm_vision_create(
         v->lib = lib;
         v->queue = queue;
         v->mmproj_path = strdup(mmproj_path);
-        v->map_sz = map_sz;
 
-        int parsed_ok = vis_parse_gguf((const uint8_t *)mapped, fsize, v->slots, &v->data_off);
-        if (parsed_ok) {
-            // Mix mmproj file identity + GGUF header + every tensor's leading bytes + 32 strided 4 KiB slices
-            // into mmproj_fingerprint so replacing mmproj invalidates multimodal RAM & NVMe prefix caches.
-            uint64_t fp = 14695981039346656037ULL;
-            uint64_t meta[5] = {
-                (uint64_t)st.st_size,
-                (uint64_t)st.st_ino,
-                (uint64_t)st.st_mtimespec.tv_sec,
-                (uint64_t)st.st_mtimespec.tv_nsec,
-                v->data_off
-            };
-            fp = vis_fnv1a64_bytes(fp, meta, sizeof(meta));
-            const uint8_t *base = (const uint8_t *)mapped;
-            size_t hdr_len = (size_t)((v->data_off < 262144ULL) ? v->data_off : 262144ULL);
-            if (hdr_len > fsize) hdr_len = fsize;
-            fp = vis_fnv1a64_bytes(fp, base, hdr_len);
-            for (int si = 0; si < VIS_TOTAL_SLOTS; ++si) {
-                uint64_t toff = v->data_off + v->slots[si].offset;
-                if (toff < (uint64_t)fsize) {
-                    size_t avail = fsize - (size_t)toff;
-                    size_t n = (avail < 64u) ? avail : 64u;
-                    fp = vis_fnv1a64_bytes(fp, base + toff, n);
-                }
-            }
-            const size_t kSlice = 4096u;
-            const uint32_t kSamples = 32u;
-            if (fsize <= kSlice) {
-                fp = vis_fnv1a64_bytes(fp, base, fsize);
-            } else {
-                uint64_t max_off = (uint64_t)(fsize - kSlice);
-                for (uint32_t k = 0u; k < kSamples; ++k) {
-                    size_t off = (size_t)((max_off * (uint64_t)k) / (uint64_t)(kSamples - 1u));
-                    fp = vis_fnv1a64_bytes(fp, base + off, kSlice);
-                }
-            }
-            v->mmproj_fingerprint = fp ? fp : 1ULL;
-        }
-        munmap(mapped, map_sz);
+        int parsed_ok = vis_reload_mmproj_from_fd(v, fd, &st);
         close(fd);
         if (!parsed_ok || !v->mmproj_path) {
             free(v->mmproj_path);
@@ -599,6 +671,24 @@ int malm_vision_encode_url(
             return 0;
         }
 
+        // Re-check mmproj file metadata so replacing mmproj on disk while the server is running
+        // immediately reloads tensor offsets, flushes stale ViT LRU embeddings, and updates out_hash!
+        struct stat cur_st;
+        if (stat(v->mmproj_path, &cur_st) != 0) {
+            vis_clear_cache(v);
+            v->last_error = MALM_VIS_ERR_IO;
+            fprintf(stderr, "malm_vision: failed to stat %s\n", v->mmproj_path);
+            return 0;
+        }
+        if (!vis_stat_matches(v, &cur_st)) {
+            if (!vis_reload_mmproj_from_path(v)) {
+                vis_clear_cache(v);
+                v->last_error = MALM_VIS_ERR_IO;
+                fprintf(stderr, "malm_vision: failed to reload updated %s\n", v->mmproj_path);
+                return 0;
+            }
+        }
+
         uint32_t max_pixels = VIS_DEFAULT_MAX_PIXELS;
         const char *env_mp = getenv("MALM_VISION_MAX_PIXELS");
         if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
@@ -606,8 +696,8 @@ int malm_vision_encode_url(
         // Hash actual image content bytes (+ max_pixels + mmproj weights fingerprint) rather than
         // the file path / URL string, so overwriting an image OR replacing mmproj always invalidates
         // both the ViT LRU cache and downstream RAM / NVMe multimodal prefix caches!
-        uint64_t hash = vis_hash_image_content(imgData.bytes, (size_t)imgData.length, max_pixels);
-        hash = vis_fnv1a64_bytes(hash, &v->mmproj_fingerprint, sizeof(v->mmproj_fingerprint));
+        uint64_t img_hash = vis_hash_image_content(imgData.bytes, (size_t)imgData.length, max_pixels);
+        uint64_t hash = vis_fnv1a64_bytes(img_hash, &v->mmproj_fingerprint, sizeof(v->mmproj_fingerprint));
         if (!hash) hash = 1ULL;
         if (out_hash) *out_hash = hash;
 
@@ -653,6 +743,25 @@ int malm_vision_encode_url(
             v->last_error = MALM_VIS_ERR_IO;
             fprintf(stderr, "malm_vision: failed to open %s\n", v->mmproj_path);
             return 0;
+        }
+        // Guard against TOCTOU replacement between stat() and open(): verify the opened fd's identity
+        // matches our loaded slots/fingerprint, reloading from mfd if it changed in between.
+        struct stat fd_st;
+        if (fstat(mfd, &fd_st) != 0) {
+            v->last_error = MALM_VIS_ERR_IO;
+            close(mfd);
+            return 0;
+        }
+        if (!vis_stat_matches(v, &fd_st)) {
+            if (!vis_reload_mmproj_from_fd(v, mfd, &fd_st)) {
+                vis_clear_cache(v);
+                v->last_error = MALM_VIS_ERR_IO;
+                close(mfd);
+                return 0;
+            }
+            hash = vis_fnv1a64_bytes(img_hash, &v->mmproj_fingerprint, sizeof(v->mmproj_fingerprint));
+            if (!hash) hash = 1ULL;
+            if (out_hash) *out_hash = hash;
         }
         fcntl(mfd, F_NOCACHE, 1);
 

@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.9"
+pub const MALM_VERSION: str = "0.5.10"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -154,6 +154,8 @@ pub struct ServerState {
     pub cached_recent_json: str = "[]"
     pub cached_stats_rev: u64 = 0u64
     pub cached_stats_json: str = ""
+    pub last_prefix_ram_bytes: u64 = 0u64
+    pub last_prefix_disk_bytes: u64 = 0u64
 }
 
 pub fn make_idle_active_request() -> ActiveRequestStat {
@@ -318,31 +320,60 @@ pub fn parse_clear_cache_disk_flag_bytes(query: str, body_bs: [u8]) -> bool {
     false
 }
 
-pub fn parse_residency_request_bytes(body_bs: [u8]) -> (bool, Option<u64>) {
+priv fn trim_ascii_ws_bytes(bs: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = bs.len()
+    while start < end && (bs[start] == 32u8 || bs[start] == 9u8 || bs[start] == 10u8 || bs[start] == 13u8) {
+        start += 1u64
+    }
+    while end > start && (bs[end - 1u64] == 32u8 || bs[end - 1u64] == 9u8 || bs[end - 1u64] == 10u8 || bs[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    bs[start..end]
+}
+
+pub fn parse_residency_request_bytes(body_bs: [u8]) -> (bool, Option<u64>) fails { std.json.Bad } {
     if body_bs.len() == 0u64 {
         return (false, .None)
     }
-    let c = std.json.Cursor.new(body_bs)
-    try {
-        let want_unpin = false
-        let new_idle: Option<u64> = .None
-        while c.next_field()? is .Some(f) {
-            if bytes_eq_str(f.key_raw, "resident") {
-                if f.value.kind()? is .Bool {
-                    if !f.value.as_bool()? {
-                        want_unpin = true
-                    }
-                }
-            } else if bytes_eq_str(f.key_raw, "idle_unpin_sec") {
-                if f.value.kind()? is .Number {
-                    let v = f.value.as_u64()?
-                    let clamped = if v > 86400u64 { 86400u64 } else { v }
-                    new_idle = .Some(clamped)
-                }
+    let trimmed = trim_ascii_ws_bytes(body_bs)
+    if trimmed.len() == 0u64 {
+        return (false, .None)
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let raw = c.raw()?
+    if raw.len() != trimmed.len() {
+        fail std.json.Bad {
+            at: raw.len(),
+            field: .None,
+            expected: "end of input",
+            found: std.json.Token.Other,
+        }
+    }
+    match c.kind()? {
+        .Object => {}
+        .Null | .Bool | .Number | .Str | .Array => {
+            fail std.json.Bad {
+                at: 0u64,
+                field: .None,
+                expected: "object",
+                found: std.json.Token.Other,
             }
         }
-        (want_unpin, new_idle)
-    } catch { std.json.Bad => (false, .None) }
+    }
+    let want_unpin = false
+    let new_idle: Option<u64> = .None
+    while c.next_field()? is .Some(f) {
+        if bytes_eq_str(f.key_raw, "resident") {
+            let res_val = f.value.as_bool()?
+            want_unpin = !res_val
+        } else if bytes_eq_str(f.key_raw, "idle_unpin_sec") {
+            let v = f.value.as_u64()?
+            let clamped = if v > 86400u64 { 86400u64 } else { v }
+            new_idle = .Some(clamped)
+        }
+    }
+    (want_unpin, new_idle)
 }
 
 priv fn apply_engine_telemetry_to_state(
@@ -354,6 +385,8 @@ priv fn apply_engine_telemetry_to_state(
     has_live_engine: bool
 ) {
     if has_live_engine {
+        state.last_prefix_ram_bytes = snap.prefix_ram_bytes
+        state.last_prefix_disk_bytes = snap.prefix_disk_bytes
         state.stats.prefix_ram_mib = snap.prefix_ram_bytes.to_f64() / 1048576.0
         state.stats.prefix_ram_max_mib = snap.prefix_ram_max_bytes / 1048576u64
         state.stats.prefix_ram_slots = snap.prefix_ram_slots
@@ -805,15 +838,54 @@ priv fn lookup_tool_param_type(tools: Vec<str>, fn_name: str, param_name: str) -
     "unknown"
 }
 
-priv fn is_valid_json_value(s: str) -> bool {
+pub fn is_valid_json_value(s: str) -> bool {
     let trimmed = s.trim()
     if trimmed.is_empty() {
         return false
     }
     let bs: [u8] = trimmed
     let c = std.json.Cursor.new(bs)
-    let _ = c.raw() catch { std.json.Bad => return false }
-    true
+    let raw_slice = c.raw() catch { std.json.Bad => return false }
+    raw_slice.len() == bs.len()
+}
+
+priv fn bytes_starts_with_at(bs: [u8], pos: u64, target: str) -> bool {
+    let tbs: [u8] = target
+    let tlen = tbs.len()
+    if pos > bs.len() || bs.len() - pos < tlen {
+        return false
+    }
+    for i in 0..tlen {
+        if bs[pos + i] != tbs[i] {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn find_param_end_tag(val_start: str) -> Option<u64> {
+    let p_end_tag = "</parameter>"
+    let p_tag = "<parameter="
+    let fn_end_tag = "</function>"
+    let bs: [u8] = val_start
+    let vlen = bs.len()
+    let elen = p_end_tag.len()
+    let search_from: u64 = 0u64
+    while search_from < vlen {
+        let sub = val_start[search_from..vlen]
+        let rel = sub.find(p_end_tag) catch { NotFound => return .None }
+        let abs_pos = search_from + rel
+        let pos = abs_pos + elen
+        while pos < vlen && (bs[pos] == 32u8 || bs[pos] == 9u8 || bs[pos] == 10u8 || bs[pos] == 13u8) {
+            pos += 1u64
+        }
+        if bytes_starts_with_at(bs, pos, p_tag) || bytes_starts_with_at(bs, pos, fn_end_tag) {
+            return .Some(abs_pos)
+        }
+        search_from = abs_pos + elen
+    }
+    .None
 }
 
 priv fn strip_single_edge_newlines(s: str) -> str {
@@ -883,7 +955,9 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
             return .None
         }
         let val_start = after_p[(p_gt + 1)..after_p.len()].clone()
-        let p_end = val_start.find(p_end_tag) catch { NotFound => return .None }
+        let .Some(p_end) = find_param_end_tag(val_start) else {
+            return .None
+        }
         let raw_val = strip_single_edge_newlines(val_start[0..p_end].clone())
 
         if n_params > 0 {
@@ -1290,7 +1364,8 @@ pub fn encode_qwen4_chat_prompt_cached(
     cache_mu: view std.sync.Mutex<PromptTokenCache>,
     messages: Vec<ChatMessage>,
     tools: Vec<str>,
-    reasoning_effort: str
+    reasoning_effort: str,
+    vision_ready: bool
 ) -> (Vec<u32>, u32, Vec<u32>) {
     let effort = normalize_reasoning_effort(reasoning_effort)
     let (has_user, last_user_idx) = find_last_user_index(messages)
@@ -1476,8 +1551,10 @@ pub fn encode_qwen4_chat_prompt_cached(
         } else if m.role == "user" {
             in_leading_sys = false
             append_u32_vec(scaffold.im_start_user, mut out)
-            for _ in 0..m.image_urls.len() {
-                append_u32_vec(scaffold.vision_toks, mut out)
+            if vision_ready {
+                for _ in 0..m.image_urls.len() {
+                    append_u32_vec(scaffold.vision_toks, mut out)
+                }
             }
             if cslot >= 0i64 {
                 append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
@@ -1591,6 +1668,9 @@ priv fn ascii_icontains(bs: [u8], start: u64, end: u64, lower_needle: str) -> bo
     }
 }
 
+priv const U64_MAX: u64 = 18446744073709551615u64
+priv const MAX_CHUNK_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
 priv fn parse_u64_digits_slice(bs: [u8], start: u64, end: u64) -> u64 {
     let i = start
     while i < end && (bs[i] == 32u8 || bs[i] == 9u8) {
@@ -1600,7 +1680,11 @@ priv fn parse_u64_digits_slice(bs: [u8], start: u64, end: u64) -> u64 {
     while i < end {
         let b = bs[i]
         if b >= 48u8 && b <= 57u8 {
-            acc = acc * 10u64 + (b - 48u8).to_u64()
+            let d = (b - 48u8).to_u64()
+            if acc > (U64_MAX - d) / 10u64 {
+                return U64_MAX
+            }
+            acc = acc * 10u64 + d
             i += 1u64
         } else {
             break
@@ -1659,7 +1743,7 @@ priv fn parse_hex_u64(bs: [u8], start: u64, end: u64) -> Option<u64> {
 }
 
 priv fn find_crlf_from(bs: [u8], start: u64) -> Option<u64> {
-    if start + 1u64 >= bs.len() {
+    if bs.len() < 2u64 || start >= bs.len() - 1u64 {
         return .None
     }
     let limit = bs.len() - 1u64
@@ -1688,11 +1772,14 @@ pub fn decode_chunked_body_to_vec(bs: [u8]) -> ChunkedStatus {
         let .Some(chunk_len) = parse_hex_u64(bs, pos, line_end) else {
             return ChunkedStatus.Malformed
         }
+        if chunk_len > MAX_CHUNK_BYTES {
+            return ChunkedStatus.Malformed
+        }
         let data_start = line_end + 2u64
         if chunk_len == 0u64 {
             let tpos = data_start
             loop {
-                if tpos + 2u64 > n {
+                if tpos > n || (n - tpos) < 2u64 {
                     return ChunkedStatus.Incomplete
                 }
                 if bs[tpos] == 13u8 && bs[tpos + 1u64] == 10u8 {
@@ -1704,10 +1791,10 @@ pub fn decode_chunked_body_to_vec(bs: [u8]) -> ChunkedStatus {
                 tpos = tend + 2u64
             }
         }
-        let data_end = data_start + chunk_len
-        if data_end + 2u64 > n {
+        if data_start > n || chunk_len > n - data_start || (n - data_start - chunk_len) < 2u64 {
             return ChunkedStatus.Incomplete
         }
+        let data_end = data_start + chunk_len
         if bs[data_end] != 13u8 || bs[data_end + 1u64] != 10u8 {
             return ChunkedStatus.Malformed
         }
@@ -1733,16 +1820,24 @@ priv fn ascii_lower(s: str) -> str {
 
 pub fn parse_u64_digits(s: str) -> u64 {
     let bs: [u8] = s
-    let acc: u64 = 0
+    let acc: u64 = 0u64
     for i in 0..bs.len() {
         let b = bs[i]
         if b >= 48u8 && b <= 57u8 {
-            acc = acc * 10 + (b - 48u8).to_u64()
+            let d = (b - 48u8).to_u64()
+            if acc > (U64_MAX - d) / 10u64 {
+                return U64_MAX
+            }
+            acc = acc * 10u64 + d
         } else {
             break
         }
     }
     acc
+}
+
+priv fn hex_lower_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
 }
 
 priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
@@ -1759,12 +1854,20 @@ priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
                 out.push_str("\\\"")
             } else if b == 92u8 {
                 out.push_str("\\\\")
-            } else if b == 10u8 {
-                out.push_str("\\n")
-            } else if b == 13u8 {
-                out.push_str("\\r")
+            } else if b == 8u8 {
+                out.push_str("\\b")
             } else if b == 9u8 {
                 out.push_str("\\t")
+            } else if b == 10u8 {
+                out.push_str("\\n")
+            } else if b == 12u8 {
+                out.push_str("\\f")
+            } else if b == 13u8 {
+                out.push_str("\\r")
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(hex_lower_nibble((b >> 4u8) & 15u8))
+                out.push_byte(hex_lower_nibble(b & 15u8))
             }
             seg_start = i + 1u64
         }
@@ -2219,7 +2322,7 @@ pub fn completion_json(req_id: u64, model: str, full_text: str, prompt_tokens: u
 }
 
 priv fn find_crlfcrlf_from(bs: [u8], start: u64) -> Option<u64> {
-    if bs.len() < 4u64 || start + 4u64 > bs.len() {
+    if bs.len() < 4u64 || start > bs.len() - 4u64 {
         return .None
     }
     let limit = bs.len() - 3u64
@@ -2315,6 +2418,11 @@ pub fn parse_http_head_bytes(bs: [u8]) -> Option<(str, str, str, bool, bool, u64
     .Some((method, path, query, ka, chunked, cl, expect_continue))
 }
 
+@derive(Copy)
+pub enum HttpReadError {
+    TooLarge
+}
+
 priv struct ParsedHttpFrame {
     method: str
     path: str
@@ -2332,7 +2440,7 @@ priv fn read_http_request_into(
     mut cur_timeout_ms: u32,
     mut buf: std.bytes.Bytes,
     mut rem: std.bytes.Bytes
-) -> Option<ParsedHttpFrame> needs { std.sys.Net, NetAuxSys } fails { std.sys.IoError } {
+) -> Option<ParsedHttpFrame> needs { std.sys.Net, NetAuxSys } fails { std.sys.IoError, HttpReadError } {
     let max_req_bytes: u64 = 32u64 * 1024u64 * 1024u64
     // Keep reusable buffer bounded across Keep-Alive turns so an old large POST never lingers on an idle socket
     if buf.len() > 65536u64 {
@@ -2369,9 +2477,16 @@ priv fn read_http_request_into(
                 query = q
                 keep_alive = ka
                 is_chunked = ch
-                expected_total = body_start + cl
-                if expected_total > max_req_bytes {
-                    return .None
+                if !is_chunked {
+                    if cl > max_req_bytes || body_start > max_req_bytes - cl {
+                        fail HttpReadError.TooLarge
+                    }
+                    expected_total = body_start + cl
+                } else {
+                    if body_start > max_req_bytes {
+                        fail HttpReadError.TooLarge
+                    }
+                    expected_total = body_start
                 }
                 if (cl > 0u64 || is_chunked) && cur_timeout_ms != 30000u32 {
                     cur_timeout_ms = 30000u32
@@ -2431,7 +2546,10 @@ priv fn read_http_request_into(
             }
         }
 
-        if iters > 4096u64 || buf.len() >= max_req_bytes {
+        if buf.len() >= max_req_bytes {
+            fail HttpReadError.TooLarge
+        }
+        if iters > 4096u64 {
             return .None
         }
         let read_chunk: u64 = if headers_parsed && !is_chunked && expected_total > buf.len() {
@@ -2566,7 +2684,9 @@ priv fn build_live_stats_json(
             if st.stats.resident != is_res ||
                (alloc_b > 0u64 && st.stats.allocated_mib != alloc_mib_new) ||
                st.stats.prefix_ram_slots != snap.prefix_ram_slots ||
+               st.last_prefix_ram_bytes != snap.prefix_ram_bytes ||
                st.stats.prefix_disk_entries != snap.prefix_disk_entries ||
+               st.last_prefix_disk_bytes != snap.prefix_disk_bytes ||
                st.stats.prefix_disk_hits != snap.prefix_disk_hits ||
                st.stats.prefix_tokens_saved != snap.prefix_tokens_saved ||
                st.stats.tool_jump_accepted != snap.tool_jump_accepted ||
@@ -2608,7 +2728,8 @@ priv fn handle_http_connection(
     scaffold: PromptScaffold,
     tok_cache_mu: view std.sync.Mutex<PromptTokenCache>,
     max_ctx: u64,
-    eng_raw: u64
+    eng_raw: u64,
+    vision_ready: bool
 ) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
     let req_buf = std.bytes.Bytes.with_capacity(8192u64)
@@ -2626,6 +2747,14 @@ priv fn handle_http_connection(
 
         let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem) catch {
             std.sys.IoError => {
+                if holding_ka {
+                    let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                }
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
+            HttpReadError.TooLarge => {
+                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -2654,7 +2783,14 @@ priv fn handle_http_connection(
                 req_buf.view_of()[frame.body_start..frame.body_end]
             }
             if frame.path == "/v1/residency" {
-                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs)
+                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs) catch {
+                    std.json.Bad => {
+                        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON residency request","type":"invalid_request_error"}}"#)
+                        let _ = try_send_str(conn, err_resp)
+                        std.sys.Net.close_quiet(move conn)
+                        return
+                    }
+                }
                 if new_idle_opt is .Some(sec) {
                     idle_unpin_sec_atom.store(sec, std.sync.Ordering.Release)
                     state_mu.with({ mut st =>
@@ -2750,7 +2886,8 @@ priv fn handle_http_connection(
                 tok_cache_mu,
                 parsed.messages,
                 parsed.tools,
-                effort
+                effort,
+                vision_ready
             )
             let ctx_cap = if max_ctx > 0u64 { max_ctx } else { 65536u64 }
             if prompt_ids.len() >= ctx_cap {
@@ -2861,6 +2998,14 @@ priv fn handle_http_connection_stub(
                 std.sys.Net.close_quiet(move conn)
                 return
             }
+            HttpReadError.TooLarge => {
+                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#))
+                if holding_ka {
+                    let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                }
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
         }
         let .Some(frame) = frame_opt else {
             if holding_ka {
@@ -2882,7 +3027,14 @@ priv fn handle_http_connection_stub(
                 req_buf.view_of()[frame.body_start..frame.body_end]
             }
             if frame.path == "/v1/residency" {
-                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs)
+                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs) catch {
+                    std.json.Bad => {
+                        let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON residency request","type":"invalid_request_error"}}"#)
+                        let _ = try_send_str(conn, err_resp)
+                        std.sys.Net.close_quiet(move conn)
+                        return
+                    }
+                }
                 let resp = state_mu.with({ mut st =>
                     if new_idle_opt is .Some(sec) {
                         st.stats.idle_unpin_sec = sec
@@ -3025,6 +3177,253 @@ priv fn handle_http_connection_stub(
             return
         }
         continue(req_idx + 1u64)
+    }
+}
+
+priv fn push_str_to_utf8_pending(mut dec: StreamUtf8Decoder, s: str) {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        dec.pending.push(bs[i])
+    }
+}
+
+pub struct BufferedDecodeState {
+    pub in_think: bool
+    pub in_tool_call: bool
+    pub sent: u64
+    pub thinking_tokens: u64
+    pub reply_tokens: u64
+    pub decoded_toks: u64
+    pub reasoning_dec: StreamUtf8Decoder
+    pub content_dec: StreamUtf8Decoder
+    pub tool_call_dec: StreamUtf8Decoder
+    pub tool_calls_out: Vec<ToolCall>
+}
+
+pub fn buffered_decode_new(in_think: bool) -> BufferedDecodeState {
+    BufferedDecodeState {
+        in_think,
+        in_tool_call: false,
+        sent: 0u64,
+        thinking_tokens: 0u64,
+        reply_tokens: 0u64,
+        decoded_toks: 0u64,
+        reasoning_dec: stream_utf8_new(),
+        content_dec: stream_utf8_new(),
+        tool_call_dec: stream_utf8_new(),
+        tool_calls_out: [],
+    }
+}
+
+priv fn flush_tool_call_buffered(
+    mut st: BufferedDecodeState,
+    tools: Vec<str>,
+    req_id: u64,
+    has_close_tag: bool
+) {
+    let xml_s = stream_utf8_flush(mut st.tool_call_dec)
+    st.tool_call_dec = stream_utf8_new()
+    let cid = "call_malm_${req_id}_${st.tool_calls_out.len()}"
+    if parse_qwen4_tool_call(xml_s, tools, cid) is .Some(tc) {
+        st.tool_calls_out.push(tc)
+    } else {
+        let fallback = if has_close_tag {
+            "<tool_call>$xml_s</tool_call>"
+        } else {
+            "<tool_call>$xml_s"
+        }
+        push_str_to_utf8_pending(mut st.content_dec, fallback)
+    }
+}
+
+pub fn buffered_decode_push_token(
+    mut st: BufferedDecodeState,
+    tok: Tokenizer,
+    tools: Vec<str>,
+    req_id: u64,
+    t_out: u32,
+    is_decode_step: bool
+) {
+    if st.in_think {
+        if t_out == QWEN4_THINK_END_ID {
+            st.in_think = false
+        } else if t_out != QWEN4_THINK_START_ID {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
+    } else if st.in_tool_call {
+        if t_out == QWEN4_TOOL_CALL_END_ID {
+            st.in_tool_call = false
+            flush_tool_call_buffered(mut st, tools, req_id, true)
+        } else if t_out == QWEN4_TOOL_CALL_START_ID {
+            flush_tool_call_buffered(mut st, tools, req_id, false)
+        } else {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.tool_call_dec.pending)
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+        st.in_tool_call = true
+        st.tool_call_dec = stream_utf8_new()
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else {
+        if t_out != QWEN4_THINK_END_ID {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.content_dec.pending)
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    }
+    if is_decode_step {
+        st.decoded_toks += 1u64
+    }
+}
+
+pub fn buffered_decode_finish_eos(mut st: BufferedDecodeState) {
+    if st.in_tool_call {
+        let end_tc = stream_utf8_flush(mut st.tool_call_dec)
+        st.tool_call_dec = stream_utf8_new()
+        push_str_to_utf8_pending(mut st.content_dec, "<tool_call>$end_tc")
+        st.in_tool_call = false
+    }
+}
+
+priv struct StreamDecodeState {
+    in_think: bool
+    in_tool_call: bool
+    vision_note_sent: bool
+    sent: u64
+    thinking_tokens: u64
+    reply_tokens: u64
+    tool_call_count: u64
+    decoded_toks: u64
+    reason_dec: StreamUtf8Decoder
+    content_dec: StreamUtf8Decoder
+    tool_call_dec: StreamUtf8Decoder
+}
+
+priv fn stream_decode_new(in_think: bool) -> StreamDecodeState {
+    StreamDecodeState {
+        in_think,
+        in_tool_call: false,
+        vision_note_sent: false,
+        sent: 0u64,
+        thinking_tokens: 0u64,
+        reply_tokens: 0u64,
+        tool_call_count: 0u64,
+        decoded_toks: 0u64,
+        reason_dec: stream_utf8_new(),
+        content_dec: stream_utf8_new(),
+        tool_call_dec: stream_utf8_new(),
+    }
+}
+
+priv struct StreamSseCtx {
+    req_id: u64
+    escaped_model: str
+    sse_content_pre: str
+    sse_reason_pre: str
+    needs_vision_note: bool
+    total_images: u64
+}
+
+priv fn emit_sse_content_with_note(
+    mut st: StreamDecodeState,
+    ctx: StreamSseCtx,
+    text: str,
+    mut sse_buf: std.bytes.Bytes
+) {
+    if ctx.needs_vision_note && !st.vision_note_sent {
+        st.vision_note_sent = true
+        append_sse_prefixed_chunk(mut sse_buf, ctx.sse_content_pre, vision_unavailable_note(ctx.total_images))
+    }
+    if !text.is_empty() {
+        append_sse_prefixed_chunk(mut sse_buf, ctx.sse_content_pre, text)
+    }
+}
+
+priv fn flush_tool_call_sse(
+    mut st: StreamDecodeState,
+    ctx: StreamSseCtx,
+    tools: Vec<str>,
+    has_close_tag: bool,
+    mut sse_buf: std.bytes.Bytes
+) {
+    let xml_s = stream_utf8_flush(mut st.tool_call_dec)
+    st.tool_call_dec = stream_utf8_new()
+    let cid = "call_malm_${ctx.req_id}_${st.tool_call_count}"
+    if parse_qwen4_tool_call(xml_s, tools, cid) is .Some(tc) {
+        append_sse_tool_call_chunk(mut sse_buf, ctx.req_id, ctx.escaped_model, st.tool_call_count, tc)
+        st.tool_call_count += 1u64
+    } else {
+        let fallback = if has_close_tag {
+            "<tool_call>$xml_s</tool_call>"
+        } else {
+            "<tool_call>$xml_s"
+        }
+        emit_sse_content_with_note(mut st, ctx, fallback, mut sse_buf)
+    }
+}
+
+priv fn stream_decode_push_token(
+    mut st: StreamDecodeState,
+    ctx: StreamSseCtx,
+    tok: Tokenizer,
+    tools: Vec<str>,
+    t_out: u32,
+    is_decode_step: bool,
+    mut sse_buf: std.bytes.Bytes
+) {
+    if st.in_think {
+        if t_out == QWEN4_THINK_END_ID {
+            let tail_r = stream_utf8_flush(mut st.reason_dec)
+            if !tail_r.is_empty() {
+                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, tail_r)
+            }
+            st.in_think = false
+        } else if t_out != QWEN4_THINK_START_ID {
+            let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
+            if !piece.is_empty() {
+                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, piece)
+            }
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
+    } else if st.in_tool_call {
+        if t_out == QWEN4_TOOL_CALL_END_ID {
+            st.in_tool_call = false
+            flush_tool_call_sse(mut st, ctx, tools, true, mut sse_buf)
+        } else if t_out == QWEN4_TOOL_CALL_START_ID {
+            flush_tool_call_sse(mut st, ctx, tools, false, mut sse_buf)
+        } else {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.tool_call_dec.pending)
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            emit_sse_content_with_note(mut st, ctx, tail_c, mut sse_buf)
+        }
+        st.in_tool_call = true
+        st.tool_call_dec = stream_utf8_new()
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else {
+        if t_out != QWEN4_THINK_END_ID {
+            let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
+            if !piece.is_empty() {
+                emit_sse_content_with_note(mut st, ctx, piece, mut sse_buf)
+            } else if ctx.needs_vision_note && !st.vision_note_sent {
+                emit_sse_content_with_note(mut st, ctx, "", mut sse_buf)
+            }
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    }
+    if is_decode_step {
+        st.decoded_toks += 1u64
     }
 }
 
@@ -3215,6 +3614,10 @@ priv fn serve_qwen4_chat_concurrent(
                 st.active_in_prefill_call = false
                 st.stats_rev += 1u64
             })
+        } else if err_code == MALM_ERR_CTX_EXHAUSTED {
+            let err_resp = http_json_response("400 Bad Request", engine_error_json(err_code))
+            let _ = try_send_str(conn, err_resp)
+            reset_active_state_idle(state_mu)
         } else {
             let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
             let _ = try_send_str(conn, err_resp)
@@ -3267,21 +3670,23 @@ priv fn serve_qwen4_chat_concurrent(
 
     if parsed.stream {
         let escaped_model = json_escape(parsed.model)
-        let sse_content_pre = "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\""
-        let sse_reason_pre = "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\""
+        let sse_ctx = StreamSseCtx {
+            req_id,
+            escaped_model: escaped_model.clone(),
+            sse_content_pre: "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"",
+            sse_reason_pre: "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"",
+            needs_vision_note,
+            total_images: parsed.total_images,
+        }
         let sse_buf = std.bytes.Bytes.with_capacity(2048)
         sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
         let headers_sent = false
-        let vision_note_sent = false
-        let in_tool_call = false
-        let tool_call_dec = stream_utf8_new()
-        let reason_dec = stream_utf8_new()
-        let content_dec = stream_utf8_new()
+        let sst = stream_decode_new(in_think)
         let pending_tok = next_tok
         let have_pending = true
         let last_stat_update_ns: u64 = 0u64
 
-        while !client_cancelled && !done_gen && !engine_error && sent < max_new {
+        while !client_cancelled && !done_gen && !engine_error && sst.sent < max_new {
             if have_pending {
                 have_pending = false
                 let t_out = pending_tok
@@ -3295,57 +3700,7 @@ priv fn serve_qwen4_chat_concurrent(
                     done_gen = true
                     break
                 }
-                if in_think {
-                    if t_out == QWEN4_THINK_END_ID {
-                        let tail_r = stream_utf8_flush(mut reason_dec)
-                        if !tail_r.is_empty() {
-                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, tail_r)
-                        }
-                        in_think = false
-                    } else if t_out != QWEN4_THINK_START_ID {
-                        let piece = stream_utf8_push_token(tok, mut reason_dec, t_out)
-                        if !piece.is_empty() {
-                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, piece)
-                        }
-                        sent += 1
-                        thinking_tokens += 1
-                    }
-                } else if in_tool_call {
-                    if t_out == QWEN4_TOOL_CALL_END_ID {
-                        in_tool_call = false
-                        let xml_s = stream_utf8_flush(mut tool_call_dec)
-                        tool_call_dec = stream_utf8_new()
-                        let cid = "call_malm_${req_id}_${tool_call_count}"
-                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                            append_sse_tool_call_chunk(mut sse_buf, req_id, escaped_model, tool_call_count, tc)
-                            tool_call_count += 1
-                        }
-                    } else {
-                        tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
-                        sent += 1
-                        reply_tokens += 1
-                    }
-                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
-                    let tail_c = stream_utf8_flush(mut content_dec)
-                    if !tail_c.is_empty() {
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, tail_c)
-                    }
-                    in_tool_call = true
-                    tool_call_dec = stream_utf8_new()
-                    sent += 1
-                    reply_tokens += 1
-                } else if t_out != QWEN4_THINK_END_ID {
-                    if needs_vision_note && !vision_note_sent {
-                        vision_note_sent = true
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
-                    }
-                    let piece = stream_utf8_push_token(tok, mut content_dec, t_out)
-                    if !piece.is_empty() {
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, piece)
-                    }
-                    sent += 1
-                    reply_tokens += 1
-                }
+                stream_decode_push_token(mut sst, sse_ctx, tok, parsed.tools, t_out, false, mut sse_buf)
                 // Coalesce SSE response headers + first token frame into a single TCP write
                 std.sys.Net.send(conn, sse_buf.view_of()) catch {
                     std.sys.IoError => {
@@ -3358,7 +3713,7 @@ priv fn serve_qwen4_chat_concurrent(
                 next_tok = t_out
                 last_stat_update_ns = std.perf.now_ns()
                 state_mu.with({ mut st =>
-                    st.stats.active_request.output_tokens = sent
+                    st.stats.active_request.output_tokens = sst.sent
                 })
                 continue
             }
@@ -3367,7 +3722,7 @@ priv fn serve_qwen4_chat_concurrent(
                 break
             }
             let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
-                sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+                sst.sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
             )
             if !can_step {
                 if ctx_full {
@@ -3406,64 +3761,10 @@ priv fn serve_qwen4_chat_concurrent(
                     done_gen = true
                     break
                 }
-                if sent >= max_new {
+                if sst.sent >= max_new {
                     break
                 }
-                if in_think {
-                    if t_out == QWEN4_THINK_END_ID {
-                        let tail_r = stream_utf8_flush(mut reason_dec)
-                        if !tail_r.is_empty() {
-                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, tail_r)
-                        }
-                        in_think = false
-                    } else if t_out != QWEN4_THINK_START_ID {
-                        let piece = stream_utf8_push_token(tok, mut reason_dec, t_out)
-                        if !piece.is_empty() {
-                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, piece)
-                        }
-                        sent += 1
-                        thinking_tokens += 1
-                        decoded_toks += 1
-                    }
-                } else if in_tool_call {
-                    if t_out == QWEN4_TOOL_CALL_END_ID {
-                        in_tool_call = false
-                        let xml_s = stream_utf8_flush(mut tool_call_dec)
-                        tool_call_dec = stream_utf8_new()
-                        let cid = "call_malm_${req_id}_${tool_call_count}"
-                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                            append_sse_tool_call_chunk(mut sse_buf, req_id, escaped_model, tool_call_count, tc)
-                            tool_call_count += 1
-                        }
-                    } else {
-                        tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
-                        sent += 1
-                        reply_tokens += 1
-                        decoded_toks += 1
-                    }
-                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
-                    let tail_c = stream_utf8_flush(mut content_dec)
-                    if !tail_c.is_empty() {
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, tail_c)
-                    }
-                    in_tool_call = true
-                    tool_call_dec = stream_utf8_new()
-                    sent += 1
-                    reply_tokens += 1
-                    decoded_toks += 1
-                } else if t_out != QWEN4_THINK_END_ID {
-                    if needs_vision_note && !vision_note_sent {
-                        vision_note_sent = true
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
-                    }
-                    let piece = stream_utf8_push_token(tok, mut content_dec, t_out)
-                    if !piece.is_empty() {
-                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, piece)
-                    }
-                    sent += 1
-                    reply_tokens += 1
-                    decoded_toks += 1
-                }
+                stream_decode_push_token(mut sst, sse_ctx, tok, parsed.tools, t_out, true, mut sse_buf)
                 next_tok = t_out
             }
             if !sse_buf.is_empty() {
@@ -3480,7 +3781,7 @@ priv fn serve_qwen4_chat_concurrent(
                 let now_step = std.perf.now_ns()
                 if done_gen || engine_error || now_step < last_stat_update_ns || (now_step - last_stat_update_ns) >= 25000000u64 {
                     last_stat_update_ns = now_step
-                    let live_tps = if now_step > t_dec { compute_decode_tok_s(decoded_toks, now_step - t_dec) } else { 0.0 }
+                    let live_tps = if now_step > t_dec { compute_decode_tok_s(sst.decoded_toks, now_step - t_dec) } else { 0.0 }
                     let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
                     let cur_dr = resolve_drafter_used(
                         step_snap.df2_rounds - df2_r0,
@@ -3490,7 +3791,7 @@ priv fn serve_qwen4_chat_concurrent(
                     )
                     let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
                     state_mu.with({ mut st =>
-                        st.stats.active_request.output_tokens = sent
+                        st.stats.active_request.output_tokens = sst.sent
                         st.stats.active_request.live_decode_tok_s = live_tps
                         st.stats.active_request.drafter = cur_dr.clone()
                         st.stats.active_request.elapsed_ms = el_ms
@@ -3498,12 +3799,17 @@ priv fn serve_qwen4_chat_concurrent(
                 }
             }
         }
+        sent = sst.sent
+        thinking_tokens = sst.thinking_tokens
+        reply_tokens = sst.reply_tokens
+        tool_call_count = sst.tool_call_count
+        decoded_toks = sst.decoded_toks
         let t_dec_end = std.perf.now_ns()
         if decode_started && t_dec_end > t_dec {
             req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
         }
         let hit_length_now = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
-        if in_tool_call && hit_length_now {
+        if sst.in_tool_call && hit_length_now {
             truncated_mid_tool_call = true
         }
         if !client_cancelled {
@@ -3519,17 +3825,22 @@ priv fn serve_qwen4_chat_concurrent(
                 }
             } else {
                 // If loop exited before flushing headers (e.g. immediate EOS), sse_buf still holds headers!
-                let end_r = stream_utf8_flush(mut reason_dec)
+                let end_r = stream_utf8_flush(mut sst.reason_dec)
                 if !end_r.is_empty() {
-                    append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, end_r)
+                    append_sse_prefixed_chunk(mut sse_buf, sse_ctx.sse_reason_pre, end_r)
                 }
-                let end_c = stream_utf8_flush(mut content_dec)
+                let end_c = stream_utf8_flush(mut sst.content_dec)
                 if !end_c.is_empty() {
-                    append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, end_c)
+                    emit_sse_content_with_note(mut sst, sse_ctx, end_c, mut sse_buf)
                 }
-                // Never parse or emit an unfinished <tool_call> block without </tool_call>.
-                if needs_vision_note && !vision_note_sent {
-                    append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
+                if sst.in_tool_call && done_gen {
+                    let end_tc = stream_utf8_flush(mut sst.tool_call_dec)
+                    sst.tool_call_dec = stream_utf8_new()
+                    emit_sse_content_with_note(mut sst, sse_ctx, "<tool_call>$end_tc", mut sse_buf)
+                    sst.in_tool_call = false
+                }
+                if sse_ctx.needs_vision_note && !sst.vision_note_sent {
+                    emit_sse_content_with_note(mut sst, sse_ctx, "", mut sse_buf)
                 }
                 let finish_reason = resolve_finish_reason_for(FinishOutcome {
                     tool_call_count,
@@ -3544,19 +3855,12 @@ priv fn serve_qwen4_chat_concurrent(
             }
         }
     } else {
-        let reasoning_dec = stream_utf8_new()
-        let content_dec = stream_utf8_new()
-        let in_tool_call = false
-        let tool_call_dec = stream_utf8_new()
-        let tool_calls_out: Vec<ToolCall> = []
+        let bst = buffered_decode_new(in_think)
         if needs_vision_note {
-            let note_s = vision_unavailable_note(parsed.total_images)
-            for j in 0..note_s.len() {
-                content_dec.pending.push(note_s.byte(j))
-            }
+            push_str_to_utf8_pending(mut bst.content_dec, vision_unavailable_note(parsed.total_images))
         }
         let have_first = true
-        while !client_cancelled && !done_gen && !engine_error && sent < max_new {
+        while !client_cancelled && !done_gen && !engine_error && bst.sent < max_new {
             if have_first {
                 have_first = false
                 if next_tok == 0xFFFFFFFFu32 {
@@ -3569,40 +3873,9 @@ priv fn serve_qwen4_chat_concurrent(
                     done_gen = true
                     break
                 }
-                if in_think {
-                    if next_tok == QWEN4_THINK_END_ID {
-                        in_think = false
-                    } else if next_tok != QWEN4_THINK_START_ID {
-                        tokenizer_decode_token_bytes(tok, next_tok, mut reasoning_dec.pending)
-                        sent += 1
-                        thinking_tokens += 1
-                    }
-                } else if in_tool_call {
-                    if next_tok == QWEN4_TOOL_CALL_END_ID {
-                        in_tool_call = false
-                        let xml_s = stream_utf8_flush(mut tool_call_dec)
-                        tool_call_dec = stream_utf8_new()
-                        let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
-                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                            tool_calls_out.push(tc)
-                        }
-                    } else {
-                        tokenizer_decode_token_bytes(tok, next_tok, mut tool_call_dec.pending)
-                        sent += 1
-                        reply_tokens += 1
-                    }
-                } else if next_tok == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
-                    in_tool_call = true
-                    tool_call_dec = stream_utf8_new()
-                    sent += 1
-                    reply_tokens += 1
-                } else if next_tok != QWEN4_THINK_END_ID {
-                    tokenizer_decode_token_bytes(tok, next_tok, mut content_dec.pending)
-                    sent += 1
-                    reply_tokens += 1
-                }
+                buffered_decode_push_token(mut bst, tok, parsed.tools, req_id, next_tok, false)
                 state_mu.with({ mut st =>
-                    st.stats.active_request.output_tokens = sent
+                    st.stats.active_request.output_tokens = bst.sent
                 })
                 continue
             }
@@ -3611,7 +3884,7 @@ priv fn serve_qwen4_chat_concurrent(
                 break
             }
             let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
-                sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+                bst.sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
             )
             if !can_step {
                 if ctx_full {
@@ -3649,49 +3922,14 @@ priv fn serve_qwen4_chat_concurrent(
                     done_gen = true
                     break
                 }
-                if sent >= max_new {
+                if bst.sent >= max_new {
                     break
                 }
-                if in_think {
-                    if t_out == QWEN4_THINK_END_ID {
-                        in_think = false
-                    } else if t_out != QWEN4_THINK_START_ID {
-                        tokenizer_decode_token_bytes(tok, t_out, mut reasoning_dec.pending)
-                        sent += 1
-                        thinking_tokens += 1
-                        decoded_toks += 1
-                    }
-                } else if in_tool_call {
-                    if t_out == QWEN4_TOOL_CALL_END_ID {
-                        in_tool_call = false
-                        let xml_s = stream_utf8_flush(mut tool_call_dec)
-                        tool_call_dec = stream_utf8_new()
-                        let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
-                        if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
-                            tool_calls_out.push(tc)
-                        }
-                    } else {
-                        tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
-                        sent += 1
-                        reply_tokens += 1
-                        decoded_toks += 1
-                    }
-                } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
-                    in_tool_call = true
-                    tool_call_dec = stream_utf8_new()
-                    sent += 1
-                    reply_tokens += 1
-                    decoded_toks += 1
-                } else if t_out != QWEN4_THINK_END_ID {
-                    tokenizer_decode_token_bytes(tok, t_out, mut content_dec.pending)
-                    sent += 1
-                    reply_tokens += 1
-                    decoded_toks += 1
-                }
+                buffered_decode_push_token(mut bst, tok, parsed.tools, req_id, t_out, true)
                 next_tok = t_out
             }
             let now_step = std.perf.now_ns()
-            let live_tps = if now_step > t_dec { compute_decode_tok_s(decoded_toks, now_step - t_dec) } else { 0.0 }
+            let live_tps = if now_step > t_dec { compute_decode_tok_s(bst.decoded_toks, now_step - t_dec) } else { 0.0 }
             let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
             let cur_dr = resolve_drafter_used(
                 step_snap.df2_rounds - df2_r0,
@@ -3701,35 +3939,41 @@ priv fn serve_qwen4_chat_concurrent(
             )
             let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
             state_mu.with({ mut st =>
-                st.stats.active_request.output_tokens = sent
+                st.stats.active_request.output_tokens = bst.sent
                 st.stats.active_request.live_decode_tok_s = live_tps
                 st.stats.active_request.drafter = cur_dr.clone()
                 st.stats.active_request.elapsed_ms = el_ms
             })
         }
+        sent = bst.sent
+        thinking_tokens = bst.thinking_tokens
+        reply_tokens = bst.reply_tokens
+        decoded_toks = bst.decoded_toks
         let t_dec_end = std.perf.now_ns()
         if decode_started && t_dec_end > t_dec {
             req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
         }
-        // Never parse or emit an unfinished <tool_call> block without </tool_call>.
         let hit_length_now = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
-        if in_tool_call && hit_length_now {
+        if bst.in_tool_call && hit_length_now {
             truncated_mid_tool_call = true
         }
-        tool_call_count = tool_calls_out.len()
+        if bst.in_tool_call && done_gen {
+            buffered_decode_finish_eos(mut bst)
+        }
+        tool_call_count = bst.tool_calls_out.len()
         if !client_cancelled {
             if engine_error {
                 let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(engine_error_code)))
             } else {
-                let full_reasoning = stream_utf8_flush(mut reasoning_dec)
-                let full_text = stream_utf8_flush(mut content_dec)
+                let full_reasoning = stream_utf8_flush(mut bst.reasoning_dec)
+                let full_text = stream_utf8_flush(mut bst.content_dec)
                 let finish_reason = resolve_finish_reason_for(FinishOutcome {
                     tool_call_count,
                     hit_length: hit_length_now,
                     truncated_mid_tool_call,
                     engine_error: false,
                 })
-                let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, finish_reason, prompt_tok_count, sent)
+                let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, bst.tool_calls_out, finish_reason, prompt_tok_count, sent)
                 send_str(conn, http_json_response("200 OK", body)) catch {
                     std.sys.IoError => { client_cancelled = true }
                 }
@@ -4229,7 +4473,8 @@ pub fn run_server_live(
     state.stats.resident = qwen4_engine_is_resident_raw(eng_raw)
     state.stats.engram_cache_mib = engram_cache_mib
     state.stats.max_ctx = max_ctx
-    state.stats.vision_ready = qwen4_engine_has_vision(eng)
+    let vision_ready = qwen4_engine_has_vision(eng)
+    state.stats.vision_ready = vision_ready
     state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
     state.stats.kv_quant = "Q8_0"
     let init_idle_unpin_sec = qwen4_engine_idle_unpin_sec()
@@ -4443,7 +4688,7 @@ pub fn run_server_live(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw)
+                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw, vision_ready)
                 }
             }
             http_tasks.push(move t)

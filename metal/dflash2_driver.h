@@ -430,10 +430,11 @@ static int encode_dflash2_draft_round(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
     // 0. Fold any deferred context rows from previous verify step directly into the KV ring!
-    if (e->df_pend_count > 0u) {
-        dflash2_encode_ctx_kv_commit_in_cb(e, enc, 0u, e->df_pend_count, e->df_pend_pos0);
-        e->df_ring_len = e->df_pend_pos0 + e->df_pend_count;
-        e->df_pend_count = 0u;
+    //    Commit host df_ring_len / df_pend_count ONLY after [cb waitUntilCompleted] succeeds.
+    uint32_t pend_cnt  = e->df_pend_count;
+    uint32_t pend_pos0 = e->df_pend_pos0;
+    if (pend_cnt > 0u) {
+        dflash2_encode_ctx_kv_commit_in_cb(e, enc, 0u, pend_cnt, pend_pos0);
     }
 
     uint32_t cache_len = anchor_pos; // exact number of context tokens strictly before anchor_pos
@@ -647,11 +648,21 @@ static int encode_dflash2_draft_round(
     [cb waitUntilCompleted];
     uint32_t post_err = flush_pending_post_cb(e);
     if (post_err) {
+        e->df_ring_len = 0u;
+        e->df_pend_count = 0u;
+        e->df_pend_pos0 = 0u;
         return 0;
     }
     if (cb.error) {
         fprintf(stderr, "malm_dflash2: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
+        e->df_ring_len = 0u;
+        e->df_pend_count = 0u;
+        e->df_pend_pos0 = 0u;
         return 0;
+    }
+    if (pend_cnt > 0u) {
+        e->df_ring_len = pend_pos0 + pend_cnt;
+        e->df_pend_count = 0u;
     }
 
     e->spec_tree.N = 0u;

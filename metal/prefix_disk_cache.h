@@ -53,7 +53,7 @@
 // ============================================================================
 
 #define MALM_DISK_CACHE_MAGIC           0x5846504D4D4C414DULL /* "MALMMPFX" LE */
-#define MALM_DISK_CACHE_VERSION         2u
+#define MALM_DISK_CACHE_VERSION         3u
 #define MALM_DISK_CACHE_PAGE_SIZE       4096u
 #define MALM_DISK_CACHE_ALLOC_ALIGN     16384u
 #define MALM_DISK_CACHE_IO_CHUNK        (4ULL * 1024ULL * 1024ULL) /* 4 MiB */
@@ -155,9 +155,10 @@ typedef struct MalmDiskCacheMatch {
     uint32_t df_valid;
     int32_t  rope_pos_delta;
     uint64_t img_sig;
+    uint64_t df_fingerprint;
     uint64_t token_hash;
     uint64_t file_size;
-    char     filename[96];
+    char     filename[256];
 } MalmDiskCacheMatch;
 
 // ============================================================================
@@ -219,6 +220,7 @@ typedef struct MalmDiskCacheHeader {
     uint32_t n_sections;
     uint32_t reserved0;
     uint64_t img_sig;
+    uint64_t df_fingerprint;
     uint64_t token_hash;
     uint64_t created_ns;
     // Geometry & integrity
@@ -725,7 +727,7 @@ static inline int malm_dc_validate_header_block(
         if (sd->raw_size == 0ULL || sd->disk_size != malm_dc_align_up(sd->raw_size, MALM_DISK_CACHE_PAGE_SIZE)) {
             return MALM_DISK_CACHE_ERR_CORRUPT;
         }
-        if (cur_off > h.total_file_size - sd->disk_size) return MALM_DISK_CACHE_ERR_CORRUPT;
+        if (sd->disk_size > h.total_file_size - cur_off) return MALM_DISK_CACHE_ERR_CORRUPT;
         cur_off += sd->disk_size;
         sec_hashes[i] = sd->xxh64;
     }
@@ -741,7 +743,7 @@ static inline int malm_dc_validate_header_block(
 // ============================================================================
 
 typedef struct MalmDiskIndexEntry {
-    char      filename[96];
+    char      filename[256];
     uint32_t *tokens;
     uint32_t  n_tokens;
     uint32_t  is_sys_anchor;
@@ -766,6 +768,7 @@ typedef struct MalmDiskCache {
     char                dir_path[PATH_MAX];
     MalmDiskCacheCompat compat;
     uint64_t            compat_hash;
+    uint64_t            df_fingerprint;
     uint64_t            max_bytes;
     uint32_t            enabled;
     uint32_t            read_threads;
@@ -794,6 +797,7 @@ typedef struct MalmDiskCache {
     uint32_t            async_head;
     uint32_t            async_count;
     uint32_t            async_active;
+    uint64_t            async_active_key;
     uint32_t            async_stop;
     uint32_t            async_started;
 } MalmDiskCache;
@@ -895,7 +899,7 @@ static inline void malm_dc_index_remove_by_name_locked(MalmDiskCache *cache, con
 // ============================================================================
 
 typedef struct MalmDiskDirFile {
-    char     filename[96];
+    char     filename[256];
     uint64_t size;
     uint64_t mtime_ns;
     uint64_t lru_tick;
@@ -917,6 +921,7 @@ static inline void malm_dc_enforce_budget_locked(MalmDiskCache *cache, const cha
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.') continue;
         if (!malm_dc_has_suffix(de->d_name, ".mpfx")) continue;
+        if (strlen(de->d_name) >= sizeof(((MalmDiskDirFile *)0)->filename)) continue;
         char full[PATH_MAX];
         int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(full)) continue;
@@ -1007,7 +1012,7 @@ static inline void malm_dc_cleanup_stale_tmp(const char *dir_path, const char *n
     long pid_val = strtol(name + 5, &endp, 10);
     if (!endp || *endp != '.' || pid_val <= 0) return;
     pid_t pid = (pid_t)pid_val;
-    int is_dead = (pid == getpid()) || (kill(pid, 0) != 0 && errno == ESRCH);
+    int is_dead = (pid != getpid()) && (kill(pid, 0) != 0 && errno == ESRCH);
     if (!is_dead) return;
 
     char full[PATH_MAX];
@@ -1028,6 +1033,7 @@ static inline void malm_dc_scan_directory_locked(MalmDiskCache *cache) {
             continue;
         }
         if (!malm_dc_has_suffix(de->d_name, ".mpfx")) continue;
+        if (strlen(de->d_name) >= sizeof(((MalmDiskIndexEntry *)0)->filename)) continue;
 
         char full[PATH_MAX];
         int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, de->d_name);
@@ -1421,8 +1427,10 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
     if (fn_n < 0 || (size_t)fn_n >= sizeof(final_path)) return MALM_DISK_CACHE_ERR_INVALID;
 
     uint64_t seq = 0ULL;
+    uint64_t cur_df_fp = 0ULL;
     pthread_mutex_lock(&cache->mu);
     seq = ++cache->tmp_seq;
+    cur_df_fp = cache->df_fingerprint;
     pthread_mutex_unlock(&cache->mu);
 
     char tmp_path[PATH_MAX];
@@ -1521,6 +1529,7 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
     hdr.df_ring_len       = save_df ? snap->df_ring_len : 0u;
     hdr.n_sections        = n_secs;
     hdr.img_sig           = snap->img_sig;
+    hdr.df_fingerprint    = save_df ? cur_df_fp : 0ULL;
     hdr.token_hash        = token_hash;
     hdr.created_ns        = malm_dc_now_realtime_ns();
     hdr.tokens_offset     = tokens_offset;
@@ -1687,6 +1696,7 @@ static __attribute__((unused)) void *malm_dc_async_worker(void *arg) {
         cache->async_head = (cache->async_head + 1u) % MALM_DISK_CACHE_ASYNC_QUEUE_MAX;
         cache->async_count--;
         cache->async_active = 1u;
+        cache->async_active_key = job.entry_key;
         pthread_mutex_unlock(&cache->mu);
 
         (void)malm_dc_save_impl(cache, &job.snap);
@@ -1694,6 +1704,7 @@ static __attribute__((unused)) void *malm_dc_async_worker(void *arg) {
 
         pthread_mutex_lock(&cache->mu);
         cache->async_active = 0u;
+        cache->async_active_key = 0ULL;
         if (cache->async_count == 0u) {
             pthread_cond_broadcast(&cache->async_idle_cv);
         }
@@ -1828,6 +1839,13 @@ static inline int malm_disk_cache_init(
     return MALM_DISK_CACHE_OK;
 }
 
+static inline void malm_disk_cache_set_dflash2_fingerprint(MalmDiskCache *cache, uint64_t df_fingerprint) {
+    if (!cache) return;
+    pthread_mutex_lock(&cache->mu);
+    cache->df_fingerprint = df_fingerprint;
+    pthread_mutex_unlock(&cache->mu);
+}
+
 static inline int malm_disk_cache_save(MalmDiskCache *cache, const MalmPrefixSnapshot *snap) {
     return malm_dc_save_impl(cache, snap);
 }
@@ -1839,6 +1857,11 @@ static inline int malm_dc_enqueue_async_owned(MalmDiskCache *cache, MalmPrefixSn
     );
 
     pthread_mutex_lock(&cache->mu);
+    if (cache->async_stop) {
+        pthread_mutex_unlock(&cache->mu);
+        malm_prefix_snapshot_free(owned);
+        return MALM_DISK_CACHE_SKIPPED;
+    }
     if (!cache->async_started) {
         if (pthread_create(&cache->async_thread, NULL, malm_dc_async_worker, cache) != 0) {
             pthread_mutex_unlock(&cache->mu);
@@ -1847,7 +1870,12 @@ static inline int malm_dc_enqueue_async_owned(MalmDiskCache *cache, MalmPrefixSn
         }
         cache->async_started = 1u;
     }
-    // Deduplicate against already queued jobs or drop if queue is full (never stall interactive decode!)
+    // Deduplicate against currently running & queued jobs or drop if queue is full
+    if (cache->async_active && cache->async_active_key == key) {
+        pthread_mutex_unlock(&cache->mu);
+        malm_prefix_snapshot_free(owned);
+        return MALM_DISK_CACHE_SKIPPED;
+    }
     for (uint32_t i = 0; i < cache->async_count; ++i) {
         uint32_t slot = (cache->async_head + i) % MALM_DISK_CACHE_ASYNC_QUEUE_MAX;
         if (cache->async_queue[slot].entry_key == key) {
@@ -1973,6 +2001,9 @@ static inline int malm_dc_load_file(
     const char *filename,
     const uint32_t *query_tokens,
     uint32_t query_len,
+    uint32_t max_match_len,
+    uint64_t expected_img_sig,
+    uint32_t require_mtp_ready,
     MalmPrefixSnapshot *out_snap
 ) {
     memset(out_snap, 0, sizeof(*out_snap));
@@ -2019,13 +2050,19 @@ static inline int malm_dc_load_file(
         close(fd);
         return MALM_DISK_CACHE_ERR_INCOMPAT;
     }
-    if (hdr.n_tokens == 0u || hdr.n_tokens > query_len || hdr.n_tokens > cache->compat.ctx_cap ||
+    if (hdr.n_tokens == 0u || hdr.n_tokens > query_len || hdr.n_tokens > max_match_len ||
+        hdr.n_tokens > cache->compat.ctx_cap ||
         hdr.payload_offset < MALM_DISK_CACHE_PAGE_SIZE ||
         hdr.payload_offset > (uint64_t)st.st_size ||
         (hdr.payload_offset & (MALM_DISK_CACHE_PAGE_SIZE - 1ULL)) != 0ULL) {
         free(first_page);
         close(fd);
         return MALM_DISK_CACHE_ERR_CORRUPT;
+    }
+    if (hdr.img_sig != expected_img_sig || (require_mtp_ready && !hdr.mtp_ready)) {
+        free(first_page);
+        close(fd);
+        return MALM_DISK_CACHE_ERR_NOT_FOUND;
     }
 
     uint8_t *hdr_block = first_page;
@@ -2194,7 +2231,7 @@ static inline int malm_dc_load_file(
         n_tasks++;
     }
 
-    // Verify all mandatory sections were present
+    // Verify all mandatory sections were present and paired sections are atomic
     if (alloc_err == MALM_DISK_CACHE_OK) {
         if (!out_snap->gdn_S || !out_snap->gdn_cstate || !out_snap->ple_hist) {
             alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
@@ -2202,6 +2239,24 @@ static inline int malm_dc_load_file(
         for (uint32_t l = 0; alloc_err == MALM_DISK_CACHE_OK && l < c->n_qsa_layers; ++l) {
             if (!out_snap->K_cache[l] || !out_snap->V_cache[l]) alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
             if (sc_raw_1l && (!out_snap->K_scales[l] || !out_snap->V_scales[l])) {
+                alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
+            }
+        }
+        if (alloc_err == MALM_DISK_CACHE_OK) {
+            int any_mtp_kv = (out_snap->mtp_K_cache || out_snap->mtp_V_cache ||
+                              out_snap->mtp_K_scales || out_snap->mtp_V_scales) ? 1 : 0;
+            int all_mtp_kv = (out_snap->mtp_K_cache && out_snap->mtp_V_cache &&
+                              (!sc_raw_1l || (out_snap->mtp_K_scales && out_snap->mtp_V_scales))) ? 1 : 0;
+            if ((c->has_mtp || hdr.mtp_ready) && (!out_snap->mtp_h_pending || !all_mtp_kv)) {
+                alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
+            } else if (any_mtp_kv && !all_mtp_kv) {
+                alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
+            }
+        }
+        if (alloc_err == MALM_DISK_CACHE_OK) {
+            if ((out_snap->df_K_ring != NULL) != (out_snap->df_V_ring != NULL)) {
+                alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
+            } else if (hdr.df_valid && (hdr.df_ring_len > len || hdr.df_ring_len > 2048u)) {
                 alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
             }
         }
@@ -2259,23 +2314,10 @@ static inline int malm_dc_load_file(
     (void)futimens(fd, NULL);
     close(fd);
 
-    // Populate metadata fields identically to MalmPrefixSlot
-    out_snap->len            = len;
-    out_snap->cap            = cap;
-    out_snap->mtp_ready      = hdr.mtp_ready;
-    out_snap->is_sys_anchor  = hdr.is_sys_anchor;
-    out_snap->rope_pos_delta = hdr.rope_pos_delta;
-    out_snap->img_sig        = hdr.img_sig;
-    out_snap->engram[0]      = hdr.engram[0];
-    out_snap->engram[1]      = hdr.engram[1];
-    out_snap->df_valid       = (hdr.df_valid && out_snap->df_K_ring && out_snap->df_V_ring) ? 1u : 0u;
-    out_snap->df_ring_len    = out_snap->df_valid ? hdr.df_ring_len : 0u;
-    out_snap->bytes_used     = malm_prefix_snapshot_bytes_for_cap(
-        c, cap, has_mtp_kv, out_snap->df_valid
-    );
-
+    uint64_t cur_df_fp = 0ULL;
     uint64_t now_ns = malm_dc_now_realtime_ns();
     pthread_mutex_lock(&cache->mu);
+    cur_df_fp = cache->df_fingerprint;
     cache->stats_loads++;
     for (size_t i = 0; i < cache->n_entries; ++i) {
         if (strcmp(cache->entries[i].filename, filename) == 0) {
@@ -2286,6 +2328,30 @@ static inline int malm_dc_load_file(
         }
     }
     pthread_mutex_unlock(&cache->mu);
+
+    // Populate metadata fields identically to MalmPrefixSlot; drop stale DFlash2 KV rings if
+    // the attached DFlash2 drafter weights changed since this prefix snapshot was written!
+    out_snap->len            = len;
+    out_snap->cap            = cap;
+    out_snap->mtp_ready      = hdr.mtp_ready;
+    out_snap->is_sys_anchor  = hdr.is_sys_anchor;
+    out_snap->rope_pos_delta = hdr.rope_pos_delta;
+    out_snap->img_sig        = hdr.img_sig;
+    out_snap->engram[0]      = hdr.engram[0];
+    out_snap->engram[1]      = hdr.engram[1];
+    uint32_t df_fp_ok = (cur_df_fp == hdr.df_fingerprint) ? 1u : 0u;
+    if (hdr.df_valid && out_snap->df_K_ring && out_snap->df_V_ring && df_fp_ok) {
+        out_snap->df_valid    = 1u;
+        out_snap->df_ring_len = hdr.df_ring_len;
+    } else {
+        free(out_snap->df_K_ring); out_snap->df_K_ring = NULL;
+        free(out_snap->df_V_ring); out_snap->df_V_ring = NULL;
+        out_snap->df_valid    = 0u;
+        out_snap->df_ring_len = 0u;
+    }
+    out_snap->bytes_used     = malm_prefix_snapshot_bytes_for_cap(
+        c, cap, has_mtp_kv, out_snap->df_valid
+    );
 
     return MALM_DISK_CACHE_OK;
 }
@@ -2303,21 +2369,35 @@ static inline int malm_disk_cache_find_and_load_ex(
     memset(out_snap, 0, sizeof(*out_snap));
     if (!cache->enabled) return MALM_DISK_CACHE_ERR_NOT_FOUND;
 
-    MalmDiskCacheMatch m;
-    if (!malm_disk_cache_find_best_ex(
-            cache, tokens, n_tokens, max_match_len, img_sig,
-            require_mtp_ready, &m)) {
-        return MALM_DISK_CACHE_ERR_NOT_FOUND;
-    }
+    int last_rc = MALM_DISK_CACHE_ERR_NOT_FOUND;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        MalmDiskCacheMatch m;
+        if (!malm_disk_cache_find_best_ex(
+                cache, tokens, n_tokens, max_match_len, img_sig,
+                require_mtp_ready, &m)) {
+            return last_rc;
+        }
 
-    int rc = malm_dc_load_file(cache, m.filename, tokens, n_tokens, out_snap);
-    if (rc == MALM_DISK_CACHE_ERR_CORRUPT) {
-        pthread_mutex_lock(&cache->mu);
-        cache->stats_corrupt_rejects++;
-        malm_dc_index_remove_by_name_locked(cache, m.filename);
-        pthread_mutex_unlock(&cache->mu);
+        int rc = malm_dc_load_file(
+            cache, m.filename, tokens, n_tokens, max_match_len, img_sig, require_mtp_ready, out_snap
+        );
+        if (rc == MALM_DISK_CACHE_OK) {
+            return MALM_DISK_CACHE_OK;
+        }
+        last_rc = rc;
+        if (rc == MALM_DISK_CACHE_ERR_CORRUPT ||
+            rc == MALM_DISK_CACHE_ERR_NOT_FOUND ||
+            rc == MALM_DISK_CACHE_ERR_INCOMPAT) {
+            pthread_mutex_lock(&cache->mu);
+            if (rc == MALM_DISK_CACHE_ERR_CORRUPT) cache->stats_corrupt_rejects++;
+            malm_dc_index_remove_by_name_locked(cache, m.filename);
+            pthread_mutex_unlock(&cache->mu);
+            memset(out_snap, 0, sizeof(*out_snap));
+            continue;
+        }
+        return rc;
     }
-    return rc;
+    return last_rc;
 }
 
 static inline int malm_disk_cache_find_and_load(
