@@ -75,6 +75,43 @@ struct SettingsView: View {
 
             SettingsGroup(title: "Storage") {
                 SettingsRowView(
+                    title: "Prefix cache",
+                    help: prefixCacheHelpText
+                ) {
+                    HStack(spacing: 8) {
+                        Button("Clear RAM") {
+                            store.clearPrefixCache(includeDisk: false)
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .font(MalmTheme.sans(11, .medium))
+                        .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.textFaint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                        .disabled(!store.isConnected || store.isClearingCache)
+                        .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+
+                        Button("Clear all") {
+                            store.clearPrefixCache(includeDisk: true)
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .font(MalmTheme.sans(11, .medium))
+                        .foregroundStyle(store.isConnected ? MalmTheme.accentMenuPower : MalmTheme.textFaint)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                        .disabled(!store.isConnected || store.isClearingCache)
+                        .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRowView(
                     title: "Saved chats",
                     help: "\(store.savedChats.count) conversation\(store.savedChats.count == 1 ? "" : "s") stored locally."
                 ) {
@@ -98,8 +135,24 @@ struct SettingsView: View {
         }
         .padding(24)
         .background(MalmTheme.background)
-        .frame(width: 480, height: 300)
+        .frame(width: 500, height: 368)
         .preferredColorScheme(.dark)
+    }
+
+    private var prefixCacheHelpText: String {
+        guard store.isConnected, let s = store.stats else {
+            return "Engine not running."
+        }
+        let ramMib = MalmTheme.formatMiBNumber(s.prefixRamMib ?? 0)
+        let ramSlots = s.prefixRamSlots ?? 0
+        let ramMaxSlots = s.prefixRamMaxSlots ?? 6
+        let diskMax = s.prefixDiskMaxMib ?? 0
+        if diskMax > 0 {
+            let diskMib = MalmTheme.formatMiBNumber(s.prefixDiskMib ?? 0)
+            let diskEntries = s.prefixDiskEntries ?? 0
+            return "\(ramMib) MiB RAM (\(ramSlots)/\(ramMaxSlots)) · \(diskMib) MiB NVMe (\(diskEntries) saved)."
+        }
+        return "\(ramMib) MiB RAM (\(ramSlots)/\(ramMaxSlots))."
     }
 
     private var engineHelpText: String {

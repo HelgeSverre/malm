@@ -2988,6 +2988,142 @@ static void test_sprint_t_spec_and_hybrid(MalmQwen4Engine *e) {
     }
 }
 
+static void test_telemetry_and_prefix_cache_clear(id<MTLDevice> dev) {
+    // 1. POSIX peer disconnect check (malm_eng_peer_closed)
+    int sp[2] = {-1, -1};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    assert(malm_eng_peer_closed(sp[0]) == 0);
+    close(sp[1]);
+    assert(malm_eng_peer_closed(sp[0]) == 1);
+    close(sp[0]);
+    assert(malm_eng_peer_closed(-1) == 0);
+
+    // 2. Disk cache stats + clear + engine telemetry snapshot + clear_prefix_cache
+    char tmpl[] = "/tmp/malm_tel_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    MalmDiskCacheCompat compat;
+    memset(&compat, 0, sizeof(compat));
+    compat.model_fingerprint = 0xCAFEBABE12345678ULL;
+    compat.kv_q8 = 1u;
+    compat.gdn_bf16 = 1u;
+    compat.has_indexer = 0u;
+    compat.has_mtp = 1u;
+    compat.ctx_cap = 2048u;
+    compat.n_qsa_layers = 10u;
+    compat.n_gdn_layers = 30u;
+
+    MalmDiskCacheInitOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.dir_path = dir;
+    opts.has_max_bytes = 1u;
+    opts.max_bytes = 512ULL * 1024ULL * 1024ULL;
+    opts.read_threads = 2u;
+
+    MalmDiskCache *dc = NULL;
+    assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
+    assert(dc != NULL);
+
+    // Build synthetic snapshot and save to disk cache
+    uint32_t len = 128u;
+    uint32_t cap = malm_dc_round_cap(len);
+    MalmPrefixSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.len = len;
+    snap.cap = cap;
+    snap.mtp_ready = 1u;
+    snap.is_sys_anchor = 1u;
+    snap.tokens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    for (uint32_t i = 0; i < len; ++i) snap.tokens[i] = 100u + i;
+    snap.gdn_S = calloc(1, malm_dc_gdn_s_bytes(&compat));
+    snap.gdn_cstate = calloc(1, malm_dc_gdn_cstate_bytes(&compat));
+    snap.ple_hist = calloc(1, MALM_DC_PLE_HIST_BYTES);
+    snap.mtp_h_pending = calloc(1, MALM_DC_MTP_HPEND_BYTES);
+    size_t kv_b = (size_t)cap * 512ULL;
+    size_t sc_b = (size_t)cap * 32ULL;
+    for (uint32_t l = 0; l < 10u; ++l) {
+        snap.K_cache[l] = calloc(1, kv_b);
+        snap.V_cache[l] = calloc(1, kv_b);
+        snap.K_scales[l] = calloc(1, sc_b);
+        snap.V_scales[l] = calloc(1, sc_b);
+    }
+    snap.mtp_K_cache = calloc(1, kv_b);
+    snap.mtp_V_cache = calloc(1, kv_b);
+    snap.mtp_K_scales = calloc(1, sc_b);
+    snap.mtp_V_scales = calloc(1, sc_b);
+    snap.bytes_used = malm_prefix_snapshot_bytes_for_cap(&compat, cap, 1u, 0u);
+
+    assert(malm_disk_cache_save(dc, &snap) == MALM_DISK_CACHE_OK);
+
+    uint64_t db = 0, dmax = 0, dent = 0, dhits = 0;
+    malm_disk_cache_stats(dc, &db, &dmax, &dent, &dhits);
+    assert(dent == 1u && db > 0u && dmax == opts.max_bytes && dhits == 0u);
+
+    // Load once to verify hit counter increments
+    MalmPrefixSnapshot loaded;
+    assert(malm_disk_cache_find_and_load(dc, snap.tokens, len, &loaded) == MALM_DISK_CACHE_OK);
+    assert(loaded.len == len);
+    malm_disk_cache_stats(dc, &db, &dmax, &dent, &dhits);
+    assert(dhits == 1u);
+
+    // Wire into a lightweight MalmQwen4Engine to test telemetry_snapshot, prefill_progress & clear_prefix_cache
+    MalmQwen4Engine *te = [MalmQwen4Engine new];
+    te->device = dev;
+    te->max_ctx = 2048u;
+    te->prefix_max_bytes = MALM_PREFIX_MAX_BYTES;
+    te->cancel_fd = -1;
+    pthread_mutex_init(&te->progress_mu, NULL);
+    te->progress_mu_init = 1u;
+    te->disk_cache = dc;
+    te->prefix_slots[0] = loaded;
+    te->prefix_cache_bytes = loaded.bytes_used;
+    te->prefix_tokens_saved = 512u;
+    te->sam_hits = 7u;
+    te->tool_jump_accepted = 19u;
+    te->df2_rounds = 11u;
+    te->mtp_rounds = 3u;
+    te->mtp_drafted = 80u;
+    te->mtp_accepted = 60u;
+    sync_prefix_ram_stats(te);
+    sync_decode_telemetry_stats(te);
+    set_prefill_progress(te, 2u, 1u, 1024u, 768u, 12.5);
+
+    uint64_t te_h = (uint64_t)(uintptr_t)(__bridge void *)te;
+    MalmTelemetrySnapshot ts;
+    malm_qwen4_telemetry_snapshot(te_h, &ts);
+    assert(ts.prefix_ram_slots == 1u);
+    assert(ts.prefix_ram_max_slots == MALM_PREFIX_SLOTS);
+    assert(ts.prefix_ram_bytes == loaded.bytes_used);
+    assert(ts.prefix_disk_entries == 1u);
+    assert(ts.prefix_disk_hits == 1u);
+    assert(ts.prefix_tokens_saved == 512u);
+    assert(ts.sam_hits == 7u);
+    assert(ts.tool_jump_accepted == 19u);
+    assert(ts.df2_rounds == 11u);
+    assert(ts.mtp_rounds == 3u);
+
+    MalmPrefillProgress pp;
+    malm_qwen4_prefill_progress(te_h, &pp);
+    assert(pp.stage == 2u && pp.cache_source == 1u && pp.prompt_tokens == 1024u && pp.cached_tokens == 768u);
+    assert(fabs(pp.vision_ms - 12.5) < 1e-6);
+
+    // Clear RAM + NVMe disk cache
+    MalmCacheClearResult cr;
+    malm_qwen4_clear_prefix_cache(te_h, 1u, &cr);
+    assert(cr.cleared == 1u && cr.ram_cleared == 1u && cr.disk_cleared == 1u);
+    assert(cr.ram_slots_freed == 1u && cr.ram_bytes_freed == loaded.bytes_used);
+    assert(cr.disk_entries_freed == 1u && cr.disk_bytes_freed > 0u);
+
+    malm_qwen4_telemetry_snapshot(te_h, &ts);
+    assert(ts.prefix_ram_slots == 0u && ts.prefix_ram_bytes == 0u);
+    assert(ts.prefix_disk_entries == 0u && ts.prefix_disk_bytes == 0u);
+
+    malm_prefix_snapshot_free(&snap);
+    te = nil; // triggers dealloc -> frees disk_cache & destroys progress_mu
+    (void)rmdir(dir);
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -3111,8 +3247,9 @@ int main(void) {
         test_sprint_t_moe_prefill(e);
         test_sprint_t_gdn_hc_prefill(e);
         test_sprint_t_spec_and_hybrid(e);
+        test_telemetry_and_prefix_cache_clear(e->device);
 
-        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache and MTLBinaryArchive checks passed");
+        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear and MTLBinaryArchive checks passed");
     }
     return 0;
 }

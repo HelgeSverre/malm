@@ -3,13 +3,19 @@
 #import <objc/message.h>
 #include "bridge.h"
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -418,4 +424,48 @@ int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len) {
 
 void malm_io_close(int32_t fd) {
     if (fd >= 0) close(fd);
+}
+
+void malm_io_net_ignore_sigpipe(void) {
+    signal(SIGPIPE, SIG_IGN);
+}
+
+int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms) {
+    if (fd < 0) return -1;
+    int one = 1;
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = (time_t)(rcv_timeout_ms / 1000u);
+    tv.tv_usec = (suseconds_t)((rcv_timeout_ms % 1000u) * 1000u);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return 0;
+}
+
+int32_t malm_io_net_peer_closed(int32_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLRDNORM;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) {
+        return (errno == EINTR) ? 0 : 1;
+    }
+    if (rc == 0) return 0;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+    if (pfd.revents & (POLLIN | POLLRDNORM)) {
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+}
+
+void malm_io_sleep_ms(uint32_t ms) {
+    if (ms == 0u) return;
+    usleep((useconds_t)ms * 1000u);
 }

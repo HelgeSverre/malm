@@ -7,13 +7,64 @@ pub struct TensorRefC {
     pub offset: u64
 }
 
+@repr(C)
+pub struct TelemetrySnapshotC {
+    pub prefix_ram_bytes: u64
+    pub prefix_ram_max_bytes: u64
+    pub prefix_ram_slots: u64
+    pub prefix_ram_max_slots: u64
+    pub prefix_disk_bytes: u64
+    pub prefix_disk_max_bytes: u64
+    pub prefix_disk_entries: u64
+    pub prefix_disk_hits: u64
+    pub prefix_tokens_saved: u64
+    pub sam_hits: u64
+    pub tool_jump_rounds: u64
+    pub tool_jump_drafted: u64
+    pub tool_jump_accepted: u64
+    pub mtp_drafted: u64
+    pub mtp_accepted: u64
+    pub df2_rounds: u64
+    pub mtp_rounds: u64
+    pub engram_hits: u64
+    pub engram_misses: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PrefillProgressC {
+    pub stage: u32
+    pub cache_source: u32
+    pub prompt_tokens: u32
+    pub cached_tokens: u32
+    pub vision_ms: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct CacheClearResultC {
+    pub cleared: u32
+    pub ram_cleared: u32
+    pub disk_cleared: u32
+    priv _pad: u32
+    pub ram_slots_freed: u64
+    pub ram_bytes_freed: u64
+    pub disk_entries_freed: u64
+    pub disk_bytes_freed: u64
+}
+
 @derive(Copy)
 pub enum EngineError {
     MissingTensor
     EngineInitFailed
 }
 
-priv extern service Qwen4Sys {
+pub shareable extern service NetAuxSys {
+    fn ignore_sigpipe() = "malm_io_net_ignore_sigpipe"
+    fn configure_client(fd: i32, rcv_timeout_ms: u32) -> i32 = "malm_io_net_configure_client"
+    fn peer_closed(fd: i32) -> i32 = "malm_io_net_peer_closed"
+    fn sleep_ms(ms: u32) = "malm_io_sleep_ms"
+}
+
+priv shareable extern service Qwen4Sys {
     fn create(
         metal_ctx: u64,
         slabs: [u64],
@@ -34,6 +85,10 @@ priv extern service Qwen4Sys {
     fn engram_stats(eng: u64, mut hits: u64, mut misses: u64) = "malm_qwen4_engram_stats"
     fn mtp_stats(eng: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_mtp_stats"
     fn tool_jump_stats(eng: u64, mut rounds: u64, mut drafted: u64, mut accepted: u64) = "malm_qwen4_tool_jump_stats"
+    fn telemetry_snapshot(eng: u64, mut out: TelemetrySnapshotC) = "malm_qwen4_telemetry_snapshot"
+    fn prefill_progress(eng: u64, mut out: PrefillProgressC) = "malm_qwen4_prefill_progress"
+    fn set_cancel_fd(eng: u64, fd: i32) = "malm_qwen4_set_cancel_fd"
+    fn clear_prefix_cache(eng: u64, clear_disk: u32, mut out: CacheClearResultC) = "malm_qwen4_clear_prefix_cache"
     fn attach_dflash2(eng: u64, dflash_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dflash2"
     fn has_dflash2(eng: u64) -> u32 = "malm_qwen4_has_dflash2"
     fn attach_vision(eng: u64, mmproj_path: [u8]) -> u32 = "malm_qwen4_attach_vision"
@@ -373,4 +428,126 @@ pub fn qwen4_engine_tool_jump_stats(eng: Qwen4EngineHandle) -> (u64, u64, u64) n
     let accepted: u64 = 0
     Qwen4Sys.tool_jump_stats(eng.handle, mut rounds, mut drafted, mut accepted)
     (rounds, drafted, accepted)
+}
+
+pub fn qwen4_engine_raw_handle(eng: Qwen4EngineHandle) -> u64 {
+    eng.handle
+}
+
+pub fn qwen4_engine_telemetry_snapshot_raw(eng_h: u64) -> TelemetrySnapshotC needs { Qwen4Sys } {
+    let snap = TelemetrySnapshotC {
+        prefix_ram_bytes: 0u64,
+        prefix_ram_max_bytes: 0u64,
+        prefix_ram_slots: 0u64,
+        prefix_ram_max_slots: 6u64,
+        prefix_disk_bytes: 0u64,
+        prefix_disk_max_bytes: 0u64,
+        prefix_disk_entries: 0u64,
+        prefix_disk_hits: 0u64,
+        prefix_tokens_saved: 0u64,
+        sam_hits: 0u64,
+        tool_jump_rounds: 0u64,
+        tool_jump_drafted: 0u64,
+        tool_jump_accepted: 0u64,
+        mtp_drafted: 0u64,
+        mtp_accepted: 0u64,
+        df2_rounds: 0u64,
+        mtp_rounds: 0u64,
+        engram_hits: 0u64,
+        engram_misses: 0u64,
+    }
+    if eng_h != 0u64 {
+        Qwen4Sys.telemetry_snapshot(eng_h, mut snap)
+    }
+    snap
+}
+
+pub fn qwen4_engine_prefill_progress_raw(eng_h: u64) -> PrefillProgressC needs { Qwen4Sys } {
+    let prog = PrefillProgressC {
+        stage: 0u32,
+        cache_source: 0u32,
+        prompt_tokens: 0u32,
+        cached_tokens: 0u32,
+        vision_ms: 0.0,
+    }
+    if eng_h != 0u64 {
+        Qwen4Sys.prefill_progress(eng_h, mut prog)
+    }
+    prog
+}
+
+pub fn qwen4_engine_set_cancel_fd_raw(eng_h: u64, fd: i32) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.set_cancel_fd(eng_h, fd)
+    }
+}
+
+pub fn qwen4_engine_clear_prefix_cache_raw(eng_h: u64, clear_disk: bool) -> CacheClearResultC needs { Qwen4Sys } {
+    let res = CacheClearResultC {
+        cleared: 0u32,
+        ram_cleared: 0u32,
+        disk_cleared: 0u32,
+        _pad: 0u32,
+        ram_slots_freed: 0u64,
+        ram_bytes_freed: 0u64,
+        disk_entries_freed: 0u64,
+        disk_bytes_freed: 0u64,
+    }
+    let flag: u32 = if clear_disk { 1u32 } else { 0u32 }
+    if eng_h != 0u64 {
+        Qwen4Sys.clear_prefix_cache(eng_h, flag, mut res)
+    }
+    res
+}
+
+pub fn qwen4_engine_has_dflash2_raw(eng_h: u64) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.has_dflash2(eng_h) != 0u32
+}
+
+pub fn qwen4_engine_set_sampling_raw(eng_h: u64, temperature: f32, top_p: f32, top_k: u32, seed: u64) needs { Qwen4Sys } {
+    Qwen4Sys.set_sampling(eng_h, temperature, top_p, top_k, seed)
+}
+
+pub fn qwen4_engine_set_tool_hints_raw(eng_h: u64, packed: Vec<u32>) needs { Qwen4Sys } {
+    Qwen4Sys.set_tool_hints(eng_h, packed)
+}
+
+pub fn qwen4_engine_prefill_cached_raw(eng_h: u64, tokens: Vec<u32>, sys_prefix_len: u32, compute_last_logits: bool) -> u32 needs { Qwen4Sys } {
+    let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
+    Qwen4Sys.prefill_cached_ex(eng_h, tokens, sys_prefix_len, flag)
+}
+
+pub fn qwen4_engine_prefill_multimodal_raw(
+    eng_h: u64,
+    tokens: Vec<u32>,
+    sys_prefix_len: u32,
+    image_urls: Vec<str>,
+    compute_last_logits: bool
+) -> (u32, u32) needs { Qwen4Sys } {
+    let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
+    if image_urls.len() == 0 {
+        let next = Qwen4Sys.prefill_cached_ex(eng_h, tokens, sys_prefix_len, flag)
+        return (next, tokens.len().to_u32())
+    }
+    let total_bytes: u64 = 0
+    for u in image_urls {
+        let ub: [u8] = u
+        total_bytes += ub.len()
+    }
+    let packed = Vec.with_capacity<u8>(total_bytes)
+    let lens = Vec.with_capacity<u32>(image_urls.len())
+    for u in image_urls {
+        let ub: [u8] = u
+        lens.push(ub.len().to_u32())
+        for i in 0..ub.len() {
+            packed.push(ub[i])
+        }
+    }
+    let final_kv_len: u32 = 0u32
+    let next = Qwen4Sys.prefill_multimodal(eng_h, tokens, sys_prefix_len, packed, lens, flag, mut final_kv_len)
+    (next, final_kv_len)
+}
+
+pub fn qwen4_engine_spec_step_raw(eng_h: u64, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: Vec<u32>) -> u32 needs { Qwen4Sys } {
+    Qwen4Sys.spec_step(eng_h, last_token, pos, max_draft, mut out_tokens)
 }

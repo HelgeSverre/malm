@@ -211,8 +211,30 @@ private struct HeaderChrome: View {
 
             Spacer(minLength: 8)
 
-            // Right tools: model/status popover button + Copy API URL
+            // Right tools: optional live activity pill + model/status popover button + Copy API URL
             HStack(spacing: 8) {
+                if let liveText = isNarrow ? store.liveActivityCompactText : store.liveActivityText {
+                    HStack(spacing: 6) {
+                        StatusDot(kind: .busy, size: 5.5)
+                        Text(liveText)
+                            .font(MalmTheme.mono(10.5))
+                            .monospacedDigit()
+                            .foregroundStyle(MalmTheme.selectedRowText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                            .fill(MalmTheme.livePillBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MalmTheme.radiusControl, style: .continuous)
+                            .strokeBorder(MalmTheme.livePillBorder, lineWidth: 1)
+                    )
+                    .help("Live engine inference activity")
+                }
+
                 HeaderControlButton {
                     showEngineMenu.toggle()
                 } label: {
@@ -447,6 +469,9 @@ private struct FooterStatusLine: View {
             HStack(spacing: 6) {
                 StatusDot(kind: store.footerDotKind, size: 6)
                 Text(store.footerStatusText)
+                    .monospacedDigit()
+                    .foregroundStyle(store.liveActivityText != nil ? MalmTheme.selectedRowText : MalmTheme.textFooter)
+                    .lineLimit(1)
             }
 
             Button {

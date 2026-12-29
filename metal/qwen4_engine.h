@@ -159,6 +159,56 @@ void     malm_qwen4_engram_stats(uint64_t eng_handle, uint64_t *hits_out, uint64
 void     malm_qwen4_mtp_stats(uint64_t eng_handle, uint64_t *drafted_out, uint64_t *accepted_out);
 void     malm_qwen4_tool_jump_stats(uint64_t eng_handle, uint64_t *rounds_out, uint64_t *drafted_out, uint64_t *accepted_out);
 
+// Snapshot-safe telemetry structs (thread-safe reads while inference is running).
+typedef struct {
+    uint64_t prefix_ram_bytes;
+    uint64_t prefix_ram_max_bytes;
+    uint64_t prefix_ram_slots;
+    uint64_t prefix_ram_max_slots;
+    uint64_t prefix_disk_bytes;
+    uint64_t prefix_disk_max_bytes;
+    uint64_t prefix_disk_entries;
+    uint64_t prefix_disk_hits;
+    uint64_t prefix_tokens_saved;
+    uint64_t sam_hits;
+    uint64_t tool_jump_rounds;
+    uint64_t tool_jump_drafted;
+    uint64_t tool_jump_accepted;
+    uint64_t mtp_drafted;
+    uint64_t mtp_accepted;
+    uint64_t df2_rounds;
+    uint64_t mtp_rounds;
+    uint64_t engram_hits;
+    uint64_t engram_misses;
+} MalmTelemetrySnapshot;
+
+// Live prefill progress & per-request prefix-cache outcome.
+// stage: 0 = idle, 1 = vision, 2 = prefill, 3 = decoding
+// cache_source: 0 = cold, 1 = ram, 2 = nvme
+typedef struct {
+    uint32_t stage;
+    uint32_t cache_source;
+    uint32_t prompt_tokens;
+    uint32_t cached_tokens;
+    double   vision_ms;
+} MalmPrefillProgress;
+
+typedef struct {
+    uint32_t cleared;
+    uint32_t ram_cleared;
+    uint32_t disk_cleared;
+    uint32_t _pad;
+    uint64_t ram_slots_freed;
+    uint64_t ram_bytes_freed;
+    uint64_t disk_entries_freed;
+    uint64_t disk_bytes_freed;
+} MalmCacheClearResult;
+
+void     malm_qwen4_telemetry_snapshot(uint64_t eng_handle, MalmTelemetrySnapshot *out);
+void     malm_qwen4_prefill_progress(uint64_t eng_handle, MalmPrefillProgress *out);
+void     malm_qwen4_set_cancel_fd(uint64_t eng_handle, int32_t fd);
+void     malm_qwen4_clear_prefix_cache(uint64_t eng_handle, uint32_t clear_disk, MalmCacheClearResult *out);
+
 #ifdef __cplusplus
 }
 #endif

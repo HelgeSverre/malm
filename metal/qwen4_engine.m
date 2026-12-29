@@ -7,14 +7,37 @@
 #include "vision.h"
 #include "prefix_disk_cache.h"
 #include "hybrid_spec.h"
+#include <errno.h>
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
+
+static inline int malm_eng_peer_closed(int32_t fd) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLRDNORM;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, 0);
+    if (rc < 0) return (errno == EINTR) ? 0 : 1;
+    if (rc == 0) return 0;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return 1;
+    if (pfd.revents & (POLLIN | POLLRDNORM)) {
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return 1;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return 1;
+    }
+    return 0;
+}
 
 static inline void malm_ensure_interactive_qos(void) {
     static _Thread_local int qos_set = 0;
@@ -37,6 +60,15 @@ static inline void malm_ensure_interactive_qos(void) {
 #define MALM_CERT_SURV_CAP         4096u
 #define MALM_PREFIX_SLOTS          6u
 #define MALM_PREFIX_MAX_BYTES      (1024ULL * 1024ULL * 1024ULL)
+
+static inline size_t malm_prefix_max_bytes_limit(void) {
+    size_t max_bytes = MALM_PREFIX_MAX_BYTES;
+    const char *env_mb = getenv("MALM_CACHE_MAX_MB");
+    if (env_mb && atol(env_mb) >= 256) {
+        max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
+    }
+    return max_bytes;
+}
 
 // Exact Qwen4-35B-A3B BPE & special token IDs for zero-dependency <tool_call> XML jump-forward
 #define MALM_QWEN4_TOK_NL          198u     // "\n"
@@ -536,6 +568,28 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLComputePipelineState> p_df_lm_narrow_fast;
 
     MalmHybridSpecState         hybrid_spec;
+
+    // Zero-cost snapshot-safe telemetry & cooperative disconnect cancellation
+    size_t          prefix_max_bytes;
+    uint64_t        df2_rounds;
+    uint64_t        mtp_rounds;
+    int32_t         cancel_fd;
+    uint64_t        stat_prefix_ram_bytes;
+    uint64_t        stat_prefix_ram_slots;
+    uint64_t        stat_prefix_tokens_saved;
+    uint64_t        stat_sam_hits;
+    uint64_t        stat_tool_jump_rounds;
+    uint64_t        stat_tool_jump_drafted;
+    uint64_t        stat_tool_jump_accepted;
+    uint64_t        stat_mtp_drafted;
+    uint64_t        stat_mtp_accepted;
+    uint64_t        stat_df2_rounds;
+    uint64_t        stat_mtp_rounds;
+    uint64_t        stat_engram_hits;
+    uint64_t        stat_engram_misses;
+    pthread_mutex_t progress_mu;
+    uint32_t        progress_mu_init;
+    MalmPrefillProgress progress;
 }
 @end
 
@@ -584,8 +638,58 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
         malm_vision_destroy(vision_handle);
         vision_handle = 0u;
     }
+    if (progress_mu_init) {
+        pthread_mutex_destroy(&progress_mu);
+        progress_mu_init = 0u;
+    }
 }
 @end
+
+static inline void sync_prefix_ram_stats(MalmQwen4Engine *e) {
+    uint64_t used_slots = 0u;
+    for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+        if (e->prefix_slots[i].len > 0u) used_slots++;
+    }
+    __atomic_store_n(&e->stat_prefix_ram_bytes, (uint64_t)e->prefix_cache_bytes, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->stat_prefix_ram_slots, used_slots, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->stat_prefix_tokens_saved, e->prefix_tokens_saved, __ATOMIC_RELEASE);
+}
+
+static inline void sync_decode_telemetry_stats(MalmQwen4Engine *e) {
+    __atomic_store_n(&e->stat_sam_hits, e->sam_hits, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_tool_jump_rounds, e->tool_jump_rounds, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_tool_jump_drafted, e->tool_jump_drafted, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_tool_jump_accepted, e->tool_jump_accepted, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_mtp_drafted, e->mtp_drafted, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_mtp_accepted, e->mtp_accepted, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_df2_rounds, e->df2_rounds, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_mtp_rounds, e->mtp_rounds, __ATOMIC_RELAXED);
+}
+
+static inline void sync_engram_telemetry_stats(MalmQwen4Engine *e) {
+    if (!e->engram) return;
+    uint64_t h = 0u, m = 0u;
+    malm_engram_stats(e->engram, &h, &m);
+    __atomic_store_n(&e->stat_engram_hits, h, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->stat_engram_misses, m, __ATOMIC_RELAXED);
+}
+
+static inline void set_prefill_progress(
+    MalmQwen4Engine *e,
+    uint32_t stage,
+    uint32_t cache_source,
+    uint32_t prompt_tokens,
+    uint32_t cached_tokens,
+    double vision_ms
+) {
+    if (e->progress_mu_init) pthread_mutex_lock(&e->progress_mu);
+    e->progress.stage = stage;
+    e->progress.cache_source = cache_source;
+    e->progress.prompt_tokens = prompt_tokens;
+    e->progress.cached_tokens = cached_tokens;
+    e->progress.vision_ms = vision_ms;
+    if (e->progress_mu_init) pthread_mutex_unlock(&e->progress_mu);
+}
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
     NSError *err = nil;
@@ -2364,6 +2468,11 @@ uint64_t malm_qwen4_create(
         memset(e->prefix_slots, 0, sizeof(e->prefix_slots));
         e->prefix_lru_tick = 0;
         e->prefix_cache_bytes = 0;
+        e->prefix_max_bytes = malm_prefix_max_bytes_limit();
+        e->cancel_fd = -1;
+        pthread_mutex_init(&e->progress_mu, NULL);
+        e->progress_mu_init = 1u;
+        memset(&e->progress, 0, sizeof(e->progress));
 
         // Crash-safe NVMe persistent prefix cache (header-only startup scan, F_NOCACHE, XXH64)
         {
@@ -2662,6 +2771,8 @@ void malm_qwen4_reset(uint64_t eng_handle) {
         e->prefix_cache_bytes = 0;
         e->mtp_drafted = 0u;
         e->mtp_accepted = 0u;
+        e->df2_rounds = 0u;
+        e->mtp_rounds = 0u;
         e->tool_hints.n_tools = 0u;
         e->tool_jump_rounds = 0u;
         e->tool_jump_drafted = 0u;
@@ -2669,6 +2780,9 @@ void malm_qwen4_reset(uint64_t eng_handle) {
         e->sam_hits = 0u;
         e->recycle_drafted = 0u;
         e->recycle_accepted = 0u;
+        sync_prefix_ram_stats(e);
+        sync_decode_telemetry_stats(e);
+        sync_engram_telemetry_stats(e);
     }
 }
 
@@ -4151,6 +4265,7 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
             sync_draft_history_reset(e);
         }
 
+        sync_engram_telemetry_stats(e);
         if (compute_logits) {
             if (e->temperature <= 0.0f) return *(const uint32_t *)e->b_out_tok.contents;
             return sample_from_logits(e, (const float *)e->b_logits.contents, 248320u);
@@ -4507,6 +4622,12 @@ uint32_t malm_qwen4_prefill_batch(
         uint64_t done = 0;
         uint64_t pending_engram_wait = 0ULL;
         while (done < n_tokens) {
+            if (e->cancel_fd >= 0 && malm_eng_peer_closed(e->cancel_fd)) {
+                malm_engram_wait(e->engram);
+                reset_live_state(e);
+                sync_engram_telemetry_stats(e);
+                return 0xFFFFFFFEu;
+            }
             uint32_t chunk = (uint32_t)((n_tokens - done > max_chunk) ? max_chunk : (n_tokens - done));
             uint32_t is_last_chunk = (done + chunk == n_tokens) ? 1u : 0u;
             uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u : 0u;
@@ -4573,6 +4694,7 @@ uint32_t malm_qwen4_prefill_batch(
             done += chunk;
         }
         malm_engram_wait(e->engram);
+        sync_engram_telemetry_stats(e);
 
         if (e->live_tokens && pos0 == e->live_len && pos0 + n_tokens <= (uint64_t)e->max_ctx) {
             memcpy(e->live_tokens + pos0, tokens, (size_t)n_tokens * sizeof(uint32_t));
@@ -4614,9 +4736,11 @@ static void evict_slot(MalmQwen4Engine *e, uint32_t idx) {
     if (e->disk_cache && s->len >= 64u && s->tokens) {
         // Zero-copy ownership transfer to NVMe async writer (also frees & zeroes *s on skip/error)
         (void)malm_disk_cache_save_async_take(e->disk_cache, s);
+        sync_prefix_ram_stats(e);
         return;
     }
     free_prefix_slot(s);
+    sync_prefix_ram_stats(e);
 }
 
 static inline uint32_t prefix_round_cap(uint32_t len) {
@@ -4873,6 +4997,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         dst->last_used = ++e->prefix_lru_tick;
         e->prefix_delta_saves++;
         e->prefix_kv_bytes_copied += copied_kv;
+        sync_prefix_ram_stats(e);
         if (e->disk_cache && (dst->is_sys_anchor || dst->len >= 2048u)) {
             (void)malm_disk_cache_save_async(e->disk_cache, dst);
         }
@@ -5000,6 +5125,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     dst->bytes_used    = need_bytes;
     e->prefix_cache_bytes += need_bytes;
     e->prefix_kv_bytes_copied += copied_kv;
+    sync_prefix_ram_stats(e);
     if (e->disk_cache && (dst->is_sys_anchor || dst->len >= 2048u)) {
         int drc = malm_disk_cache_save_async(e->disk_cache, dst);
         if (getenv("MALM_PREFIX_DEBUG")) {
@@ -5088,6 +5214,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         uint32_t start_pos = 0u;
+        set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, 0.0);
 
         // 1. Check live GPU state first (0 ms copy!)
         uint32_t live_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || e->mtp_ready);
@@ -5180,6 +5307,12 @@ uint32_t malm_qwen4_prefill_cached_ex(
             }
         }
 
+        sync_prefix_ram_stats(e);
+        {
+            uint32_t csrc = (start_pos == 0u) ? 0u : (disk_hit ? 2u : 1u);
+            set_prefill_progress(e, 2u, csrc, (uint32_t)n_tokens, start_pos, 0.0);
+        }
+
         if (getenv("MALM_PREFIX_DEBUG")) {
             fprintf(stderr, "[PREFIX] total=%llu cached=%u new=%llu sys=%u disk_hit=%u cache_mb=%.1f hits=%llu saved_tot=%llu\n",
                     (unsigned long long)n_tokens, start_pos, (unsigned long long)(n_tokens - start_pos),
@@ -5193,7 +5326,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             uint32_t anchor_rc = malm_qwen4_prefill_batch(
                 eng_handle, tokens + start_pos, (uint64_t)(sys_prefix_len - start_pos), start_pos, 0u
             );
-            if (anchor_rc == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+            if (anchor_rc == 0xFFFFFFFFu || anchor_rc == 0xFFFFFFFEu) return anchor_rc;
             save_live_to_prefix_cache(e, 1u, -1);
             start_pos = sys_prefix_len;
         }
@@ -5203,7 +5336,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
         );
 
         // 5. Save turn-boundary checkpoint so Thinking: Low/High/Medium follow-ups survive <think> stripping!
-        if (next_tok != 0xFFFFFFFFu && e->live_len == (uint32_t)n_tokens) {
+        if (next_tok != 0xFFFFFFFFu && next_tok != 0xFFFFFFFEu && e->live_len == (uint32_t)n_tokens) {
             save_live_to_prefix_cache(e, 0u, -1);
         }
         return next_tok;
@@ -5277,6 +5410,8 @@ uint32_t malm_qwen4_prefill_multimodal(
         }
 
         // 1. Encode each image URL/path via Metal 3.1 Qwen3-VL ViT + merger (with 8-slot LRU cache)
+        set_prefill_progress(e, 1u, 0u, (uint32_t)n_tokens, 0u, 0.0);
+        double t_vis0 = CFAbsoluteTimeGetCurrent();
         uint32_t n_img = (uint32_t)n_images;
         MalmImgSpan *spans = (MalmImgSpan *)calloc(n_img, sizeof(MalmImgSpan));
         if (!spans) {
@@ -5285,7 +5420,13 @@ uint32_t malm_qwen4_prefill_multimodal(
         }
         uint64_t url_off = 0u;
         uint32_t ok_encode = 1u;
+        uint32_t vis_cancelled = 0u;
         for (uint32_t i = 0u; i < n_img; ++i) {
+            if (e->cancel_fd >= 0 && malm_eng_peer_closed(e->cancel_fd)) {
+                vis_cancelled = 1u;
+                ok_encode = 0u;
+                break;
+            }
             uint32_t ulen = img_url_lens[i];
             if (url_off + ulen > img_urls_packed_len || ulen == 0u) {
                 ok_encode = 0u;
@@ -5301,12 +5442,14 @@ uint32_t malm_qwen4_prefill_multimodal(
                 break;
             }
         }
+        double vis_ms = (CFAbsoluteTimeGetCurrent() - t_vis0) * 1000.0;
         if (!ok_encode) {
             for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
             free(spans);
             if (out_final_kv_len) *out_final_kv_len = 0u;
-            return 0xFFFFFFFFu;
+            return vis_cancelled ? 0xFFFFFFFEu : 0xFFFFFFFFu;
         }
+        set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, vis_ms);
 
         // 2. Compute expanded token length & check context budget
         const uint32_t kImagePadTok = 248056u; // <|image_pad|>
@@ -5383,6 +5526,7 @@ uint32_t malm_qwen4_prefill_multimodal(
 
         // 4. Multimodal-aware Prefix Cache lookup (reuses live GPU state, system anchor, OR prior image turn!)
         uint32_t start_pos = 0u;
+        uint32_t disk_hit = 0u;
         uint32_t live_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || e->mtp_ready);
         int live_strad = 0;
         uint64_t live_want_sig = (e->live_len > 0u && e->live_len < cur_kv)
@@ -5464,6 +5608,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                                     e->prefix_cache_bytes += loaded.bytes_used;
                                     best_slot = vic;
                                     best_len  = loaded.len;
+                                    disk_hit  = 1u;
                                 } else {
                                     malm_prefix_snapshot_free(&loaded);
                                 }
@@ -5485,13 +5630,22 @@ uint32_t malm_qwen4_prefill_multimodal(
             }
         }
 
+        sync_prefix_ram_stats(e);
+        {
+            uint32_t csrc = (start_pos == 0u) ? 0u : (disk_hit ? 2u : 1u);
+            set_prefill_progress(e, 2u, csrc, cur_kv, start_pos, vis_ms);
+        }
+
         // Optional system+tools anchor snapshot (strictly before first image)
+        uint32_t cancelled = 0u;
         if (eff_sys >= 512u && eff_sys < cur_kv && start_pos < eff_sys &&
             (icur == 0u || eff_sys <= spans[0].start_kv)) {
             uint32_t anchor_rc = malm_qwen4_prefill_batch(
                 eng_handle, exp_tokens + start_pos, (uint64_t)(eff_sys - start_pos), start_pos, 0u
             );
-            if (anchor_rc != 0xFFFFFFFFu) {
+            if (anchor_rc == 0xFFFFFFFEu) {
+                cancelled = 1u;
+            } else if (anchor_rc != 0xFFFFFFFFu) {
                 save_live_to_prefix_cache(e, 1u, -1);
                 start_pos = eff_sys;
             }
@@ -5506,7 +5660,12 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t mm_max_chunk = MALM_MAX_BATCH;
 
         uint32_t pos = start_pos;
-        while (pos < cur_kv) {
+        while (!cancelled && pos < cur_kv) {
+            if (e->cancel_fd >= 0 && malm_eng_peer_closed(e->cancel_fd)) {
+                cancelled = 1u;
+                reset_live_state(e);
+                break;
+            }
             uint32_t chunk = (cur_kv - pos > mm_max_chunk) ? mm_max_chunk : (cur_kv - pos);
             uint32_t is_last_chunk = (pos + chunk == cur_kv) ? 1u : 0u;
             uint32_t logits_mode = (is_last_chunk && compute_last_logits) ? 1u : 0u;
@@ -5584,9 +5743,10 @@ uint32_t malm_qwen4_prefill_multimodal(
 
         e->mrope_active        = 0u;
         e->img_override_active = 0u;
+        sync_engram_telemetry_stats(e);
 
-        uint32_t next_tok = 0xFFFFFFFFu;
-        if (!failed) {
+        uint32_t next_tok = cancelled ? 0xFFFFFFFEu : 0xFFFFFFFFu;
+        if (!failed && !cancelled) {
             e->rope_pos_delta = final_rope_delta;
             e->live_img_sig   = full_img_sig;
             if (e->live_tokens && cur_kv <= e->max_ctx) {
@@ -5600,7 +5760,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             } else {
                 next_tok = 0u;
             }
-            if (next_tok != 0xFFFFFFFFu && e->live_len == cur_kv) {
+            if (next_tok != 0xFFFFFFFFu && next_tok != 0xFFFFFFFEu && e->live_len == cur_kv) {
                 save_live_to_prefix_cache(e, 0u, -1);
             }
         }
@@ -5612,7 +5772,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         for (uint32_t i = 0u; i < n_img; ++i) free(spans[i].embd);
         free(spans);
 
-        if (out_final_kv_len) *out_final_kv_len = failed ? 0u : cur_kv;
+        if (out_final_kv_len) *out_final_kv_len = (failed || cancelled) ? 0u : cur_kv;
         return next_tok;
     }
 }
@@ -6033,6 +6193,9 @@ uint32_t malm_qwen4_spec_step(
 
             e->mtp_drafted  += (uint64_t)(tr.N - 1u);
             e->mtp_accepted += (uint64_t)m;
+            e->df2_rounds   += 1u;
+            sync_decode_telemetry_stats(e);
+            sync_engram_telemetry_stats(e);
             if (e->live_tokens && pos == e->live_len && pos + n_emitted <= e->max_ctx) {
                 memcpy(e->live_tokens + pos, win_in_toks, (size_t)n_emitted * sizeof(uint32_t));
                 e->live_len = pos + n_emitted;
@@ -6130,6 +6293,11 @@ uint32_t malm_qwen4_spec_step(
 
         e->mtp_drafted  += (uint64_t)K;
         e->mtp_accepted += (uint64_t)m;
+        if (used_fast_draft == 4u) {
+            e->df2_rounds += 1u;
+        } else if (used_fast_draft == 0u) {
+            e->mtp_rounds += 1u;
+        }
         if (used_fast_draft == 1u) {
             e->tool_jump_rounds   += 1u;
             e->tool_jump_drafted  += (uint64_t)K;
@@ -6140,6 +6308,8 @@ uint32_t malm_qwen4_spec_step(
             e->recycle_drafted += (uint64_t)recycle_added;
             if (m > k_mtp) e->recycle_accepted += (uint64_t)(m - k_mtp);
         }
+        sync_decode_telemetry_stats(e);
+        sync_engram_telemetry_stats(e);
 
         uint32_t keep_mtp = (need_mtp_state && e->mtp_ready) ? 1u : 0u;
         if (keep_mtp) {
@@ -6297,8 +6467,8 @@ void malm_qwen4_mtp_stats(uint64_t eng_handle, uint64_t *drafted_out, uint64_t *
     }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
-        if (drafted_out) *drafted_out = e->mtp_drafted;
-        if (accepted_out) *accepted_out = e->mtp_accepted;
+        if (drafted_out) *drafted_out = __atomic_load_n(&e->stat_mtp_drafted, __ATOMIC_RELAXED);
+        if (accepted_out) *accepted_out = __atomic_load_n(&e->stat_mtp_accepted, __ATOMIC_RELAXED);
     }
 }
 
@@ -6311,8 +6481,96 @@ void malm_qwen4_tool_jump_stats(uint64_t eng_handle, uint64_t *rounds_out, uint6
     }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
-        if (rounds_out) *rounds_out = e->tool_jump_rounds;
-        if (drafted_out) *drafted_out = e->tool_jump_drafted;
-        if (accepted_out) *accepted_out = e->tool_jump_accepted;
+        if (rounds_out) *rounds_out = __atomic_load_n(&e->stat_tool_jump_rounds, __ATOMIC_RELAXED);
+        if (drafted_out) *drafted_out = __atomic_load_n(&e->stat_tool_jump_drafted, __ATOMIC_RELAXED);
+        if (accepted_out) *accepted_out = __atomic_load_n(&e->stat_tool_jump_accepted, __ATOMIC_RELAXED);
+    }
+}
+
+void malm_qwen4_telemetry_snapshot(uint64_t eng_handle, MalmTelemetrySnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        out->prefix_ram_bytes     = __atomic_load_n(&e->stat_prefix_ram_bytes, __ATOMIC_ACQUIRE);
+        out->prefix_ram_max_bytes = (uint64_t)(e->prefix_max_bytes ? e->prefix_max_bytes : MALM_PREFIX_MAX_BYTES);
+        out->prefix_ram_slots     = __atomic_load_n(&e->stat_prefix_ram_slots, __ATOMIC_ACQUIRE);
+        out->prefix_ram_max_slots = (uint64_t)MALM_PREFIX_SLOTS;
+        out->prefix_tokens_saved  = __atomic_load_n(&e->stat_prefix_tokens_saved, __ATOMIC_ACQUIRE);
+        malm_disk_cache_stats(
+            e->disk_cache,
+            &out->prefix_disk_bytes,
+            &out->prefix_disk_max_bytes,
+            &out->prefix_disk_entries,
+            &out->prefix_disk_hits
+        );
+        out->sam_hits           = __atomic_load_n(&e->stat_sam_hits, __ATOMIC_RELAXED);
+        out->tool_jump_rounds   = __atomic_load_n(&e->stat_tool_jump_rounds, __ATOMIC_RELAXED);
+        out->tool_jump_drafted  = __atomic_load_n(&e->stat_tool_jump_drafted, __ATOMIC_RELAXED);
+        out->tool_jump_accepted = __atomic_load_n(&e->stat_tool_jump_accepted, __ATOMIC_RELAXED);
+        out->mtp_drafted        = __atomic_load_n(&e->stat_mtp_drafted, __ATOMIC_RELAXED);
+        out->mtp_accepted       = __atomic_load_n(&e->stat_mtp_accepted, __ATOMIC_RELAXED);
+        out->df2_rounds         = __atomic_load_n(&e->stat_df2_rounds, __ATOMIC_RELAXED);
+        out->mtp_rounds         = __atomic_load_n(&e->stat_mtp_rounds, __ATOMIC_RELAXED);
+        out->engram_hits        = __atomic_load_n(&e->stat_engram_hits, __ATOMIC_RELAXED);
+        out->engram_misses      = __atomic_load_n(&e->stat_engram_misses, __ATOMIC_RELAXED);
+    }
+}
+
+void malm_qwen4_prefill_progress(uint64_t eng_handle, MalmPrefillProgress *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (e->progress_mu_init) pthread_mutex_lock(&e->progress_mu);
+        *out = e->progress;
+        if (e->progress_mu_init) pthread_mutex_unlock(&e->progress_mu);
+    }
+}
+
+void malm_qwen4_set_cancel_fd(uint64_t eng_handle, int32_t fd) {
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->cancel_fd = fd;
+    }
+}
+
+void malm_qwen4_clear_prefix_cache(uint64_t eng_handle, uint32_t clear_disk, MalmCacheClearResult *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        uint64_t ram_slots_freed = 0u;
+        uint64_t ram_bytes_freed = (uint64_t)e->prefix_cache_bytes;
+        flush_pending_gdn_tape(e);
+        if (e->has_dflash2) dflash2_flush_pending(e);
+        reset_live_state(e);
+        for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
+            if (e->prefix_slots[i].len > 0u) ram_slots_freed++;
+            free_prefix_slot(&e->prefix_slots[i]);
+        }
+        e->prefix_cache_bytes = 0;
+        sync_prefix_ram_stats(e);
+
+        uint64_t disk_entries_freed = 0u;
+        uint64_t disk_bytes_freed = 0u;
+        uint32_t disk_cleared = 0u;
+        if (clear_disk && e->disk_cache) {
+            if (malm_disk_cache_clear(e->disk_cache, &disk_entries_freed, &disk_bytes_freed)) {
+                disk_cleared = 1u;
+            }
+        }
+        if (out) {
+            out->cleared            = 1u;
+            out->ram_cleared        = 1u;
+            out->disk_cleared       = disk_cleared;
+            out->ram_slots_freed    = ram_slots_freed;
+            out->ram_bytes_freed    = ram_bytes_freed;
+            out->disk_entries_freed = disk_entries_freed;
+            out->disk_bytes_freed   = disk_bytes_freed;
+        }
     }
 }

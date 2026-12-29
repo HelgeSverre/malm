@@ -185,11 +185,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 }
             }
             if force_stub {
-                run_server_stub(port, name, ws_mb, max_buf_mb)?
+                provide { std.tasks.PoolTasks, NetAuxSys } {
+                    run_server_stub(port, name, ws_mb, max_buf_mb)?
+                }
                 return
             }
             let (s1, s2) = resolve_model_shards(args)
-            provide { IoSys, Qwen4Sys } {
+            provide { IoSys, Qwen4Sys, NetAuxSys, std.tasks.PoolTasks } {
                 let tok = load_tokenizer_from_gguf_file(s1) catch {
                     GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
                         run_server_stub(port, name, ws_mb, max_buf_mb)?

@@ -38,6 +38,19 @@ pub struct ChatCompletionRequest {
 }
 
 @derive(std.Json)
+pub struct ActiveRequestStat {
+    pub active: bool
+    pub stage: str
+    pub prompt_tokens: u64
+    pub cached_tokens: u64
+    pub cache_source: str
+    pub output_tokens: u64
+    pub live_decode_tok_s: f64
+    pub elapsed_ms: f64
+    pub drafter: str
+}
+
+@derive(std.Json)
 pub struct RequestStat {
     pub id: u64
     pub prompt_tokens: u64
@@ -48,6 +61,18 @@ pub struct RequestStat {
     pub mtp_accept_rate: f64
     pub engram_hit_rate: f64
     pub drafting_enabled: bool
+    pub cached_tokens: u64
+    pub cache_source: str
+    pub cold_prefill_tok_s: f64
+    pub tokens_per_step: f64
+    pub drafter_used: str
+    pub finish_reason: str
+    pub requested_max_tokens: u64
+    pub thinking_tokens: u64
+    pub reply_tokens: u64
+    pub tool_call_count: u64
+    pub image_count: u64
+    pub vision_ms: f64
 }
 
 @derive(std.Json)
@@ -74,17 +99,59 @@ pub struct EngineStats {
     pub drafter: str
     pub kv_quant: str
     pub reasoning_effort_default: str
+    pub prefix_ram_mib: f64
+    pub prefix_ram_max_mib: u64
+    pub prefix_ram_slots: u64
+    pub prefix_ram_max_slots: u64
+    pub prefix_disk_mib: f64
+    pub prefix_disk_max_mib: u64
+    pub prefix_disk_entries: u64
+    pub prefix_disk_hits: u64
+    pub prefix_tokens_saved: u64
+    pub tokens_per_step: f64
+    pub tool_jump_accepted: u64
+    pub sam_hits: u64
+    pub queued_requests: u64
+    pub active_request: ActiveRequestStat
     pub recent_requests: Vec<RequestStat>
+}
+
+@derive(std.Json, Copy)
+pub struct CacheClearResponse {
+    pub cleared: bool
+    pub ram_cleared: bool
+    pub disk_cleared: bool
+    pub ram_slots_freed: u64
+    pub ram_mib_freed: f64
+    pub disk_entries_freed: u64
+    pub disk_mib_freed: f64
 }
 
 pub struct HttpRequest {
     pub method: str
     pub path: str
     pub body: str
+    pub query: str = ""
 }
 
 pub struct ServerState {
     pub stats: EngineStats
+    pub active_started_ns: u64 = 0u64
+    pub active_in_prefill_call: bool = false
+}
+
+pub fn make_idle_active_request() -> ActiveRequestStat {
+    ActiveRequestStat {
+        active: false,
+        stage: "idle",
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        cache_source: "cold",
+        output_tokens: 0,
+        live_decode_tok_s: 0.0,
+        elapsed_ms: 0.0,
+        drafter: "none",
+    }
 }
 
 pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) -> ServerState {
@@ -112,8 +179,169 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             drafter: "none",
             kv_quant: "none",
             reasoning_effort_default: "off",
+            prefix_ram_mib: 0.0,
+            prefix_ram_max_mib: 1024,
+            prefix_ram_slots: 0,
+            prefix_ram_max_slots: 6,
+            prefix_disk_mib: 0.0,
+            prefix_disk_max_mib: 4096,
+            prefix_disk_entries: 0,
+            prefix_disk_hits: 0,
+            prefix_tokens_saved: 0,
+            tokens_per_step: 0.0,
+            tool_jump_accepted: 0,
+            sam_hits: 0,
+            queued_requests: 0,
+            active_request: make_idle_active_request(),
             recent_requests: [],
         },
+        active_started_ns: 0u64,
+        active_in_prefill_call: false,
+    }
+}
+
+pub fn stage_code_to_str(code: u32) -> str {
+    if code == 1u32 {
+        "vision"
+    } else if code == 2u32 {
+        "prefill"
+    } else if code == 3u32 {
+        "decoding"
+    } else {
+        "idle"
+    }
+}
+
+pub fn cache_source_code_to_str(code: u32) -> str {
+    if code == 1u32 {
+        "ram"
+    } else if code == 2u32 {
+        "nvme"
+    } else {
+        "cold"
+    }
+}
+
+pub fn resolve_drafter_used(
+    df2_rounds: u64,
+    mtp_rounds: u64,
+    drafted_count: u64,
+    has_dflash2: bool
+) -> str {
+    if df2_rounds > 0u64 && mtp_rounds > 0u64 {
+        "hybrid"
+    } else if df2_rounds > 0u64 {
+        "df2"
+    } else if mtp_rounds > 0u64 {
+        "mtp"
+    } else if drafted_count > 0u64 {
+        if has_dflash2 {
+            "df2"
+        } else {
+            "mtp"
+        }
+    } else {
+        "none"
+    }
+}
+
+pub fn compute_cold_prefill_tok_s(
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    prefill_ns: u64,
+    vision_ms: f64
+) -> f64 {
+    if prompt_tokens <= cached_tokens || prefill_ns == 0u64 {
+        return 0.0
+    }
+    let new_toks = prompt_tokens - cached_tokens
+    let vis_ns = if vision_ms > 0.0 {
+        (vision_ms * 1000000.0).to_u64()
+    } else {
+        0u64
+    }
+    let eff_ns = if prefill_ns > vis_ns {
+        prefill_ns - vis_ns
+    } else {
+        prefill_ns
+    }
+    if eff_ns == 0u64 {
+        return 0.0
+    }
+    (new_toks.to_f64() * 1000000000.0) / eff_ns.to_f64()
+}
+
+pub fn compute_tokens_per_step(emitted_decode_tokens: u64, verify_rounds: u64) -> f64 {
+    if verify_rounds == 0u64 || emitted_decode_tokens == 0u64 {
+        return 0.0
+    }
+    emitted_decode_tokens.to_f64() / verify_rounds.to_f64()
+}
+
+pub fn parse_clear_cache_disk_flag(query: str, body: str) -> bool {
+    if !query.is_empty() {
+        let parts = query.split("&")
+        for p in parts {
+            let lp = ascii_lower(p.trim())
+            if lp == "disk=true" || lp == "disk=1" {
+                return true
+            }
+        }
+    }
+    let trimmed = body.trim()
+    if !trimmed.is_empty() {
+        let bs: [u8] = trimmed
+        let c = std.json.Cursor.new(bs)
+        let ok = try {
+            c.bool_or("disk", false)?
+        } catch { std.json.Bad => false }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_engine_telemetry_to_state(
+    mut state: ServerState,
+    snap: TelemetrySnapshotC,
+    prog: PrefillProgressC,
+    queued: u64,
+    now_ns: u64,
+    has_live_engine: bool
+) {
+    if has_live_engine {
+        state.stats.prefix_ram_mib = snap.prefix_ram_bytes.to_f64() / 1048576.0
+        state.stats.prefix_ram_max_mib = snap.prefix_ram_max_bytes / 1048576u64
+        state.stats.prefix_ram_slots = snap.prefix_ram_slots
+        state.stats.prefix_ram_max_slots = snap.prefix_ram_max_slots
+        state.stats.prefix_disk_mib = snap.prefix_disk_bytes.to_f64() / 1048576.0
+        state.stats.prefix_disk_max_mib = snap.prefix_disk_max_bytes / 1048576u64
+        state.stats.prefix_disk_entries = snap.prefix_disk_entries
+        state.stats.prefix_disk_hits = snap.prefix_disk_hits
+        state.stats.prefix_tokens_saved = snap.prefix_tokens_saved
+        state.stats.tool_jump_accepted = snap.tool_jump_accepted
+        state.stats.sam_hits = snap.sam_hits
+        let etot = snap.engram_hits + snap.engram_misses
+        if etot > 0u64 {
+            state.stats.engram_hit_rate = snap.engram_hits.to_f64() / etot.to_f64()
+        }
+    }
+    state.stats.queued_requests = queued
+    if state.stats.active_request.active {
+        if state.active_started_ns > 0u64 && now_ns > state.active_started_ns {
+            state.stats.active_request.elapsed_ms = (now_ns - state.active_started_ns).to_f64() / 1000000.0
+        }
+        if has_live_engine && state.active_in_prefill_call {
+            if prog.stage == 1u32 || prog.stage == 2u32 {
+                state.stats.active_request.stage = stage_code_to_str(prog.stage)
+            }
+            if prog.prompt_tokens > 0u32 {
+                state.stats.active_request.prompt_tokens = prog.prompt_tokens.to_u64()
+            }
+            state.stats.active_request.cached_tokens = prog.cached_tokens.to_u64()
+            state.stats.active_request.cache_source = cache_source_code_to_str(prog.cache_source)
+        }
     }
 }
 
@@ -809,11 +1037,17 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     }
     let method = parts[0].clone()
     let raw_path = parts[1].clone()
-    let path = raw_path.find("?") catch { NotFound => raw_path.len() }
+    let qpos = raw_path.find("?") catch { NotFound => raw_path.len() }
+    let query = if qpos + 1 < raw_path.len() {
+        raw_path[(qpos + 1)..raw_path.len()].clone()
+    } else {
+        ""
+    }
     .Some(HttpRequest {
         method,
-        path: raw_path[0..path].clone(),
+        path: raw_path[0..qpos].clone(),
         body,
+        query,
     })
 }
 
@@ -1101,6 +1335,25 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
     if req.method == "GET" && req.path == "/v1/stats" {
         return http_json_response("200 OK", stats_json(state))
     }
+    if req.method == "POST" && req.path == "/v1/cache/clear" {
+        let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
+        let resp = CacheClearResponse {
+            cleared: true,
+            ram_cleared: true,
+            disk_cleared: clear_disk,
+            ram_slots_freed: state.stats.prefix_ram_slots,
+            ram_mib_freed: state.stats.prefix_ram_mib,
+            disk_entries_freed: if clear_disk { state.stats.prefix_disk_entries } else { 0u64 },
+            disk_mib_freed: if clear_disk { state.stats.prefix_disk_mib } else { 0.0 },
+        }
+        state.stats.prefix_ram_slots = 0u64
+        state.stats.prefix_ram_mib = 0.0
+        if clear_disk {
+            state.stats.prefix_disk_entries = 0u64
+            state.stats.prefix_disk_mib = 0.0
+        }
+        return http_json_response("200 OK", std.json.encode<CacheClearResponse>(resp))
+    }
     if req.method == "POST" && req.path == "/v1/chat/completions" {
         let parsed = parse_chat_completion_request(req.body) catch {
             std.json.Bad => {
@@ -1116,12 +1369,16 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
         let full = std.text.join(tokens, "")
         let elapsed_ns = std.perf.now_ns() - t0
         let elapsed_s = if elapsed_ns > 0 { elapsed_ns.to_f64() / 1000000000.0 } else { 0.0001 }
-        let n_tok = r_tokens.len() + tokens.len()
+        let n_think = r_tokens.len()
+        let n_reply = tokens.len()
+        let n_tok = n_think + n_reply
         state.stats.total_requests += 1
         state.stats.total_tokens += n_tok
         state.stats.ttft_ms = elapsed_s * 1000.0
         state.stats.decode_tok_s = n_tok.to_f64() / elapsed_s
         let p_tok: u64 = (formatted_prompt.len() / 4) + 1
+        let pre_tps = if elapsed_s > 0.0 { p_tok.to_f64() / elapsed_s } else { 0.0 }
+        let req_max = if parsed.max_tokens == 0u64 { 2048u64 } else if parsed.max_tokens > 8192u64 { 8192u64 } else { parsed.max_tokens }
         push_recent_request(
             mut state,
             RequestStat {
@@ -1129,11 +1386,23 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
                 prompt_tokens: p_tok,
                 output_tokens: n_tok,
                 ttft_ms: state.stats.ttft_ms,
-                prefill_tok_s: if elapsed_s > 0.0 { p_tok.to_f64() / elapsed_s } else { 0.0 },
+                prefill_tok_s: pre_tps,
                 decode_tok_s: state.stats.decode_tok_s,
                 mtp_accept_rate: state.stats.mtp_accept_rate,
                 engram_hit_rate: state.stats.engram_hit_rate,
                 drafting_enabled: parsed.temperature == 0.0,
+                cached_tokens: 0u64,
+                cache_source: "cold",
+                cold_prefill_tok_s: pre_tps,
+                tokens_per_step: 0.0,
+                drafter_used: "none",
+                finish_reason: "stop",
+                requested_max_tokens: req_max,
+                thinking_tokens: n_think,
+                reply_tokens: n_reply,
+                tool_call_count: 0u64,
+                image_count: parsed.total_images,
+                vision_ms: 0.0,
             }
         )
         let body = completion_json_with_reasoning(state.stats.total_requests, parsed.model, full, reasoning_full, p_tok, n_tok)
@@ -1142,10 +1411,24 @@ pub fn handle_buffered_route(req: HttpRequest, mut state: ServerState) -> str {
     http_json_response("404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#)
 }
 
+priv fn find_crlfcrlf_bytes(bs: [u8]) -> Option<u64> {
+    if bs.len() < 4u64 {
+        return .None
+    }
+    let limit = bs.len() - 3u64
+    for i in 0..limit {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
 priv fn read_full_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let buf = std.bytes.Bytes.with_capacity(8192)
     let expected_total: u64 = 0
     let headers_parsed = false
+    let sent_continue = false
     loop (iters: u64 = 0) {
         if iters > 4096 || buf.len() >= 32 * 1024 * 1024 {
             break
@@ -1155,12 +1438,20 @@ priv fn read_full_http_request(conn: std.os.Fd) -> str needs { std.sys.Net } fai
             break
         }
         if !headers_parsed {
-            let s = buf.to_str()?
-            let hend = s.find("\r\n\r\n") catch { NotFound => 0 }
-            if hend > 0 {
+            if find_crlfcrlf_bytes(buf.view_of()) is .Some(hend) {
                 headers_parsed = true
-                let cl = parse_content_length(s)
-                expected_total = hend + 4 + cl
+                let head_b = std.bytes.Bytes.with_capacity(hend + 4u64)
+                let bv = buf.view_of()
+                for i in 0..(hend + 4u64) {
+                    head_b.push_byte(bv[i])
+                }
+                let head_s = head_b.to_str()?
+                let cl = parse_content_length(head_s)
+                expected_total = hend + 4u64 + cl
+                if !sent_continue && buf.len() < expected_total && ascii_lower(head_s).contains("expect: 100-continue") {
+                    sent_continue = true
+                    let _ = try_send_str(conn, "HTTP/1.1 100 Continue\r\n\r\n")
+                }
             }
         }
         if headers_parsed && buf.len() >= expected_total {
@@ -1188,16 +1479,273 @@ priv fn send_str(conn: std.os.Fd, s: str) needs { std.sys.Net } fails { std.sys.
     std.sys.Net.send(conn, bs)?
 }
 
-priv fn serve_qwen4_chat(
+priv fn try_send_str(conn: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
+    try {
+        send_str(conn, s)?
+        true
+    } catch {
+        std.sys.IoError => false
+    }
+}
+
+priv const HTTP_WORKER_COUNT: u64 = 12u64
+priv const JOB_KIND_CHAT: u32 = 0u32
+priv const JOB_KIND_CLEAR_CACHE: u32 = 1u32
+
+priv linear struct GpuJob {
+    kind: u32
+    conn: std.os.Fd
+    req: ChatCompletionRequest
+    clear_disk: bool
+}
+
+priv fn drop_gpu_job(move job: GpuJob) needs { std.sys.Net } {
+    let GpuJob { kind: _, conn, req: _, clear_disk: _ } = job
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn atomic_bool_load(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(a, { atm => atm.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn reset_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
+    state_mu.with({ mut st =>
+        st.stats.status = "ready"
+        st.stats.active_request = make_idle_active_request()
+        st.active_started_ns = 0u64
+        st.active_in_prefill_call = false
+    })
+}
+
+priv fn build_live_stats_json(
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>,
+    eng_raw: u64
+) -> str needs { Qwen4Sys } {
+    let q = queued.load(std.sync.Ordering.Acquire)
+    let has_live = eng_raw != 0u64
+    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+    let now_ns = std.perf.now_ns()
+    state_mu.with({ mut st =>
+        apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, has_live)
+        stats_json(st)
+    })
+}
+
+priv fn handle_http_connection(
+    move conn: std.os.Fd,
+    gpu_ch: std.sync.Channel<GpuJob>,
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>,
+    eng_raw: u64
+) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
+    let raw_fd = conn.borrow().raw_fd()
+    let _ = NetAuxSys.configure_client(raw_fd, 30000u32)
+
+    let raw = read_full_http_request(conn) catch {
+        std.sys.IoError | std.Malformed => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+    }
+    let .Some(req) = parse_http_request(raw) else {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    if req.method == "OPTIONS" {
+        let _ = try_send_str(conn, http_cors_preflight())
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
+        let body = state_mu.with({ mut st => health_json(st) })
+        let _ = try_send_str(conn, http_json_response("200 OK", body))
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    if req.method == "GET" && req.path == "/v1/models" {
+        let _ = try_send_str(conn, http_json_response("200 OK", models_json()))
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    if req.method == "GET" && req.path == "/v1/stats" {
+        let body = build_live_stats_json(state_mu, queued, eng_raw)
+        let _ = try_send_str(conn, http_json_response("200 OK", body))
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    if req.method == "POST" && req.path == "/v1/cache/clear" {
+        let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
+        let job = GpuJob {
+            kind: JOB_KIND_CLEAR_CACHE,
+            conn: move conn,
+            req: ChatCompletionRequest {},
+            clear_disk,
+        }
+        match std.sync.Channel.send(gpu_ch, move job) {
+            .Ok(()) => {}
+            .Err(err) => {
+                match move err {
+                    .Full { item } | .Closed { item } => {
+                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
+                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                        std.sys.Net.close_quiet(move c_back)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let parsed = parse_chat_completion_request(req.body) catch {
+            std.json.Bad => {
+                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
+                let _ = try_send_str(conn, err_resp)
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
+        }
+        let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        let job = GpuJob {
+            kind: JOB_KIND_CHAT,
+            conn: move conn,
+            req: parsed,
+            clear_disk: false,
+        }
+        match std.sync.Channel.send(gpu_ch, move job) {
+            .Ok(()) => {}
+            .Err(err) => {
+                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                match move err {
+                    .Full { item } | .Closed { item } => {
+                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
+                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                        std.sys.Net.close_quiet(move c_back)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let resp = http_json_response("404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#)
+    let _ = try_send_str(conn, resp)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn handle_http_connection_stub(
+    move conn: std.os.Fd,
+    gpu_ch: std.sync.Channel<GpuJob>,
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>
+) needs { std.sys.Net, NetAuxSys } {
+    let raw_fd = conn.borrow().raw_fd()
+    let _ = NetAuxSys.configure_client(raw_fd, 30000u32)
+
+    let raw = read_full_http_request(conn) catch {
+        std.sys.IoError | std.Malformed => {
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+    }
+    let .Some(req) = parse_http_request(raw) else {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+
+    if req.method == "GET" && req.path == "/v1/stats" {
+        let q = queued.load(std.sync.Ordering.Acquire)
+        let now_ns = std.perf.now_ns()
+        let empty_snap = TelemetrySnapshotC {
+            prefix_ram_bytes: 0u64, prefix_ram_max_bytes: 0u64, prefix_ram_slots: 0u64, prefix_ram_max_slots: 6u64,
+            prefix_disk_bytes: 0u64, prefix_disk_max_bytes: 0u64, prefix_disk_entries: 0u64, prefix_disk_hits: 0u64,
+            prefix_tokens_saved: 0u64, sam_hits: 0u64, tool_jump_rounds: 0u64, tool_jump_drafted: 0u64,
+            tool_jump_accepted: 0u64, mtp_drafted: 0u64, mtp_accepted: 0u64, df2_rounds: 0u64, mtp_rounds: 0u64,
+            engram_hits: 0u64, engram_misses: 0u64,
+        }
+        let empty_prog = PrefillProgressC { stage: 0u32, cache_source: 0u32, prompt_tokens: 0u32, cached_tokens: 0u32, vision_ms: 0.0 }
+        let body = state_mu.with({ mut st =>
+            apply_engine_telemetry_to_state(mut st, empty_snap, empty_prog, q, now_ns, false)
+            stats_json(st)
+        })
+        let _ = try_send_str(conn, http_json_response("200 OK", body))
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    if req.method == "POST" && req.path == "/v1/cache/clear" {
+        let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
+        let job = GpuJob {
+            kind: JOB_KIND_CLEAR_CACHE,
+            conn: move conn,
+            req: ChatCompletionRequest {},
+            clear_disk,
+        }
+        match std.sync.Channel.send(gpu_ch, move job) {
+            .Ok(()) => {}
+            .Err(err) => {
+                match move err {
+                    .Full { item } | .Closed { item } => {
+                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
+                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                        std.sys.Net.close_quiet(move c_back)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if req.method == "POST" && req.path == "/v1/chat/completions" {
+        let parsed = parse_chat_completion_request(req.body) catch {
+            std.json.Bad => {
+                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
+                let _ = try_send_str(conn, err_resp)
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
+        }
+        let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        let job = GpuJob {
+            kind: JOB_KIND_CHAT,
+            conn: move conn,
+            req: parsed,
+            clear_disk: false,
+        }
+        match std.sync.Channel.send(gpu_ch, move job) {
+            .Ok(()) => {}
+            .Err(err) => {
+                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                match move err {
+                    .Full { item } | .Closed { item } => {
+                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
+                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                        std.sys.Net.close_quiet(move c_back)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let resp = state_mu.with({ mut st => handle_buffered_route(req, mut st) })
+    let _ = try_send_str(conn, resp)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn serve_qwen4_chat_concurrent(
     conn: std.os.Fd,
     parsed: ChatCompletionRequest,
     tok: Tokenizer,
-    eng: Qwen4EngineHandle,
-    mut state: ServerState
-) needs { std.sys.Net, Qwen4Sys } {
-    state.stats.status = "generating"
-    state.stats.total_requests += 1
-    let req_id = state.stats.total_requests
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>
+) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
+    let raw_fd = conn.borrow().raw_fd()
+    if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+        return
+    }
+
     let max_new = if parsed.max_tokens == 0 {
         2048u64
     } else if parsed.max_tokens > 8192 {
@@ -1207,90 +1755,183 @@ priv fn serve_qwen4_chat(
     }
     let effort = normalize_reasoning_effort(parsed.reasoning_effort)
     let in_think = effort != "off"
-    let needs_vision_note = parsed.total_images > 0 && !state.stats.vision_ready
 
-    qwen4_engine_set_sampling(eng, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
-    let tool_hints = build_qwen4_tool_jump_hints(tok, parsed.tools)
-    qwen4_engine_set_tool_hints(eng, tool_hints)
+    let (ctx_cap, vision_ready) = state_mu.with({ mut st =>
+        let cap = if st.stats.max_ctx > 0u64 { st.stats.max_ctx } else { 65536u64 }
+        (cap, st.stats.vision_ready)
+    })
+    let needs_vision_note = parsed.total_images > 0 && !vision_ready
     let (prompt_ids, sys_prefix_len) = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
-    let ctx_cap = if state.stats.max_ctx > 0u64 { state.stats.max_ctx } else { 65536u64 }
     if prompt_ids.len() >= ctx_cap {
         let err_resp = http_json_response("400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}")
-        send_str(conn, err_resp) catch {
-            std.sys.IoError => {
-                state.stats.status = "ready"
-                return
-            }
-        }
-        state.stats.status = "ready"
+        let _ = try_send_str(conn, err_resp)
         return
     }
 
-    let img_urls = if state.stats.vision_ready {
+    let img_urls = if vision_ready {
         collect_message_image_urls(parsed.messages)
     } else {
         []
     }
+    let req_image_count: u64 = img_urls.len()
+    let init_stage = if req_image_count > 0u64 { "vision" } else { "prefill" }
+    let t_req_start = std.perf.now_ns()
+
+    let req_id: u64 = state_mu.with({ mut st =>
+        st.stats.status = "generating"
+        st.stats.total_requests += 1
+        st.active_started_ns = t_req_start
+        st.active_in_prefill_call = false
+        st.stats.active_request = ActiveRequestStat {
+            active: true,
+            stage: init_stage,
+            prompt_tokens: prompt_ids.len(),
+            cached_tokens: 0,
+            cache_source: "cold",
+            output_tokens: 0,
+            live_decode_tok_s: 0.0,
+            elapsed_ms: 0.0,
+            drafter: "none",
+        }
+        st.stats.total_requests
+    })
+
+    qwen4_engine_set_sampling_raw(eng_raw, parsed.temperature.to_f32(), parsed.top_p.to_f32(), parsed.top_k.to_u32(), parsed.seed)
+    let tool_hints = build_qwen4_tool_jump_hints(tok, parsed.tools)
+    qwen4_engine_set_tool_hints_raw(eng_raw, tool_hints)
+
+    let snap0 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let mdraft0 = snap0.mtp_drafted
+    let macc0 = snap0.mtp_accepted
+    let df2_r0 = snap0.df2_rounds
+    let mtp_r0 = snap0.mtp_rounds
+    let has_df2 = qwen4_engine_has_dflash2_raw(eng_raw)
+
+    qwen4_engine_set_cancel_fd_raw(eng_raw, raw_fd)
+    state_mu.with({ mut st =>
+        st.active_in_prefill_call = true
+    })
     let t0 = std.perf.now_ns()
-    let (next_tok, final_kv_len) = if img_urls.len() > 0 {
-        qwen4_engine_prefill_multimodal(eng, prompt_ids, sys_prefix_len, img_urls, true)
+    let (next_tok, final_kv_len) = if req_image_count > 0u64 {
+        qwen4_engine_prefill_multimodal_raw(eng_raw, prompt_ids, sys_prefix_len, img_urls, true)
     } else {
-        (qwen4_engine_prefill_cached(eng, prompt_ids, sys_prefix_len, true), prompt_ids.len().to_u32())
+        (qwen4_engine_prefill_cached_raw(eng_raw, prompt_ids, sys_prefix_len, true), prompt_ids.len().to_u32())
+    }
+    qwen4_engine_set_cancel_fd_raw(eng_raw, -1i32)
+
+    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+    let cached_tokens: u64 = prog.cached_tokens.to_u64()
+    let cache_source_str = cache_source_code_to_str(prog.cache_source)
+    let vision_ms: f64 = prog.vision_ms
+    let t_first = std.perf.now_ns()
+    let pre_ns = if t_first > t0 { t_first - t0 } else { 0u64 }
+
+    if next_tok == 0xFFFFFFFEu32 {
+        let p_tok_c = if prog.prompt_tokens > 0u32 { prog.prompt_tokens.to_u64() } else { prompt_ids.len() }
+        let snap_c = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+        let q_now = queued.load(std.sync.Ordering.Acquire)
+        let ttft_c = pre_ns.to_f64() / 1000000.0
+        state_mu.with({ mut st =>
+            apply_engine_telemetry_to_state(mut st, snap_c, prog, q_now, t_first, true)
+            push_recent_request(
+                mut st,
+                RequestStat {
+                    id: req_id,
+                    prompt_tokens: p_tok_c,
+                    output_tokens: 0u64,
+                    ttft_ms: ttft_c,
+                    prefill_tok_s: 0.0,
+                    decode_tok_s: 0.0,
+                    mtp_accept_rate: 0.0,
+                    engram_hit_rate: st.stats.engram_hit_rate,
+                    drafting_enabled: false,
+                    cached_tokens,
+                    cache_source: cache_source_str.clone(),
+                    cold_prefill_tok_s: 0.0,
+                    tokens_per_step: 0.0,
+                    drafter_used: "none",
+                    finish_reason: "cancelled",
+                    requested_max_tokens: max_new,
+                    thinking_tokens: 0u64,
+                    reply_tokens: 0u64,
+                    tool_call_count: 0u64,
+                    image_count: req_image_count,
+                    vision_ms,
+                }
+            )
+            st.stats.status = "ready"
+            st.stats.active_request = make_idle_active_request()
+            st.active_started_ns = 0u64
+            st.active_in_prefill_call = false
+        })
+        return
     }
     if next_tok == 0xFFFFFFFFu32 {
         let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
-        send_str(conn, err_resp) catch {
-            std.sys.IoError => {
-                state.stats.status = "ready"
-                return
-            }
-        }
-        state.stats.status = "ready"
+        let _ = try_send_str(conn, err_resp)
+        reset_active_state_idle(state_mu)
         return
     }
-    let (mdraft0, macc0) = qwen4_engine_mtp_stats(eng)
+
     let pos: u32 = final_kv_len
     let prompt_tok_count: u64 = final_kv_len.to_u64()
-    let t_first = std.perf.now_ns()
-    let pre_ns = t_first - t0
-    state.stats.ttft_ms = pre_ns.to_f64() / 1000000.0
-    if pre_ns > 0 {
-        state.stats.prefill_tok_s = (prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
+    let req_ttft_ms = pre_ns.to_f64() / 1000000.0
+    let req_prefill_tok_s = if pre_ns > 0u64 {
+        (prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
+    } else {
+        0.0
     }
+    let req_cold_prefill_tok_s = compute_cold_prefill_tok_s(prompt_tok_count, cached_tokens, pre_ns, vision_ms)
+
+    state_mu.with({ mut st =>
+        st.active_in_prefill_call = false
+        st.stats.ttft_ms = req_ttft_ms
+        if req_prefill_tok_s > 0.0 {
+            st.stats.prefill_tok_s = req_prefill_tok_s
+        }
+        st.stats.active_request.stage = "decoding"
+        st.stats.active_request.prompt_tokens = prompt_tok_count
+        st.stats.active_request.cached_tokens = cached_tokens
+        st.stats.active_request.cache_source = cache_source_str.clone()
+        st.stats.active_request.elapsed_ms = if t_first > t_req_start { (t_first - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+    })
 
     let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-    let max_draft_cap: u64 = if qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
-    let total_sent: u64 = 0
+    let max_draft_cap: u64 = if has_df2 { 7u64 } else { 6u64 }
+    let sent: u64 = 0
+    let thinking_tokens: u64 = 0
+    let reply_tokens: u64 = 0
+    let tool_call_count: u64 = 0
+    let decoded_toks: u64 = 0
+    let decode_rounds: u64 = 0
+    let decode_emitted_raw: u64 = 0
+    let decode_started = false
+    let t_dec: u64 = 0
     let req_decode_tok_s: f64 = 0.0
+    let client_cancelled = false
+    let done_gen = false
 
     if parsed.stream {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
         send_str(conn, sse_head) catch {
             std.sys.IoError => {
-                state.stats.status = "ready"
-                return
+                client_cancelled = true
             }
         }
-        let sent: u64 = 0
-        let decoded_toks: u64 = 0
-        let decode_started = false
-        let t_dec: u64 = 0
         let vision_note_sent = false
         let in_tool_call = false
         let tool_call_dec = stream_utf8_new()
         let reason_dec = stream_utf8_new()
         let content_dec = stream_utf8_new()
-        let tool_call_count: u64 = 0
-        let done_stream = false
         let pending_tok = next_tok
         let have_pending = true
 
-        while !done_stream && sent < max_new {
+        while !client_cancelled && !done_gen && sent < max_new {
             if have_pending {
                 have_pending = false
                 let t_out = pending_tok
                 if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
-                    done_stream = true
+                    done_gen = true
                     break
                 }
                 if in_think {
@@ -1299,8 +1940,8 @@ priv fn serve_qwen4_chat(
                         if !tail_r.is_empty() {
                             send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, tail_r)) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                         }
@@ -1311,12 +1952,13 @@ priv fn serve_qwen4_chat(
                             let chunk = sse_reasoning_chunk_line(req_id, parsed.model, piece)
                             send_str(conn, chunk) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                         }
                         sent += 1
+                        thinking_tokens += 1
                     }
                 } else if in_tool_call {
                     if t_out == QWEN4_TOOL_CALL_END_ID {
@@ -1328,8 +1970,8 @@ priv fn serve_qwen4_chat(
                             let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
                             send_str(conn, tchunk) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                             tool_call_count += 1
@@ -1337,28 +1979,30 @@ priv fn serve_qwen4_chat(
                     } else {
                         tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
                         sent += 1
+                        reply_tokens += 1
                     }
                 } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
                     let tail_c = stream_utf8_flush(mut content_dec)
                     if !tail_c.is_empty() {
                         send_str(conn, sse_chunk_line(req_id, parsed.model, tail_c)) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
                     sent += 1
+                    reply_tokens += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
                         vision_note_sent = true
                         let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
                         send_str(conn, note_chunk) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
@@ -1367,15 +2011,23 @@ priv fn serve_qwen4_chat(
                         let chunk = sse_chunk_line(req_id, parsed.model, piece)
                         send_str(conn, chunk) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
                     sent += 1
+                    reply_tokens += 1
                 }
                 next_tok = t_out
+                state_mu.with({ mut st =>
+                    st.stats.active_request.output_tokens = sent
+                })
                 continue
+            }
+            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
             }
             if !decode_started {
                 decode_started = true
@@ -1383,15 +2035,17 @@ priv fn serve_qwen4_chat(
             }
             let rem = max_new - sent
             let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
-            let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
+            let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
             }
+            decode_rounds += 1
+            decode_emitted_raw += n_emit.to_u64()
             pos += n_emit
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
                 if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
-                    done_stream = true
+                    done_gen = true
                     break
                 }
                 if sent >= max_new {
@@ -1403,8 +2057,8 @@ priv fn serve_qwen4_chat(
                         if !tail_r.is_empty() {
                             send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, tail_r)) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                         }
@@ -1415,12 +2069,13 @@ priv fn serve_qwen4_chat(
                             let chunk = sse_reasoning_chunk_line(req_id, parsed.model, piece)
                             send_str(conn, chunk) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                         }
                         sent += 1
+                        thinking_tokens += 1
                         decoded_toks += 1
                     }
                 } else if in_tool_call {
@@ -1433,8 +2088,8 @@ priv fn serve_qwen4_chat(
                             let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
                             send_str(conn, tchunk) catch {
                                 std.sys.IoError => {
-                                    state.stats.status = "ready"
-                                    return
+                                    client_cancelled = true
+                                    break
                                 }
                             }
                             tool_call_count += 1
@@ -1442,6 +2097,7 @@ priv fn serve_qwen4_chat(
                     } else {
                         tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
                         sent += 1
+                        reply_tokens += 1
                         decoded_toks += 1
                     }
                 } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
@@ -1449,14 +2105,15 @@ priv fn serve_qwen4_chat(
                     if !tail_c.is_empty() {
                         send_str(conn, sse_chunk_line(req_id, parsed.model, tail_c)) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
                     sent += 1
+                    reply_tokens += 1
                     decoded_toks += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
@@ -1464,8 +2121,8 @@ priv fn serve_qwen4_chat(
                         let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
                         send_str(conn, note_chunk) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
@@ -1474,75 +2131,82 @@ priv fn serve_qwen4_chat(
                         let chunk = sse_chunk_line(req_id, parsed.model, piece)
                         send_str(conn, chunk) catch {
                             std.sys.IoError => {
-                                state.stats.status = "ready"
-                                return
+                                client_cancelled = true
+                                break
                             }
                         }
                     }
                     sent += 1
+                    reply_tokens += 1
                     decoded_toks += 1
                 }
                 next_tok = t_out
             }
+            if !client_cancelled {
+                let now_step = std.perf.now_ns()
+                let live_tps = if now_step > t_dec { compute_decode_tok_s(decoded_toks, now_step - t_dec) } else { 0.0 }
+                let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                let cur_dr = resolve_drafter_used(
+                    step_snap.df2_rounds - df2_r0,
+                    step_snap.mtp_rounds - mtp_r0,
+                    step_snap.mtp_drafted - mdraft0,
+                    has_df2
+                )
+                let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+                state_mu.with({ mut st =>
+                    st.stats.active_request.output_tokens = sent
+                    st.stats.active_request.live_decode_tok_s = live_tps
+                    st.stats.active_request.drafter = cur_dr.clone()
+                    st.stats.active_request.elapsed_ms = el_ms
+                })
+            }
         }
         let t_dec_end = std.perf.now_ns()
-        let end_r = stream_utf8_flush(mut reason_dec)
-        if !end_r.is_empty() {
-            send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, end_r)) catch {
-                std.sys.IoError => {
-                    state.stats.status = "ready"
-                    return
+        if decode_started && t_dec_end > t_dec {
+            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
+        }
+        if !client_cancelled {
+            let end_r = stream_utf8_flush(mut reason_dec)
+            if !end_r.is_empty() {
+                send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, end_r)) catch {
+                    std.sys.IoError => { client_cancelled = true }
                 }
             }
         }
-        let end_c = stream_utf8_flush(mut content_dec)
-        if !end_c.is_empty() {
-            send_str(conn, sse_chunk_line(req_id, parsed.model, end_c)) catch {
-                std.sys.IoError => {
-                    state.stats.status = "ready"
-                    return
+        if !client_cancelled {
+            let end_c = stream_utf8_flush(mut content_dec)
+            if !end_c.is_empty() {
+                send_str(conn, sse_chunk_line(req_id, parsed.model, end_c)) catch {
+                    std.sys.IoError => { client_cancelled = true }
                 }
             }
         }
-        if in_tool_call && tool_call_dec.pending.len() > 0 {
+        if !client_cancelled && in_tool_call && tool_call_dec.pending.len() > 0 {
             let xml_s = stream_utf8_flush(mut tool_call_dec)
             let cid = "call_malm_${req_id}_${tool_call_count}"
             if parse_qwen4_tool_call(xml_s, parsed.tools, cid) is .Some(tc) {
                 let tchunk = sse_tool_call_chunk_line(req_id, parsed.model, tool_call_count, tc)
                 send_str(conn, tchunk) catch {
-                    std.sys.IoError => {
-                        state.stats.status = "ready"
-                        return
-                    }
+                    std.sys.IoError => { client_cancelled = true }
                 }
-                tool_call_count += 1
+                if !client_cancelled {
+                    tool_call_count += 1
+                }
             }
         }
-        if needs_vision_note && !vision_note_sent {
+        if !client_cancelled && needs_vision_note && !vision_note_sent {
             let note_chunk = sse_chunk_line(req_id, parsed.model, vision_unavailable_note(parsed.total_images))
             send_str(conn, note_chunk) catch {
-                std.sys.IoError => {
-                    state.stats.status = "ready"
-                    return
-                }
+                std.sys.IoError => { client_cancelled = true }
             }
         }
-        let finish_reason = resolve_finish_reason(tool_call_count, !done_stream && sent >= max_new)
-        let stop = sse_stop_line_with_reason_and_usage(req_id, parsed.model, finish_reason, prompt_tok_count, sent)
-        send_str(conn, stop) catch {
-            std.sys.IoError => {
-                state.stats.status = "ready"
-                return
+        if !client_cancelled {
+            let finish_reason = resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
+            let stop = sse_stop_line_with_reason_and_usage(req_id, parsed.model, finish_reason, prompt_tok_count, sent)
+            send_str(conn, stop) catch {
+                std.sys.IoError => { client_cancelled = true }
             }
         }
-        if decode_started && t_dec_end > t_dec {
-            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
-            if req_decode_tok_s > 0.0 {
-                state.stats.decode_tok_s = req_decode_tok_s
-            }
-        }
-        state.stats.total_tokens += sent
-        total_sent = sent
     } else {
         let reasoning_dec = stream_utf8_new()
         let content_dec = stream_utf8_new()
@@ -1555,17 +2219,12 @@ priv fn serve_qwen4_chat(
                 content_dec.pending.push(note_s.byte(j))
             }
         }
-        let sent: u64 = 0
-        let decoded_toks: u64 = 0
-        let decode_started = false
-        let t_dec: u64 = 0
-        let done_buf = false
         let have_first = true
-        while !done_buf && sent < max_new {
+        while !client_cancelled && !done_gen && sent < max_new {
             if have_first {
                 have_first = false
                 if next_tok == 0xFFFFFFFFu32 || next_tok == tok.eos_id || next_tok == tok.pad_id {
-                    done_buf = true
+                    done_gen = true
                     break
                 }
                 if in_think {
@@ -1574,6 +2233,7 @@ priv fn serve_qwen4_chat(
                     } else if next_tok != QWEN4_THINK_START_ID {
                         tokenizer_decode_token_bytes(tok, next_tok, mut reasoning_dec.pending)
                         sent += 1
+                        thinking_tokens += 1
                     }
                 } else if in_tool_call {
                     if next_tok == QWEN4_TOOL_CALL_END_ID {
@@ -1587,16 +2247,26 @@ priv fn serve_qwen4_chat(
                     } else {
                         tokenizer_decode_token_bytes(tok, next_tok, mut tool_call_dec.pending)
                         sent += 1
+                        reply_tokens += 1
                     }
                 } else if next_tok == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
                     sent += 1
+                    reply_tokens += 1
                 } else if next_tok != QWEN4_THINK_END_ID {
                     tokenizer_decode_token_bytes(tok, next_tok, mut content_dec.pending)
                     sent += 1
+                    reply_tokens += 1
                 }
+                state_mu.with({ mut st =>
+                    st.stats.active_request.output_tokens = sent
+                })
                 continue
+            }
+            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
             }
             if !decode_started {
                 decode_started = true
@@ -1604,15 +2274,17 @@ priv fn serve_qwen4_chat(
             }
             let rem = max_new - sent
             let want_draft: u32 = if rem > max_draft_cap { max_draft_cap.to_u32() } else if rem > 1u64 { (rem - 1u64).to_u32() } else { 0u32 }
-            let n_emit = qwen4_engine_spec_step(eng, next_tok, pos, want_draft, mut spec_buf)
+            let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
             if n_emit == 0u32 {
                 break
             }
+            decode_rounds += 1
+            decode_emitted_raw += n_emit.to_u64()
             pos += n_emit
             for k in 0..n_emit.to_u64() {
                 let t_out = spec_buf[k]
                 if t_out == 0xFFFFFFFFu32 || t_out == tok.eos_id || t_out == tok.pad_id {
-                    done_buf = true
+                    done_gen = true
                     break
                 }
                 if sent >= max_new {
@@ -1624,6 +2296,7 @@ priv fn serve_qwen4_chat(
                     } else if t_out != QWEN4_THINK_START_ID {
                         tokenizer_decode_token_bytes(tok, t_out, mut reasoning_dec.pending)
                         sent += 1
+                        thinking_tokens += 1
                         decoded_toks += 1
                     }
                 } else if in_tool_call {
@@ -1638,22 +2311,44 @@ priv fn serve_qwen4_chat(
                     } else {
                         tokenizer_decode_token_bytes(tok, t_out, mut tool_call_dec.pending)
                         sent += 1
+                        reply_tokens += 1
                         decoded_toks += 1
                     }
                 } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
                     sent += 1
+                    reply_tokens += 1
                     decoded_toks += 1
                 } else if t_out != QWEN4_THINK_END_ID {
                     tokenizer_decode_token_bytes(tok, t_out, mut content_dec.pending)
                     sent += 1
+                    reply_tokens += 1
                     decoded_toks += 1
                 }
                 next_tok = t_out
             }
+            let now_step = std.perf.now_ns()
+            let live_tps = if now_step > t_dec { compute_decode_tok_s(decoded_toks, now_step - t_dec) } else { 0.0 }
+            let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+            let cur_dr = resolve_drafter_used(
+                step_snap.df2_rounds - df2_r0,
+                step_snap.mtp_rounds - mtp_r0,
+                step_snap.mtp_drafted - mdraft0,
+                has_df2
+            )
+            let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = sent
+                st.stats.active_request.live_decode_tok_s = live_tps
+                st.stats.active_request.drafter = cur_dr.clone()
+                st.stats.active_request.elapsed_ms = el_ms
+            })
         }
         let t_dec_end = std.perf.now_ns()
+        if decode_started && t_dec_end > t_dec {
+            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
+        }
         if in_tool_call && tool_call_dec.pending.len() > 0 {
             let xml_s = stream_utf8_flush(mut tool_call_dec)
             let cid = "call_malm_${req_id}_${tool_calls_out.len()}"
@@ -1661,182 +2356,412 @@ priv fn serve_qwen4_chat(
                 tool_calls_out.push(tc)
             }
         }
-        if decode_started && t_dec_end > t_dec {
-            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
-            if req_decode_tok_s > 0.0 {
-                state.stats.decode_tok_s = req_decode_tok_s
-            }
-        }
-        state.stats.total_tokens += sent
-        total_sent = sent
-        let full_reasoning = stream_utf8_flush(mut reasoning_dec)
-        let full_text = stream_utf8_flush(mut content_dec)
-        let finish_reason = resolve_finish_reason(tool_calls_out.len(), !done_buf && sent >= max_new)
-        let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, finish_reason, prompt_tok_count, sent)
-        send_str(conn, http_json_response("200 OK", body)) catch {
-            std.sys.IoError => {
-                state.stats.status = "ready"
-                return
+        tool_call_count = tool_calls_out.len()
+        if !client_cancelled {
+            let full_reasoning = stream_utf8_flush(mut reasoning_dec)
+            let full_text = stream_utf8_flush(mut content_dec)
+            let finish_reason = resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
+            let body = completion_json_with_finish_reason(req_id, parsed.model, full_text, full_reasoning, tool_calls_out, finish_reason, prompt_tok_count, sent)
+            send_str(conn, http_json_response("200 OK", body)) catch {
+                std.sys.IoError => { client_cancelled = true }
             }
         }
     }
 
-    let (ehits, emiss) = qwen4_engine_engram_stats(eng)
-    let etot = ehits + emiss
-    if etot > 0 {
-        state.stats.engram_hit_rate = ehits.to_f64() / etot.to_f64()
+    let final_finish_reason = if client_cancelled {
+        "cancelled"
+    } else {
+        resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
     }
-    let (mdraft1, macc1) = qwen4_engine_mtp_stats(eng)
+    let snap1 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let mdraft1 = snap1.mtp_drafted
+    let macc1 = snap1.mtp_accepted
     let req_mtp_rate = if mdraft1 > mdraft0 {
         (macc1 - macc0).to_f64() / (mdraft1 - mdraft0).to_f64()
-    } else if mdraft1 > 0 {
+    } else if mdraft1 > 0u64 {
         macc1.to_f64() / mdraft1.to_f64()
     } else {
         0.0
     }
-    if mdraft1 > 0 {
-        state.stats.mtp_accept_rate = req_mtp_rate
-    }
-    push_recent_request(
-        mut state,
-        RequestStat {
-            id: req_id,
-            prompt_tokens: prompt_tok_count,
-            output_tokens: total_sent,
-            ttft_ms: state.stats.ttft_ms,
-            prefill_tok_s: state.stats.prefill_tok_s,
-            decode_tok_s: req_decode_tok_s,
-            mtp_accept_rate: req_mtp_rate,
-            engram_hit_rate: state.stats.engram_hit_rate,
-            drafting_enabled: mdraft1 > mdraft0,
-        }
+    let req_tokens_per_step = compute_tokens_per_step(decode_emitted_raw, decode_rounds)
+    let req_drafter_used = resolve_drafter_used(
+        snap1.df2_rounds - df2_r0,
+        snap1.mtp_rounds - mtp_r0,
+        mdraft1 - mdraft0,
+        has_df2
     )
-    state.stats.status = "ready"
+    let now_done = std.perf.now_ns()
+    let q_now = queued.load(std.sync.Ordering.Acquire)
+
+    state_mu.with({ mut st =>
+        apply_engine_telemetry_to_state(mut st, snap1, prog, q_now, now_done, true)
+        st.stats.total_tokens += sent
+        if req_decode_tok_s > 0.0 {
+            st.stats.decode_tok_s = req_decode_tok_s
+        }
+        if req_tokens_per_step > 0.0 {
+            st.stats.tokens_per_step = req_tokens_per_step
+        }
+        if mdraft1 > 0u64 {
+            st.stats.mtp_accept_rate = req_mtp_rate
+        }
+        push_recent_request(
+            mut st,
+            RequestStat {
+                id: req_id,
+                prompt_tokens: prompt_tok_count,
+                output_tokens: sent,
+                ttft_ms: req_ttft_ms,
+                prefill_tok_s: req_prefill_tok_s,
+                decode_tok_s: req_decode_tok_s,
+                mtp_accept_rate: req_mtp_rate,
+                engram_hit_rate: st.stats.engram_hit_rate,
+                drafting_enabled: mdraft1 > mdraft0,
+                cached_tokens,
+                cache_source: cache_source_str.clone(),
+                cold_prefill_tok_s: req_cold_prefill_tok_s,
+                tokens_per_step: req_tokens_per_step,
+                drafter_used: req_drafter_used.clone(),
+                finish_reason: final_finish_reason.clone(),
+                requested_max_tokens: max_new,
+                thinking_tokens,
+                reply_tokens,
+                tool_call_count,
+                image_count: req_image_count,
+                vision_ms,
+            }
+        )
+        st.stats.status = "ready"
+        st.stats.active_request = make_idle_active_request()
+        st.active_started_ns = 0u64
+        st.active_in_prefill_call = false
+    })
 }
 
-priv fn serve_connection_live(
-    move conn: std.os.Fd,
-    tok: Tokenizer,
-    eng: Qwen4EngineHandle,
-    mut state: ServerState
-) needs { std.sys.Net, Qwen4Sys } {
-    defer std.sys.Net.close_quiet(move conn)
-    let raw = read_full_http_request(conn) catch { std.sys.IoError | std.Malformed => return }
-    let .Some(req) = parse_http_request(raw) else { return }
-
-    if req.method == "POST" && req.path == "/v1/chat/completions" {
-        let parsed = parse_chat_completion_request(req.body) catch {
-            std.json.Bad => {
-                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
-                send_str(conn, err_resp) catch { std.sys.IoError => return }
-                return
-            }
-        }
-        serve_qwen4_chat(conn, parsed, tok, eng, mut state)
+priv fn serve_stub_chat_concurrent(
+    conn: std.os.Fd,
+    parsed: ChatCompletionRequest,
+    state_mu: view std.sync.Mutex<ServerState>,
+    delay_ms: u32
+) needs { std.sys.Net, NetAuxSys } {
+    let raw_fd = conn.borrow().raw_fd()
+    if NetAuxSys.peer_closed(raw_fd) != 0i32 {
         return
     }
-    let resp = handle_buffered_route(req, mut state)
-    send_str(conn, resp) catch { std.sys.IoError => return }
-}
+    let t0 = std.perf.now_ns()
+    let prompt = extract_last_user_prompt(parsed)
+    let formatted_prompt = format_qwen4_chat_prompt(parsed.messages, parsed.reasoning_effort)
+    let p_tok: u64 = (formatted_prompt.len() / 4) + 1
+    let max_new = if parsed.max_tokens == 0u64 { 2048u64 } else if parsed.max_tokens > 8192u64 { 8192u64 } else { parsed.max_tokens }
+    let r_tokens = build_stub_reasoning_tokens(parsed.reasoning_effort)
 
-priv fn serve_connection_stub(move conn: std.os.Fd, mut state: ServerState) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move conn)
-    let raw = read_full_http_request(conn) catch { std.sys.IoError | std.Malformed => return }
-    let .Some(req) = parse_http_request(raw) else { return }
-
-    if req.method == "POST" && req.path == "/v1/chat/completions" {
-        let parsed = parse_chat_completion_request(req.body) catch {
-            std.json.Bad => {
-                let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
-                send_str(conn, err_resp) catch { std.sys.IoError => return }
-                return
-            }
+    let (req_id, tokens) = state_mu.with({ mut st =>
+        st.stats.status = "generating"
+        st.stats.total_requests += 1
+        st.active_started_ns = t0
+        st.active_in_prefill_call = false
+        st.stats.active_request = ActiveRequestStat {
+            active: true,
+            stage: "prefill",
+            prompt_tokens: p_tok,
+            cached_tokens: 0,
+            cache_source: "cold",
+            output_tokens: 0,
+            live_decode_tok_s: 0.0,
+            elapsed_ms: 0.0,
+            drafter: "none",
         }
-        if parsed.stream {
-            state.stats.status = "generating"
-            let t0 = std.perf.now_ns()
-            let prompt = extract_last_user_prompt(parsed)
-            let r_tokens = build_stub_reasoning_tokens(parsed.reasoning_effort)
-            let tokens = build_stub_tokens(prompt, parsed.total_images, state)
-            state.stats.total_requests += 1
-            let req_id = state.stats.total_requests
+        let toks = build_stub_tokens(prompt, parsed.total_images, st)
+        (st.stats.total_requests, toks)
+    })
 
-            let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-            send_str(conn, sse_head) catch {
-                std.sys.IoError => {
-                    state.stats.status = "ready"
-                    return
-                }
+    let client_cancelled = false
+    if delay_ms > 0u32 {
+        let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
+        let step_ms: u32 = delay_ms / steps
+        for _ in 0..steps.to_u64() {
+            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
             }
-            let sent: u64 = 0
-            for rtok in r_tokens {
-                let chunk = sse_reasoning_chunk_line(req_id, parsed.model, rtok)
-                send_str(conn, chunk) catch {
-                    std.sys.IoError => {
-                        state.stats.status = "ready"
-                        return
-                    }
-                }
-                sent += 1
-            }
-            for tok in tokens {
-                let chunk = sse_chunk_line(req_id, parsed.model, tok)
-                send_str(conn, chunk) catch {
-                    std.sys.IoError => {
-                        state.stats.status = "ready"
-                        return
-                    }
-                }
-                sent += 1
-            }
-            send_str(conn, sse_stop_line(req_id, parsed.model)) catch {
-                std.sys.IoError => {
-                    state.stats.status = "ready"
-                    return
-                }
-            }
-            let total_ns = std.perf.now_ns() - t0
-            let total_s = if total_ns > 0 { total_ns.to_f64() / 1000000000.0 } else { 0.0001 }
-            state.stats.total_tokens += sent
-            state.stats.ttft_ms = total_s * 1000.0
-            state.stats.decode_tok_s = sent.to_f64() / total_s
-            let p_tok: u64 = (format_qwen4_chat_prompt(parsed.messages, parsed.reasoning_effort).len() / 4) + 1
+            NetAuxSys.sleep_ms(step_ms)
+        }
+    }
+
+    let t_first = std.perf.now_ns()
+    let pre_ns = if t_first > t0 { t_first - t0 } else { 100000u64 }
+    let req_ttft_ms = pre_ns.to_f64() / 1000000.0
+    let req_prefill_tok_s = (p_tok.to_f64() * 1000000000.0) / pre_ns.to_f64()
+
+    if client_cancelled {
+        state_mu.with({ mut st =>
             push_recent_request(
-                mut state,
+                mut st,
                 RequestStat {
                     id: req_id,
                     prompt_tokens: p_tok,
-                    output_tokens: sent,
-                    ttft_ms: state.stats.ttft_ms,
-                    prefill_tok_s: if total_s > 0.0 { p_tok.to_f64() / total_s } else { 0.0 },
-                    decode_tok_s: state.stats.decode_tok_s,
-                    mtp_accept_rate: state.stats.mtp_accept_rate,
-                    engram_hit_rate: state.stats.engram_hit_rate,
-                    drafting_enabled: parsed.temperature == 0.0,
+                    output_tokens: 0u64,
+                    ttft_ms: req_ttft_ms,
+                    prefill_tok_s: 0.0,
+                    decode_tok_s: 0.0,
+                    mtp_accept_rate: st.stats.mtp_accept_rate,
+                    engram_hit_rate: st.stats.engram_hit_rate,
+                    drafting_enabled: false,
+                    cached_tokens: 0u64,
+                    cache_source: "cold",
+                    cold_prefill_tok_s: 0.0,
+                    tokens_per_step: 0.0,
+                    drafter_used: "none",
+                    finish_reason: "cancelled",
+                    requested_max_tokens: max_new,
+                    thinking_tokens: 0u64,
+                    reply_tokens: 0u64,
+                    tool_call_count: 0u64,
+                    image_count: parsed.total_images,
+                    vision_ms: 0.0,
                 }
             )
-            state.stats.status = "ready"
-            return
+            st.stats.status = "ready"
+            st.stats.active_request = make_idle_active_request()
+            st.active_started_ns = 0u64
+        })
+        return
+    }
+
+    state_mu.with({ mut st =>
+        st.stats.active_request.stage = "decoding"
+    })
+
+    let t_dec = std.perf.now_ns()
+    let n_think: u64 = 0
+    let n_reply: u64 = 0
+    let sent: u64 = 0
+    if parsed.stream {
+        let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        send_str(conn, sse_head) catch {
+            std.sys.IoError => { client_cancelled = true }
+        }
+        for rtok in r_tokens {
+            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
+            }
+            if delay_ms > 0u32 {
+                NetAuxSys.sleep_ms(5u32)
+            }
+            send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, rtok)) catch {
+                std.sys.IoError => {
+                    client_cancelled = true
+                    break
+                }
+            }
+            n_think += 1
+            sent += 1
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = sent
+            })
+        }
+        for ctok in tokens {
+            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
+            }
+            if delay_ms > 0u32 {
+                NetAuxSys.sleep_ms(5u32)
+            }
+            send_str(conn, sse_chunk_line(req_id, parsed.model, ctok)) catch {
+                std.sys.IoError => {
+                    client_cancelled = true
+                    break
+                }
+            }
+            n_reply += 1
+            sent += 1
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = sent
+            })
+        }
+        if !client_cancelled {
+            let stop_s = if p_tok > 0u64 {
+                sse_stop_line_with_reason_and_usage(req_id, parsed.model, "stop", p_tok, sent)
+            } else {
+                sse_stop_line(req_id, parsed.model)
+            }
+            send_str(conn, stop_s) catch {
+                std.sys.IoError => { client_cancelled = true }
+            }
+        }
+    } else {
+        if delay_ms > 0u32 {
+            let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
+            let step_ms: u32 = delay_ms / steps
+            for _ in 0..steps.to_u64() {
+                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                    client_cancelled = true
+                    break
+                }
+                NetAuxSys.sleep_ms(step_ms)
+            }
+        }
+        n_think = r_tokens.len()
+        n_reply = tokens.len()
+        sent = n_think + n_reply
+        if !client_cancelled {
+            let reasoning_full = std.text.join(r_tokens, "")
+            let full = std.text.join(tokens, "")
+            let body = completion_json_with_reasoning(req_id, parsed.model, full, reasoning_full, p_tok, sent)
+            send_str(conn, http_json_response("200 OK", body)) catch {
+                std.sys.IoError => { client_cancelled = true }
+            }
         }
     }
 
-    let resp = handle_buffered_route(req, mut state)
-    send_str(conn, resp) catch { std.sys.IoError => return }
+    let t_end = std.perf.now_ns()
+    let dec_ns = if t_end > t_dec { t_end - t_dec } else { 100000u64 }
+    let req_decode_tok_s = compute_decode_tok_s(sent, dec_ns)
+    let fr = if client_cancelled { "cancelled" } else { "stop" }
+
+    state_mu.with({ mut st =>
+        st.stats.total_tokens += sent
+        st.stats.ttft_ms = req_ttft_ms
+        st.stats.prefill_tok_s = req_prefill_tok_s
+        if req_decode_tok_s > 0.0 {
+            st.stats.decode_tok_s = req_decode_tok_s
+        }
+        push_recent_request(
+            mut st,
+            RequestStat {
+                id: req_id,
+                prompt_tokens: p_tok,
+                output_tokens: sent,
+                ttft_ms: req_ttft_ms,
+                prefill_tok_s: req_prefill_tok_s,
+                decode_tok_s: req_decode_tok_s,
+                mtp_accept_rate: st.stats.mtp_accept_rate,
+                engram_hit_rate: st.stats.engram_hit_rate,
+                drafting_enabled: parsed.temperature == 0.0,
+                cached_tokens: 0u64,
+                cache_source: "cold",
+                cold_prefill_tok_s: req_prefill_tok_s,
+                tokens_per_step: 0.0,
+                drafter_used: "none",
+                finish_reason: fr,
+                requested_max_tokens: max_new,
+                thinking_tokens: n_think,
+                reply_tokens: n_reply,
+                tool_call_count: 0u64,
+                image_count: parsed.total_images,
+                vision_ms: 0.0,
+            }
+        )
+        st.stats.status = "ready"
+        st.stats.active_request = make_idle_active_request()
+        st.active_started_ns = 0u64
+    })
 }
 
-pub fn run_server_stub(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
-    let addr = std.sys.SocketAddr.localhost(port)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+pub fn serve_concurrent_stub_on_listener(
+    move listener: std.os.Fd,
+    move state: ServerState,
+    delay_ms: u32,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+) needs { std.sys.Net, std.tasks.Tasks, NetAuxSys } {
     defer std.sys.Net.close_quiet(move listener)
+    NetAuxSys.ignore_sigpipe()
+    let state_mu = std.sync.Mutex.new<ServerState>(move state)
+    let queued = std.sync.Atomic.new<u64>(0u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
+    let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
+
+    scope {
+        let gpu_task = fork {
+            loop {
+                let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                let GpuJob { kind, conn, req, clear_disk } = job
+                if kind == JOB_KIND_CLEAR_CACHE {
+                    let body = state_mu.with({ mut st =>
+                        let resp = CacheClearResponse {
+                            cleared: true,
+                            ram_cleared: true,
+                            disk_cleared: clear_disk,
+                            ram_slots_freed: st.stats.prefix_ram_slots,
+                            ram_mib_freed: st.stats.prefix_ram_mib,
+                            disk_entries_freed: if clear_disk { st.stats.prefix_disk_entries } else { 0u64 },
+                            disk_mib_freed: if clear_disk { st.stats.prefix_disk_mib } else { 0.0 },
+                        }
+                        st.stats.prefix_ram_slots = 0u64
+                        st.stats.prefix_ram_mib = 0.0
+                        if clear_disk {
+                            st.stats.prefix_disk_entries = 0u64
+                            st.stats.prefix_disk_mib = 0.0
+                        }
+                        std.json.encode<CacheClearResponse>(resp)
+                    })
+                    let _ = try_send_str(conn, http_json_response("200 OK", body))
+                    std.sys.Net.close_quiet(move conn)
+                } else {
+                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    serve_stub_chat_concurrent(conn, req, state_mu, delay_ms)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+        }
+
+        let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..HTTP_WORKER_COUNT {
+            let t = fork {
+                loop {
+                    let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
+                    handle_http_connection_stub(move conn, gpu_ch, state_mu, queued)
+                }
+            }
+            http_tasks.push(move t)
+        }
+
+        loop {
+            if atomic_bool_load(stop_flag) {
+                break
+            }
+            let conn = std.sys.Net.accept(listener) catch { std.sys.IoError => break }
+            if atomic_bool_load(stop_flag) {
+                std.sys.Net.close_quiet(move conn)
+                break
+            }
+            match std.sync.Channel.send(conn_ch, move conn) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    match move err {
+                        .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item)
+                    }
+                    break
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        for t in move http_tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.close(gpu_ch)
+        std.tasks.Task.join_ok(move gpu_task)
+    }
+
+    std.sync.Channel.close_drain(move conn_ch, { move c => std.sys.Net.close_quiet(move c) })
+    std.sync.Channel.close_drain(move gpu_ch, drop_gpu_job)
+    let _ = std.sync.Mutex.into_inner(move state_mu)
+}
+
+pub fn run_server_stub(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, NetAuxSys } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
+    errdefer std.sys.Net.close_quiet(move listener)
 
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
     std.sys.Stdio.write_out("malm server (stub) listening on http://127.0.0.1:$port\n")?
 
-    loop (n: u64 = 0) {
-        let conn = std.sys.Net.accept(listener)?
-        serve_connection_stub(move conn, mut state)
-        continue(n + 1)
-    }
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    serve_concurrent_stub_on_listener(move listener, move state, 0u32, stop_flag)
+    std.sync.Shared.release_atomic(move stop_flag)
 }
 
 pub fn run_server_live(
@@ -1849,11 +2774,13 @@ pub fn run_server_live(
     max_ctx: u64,
     tok: Tokenizer,
     eng: Qwen4EngineHandle
-) needs { std.sys.Net, std.sys.Stdio, Qwen4Sys } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Qwen4Sys, NetAuxSys } fails { std.sys.IoError } {
+    NetAuxSys.ignore_sigpipe()
     let addr = std.sys.SocketAddr.localhost(port)
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
     defer std.sys.Net.close_quiet(move listener)
 
+    let eng_raw = qwen4_engine_raw_handle(eng)
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
     state.stats.backend = "qwen4-metal3"
     state.stats.allocated_mib = allocated_mib
@@ -1862,12 +2789,83 @@ pub fn run_server_live(
     state.stats.vision_ready = qwen4_engine_has_vision(eng)
     state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
     state.stats.kv_quant = "Q8_0"
+    let init_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let init_prog = qwen4_engine_prefill_progress_raw(eng_raw)
+    apply_engine_telemetry_to_state(mut state, init_snap, init_prog, 0u64, std.perf.now_ns(), true)
     let vis_label = if state.stats.vision_ready { "enabled" } else { "disabled" }
     std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
 
-    loop (n: u64 = 0) {
-        let conn = std.sys.Net.accept(listener)?
-        serve_connection_live(move conn, tok, eng, mut state)
-        continue(n + 1)
+    let state_mu = std.sync.Mutex.new<ServerState>(move state)
+    let queued = std.sync.Atomic.new<u64>(0u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
+    let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
+
+    scope {
+        let gpu_task = fork {
+            loop {
+                let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                let GpuJob { kind, conn, req, clear_disk } = job
+                if kind == JOB_KIND_CLEAR_CACHE {
+                    let res = qwen4_engine_clear_prefix_cache_raw(eng_raw, clear_disk)
+                    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                    let now_ns = std.perf.now_ns()
+                    let q = queued.load(std.sync.Ordering.Acquire)
+                    state_mu.with({ mut st =>
+                        apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                    })
+                    let body = std.json.encode<CacheClearResponse>(CacheClearResponse {
+                        cleared: res.cleared != 0u32,
+                        ram_cleared: res.ram_cleared != 0u32,
+                        disk_cleared: res.disk_cleared != 0u32,
+                        ram_slots_freed: res.ram_slots_freed,
+                        ram_mib_freed: res.ram_bytes_freed.to_f64() / 1048576.0,
+                        disk_entries_freed: res.disk_entries_freed,
+                        disk_mib_freed: res.disk_bytes_freed.to_f64() / 1048576.0,
+                    })
+                    let _ = try_send_str(conn, http_json_response("200 OK", body))
+                    std.sys.Net.close_quiet(move conn)
+                } else {
+                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    serve_qwen4_chat_concurrent(conn, req, tok, eng_raw, state_mu, queued)
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+        }
+
+        let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..HTTP_WORKER_COUNT {
+            let t = fork {
+                loop {
+                    let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
+                    handle_http_connection(move conn, gpu_ch, state_mu, queued, eng_raw)
+                }
+            }
+            http_tasks.push(move t)
+        }
+
+        loop {
+            let conn = std.sys.Net.accept(listener) catch { std.sys.IoError => break }
+            match std.sync.Channel.send(conn_ch, move conn) {
+                .Ok(()) => {}
+                .Err(err) => {
+                    match move err {
+                        .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item)
+                    }
+                    break
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        for t in move http_tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.close(gpu_ch)
+        std.tasks.Task.join_ok(move gpu_task)
     }
+
+    std.sync.Channel.close_drain(move conn_ch, { move c => std.sys.Net.close_quiet(move c) })
+    std.sync.Channel.close_drain(move gpu_ch, drop_gpu_job)
+    let _ = std.sync.Mutex.into_inner(move state_mu)
 }

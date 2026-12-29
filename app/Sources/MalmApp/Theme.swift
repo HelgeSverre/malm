@@ -121,6 +121,16 @@ enum MalmTheme {
     static let popMemBarStart = Color(hex: 0xA43B22)
     static let popMemBarEnd = Color(hex: 0xF98A3F)
 
+    // Restrained semantic badges & live pills
+    static let amberBadgeBg = Color(hex: 0x2A1B10)
+    static let amberBadgeBorder = Color(hex: 0x4D301A)
+    static let amberBannerBg = Color(hex: 0x1D130C)
+    static let amberBannerBorder = Color(hex: 0x3D2615)
+    static let cancelledBadgeBg = Color(hex: 0x261414)
+    static let cancelledBadgeBorder = Color(hex: 0x452221)
+    static let livePillBg = Color(hex: 0x1E150F)
+    static let livePillBorder = Color(hex: 0x3E291B)
+
     // Chart gradient stops (bottom to top)
     static let chartStop0 = Color(hex: 0x70251B)
     static let chartStop41 = Color(hex: 0xC24420)
@@ -196,6 +206,41 @@ enum MalmTheme {
 
     static func formatUInt64(_ value: UInt64) -> String {
         decimalFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func formatCompactTokens(_ value: Int) -> String {
+        if value >= 100_000 {
+            return String(format: "%.0fk", Double(value) / 1000.0)
+        }
+        if value >= 1_000 {
+            return String(format: "%.1fk", Double(value) / 1000.0)
+        }
+        return "\(value)"
+    }
+
+    static func formatMiBNumber(_ value: Double) -> String {
+        if value <= 0.05 { return "0" }
+        if value < 10.0 { return String(format: "%.1f", value) }
+        return formatInt(Int(value.rounded()))
+    }
+
+    static func shortDrafterLabel(_ raw: String?) -> String? {
+        switch raw?.lowercased() {
+        case "df2", "dflash2": return "DF2"
+        case "mtp": return "MTP"
+        case "hybrid", "dflash2+hybrid": return "Hybrid"
+        case "none", "", nil: return nil
+        case let other?: return other.uppercased()
+        }
+    }
+
+    static func shortCacheSource(_ raw: String?) -> String? {
+        switch raw?.lowercased() {
+        case "ram": return "RAM"
+        case "nvme": return "NVMe"
+        case "cold": return "Cold"
+        default: return nil
+        }
     }
 
     static func formatGiB(mib: UInt64) -> String {

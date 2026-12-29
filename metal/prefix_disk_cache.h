@@ -2316,6 +2316,100 @@ static inline int malm_disk_cache_find_and_load(
     );
 }
 
+static inline void malm_disk_cache_stats(
+    MalmDiskCache *cache,
+    uint64_t *bytes_out,
+    uint64_t *max_bytes_out,
+    uint64_t *entries_out,
+    uint64_t *hits_out
+) {
+    uint64_t bytes = 0ULL, max_b = 0ULL, entries = 0ULL, hits = 0ULL;
+    if (cache) {
+        pthread_mutex_lock(&cache->mu);
+        if (cache->enabled) {
+            max_b = cache->max_bytes;
+            entries = (uint64_t)cache->n_entries;
+            hits = cache->stats_loads;
+            for (size_t i = 0; i < cache->n_entries; ++i) {
+                bytes += cache->entries[i].file_size;
+            }
+        }
+        pthread_mutex_unlock(&cache->mu);
+    }
+    if (bytes_out) *bytes_out = bytes;
+    if (max_bytes_out) *max_bytes_out = max_b;
+    if (entries_out) *entries_out = entries;
+    if (hits_out) *hits_out = hits;
+}
+
+static inline int malm_disk_cache_clear(
+    MalmDiskCache *cache,
+    uint64_t *freed_entries_out,
+    uint64_t *freed_bytes_out
+) {
+    uint64_t freed_entries = 0ULL;
+    uint64_t freed_bytes = 0ULL;
+    if (!cache) {
+        if (freed_entries_out) *freed_entries_out = 0ULL;
+        if (freed_bytes_out) *freed_bytes_out = 0ULL;
+        return 0;
+    }
+
+    pthread_mutex_lock(&cache->mu);
+    // Drop queued async save jobs that have not started yet.
+    for (uint32_t i = 0; i < cache->async_count; ++i) {
+        uint32_t slot = (cache->async_head + i) % MALM_DISK_CACHE_ASYNC_QUEUE_MAX;
+        malm_prefix_snapshot_free(&cache->async_queue[slot].snap);
+    }
+    cache->async_head = 0u;
+    cache->async_count = 0u;
+    // Wait for any in-flight background write to finish so it cannot recreate a file after unlink.
+    while (cache->async_active) {
+        pthread_cond_wait(&cache->async_idle_cv, &cache->mu);
+    }
+
+    int enabled = cache->enabled ? 1 : 0;
+    if (enabled) {
+        for (size_t i = 0; i < cache->n_entries; ++i) {
+            char full[PATH_MAX];
+            int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, cache->entries[i].filename);
+            if (n > 0 && (size_t)n < sizeof(full)) {
+                (void)unlink(full);
+            }
+            freed_entries++;
+            freed_bytes += cache->entries[i].file_size;
+            malm_dc_entry_free(&cache->entries[i]);
+        }
+        cache->n_entries = 0;
+
+        // Also unlink any unindexed/incompatible .mpfx files remaining in cache dir.
+        DIR *d = opendir(cache->dir_path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (de->d_name[0] == '.') continue;
+                if (!malm_dc_has_suffix(de->d_name, ".mpfx")) continue;
+                char full[PATH_MAX];
+                int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, de->d_name);
+                if (n > 0 && (size_t)n < sizeof(full)) {
+                    struct stat st;
+                    uint64_t fsz = (stat(full, &st) == 0 && S_ISREG(st.st_mode)) ? (uint64_t)st.st_size : 0ULL;
+                    if (unlink(full) == 0) {
+                        freed_entries++;
+                        freed_bytes += fsz;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
+    pthread_mutex_unlock(&cache->mu);
+
+    if (freed_entries_out) *freed_entries_out = freed_entries;
+    if (freed_bytes_out) *freed_bytes_out = freed_bytes;
+    return enabled;
+}
+
 static inline void malm_disk_cache_free(MalmDiskCache *cache) {
     if (!cache) return;
 

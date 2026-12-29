@@ -76,7 +76,7 @@ struct MenuBarView: View {
             title = "Answering"
             subtitle = String(format: "%.1f s elapsed", store.answeringElapsedSeconds)
         case .ready:
-            if store.isGenerating {
+            if store.isGenerating || store.liveActiveRequest != nil {
                 title = "Answering"
                 subtitle = String(format: "%.1f s elapsed", store.answeringElapsedSeconds)
             } else {
@@ -163,9 +163,16 @@ struct MenuBarView: View {
         }()
         let acceptStr: String = {
             if let r = latestRequest {
-                return r.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "—"
+                guard let pct = r.acceptPercent else { return "—" }
+                if r.tokensPerStep > 0 {
+                    return String(format: "%.0f%% · %.1f×", pct, r.tokensPerStep)
+                }
+                return String(format: "%.0f%%", pct)
             }
             if let s = store.stats, s.totalRequests > 0 {
+                if let tps = s.tokensPerStep, tps > 0 {
+                    return String(format: "%.0f%% · %.1f×", s.mtpAcceptRate * 100.0, tps)
+                }
                 return String(format: "%.0f%%", s.mtpAcceptRate * 100.0)
             }
             return "—"
@@ -188,6 +195,11 @@ struct MenuBarView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 0) {
+            if let act = store.liveActiveRequest {
+                liveActivityCard(act: act, queued: store.queuedRequestsCount)
+                    .padding(.bottom, 12)
+            }
+
             HStack(alignment: .firstTextBaseline) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Text(lastDecode.map { String(format: "%.1f", $0) } ?? "—")
@@ -244,6 +256,93 @@ struct MenuBarView: View {
         }
         .padding(.horizontal, 13)
         .padding(.bottom, 12)
+    }
+
+    private func liveActivityCard(act: EngineActiveRequest, queued: Int) -> some View {
+        let headline: String = {
+            switch act.stage {
+            case "vision":
+                return "Encoding vision…"
+            case "prefill":
+                if act.promptTokens > 0 {
+                    return "Prefilling \(MalmTheme.formatCompactTokens(Int(act.promptTokens)))…"
+                }
+                return "Prefilling…"
+            case "decoding":
+                if act.liveDecodeTokS > 0 {
+                    return String(format: "Decoding · %.0f tok/s", act.liveDecodeTokS)
+                }
+                return "Decoding…"
+            default:
+                return "Answering…"
+            }
+        }()
+
+        var details: [String] = []
+        if act.stage == "decoding" && act.outputTokens > 0 {
+            details.append("\(MalmTheme.formatUInt64(act.outputTokens)) tok")
+        }
+        if act.cachedTokens > 0 {
+            let src = MalmTheme.shortCacheSource(act.cacheSource) ?? "RAM"
+            details.append("\(MalmTheme.formatCompactTokens(Int(act.cachedTokens))) \(src)")
+        } else if act.promptTokens > 0 && act.stage != "prefill" {
+            details.append("\(MalmTheme.formatCompactTokens(Int(act.promptTokens))) prompt")
+        }
+        if let drafter = MalmTheme.shortDrafterLabel(act.drafter) {
+            details.append(drafter)
+        }
+        let detailLine = details.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(headline)
+                    .font(MalmTheme.mono(11, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(MalmTheme.selectedRowText)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                if queued > 0 {
+                    Text("\(queued) queued")
+                        .font(MalmTheme.mono(10, .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(MalmTheme.accentText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(MalmTheme.amberBadgeBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                        )
+                } else {
+                    Text("LIVE")
+                        .font(MalmTheme.sans(9, .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(MalmTheme.accentText)
+                }
+            }
+
+            if !detailLine.isEmpty {
+                Text(detailLine)
+                    .font(MalmTheme.mono(10))
+                    .monospacedDigit()
+                    .foregroundStyle(MalmTheme.textMuted)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(MalmTheme.livePillBg)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(MalmTheme.livePillBorder, lineWidth: 1)
+        )
     }
 
     // MARK: - Stopped / Loading / Failed Body

@@ -15,7 +15,7 @@ enum MonitorMetric: Int, CaseIterable, Identifiable {
         case .prefill: "Prefill"
         case .firstToken: "First token"
         case .draftsAccepted: "Drafts accepted"
-        case .cacheHits: "Cache hits"
+        case .cacheHits: "Engram hits"
         }
     }
 
@@ -137,8 +137,17 @@ struct MonitorView: View {
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return Array(rev) }
         return rev.filter { req in
-            let hay = "#\(req.id) \(req.timeString) \(String(format: "%.1f", req.decodeTokS))"
-            return hay.lowercased().contains(q)
+            var parts = [
+                "#\(req.id)",
+                req.timeString,
+                String(format: "%.1f", req.decodeTokS),
+                req.cachedTableLabel,
+            ]
+            if let fr = req.finishReason { parts.append(fr) }
+            if let d = req.shortDrafterLabel { parts.append(d) }
+            if req.hasToolCalls { parts.append("tools") }
+            if req.hasVision { parts.append("vision") }
+            return parts.joined(separator: " ").lowercased().contains(q)
         }
     }
 
@@ -198,13 +207,19 @@ struct MonitorView: View {
                     return "—"
                 }()
 
-                // Eliminate 4× repetitive "Last request": only show informative sub-labels
+                // Informative sub-labels without repetitive "Last request"
                 let subText: String? = {
                     if metric == .cacheHits {
                         return "Since start"
                     }
                     guard let req = activeRequest else {
                         return "No requests"
+                    }
+                    if metric == .draftsAccepted, req.acceptPercent != nil, req.tokensPerStep > 0 {
+                        if let d = req.shortDrafterLabel {
+                            return String(format: "%.1f× / step · %@", req.tokensPerStep, d)
+                        }
+                        return String(format: "%.1f× / step", req.tokensPerStep)
                     }
                     return isLatestSelected ? nil : "Request #\(req.id)"
                 }()
@@ -560,15 +575,17 @@ private struct RequestTableHeaderRow: View {
 
     var body: some View {
         let hp: CGFloat = isNarrow ? 4 : 8
-        HStack(spacing: 0) {
-            Text("ID").frame(width: isNarrow ? 48 : 58, alignment: .leading)
-            Text("Time").frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: isNarrow ? 4 : 6) {
+            Text("ID").frame(width: isNarrow ? 40 : 48, alignment: .leading)
+            Text("Time").frame(width: isNarrow ? 58 : 66, alignment: .leading)
             Text("Prompt").frame(maxWidth: .infinity, alignment: .trailing)
+            Text("Cached").frame(width: isNarrow ? 66 : 80, alignment: .trailing)
             Text("Output").frame(maxWidth: .infinity, alignment: .trailing)
-            Text("First token").frame(maxWidth: .infinity, alignment: .trailing)
+            Text(isNarrow ? "First tok" : "First token").frame(maxWidth: .infinity, alignment: .trailing)
             Text("Prefill").frame(maxWidth: .infinity, alignment: .trailing)
             Text("Decode").frame(maxWidth: .infinity, alignment: .trailing)
-            Text("Accepted").frame(width: isNarrow ? 58 : 72, alignment: .trailing)
+            Text("Accepted").frame(width: isNarrow ? 56 : 70, alignment: .trailing)
+            Text("Tags").frame(width: isNarrow ? 82 : 122, alignment: .trailing)
         }
         .font(MalmTheme.sans(10.5))
         .foregroundStyle(MalmTheme.textKicker)
@@ -588,6 +605,34 @@ private struct RequestTableRow: View {
 
     @State private var hovering = false
 
+    private enum TagStyle {
+        case amber
+        case cancelled
+        case neutral
+        case vision
+        case subtle
+    }
+
+    private var tags: [(String, TagStyle)] {
+        var list: [(String, TagStyle)] = []
+        if request.isTruncated {
+            list.append(("length", .amber))
+        } else if request.isCancelled {
+            list.append(("cancelled", .cancelled))
+        }
+        if request.hasToolCalls {
+            list.append(("tools", .neutral))
+        }
+        if request.hasVision {
+            list.append(("vision", .vision))
+        }
+        if let d = request.shortDrafterLabel {
+            list.append((d, .subtle))
+        }
+        let maxCount = isNarrow ? 2 : 3
+        return Array(list.prefix(maxCount))
+    }
+
     var body: some View {
         let hp: CGFloat = isNarrow ? 4 : 8
         let baseColor = isSelected ? MalmTheme.selectedRowText : MalmTheme.textTable
@@ -596,20 +641,33 @@ private struct RequestTableRow: View {
         let prefillStr = request.prefillTokS > 0 ? String(format: "%.1f", request.prefillTokS) : "—"
         let decodeStr = request.decodeTokS > 0 ? String(format: "%.1f", request.decodeTokS) : "—"
         let acceptStr = request.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "—"
+        let cachedColor: Color = {
+            if request.cachedTokens > 0 {
+                return isSelected ? MalmTheme.selectedRowText : MalmTheme.accentSoft
+            }
+            return MalmTheme.textFaint
+        }()
 
         Button(action: action) {
-            HStack(spacing: 0) {
+            HStack(spacing: isNarrow ? 4 : 6) {
                 Text("#\(request.id)")
                     .foregroundStyle(idColor)
-                    .frame(width: isNarrow ? 48 : 58, alignment: .leading)
+                    .frame(width: isNarrow ? 40 : 48, alignment: .leading)
 
                 Text(request.timeString)
                     .foregroundStyle(baseColor)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(width: isNarrow ? 58 : 66, alignment: .leading)
 
-                Text("\(request.promptTokens)")
+                Text(isNarrow && request.promptTokens >= 10_000
+                     ? MalmTheme.formatCompactTokens(request.promptTokens)
+                     : "\(request.promptTokens)")
                     .foregroundStyle(baseColor)
                     .frame(maxWidth: .infinity, alignment: .trailing)
+
+                Text(request.cachedTableLabel)
+                    .foregroundStyle(cachedColor)
+                    .lineLimit(1)
+                    .frame(width: isNarrow ? 66 : 80, alignment: .trailing)
 
                 Text("\(request.outputTokens)")
                     .foregroundStyle(baseColor)
@@ -629,7 +687,19 @@ private struct RequestTableRow: View {
 
                 Text(acceptStr)
                     .foregroundStyle(request.acceptPercent != nil ? baseColor : MalmTheme.textFaint)
-                    .frame(width: isNarrow ? 58 : 72, alignment: .trailing)
+                    .frame(width: isNarrow ? 56 : 70, alignment: .trailing)
+
+                HStack(spacing: 4) {
+                    if tags.isEmpty {
+                        Text("—")
+                            .foregroundStyle(MalmTheme.textFaint)
+                    } else {
+                        ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                            RequestTagPill(text: tag.0, style: tag.1)
+                        }
+                    }
+                }
+                .frame(width: isNarrow ? 82 : 122, alignment: .trailing)
             }
             .font(MalmTheme.mono(11))
             .monospacedDigit()
@@ -647,6 +717,58 @@ private struct RequestTableRow: View {
         .focusEffectDisabled()
         .onHover { hovering = $0 }
     }
+
+    private struct RequestTagPill: View {
+        let text: String
+        let style: TagStyle
+
+        private var fg: Color {
+            switch style {
+            case .amber: MalmTheme.accentText
+            case .cancelled: MalmTheme.failedText
+            case .neutral: MalmTheme.textControl
+            case .vision: MalmTheme.codeText
+            case .subtle: MalmTheme.textMuted
+            }
+        }
+
+        private var bg: Color {
+            switch style {
+            case .amber: MalmTheme.amberBadgeBg
+            case .cancelled: MalmTheme.cancelledBadgeBg
+            case .neutral: MalmTheme.control
+            case .vision: MalmTheme.attachmentBg
+            case .subtle: MalmTheme.controlSubtle
+            }
+        }
+
+        private var border: Color {
+            switch style {
+            case .amber: MalmTheme.amberBadgeBorder
+            case .cancelled: MalmTheme.cancelledBadgeBorder
+            case .neutral: MalmTheme.controlBorder
+            case .vision: MalmTheme.attachmentBorder
+            case .subtle: MalmTheme.line
+            }
+        }
+
+        var body: some View {
+            Text(text)
+                .font(MalmTheme.mono(9.5, style == .amber ? .medium : .regular))
+                .foregroundStyle(fg)
+                .lineLimit(1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .fill(bg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                        .strokeBorder(border, lineWidth: 1)
+                )
+        }
+    }
 }
 
 // MARK: - Monitor Right Column (245 pt / 215 pt narrow)
@@ -656,6 +778,9 @@ private struct MonitorRightColumn: View {
     let activeRequest: RequestRecord?
     let isLatestSelected: Bool
     let isNarrow: Bool
+
+    @State private var showClearCacheMenu = false
+    @State private var hoveringClear = false
 
     var body: some View {
         let pad: CGFloat = isNarrow ? 13 : 18
@@ -748,6 +873,87 @@ private struct MonitorRightColumn: View {
                         .foregroundStyle(MalmTheme.textPairValue)
                 }
             }
+
+            if let req {
+                Rectangle()
+                    .fill(MalmTheme.tableRowLine)
+                    .frame(height: 1)
+                    .padding(.vertical, 11)
+
+                VStack(spacing: 8) {
+                    let promptVal: String = {
+                        let base = MalmTheme.formatInt(req.promptTokens)
+                        if req.cachedTokens > 0 {
+                            let src = req.cacheSourceShort ?? "RAM"
+                            return "\(base) · \(MalmTheme.formatCompactTokens(req.cachedTokens)) \(src)"
+                        }
+                        if req.cacheSource == "cold" {
+                            return "\(base) · Cold"
+                        }
+                        return base
+                    }()
+                    RightPairRow(label: "Prompt", value: promptVal, compactScale: true)
+
+                    let outputVal: String = {
+                        let base = MalmTheme.formatInt(req.outputTokens)
+                        if req.thinkingTokens > 0 {
+                            if isNarrow {
+                                return "\(base) · \(MalmTheme.formatInt(req.thinkingTokens))t / \(MalmTheme.formatInt(req.replyTokens))r"
+                            }
+                            return "\(base) · \(MalmTheme.formatInt(req.thinkingTokens)) think / \(MalmTheme.formatInt(req.replyTokens)) reply"
+                        }
+                        return base
+                    }()
+                    RightPairRow(label: "Output", value: outputVal, compactScale: true)
+
+                    if req.tokensPerStep > 0 || req.shortDrafterLabel != nil {
+                        let speedVal: String = {
+                            if req.tokensPerStep > 0, let d = req.shortDrafterLabel {
+                                return String(format: "%.1f× / step · %@", req.tokensPerStep, d)
+                            }
+                            if req.tokensPerStep > 0 {
+                                return String(format: "%.1f× / step", req.tokensPerStep)
+                            }
+                            return req.shortDrafterLabel ?? "—"
+                        }()
+                        RightPairRow(label: "Speed", value: speedVal, compactScale: true)
+                    }
+
+                    if let fr = req.finishReason, !fr.isEmpty {
+                        let finishDisplay: (String, Color) = {
+                            switch fr {
+                            case "length":
+                                let suffix = req.requestedMaxTokens > 0
+                                    ? " (max \(MalmTheme.formatInt(req.requestedMaxTokens)))"
+                                    : ""
+                                return ("length\(suffix)", MalmTheme.accentText)
+                            case "tool_calls":
+                                let suffix = req.toolCallCount > 0 ? " (\(req.toolCallCount))" : ""
+                                return ("tool_calls\(suffix)", MalmTheme.textPairValue)
+                            case "cancelled":
+                                return ("cancelled", MalmTheme.failedText)
+                            default:
+                                return (fr, MalmTheme.textPairValue)
+                            }
+                        }()
+                        RightPairRow(
+                            label: "Finish",
+                            value: finishDisplay.0,
+                            valueColor: finishDisplay.1,
+                            compactScale: true
+                        )
+                    }
+
+                    if req.imageCount > 0 {
+                        let visVal = String(
+                            format: "%.2f s · %d img",
+                            req.visionMs / 1000.0,
+                            req.imageCount
+                        )
+                        RightPairRow(label: "Vision", value: visVal, compactScale: true)
+                    }
+                }
+            }
         }
         .padding(.vertical, 16)
     }
@@ -786,12 +992,67 @@ private struct MonitorRightColumn: View {
             return "–"
         }()
 
+        let ramMib = isUp ? (store.stats?.prefixRamMib ?? 0) : 0
+        let ramMax = store.stats?.prefixRamMaxMib ?? 1024
+        let ramSlots = isUp ? (store.stats?.prefixRamSlots ?? 0) : 0
+        let ramMaxSlots = store.stats?.prefixRamMaxSlots ?? 6
+        let ramFrac: Double = (isUp && ramMax > 0) ? (ramMib / Double(ramMax)) : 0
+        let hasPrefixTelemetry = store.stats?.prefixRamMaxMib != nil || store.stats?.prefixDiskMaxMib != nil
+
+        let diskMib = isUp ? (store.stats?.prefixDiskMib ?? 0) : 0
+        let diskMax = store.stats?.prefixDiskMaxMib ?? 4096
+        let diskEntries = isUp ? (store.stats?.prefixDiskEntries ?? 0) : 0
+        let diskHits = isUp ? (store.stats?.prefixDiskHits ?? 0) : 0
+        let diskFrac: Double = (isUp && diskMax > 0) ? (diskMib / Double(diskMax)) : 0
+
         return VStack(alignment: .leading, spacing: 0) {
-            Text("RESOURCES")
-                .font(MalmTheme.sans(10, .semibold))
-                .tracking(1)
-                .foregroundStyle(MalmTheme.textKicker)
-                .padding(.bottom, 12)
+            HStack {
+                Text("RESOURCES")
+                    .font(MalmTheme.sans(10, .semibold))
+                    .tracking(1)
+                    .foregroundStyle(MalmTheme.textKicker)
+                Spacer()
+                if isUp {
+                    Button {
+                        showClearCacheMenu.toggle()
+                    } label: {
+                        Text(store.isClearingCache ? "Clearing…" : "Clear")
+                            .font(MalmTheme.sans(10.5, .medium))
+                            .foregroundStyle(hoveringClear ? MalmTheme.text : MalmTheme.textMuted)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(hoveringClear ? MalmTheme.controlHover : MalmTheme.controlSubtle)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(MalmTheme.controlBorder, lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(store.isClearingCache)
+                    .onHover { hoveringClear = $0 }
+                    .help("Clear prefix KV cache")
+                    .popover(isPresented: $showClearCacheMenu, arrowEdge: .bottom) {
+                        ClearCachePopover(
+                            diskAvailable: diskMax > 0,
+                            onClearRAM: {
+                                showClearCacheMenu = false
+                                store.clearPrefixCache(includeDisk: false)
+                            },
+                            onClearAll: {
+                                showClearCacheMenu = false
+                                store.clearPrefixCache(includeDisk: true)
+                            }
+                        )
+                        .preferredColorScheme(.dark)
+                    }
+                }
+            }
+            .padding(.bottom, 12)
 
             RightPairRow(
                 label: "Context",
@@ -812,6 +1073,52 @@ private struct MonitorRightColumn: View {
                 .font(MalmTheme.sans(10.5))
                 .monospacedDigit()
                 .foregroundStyle(MalmTheme.textFaint)
+
+            if hasPrefixTelemetry || !isUp {
+                let ramVal = isUp
+                    ? "\(MalmTheme.formatMiBNumber(ramMib)) / \(MalmTheme.formatUInt64(ramMax)) MiB"
+                    : "0 / \(MalmTheme.formatUInt64(ramMax)) MiB"
+                RightPairRow(label: "Prefix RAM", value: ramVal, compactScale: true)
+                    .padding(.top, 15)
+
+                MeterBar(fraction: ramFrac, height: 4)
+                    .padding(.top, 7)
+                    .padding(.bottom, 5)
+
+                Text("\(ramSlots)/\(ramMaxSlots) slots")
+                    .font(MalmTheme.mono(10))
+                    .monospacedDigit()
+                    .foregroundStyle(MalmTheme.textFaint)
+
+                let diskVal: String = {
+                    if diskMax == 0 { return "Off" }
+                    let used = isUp ? MalmTheme.formatMiBNumber(diskMib) : "0"
+                    return "\(used) / \(MalmTheme.formatUInt64(diskMax)) MiB"
+                }()
+                RightPairRow(
+                    label: "Prefix NVMe",
+                    value: diskVal,
+                    valueColor: diskMax == 0 ? MalmTheme.textFaint : MalmTheme.textPairValue,
+                    compactScale: true
+                )
+                .padding(.top, 13)
+
+                MeterBar(fraction: diskFrac, height: 4)
+                    .padding(.top, 7)
+                    .padding(.bottom, 5)
+
+                let diskNote: String = {
+                    if diskMax == 0 { return "Disk cache disabled" }
+                    if diskHits > 0 {
+                        return "\(diskEntries) saved · \(diskHits) \(diskHits == 1 ? "hit" : "hits")"
+                    }
+                    return "\(diskEntries) saved"
+                }()
+                Text(diskNote)
+                    .font(MalmTheme.mono(10))
+                    .monospacedDigit()
+                    .foregroundStyle(MalmTheme.textFaint)
+            }
         }
         .padding(.vertical, 16)
     }
@@ -846,6 +1153,12 @@ private struct MonitorRightColumn: View {
         let isUp = store.engineMode.isUp
         let reqCount = isUp ? store.stats.map { MalmTheme.formatUInt64($0.totalRequests) } ?? "0" : "–"
         let tokWritten = isUp ? store.stats.map { MalmTheme.formatUInt64($0.totalTokens) } ?? "0" : "–"
+        let tokSavedNum = isUp ? (store.stats?.prefixTokensSaved ?? 0) : 0
+        let tokSaved = isUp ? MalmTheme.formatUInt64(tokSavedNum) : "–"
+        let toolJumpsNum = isUp ? (store.stats?.toolJumpAccepted ?? 0) : 0
+        let toolJumps = isUp ? MalmTheme.formatUInt64(toolJumpsNum) : "–"
+        let samCopiesNum = isUp ? (store.stats?.samHits ?? 0) : 0
+        let samCopies = isUp ? MalmTheme.formatUInt64(samCopiesNum) : "–"
         let uptimeStr = store.uptimeSeconds.map { MalmTheme.formatUptime($0) } ?? "–"
 
         return VStack(alignment: .leading, spacing: 9) {
@@ -857,9 +1170,97 @@ private struct MonitorRightColumn: View {
 
             RightPairRow(label: "Requests", value: reqCount)
             RightPairRow(label: "Tokens written", value: tokWritten)
+            RightPairRow(
+                label: "Tokens saved",
+                value: tokSaved,
+                valueColor: tokSavedNum > 0 ? MalmTheme.textPairValue : MalmTheme.textFaint
+            )
+            RightPairRow(
+                label: "Tool jumps",
+                value: toolJumps,
+                valueColor: toolJumpsNum > 0 ? MalmTheme.textPairValue : MalmTheme.textFaint
+            )
+            RightPairRow(
+                label: "SAM copies",
+                value: samCopies,
+                valueColor: samCopiesNum > 0 ? MalmTheme.textPairValue : MalmTheme.textFaint
+            )
             RightPairRow(label: "Uptime", value: uptimeStr)
         }
         .padding(.vertical, 16)
+    }
+}
+
+private struct ClearCachePopover: View {
+    let diskAvailable: Bool
+    let onClearRAM: () -> Void
+    let onClearAll: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("CLEAR PREFIX CACHE")
+                .font(MalmTheme.sans(9.5, .semibold))
+                .tracking(0.9)
+                .foregroundStyle(MalmTheme.textKicker)
+                .padding(.horizontal, 9)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+
+            ClearCacheOptionRow(
+                title: "Clear RAM cache",
+                subtitle: "Frees RAM slots & active KV",
+                tint: MalmTheme.text,
+                disabled: false,
+                action: onClearRAM
+            )
+
+            ClearCacheOptionRow(
+                title: "Clear RAM + NVMe",
+                subtitle: diskAvailable ? "Also deletes saved disk entries" : "Disk cache disabled",
+                tint: MalmTheme.accentMenuPower,
+                disabled: !diskAvailable,
+                action: onClearAll
+            )
+        }
+        .padding(5)
+        .frame(width: 204)
+        .background(MalmTheme.menu)
+    }
+}
+
+private struct ClearCacheOptionRow: View {
+    let title: String
+    let subtitle: String
+    let tint: Color
+    let disabled: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(MalmTheme.sans(11.5, .medium))
+                    .foregroundStyle(tint)
+                Text(subtitle)
+                    .font(MalmTheme.sans(10))
+                    .foregroundStyle(MalmTheme.textMuted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(hovering && !disabled ? Color.white.opacity(0.06) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(disabled)
+        .opacity(disabled ? 0.45 : 1)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -867,6 +1268,7 @@ struct RightPairRow: View {
     let label: String
     let value: String
     var valueColor: Color = MalmTheme.textPairValue
+    var compactScale: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -874,12 +1276,14 @@ struct RightPairRow: View {
                 .font(MalmTheme.sans(11.5))
                 .foregroundStyle(MalmTheme.textPairLabel)
                 .lineLimit(1)
+                .layoutPriority(1)
             Spacer(minLength: 6)
             Text(value)
-                .font(MalmTheme.mono(11))
+                .font(MalmTheme.mono(compactScale ? 10.5 : 11))
                 .monospacedDigit()
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
+                .minimumScaleFactor(compactScale ? 0.8 : 1.0)
                 .truncationMode(.middle)
         }
     }

@@ -422,3 +422,228 @@ test "finish_reason emits length on max_tokens truncation and decode_tok_s ignor
     let rate = compute_decode_tok_s(100, 1000000000)
     assert rate > 99.9 && rate < 100.1
 }
+
+test "telemetry helpers, stats json schema, and cache clear parsing" {
+    assert stage_code_to_str(0u32) == "idle"
+    assert stage_code_to_str(1u32) == "vision"
+    assert stage_code_to_str(2u32) == "prefill"
+    assert stage_code_to_str(3u32) == "decoding"
+    assert cache_source_code_to_str(0u32) == "cold"
+    assert cache_source_code_to_str(1u32) == "ram"
+    assert cache_source_code_to_str(2u32) == "nvme"
+
+    assert resolve_drafter_used(5u64, 0u64, 30u64, true) == "df2"
+    assert resolve_drafter_used(0u64, 4u64, 20u64, true) == "mtp"
+    assert resolve_drafter_used(3u64, 2u64, 25u64, true) == "hybrid"
+    assert resolve_drafter_used(0u64, 0u64, 0u64, true) == "none"
+    assert resolve_drafter_used(0u64, 0u64, 4u64, true) == "df2"
+    assert resolve_drafter_used(0u64, 0u64, 4u64, false) == "mtp"
+
+    assert compute_cold_prefill_tok_s(100u64, 100u64, 1000000000u64, 0.0) == 0.0
+    assert compute_cold_prefill_tok_s(100u64, 0u64, 0u64, 0.0) == 0.0
+    let cold_tps = compute_cold_prefill_tok_s(1000u64, 800u64, 1000000000u64, 0.0)
+    assert cold_tps > 199.9 && cold_tps < 200.1
+    let vis_cold = compute_cold_prefill_tok_s(1000u64, 800u64, 1000000000u64, 500.0)
+    assert vis_cold > 399.9 && vis_cold < 400.1
+
+    assert compute_tokens_per_step(0u64, 5u64) == 0.0
+    assert compute_tokens_per_step(10u64, 0u64) == 0.0
+    let tps_step = compute_tokens_per_step(23u64, 5u64)
+    assert tps_step > 4.59 && tps_step < 4.61
+
+    assert !parse_clear_cache_disk_flag("", "")
+    assert !parse_clear_cache_disk_flag("foo=1", r#"{"disk":false}"#)
+    assert parse_clear_cache_disk_flag("disk=true", "")
+    assert parse_clear_cache_disk_flag("foo=1&disk=1", "")
+    assert parse_clear_cache_disk_flag("", r#"{"disk":true}"#)
+
+    let raw_clear = "POST /v1/cache/clear?disk=true HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 0\r\n\r\n"
+    let .Some(req_c) = parse_http_request(raw_clear) else {
+        assert false
+        return
+    }
+    assert req_c.path == "/v1/cache/clear"
+    assert req_c.query == "disk=true"
+
+    let state = make_initial_state("Apple M2 Max", 21845, 16384)
+    state.stats.prefix_ram_slots = 3u64
+    state.stats.prefix_ram_mib = 128.5
+    state.stats.prefix_disk_entries = 2u64
+    state.stats.prefix_disk_mib = 512.0
+    let chat_body = r#"{"model":"qwen4-35b-a3b","max_tokens":128,"messages":[{"role":"user","content":"telemetry check"}],"stream":false}"#
+    let _ = handle_buffered_route(HttpRequest { method: "POST", path: "/v1/chat/completions", body: chat_body }, mut state)
+    let st_json = stats_json(state)
+    assert st_json.contains("\"prefix_ram_mib\":")
+    assert st_json.contains("\"prefix_ram_max_mib\":1024")
+    assert st_json.contains("\"prefix_ram_slots\":3")
+    assert st_json.contains("\"prefix_ram_max_slots\":6")
+    assert st_json.contains("\"prefix_disk_mib\":")
+    assert st_json.contains("\"prefix_disk_max_mib\":4096")
+    assert st_json.contains("\"prefix_disk_entries\":2")
+    assert st_json.contains("\"prefix_disk_hits\":0")
+    assert st_json.contains("\"prefix_tokens_saved\":0")
+    assert st_json.contains("\"tokens_per_step\":")
+    assert st_json.contains("\"tool_jump_accepted\":0")
+    assert st_json.contains("\"sam_hits\":0")
+    assert st_json.contains("\"queued_requests\":0")
+    assert st_json.contains("\"active_request\":{")
+    assert st_json.contains("\"stage\":\"idle\"")
+    assert st_json.contains("\"cached_tokens\":0")
+    assert st_json.contains("\"cache_source\":\"cold\"")
+    assert st_json.contains("\"cold_prefill_tok_s\":")
+    assert st_json.contains("\"drafter_used\":\"none\"")
+    assert st_json.contains("\"finish_reason\":\"stop\"")
+    assert st_json.contains("\"requested_max_tokens\":128")
+    assert st_json.contains("\"thinking_tokens\":0")
+    assert st_json.contains("\"reply_tokens\":")
+    assert st_json.contains("\"tool_call_count\":0")
+    assert st_json.contains("\"image_count\":0")
+    assert st_json.contains("\"vision_ms\":")
+
+    let r_clr_ram = handle_buffered_route(HttpRequest { method: "POST", path: "/v1/cache/clear", body: "" }, mut state)
+    assert r_clr_ram.contains("200 OK")
+    assert r_clr_ram.contains("\"cleared\":true")
+    assert r_clr_ram.contains("\"ram_cleared\":true")
+    assert r_clr_ram.contains("\"disk_cleared\":false")
+    assert state.stats.prefix_ram_slots == 0u64
+    assert state.stats.prefix_disk_entries == 2u64
+
+    let r_clr_disk = handle_buffered_route(HttpRequest { method: "POST", path: "/v1/cache/clear", body: r#"{"disk":true}"# }, mut state)
+    assert r_clr_disk.contains("200 OK")
+    assert r_clr_disk.contains("\"disk_cleared\":true")
+    assert state.stats.prefix_disk_entries == 0u64
+}
+
+priv fn http_roundtrip_local(port: u16, req_str: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = std.sys.Net.connect(addr, .None) catch { std.sys.IoError => return "ERR:connect" }
+    defer std.sys.Net.close_quiet(move fd)
+    let req_bytes: [u8] = req_str
+    std.sys.Net.send(fd, req_bytes) catch { std.sys.IoError => return "ERR:send" }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop (iters: u64 = 0) {
+        if iters > 512u64 {
+            break
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 16384u64) catch { std.sys.IoError => break }
+        if n == 0u64 {
+            break
+        }
+        continue(iters + 1u64)
+    }
+    buf.to_str() catch { std.Malformed => "ERR:malformed" }
+}
+
+test "concurrent http server handles parallel chat queueing, non-blocking stats, cache clear, and disconnect" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        state.stats.prefix_ram_slots = 2u64
+                        state.stats.prefix_ram_mib = 96.0
+                        state.stats.prefix_disk_entries = 1u64
+                        state.stats.prefix_disk_mib = 128.0
+                        serve_concurrent_stub_on_listener(move listener, move state, 120u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let chat_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"parallel client"}],"stream":false}"#
+            let blen = chat_body.len()
+            let chat_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: $blen\r\n\r\n$chat_body"
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+
+            // Launch 3 parallel chat completions concurrently!
+            let c1 = fork { http_roundtrip_local(port, chat_req) }
+            let c2 = fork { http_roundtrip_local(port, chat_req) }
+            let c3 = fork { http_roundtrip_local(port, chat_req) }
+
+            // Poll /v1/stats while the 3 requests are active & queued — MUST respond fast (<80 ms) and show active + queued!
+            let saw_active = false
+            let saw_queued = false
+            let stats_max_ms: u64 = 0u64
+            for _ in 0..20 {
+                NetAuxSys.sleep_ms(15u32)
+                let t0 = std.perf.now_ns()
+                let sresp = http_roundtrip_local(port, stats_req)
+                let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+                if dt_ms > stats_max_ms {
+                    stats_max_ms = dt_ms
+                }
+                assert sresp.contains("200 OK")
+                if sresp.contains("\"active\":true") {
+                    saw_active = true
+                }
+                if sresp.contains("\"queued_requests\":1") || sresp.contains("\"queued_requests\":2") {
+                    saw_queued = true
+                }
+                if saw_active && saw_queued {
+                    break
+                }
+            }
+            assert saw_active
+            assert saw_queued
+            assert stats_max_ms < 80u64
+
+            let r1 = std.tasks.Task.join_ok(move c1)
+            let r2 = std.tasks.Task.join_ok(move c2)
+            let r3 = std.tasks.Task.join_ok(move c3)
+            assert r1.contains("200 OK") && r1.contains("chat.completion")
+            assert r2.contains("200 OK") && r2.contains("chat.completion")
+            assert r3.contains("200 OK") && r3.contains("chat.completion")
+
+            // Test client disconnect mid-request: open, send POST, wait 30ms, close socket abruptly
+            let drop_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+                std.sys.IoError => {
+                    assert false
+                    return
+                }
+            }
+            let drop_bytes: [u8] = chat_req
+            let _ = try { std.sys.Net.send(drop_fd, drop_bytes)?; true } catch { std.sys.IoError => false }
+            NetAuxSys.sleep_ms(30u32)
+            std.sys.Net.close_quiet(move drop_fd)
+            NetAuxSys.sleep_ms(180u32)
+
+            // Verify server survived disconnect cleanly and recorded cancelled finish_reason
+            let after_drop = http_roundtrip_local(port, stats_req)
+            assert after_drop.contains("200 OK")
+            assert after_drop.contains("\"finish_reason\":\"cancelled\"")
+            assert after_drop.contains("\"queued_requests\":0")
+
+            // Test POST /v1/cache/clear?disk=true
+            let clear_req = "POST /v1/cache/clear?disk=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 0\r\n\r\n"
+            let clr_resp = http_roundtrip_local(port, clear_req)
+            assert clr_resp.contains("200 OK")
+            assert clr_resp.contains("\"cleared\":true")
+            assert clr_resp.contains("\"ram_cleared\":true")
+            assert clr_resp.contains("\"disk_cleared\":true")
+
+            // Clean shutdown
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}

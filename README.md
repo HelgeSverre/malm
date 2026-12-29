@@ -160,10 +160,11 @@ open ~/Applications/Malm.app  # launch menubar app + local server on 127.0.0.1:7
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /health`, `GET /v1/health` | Readiness probe (`{"status":"ready","engine":"malm",...}`) |
-| `GET /v1/models` | OpenAI model listing (`qwen4-35b-a3b`) |
-| `GET /v1/stats` | Live telemetry: tok/s, TTFT, draft acceptance, Engram hits, Metal MiB, vision status, recent requests |
-| `POST /v1/chat/completions` | OpenAI chat completions (SSE streaming & buffered, vision, tools, `reasoning_effort`) |
+| `GET /health`, `GET /v1/health` | Readiness probe (`{"status":"ready","engine":"malm",...}`); non-blocking (`<5 ms`) during inference |
+| `GET /v1/models` | OpenAI model listing (`qwen4-35b-a3b`); non-blocking during inference |
+| `GET /v1/stats` | Non-blocking (`<5 ms`) live telemetry: in-flight `active_request` stage/speed & `queued_requests`, tok/s, TTFT, `tokens_per_step` & drafter, Engram hits, Prefix RAM/NVMe usage, Metal MiB, vision status, recent request breakdown |
+| `POST /v1/chat/completions` | OpenAI chat completions (SSE streaming & buffered, vision, tools, `reasoning_effort`), safely FIFO-queued across concurrent clients onto the single Metal GPU lane with client-disconnect cancellation |
+| `POST /v1/cache/clear` | Safely clear live GPU KV + RAM prefix cache slots (pass `?disk=true` or `{"disk":true}` to also clear NVMe persistent prefix cache) |
 
 ### Runtime Environment Variables (18)
 

@@ -50,6 +50,11 @@ int64_t malm_io_file_size(int32_t fd);
 int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len);
 void    malm_io_close(int32_t fd);
 
+void    malm_io_net_ignore_sigpipe(void);
+int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms);
+int32_t malm_io_net_peer_closed(int32_t fd);
+void    malm_io_sleep_ms(uint32_t ms);
+
 #ifdef __cplusplus
 }
 #endif

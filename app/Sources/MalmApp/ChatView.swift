@@ -697,6 +697,30 @@ private struct ChatTurnView: View, Equatable {
                     MarkdownMessageView(text: turn.content, streaming: isLive && streamingPhase == .writingReply)
                 }
 
+                // Quiet muted amber truncation note when reply stopped at max_tokens
+                if !isLive && turn.errorMessage == nil && !turn.wasStopped && (turn.finishReason == "length" || turn.hitReplyLimit) {
+                    let limitTok = turn.requestedMaxTokens ?? (turn.totalOutputTokens > 0 ? turn.totalOutputTokens : nil)
+                    let limitLabel = limitTok.map {
+                        "Stopped at reply limit (\(MalmTheme.formatInt($0)) tokens)"
+                    } ?? "Stopped at reply limit"
+
+                    Text(limitLabel)
+                        .font(MalmTheme.sans(11, .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(MalmTheme.accentText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(MalmTheme.amberBannerBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(MalmTheme.amberBannerBorder, lineWidth: 1)
+                        )
+                        .padding(.top, 10)
+                }
+
                 // Footer stats line (10.5 pt mono, fixed minimum height prevents end-of-stream pop when Copy appears)
                 HStack(spacing: 12) {
                     if isLive {
@@ -717,9 +741,6 @@ private struct ChatTurnView: View, Equatable {
                                 .foregroundStyle(MalmTheme.failedText)
                         } else if turn.wasStopped {
                             Text("Stopped")
-                                .foregroundStyle(MalmTheme.accentAction)
-                        } else if turn.hitReplyLimit {
-                            Text("Reply limit reached")
                                 .foregroundStyle(MalmTheme.accentAction)
                         }
 
@@ -894,6 +915,26 @@ private struct ChatRightColumn: View {
                 RightPairRow(label: "Thinking tokens", value: thinkTokStr)
                 RightPairRow(label: "Reply tokens", value: replyTokStr)
                 RightPairRow(label: "Drafts accepted", value: draftsStr)
+
+                if let t, !isLive, t.errorMessage == nil {
+                    if let cached = t.cachedTokens, cached > 0 {
+                        let src = MalmTheme.shortCacheSource(t.cacheSource) ?? "RAM"
+                        let cachedLabel = isNarrow
+                            ? "\(MalmTheme.formatCompactTokens(cached)) (\(src))"
+                            : "\(MalmTheme.formatCompactTokens(cached)) reused (\(src))"
+                        RightPairRow(label: "Cached prompt", value: cachedLabel, compactScale: true)
+                    } else if t.cacheSource == "cold" {
+                        RightPairRow(label: "Cached prompt", value: "None (cold)", valueColor: MalmTheme.textFaint, compactScale: true)
+                    }
+
+                    if let stepGain = t.tokensPerStep, stepGain > 0 {
+                        RightPairRow(
+                            label: "Step gain",
+                            value: String(format: "%.1f× / step", stepGain),
+                            compactScale: true
+                        )
+                    }
+                }
             }
         }
         .padding(.vertical, 16)

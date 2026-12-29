@@ -313,6 +313,63 @@ enum TextFileLoader {
 
 // MARK: - Engine Stats & Request History
 
+struct EngineActiveRequest: Codable, Equatable, Sendable {
+    let active: Bool
+    let stage: String
+    let promptTokens: UInt64
+    let cachedTokens: UInt64
+    let cacheSource: String
+    let outputTokens: UInt64
+    let liveDecodeTokS: Double
+    let elapsedMs: Double
+    let drafter: String
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case stage
+        case promptTokens = "prompt_tokens"
+        case cachedTokens = "cached_tokens"
+        case cacheSource = "cache_source"
+        case outputTokens = "output_tokens"
+        case liveDecodeTokS = "live_decode_tok_s"
+        case elapsedMs = "elapsed_ms"
+        case drafter
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        stage = try c.decodeIfPresent(String.self, forKey: .stage) ?? "idle"
+        promptTokens = try c.decodeIfPresent(UInt64.self, forKey: .promptTokens) ?? 0
+        cachedTokens = try c.decodeIfPresent(UInt64.self, forKey: .cachedTokens) ?? 0
+        cacheSource = try c.decodeIfPresent(String.self, forKey: .cacheSource) ?? "cold"
+        outputTokens = try c.decodeIfPresent(UInt64.self, forKey: .outputTokens) ?? 0
+        liveDecodeTokS = try c.decodeIfPresent(Double.self, forKey: .liveDecodeTokS) ?? 0
+        elapsedMs = try c.decodeIfPresent(Double.self, forKey: .elapsedMs) ?? 0
+        drafter = try c.decodeIfPresent(String.self, forKey: .drafter) ?? "none"
+    }
+}
+
+struct CacheClearResponse: Codable, Sendable {
+    let cleared: Bool?
+    let ramCleared: Bool?
+    let diskCleared: Bool?
+    let ramSlotsFreed: UInt64?
+    let ramMibFreed: Double?
+    let diskEntriesFreed: UInt64?
+    let diskMibFreed: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case cleared
+        case ramCleared = "ram_cleared"
+        case diskCleared = "disk_cleared"
+        case ramSlotsFreed = "ram_slots_freed"
+        case ramMibFreed = "ram_mib_freed"
+        case diskEntriesFreed = "disk_entries_freed"
+        case diskMibFreed = "disk_mib_freed"
+    }
+}
+
 struct EngineRequestStat: Codable, Sendable {
     let id: UInt64
     let promptTokens: UInt64
@@ -323,6 +380,18 @@ struct EngineRequestStat: Codable, Sendable {
     let mtpAcceptRate: Double
     let engramHitRate: Double
     let draftingEnabled: Bool
+    let cachedTokens: UInt64?
+    let cacheSource: String?
+    let coldPrefillTokS: Double?
+    let tokensPerStep: Double?
+    let drafterUsed: String?
+    let finishReason: String?
+    let requestedMaxTokens: UInt64?
+    let thinkingTokens: UInt64?
+    let replyTokens: UInt64?
+    let toolCallCount: UInt64?
+    let imageCount: UInt64?
+    let visionMs: Double?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -334,6 +403,43 @@ struct EngineRequestStat: Codable, Sendable {
         case mtpAcceptRate = "mtp_accept_rate"
         case engramHitRate = "engram_hit_rate"
         case draftingEnabled = "drafting_enabled"
+        case cachedTokens = "cached_tokens"
+        case cacheSource = "cache_source"
+        case coldPrefillTokS = "cold_prefill_tok_s"
+        case tokensPerStep = "tokens_per_step"
+        case drafterUsed = "drafter_used"
+        case finishReason = "finish_reason"
+        case requestedMaxTokens = "requested_max_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case replyTokens = "reply_tokens"
+        case toolCallCount = "tool_call_count"
+        case imageCount = "image_count"
+        case visionMs = "vision_ms"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        promptTokens = try c.decode(UInt64.self, forKey: .promptTokens)
+        outputTokens = try c.decode(UInt64.self, forKey: .outputTokens)
+        ttftMs = try c.decode(Double.self, forKey: .ttftMs)
+        prefillTokS = try c.decode(Double.self, forKey: .prefillTokS)
+        decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
+        mtpAcceptRate = try c.decode(Double.self, forKey: .mtpAcceptRate)
+        engramHitRate = try c.decode(Double.self, forKey: .engramHitRate)
+        draftingEnabled = try c.decodeIfPresent(Bool.self, forKey: .draftingEnabled) ?? true
+        cachedTokens = try c.decodeIfPresent(UInt64.self, forKey: .cachedTokens)
+        cacheSource = try c.decodeIfPresent(String.self, forKey: .cacheSource)
+        coldPrefillTokS = try c.decodeIfPresent(Double.self, forKey: .coldPrefillTokS)
+        tokensPerStep = try c.decodeIfPresent(Double.self, forKey: .tokensPerStep)
+        drafterUsed = try c.decodeIfPresent(String.self, forKey: .drafterUsed)
+        finishReason = try c.decodeIfPresent(String.self, forKey: .finishReason)
+        requestedMaxTokens = try c.decodeIfPresent(UInt64.self, forKey: .requestedMaxTokens)
+        thinkingTokens = try c.decodeIfPresent(UInt64.self, forKey: .thinkingTokens)
+        replyTokens = try c.decodeIfPresent(UInt64.self, forKey: .replyTokens)
+        toolCallCount = try c.decodeIfPresent(UInt64.self, forKey: .toolCallCount)
+        imageCount = try c.decodeIfPresent(UInt64.self, forKey: .imageCount)
+        visionMs = try c.decodeIfPresent(Double.self, forKey: .visionMs)
     }
 }
 
@@ -361,6 +467,20 @@ struct EngineStats: Codable, Sendable {
     var kvQuant: String?
     var reasoningEffortDefault: String
     var recentRequests: [EngineRequestStat]?
+    var prefixRamMib: Double?
+    var prefixRamMaxMib: UInt64?
+    var prefixRamSlots: UInt64?
+    var prefixRamMaxSlots: UInt64?
+    var prefixDiskMib: Double?
+    var prefixDiskMaxMib: UInt64?
+    var prefixDiskEntries: UInt64?
+    var prefixDiskHits: UInt64?
+    var prefixTokensSaved: UInt64?
+    var tokensPerStep: Double?
+    var toolJumpAccepted: UInt64?
+    var samHits: UInt64?
+    var queuedRequests: UInt64?
+    var activeRequest: EngineActiveRequest?
 
     enum CodingKeys: String, CodingKey {
         case status, engine, version, backend, model
@@ -382,6 +502,20 @@ struct EngineStats: Codable, Sendable {
         case kvQuant = "kv_quant"
         case reasoningEffortDefault = "reasoning_effort_default"
         case recentRequests = "recent_requests"
+        case prefixRamMib = "prefix_ram_mib"
+        case prefixRamMaxMib = "prefix_ram_max_mib"
+        case prefixRamSlots = "prefix_ram_slots"
+        case prefixRamMaxSlots = "prefix_ram_max_slots"
+        case prefixDiskMib = "prefix_disk_mib"
+        case prefixDiskMaxMib = "prefix_disk_max_mib"
+        case prefixDiskEntries = "prefix_disk_entries"
+        case prefixDiskHits = "prefix_disk_hits"
+        case prefixTokensSaved = "prefix_tokens_saved"
+        case tokensPerStep = "tokens_per_step"
+        case toolJumpAccepted = "tool_jump_accepted"
+        case samHits = "sam_hits"
+        case queuedRequests = "queued_requests"
+        case activeRequest = "active_request"
     }
 
     init(from decoder: Decoder) throws {
@@ -409,6 +543,20 @@ struct EngineStats: Codable, Sendable {
         kvQuant = try c.decodeIfPresent(String.self, forKey: .kvQuant)
         reasoningEffortDefault = try c.decodeIfPresent(String.self, forKey: .reasoningEffortDefault) ?? "off"
         recentRequests = try c.decodeIfPresent([EngineRequestStat].self, forKey: .recentRequests)
+        prefixRamMib = try c.decodeIfPresent(Double.self, forKey: .prefixRamMib)
+        prefixRamMaxMib = try c.decodeIfPresent(UInt64.self, forKey: .prefixRamMaxMib)
+        prefixRamSlots = try c.decodeIfPresent(UInt64.self, forKey: .prefixRamSlots)
+        prefixRamMaxSlots = try c.decodeIfPresent(UInt64.self, forKey: .prefixRamMaxSlots)
+        prefixDiskMib = try c.decodeIfPresent(Double.self, forKey: .prefixDiskMib)
+        prefixDiskMaxMib = try c.decodeIfPresent(UInt64.self, forKey: .prefixDiskMaxMib)
+        prefixDiskEntries = try c.decodeIfPresent(UInt64.self, forKey: .prefixDiskEntries)
+        prefixDiskHits = try c.decodeIfPresent(UInt64.self, forKey: .prefixDiskHits)
+        prefixTokensSaved = try c.decodeIfPresent(UInt64.self, forKey: .prefixTokensSaved)
+        tokensPerStep = try c.decodeIfPresent(Double.self, forKey: .tokensPerStep)
+        toolJumpAccepted = try c.decodeIfPresent(UInt64.self, forKey: .toolJumpAccepted)
+        samHits = try c.decodeIfPresent(UInt64.self, forKey: .samHits)
+        queuedRequests = try c.decodeIfPresent(UInt64.self, forKey: .queuedRequests)
+        activeRequest = try c.decodeIfPresent(EngineActiveRequest.self, forKey: .activeRequest)
     }
 }
 
@@ -422,6 +570,64 @@ struct RequestRecord: Identifiable, Equatable, Sendable {
     let decodeTokS: Double
     let acceptPercent: Double? // nil if drafting was off
     let cacheHitPercent: Double
+    let cachedTokens: Int
+    let cacheSource: String?
+    let coldPrefillTokS: Double
+    let tokensPerStep: Double
+    let drafterUsed: String?
+    let finishReason: String?
+    let requestedMaxTokens: Int
+    let thinkingTokens: Int
+    let replyTokens: Int
+    let toolCallCount: Int
+    let imageCount: Int
+    let visionMs: Double
+
+    init(
+        id: UInt64,
+        seenAt: Date,
+        promptTokens: Int,
+        outputTokens: Int,
+        ttftSeconds: Double,
+        prefillTokS: Double,
+        decodeTokS: Double,
+        acceptPercent: Double?,
+        cacheHitPercent: Double,
+        cachedTokens: Int = 0,
+        cacheSource: String? = nil,
+        coldPrefillTokS: Double = 0,
+        tokensPerStep: Double = 0,
+        drafterUsed: String? = nil,
+        finishReason: String? = nil,
+        requestedMaxTokens: Int = 0,
+        thinkingTokens: Int = 0,
+        replyTokens: Int = 0,
+        toolCallCount: Int = 0,
+        imageCount: Int = 0,
+        visionMs: Double = 0
+    ) {
+        self.id = id
+        self.seenAt = seenAt
+        self.promptTokens = promptTokens
+        self.outputTokens = outputTokens
+        self.ttftSeconds = ttftSeconds
+        self.prefillTokS = prefillTokS
+        self.decodeTokS = decodeTokS
+        self.acceptPercent = acceptPercent
+        self.cacheHitPercent = cacheHitPercent
+        self.cachedTokens = cachedTokens
+        self.cacheSource = cacheSource
+        self.coldPrefillTokS = coldPrefillTokS
+        self.tokensPerStep = tokensPerStep
+        self.drafterUsed = drafterUsed
+        self.finishReason = finishReason
+        self.requestedMaxTokens = requestedMaxTokens
+        self.thinkingTokens = thinkingTokens
+        self.replyTokens = replyTokens
+        self.toolCallCount = toolCallCount
+        self.imageCount = imageCount
+        self.visionMs = visionMs
+    }
 
     var timeString: String {
         Self.timeFormatter.string(from: seenAt)
@@ -438,6 +644,41 @@ struct RequestRecord: Identifiable, Equatable, Sendable {
 
     var contextTokens: Int {
         promptTokens + outputTokens
+    }
+
+    var shortDrafterLabel: String? {
+        MalmTheme.shortDrafterLabel(drafterUsed)
+    }
+
+    var cacheSourceShort: String? {
+        MalmTheme.shortCacheSource(cacheSource)
+    }
+
+    var cachedTableLabel: String {
+        if cachedTokens > 0 {
+            let src = cacheSourceShort ?? "RAM"
+            return "\(MalmTheme.formatCompactTokens(cachedTokens)) \(src)"
+        }
+        if cacheSource != nil {
+            return "Cold"
+        }
+        return "—"
+    }
+
+    var isTruncated: Bool {
+        finishReason == "length"
+    }
+
+    var isCancelled: Bool {
+        finishReason == "cancelled"
+    }
+
+    var hasToolCalls: Bool {
+        toolCallCount > 0 || finishReason == "tool_calls"
+    }
+
+    var hasVision: Bool {
+        imageCount > 0
     }
 
     private static let timeFormatter: DateFormatter = {
@@ -466,6 +707,12 @@ struct ChatTurn: Identifiable, Codable, Equatable, Sendable {
     var wasStopped: Bool
     var hitReplyLimit: Bool
     var errorMessage: String?
+    var cachedTokens: Int?
+    var cacheSource: String?
+    var tokensPerStep: Double?
+    var drafterUsed: String?
+    var finishReason: String?
+    var requestedMaxTokens: Int?
 
     init(
         id: UUID = UUID(),
@@ -483,7 +730,13 @@ struct ChatTurn: Identifiable, Codable, Equatable, Sendable {
         draftingOff: Bool = false,
         wasStopped: Bool = false,
         hitReplyLimit: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        cachedTokens: Int? = nil,
+        cacheSource: String? = nil,
+        tokensPerStep: Double? = nil,
+        drafterUsed: String? = nil,
+        finishReason: String? = nil,
+        requestedMaxTokens: Int? = nil
     ) {
         self.id = id
         self.userPrompt = userPrompt
@@ -501,6 +754,12 @@ struct ChatTurn: Identifiable, Codable, Equatable, Sendable {
         self.wasStopped = wasStopped
         self.hitReplyLimit = hitReplyLimit
         self.errorMessage = errorMessage
+        self.cachedTokens = cachedTokens
+        self.cacheSource = cacheSource
+        self.tokensPerStep = tokensPerStep
+        self.drafterUsed = drafterUsed
+        self.finishReason = finishReason
+        self.requestedMaxTokens = requestedMaxTokens
     }
 
     var totalOutputTokens: Int {
@@ -639,6 +898,7 @@ final class MalmStore {
     var stats: EngineStats?
     var engineMode: EngineStatusMode = .stopped
     var isManagingDaemon = false
+    var isClearingCache = false
     var engineStartedAt: Date?
     var loadingStartedAt: Date?
     var busyStartedAt: Date?
@@ -698,8 +958,78 @@ final class MalmStore {
         engineMode.isUp
     }
 
+    var liveActiveRequest: EngineActiveRequest? {
+        guard engineMode.isUp, let act = stats?.activeRequest, act.active else { return nil }
+        return act
+    }
+
+    var queuedRequestsCount: Int {
+        guard engineMode.isUp else { return 0 }
+        return Int(stats?.queuedRequests ?? 0)
+    }
+
     var isBusy: Bool {
-        isGenerating || engineMode == .answering
+        isGenerating || engineMode == .answering || liveActiveRequest != nil
+    }
+
+    var liveActivityText: String? {
+        let queued = queuedRequestsCount
+        let queueSuffix = queued > 0 ? " · \(queued) queued" : ""
+        if let act = liveActiveRequest {
+            let base: String
+            switch act.stage {
+            case "vision":
+                base = "Encoding vision…"
+            case "prefill":
+                if act.promptTokens > 0 {
+                    base = "Prefilling \(MalmTheme.formatCompactTokens(Int(act.promptTokens)))…"
+                } else {
+                    base = "Prefilling…"
+                }
+            case "decoding":
+                if act.liveDecodeTokS > 0 {
+                    base = String(format: "Decoding · %.0f tok/s", act.liveDecodeTokS)
+                } else if act.outputTokens > 0 {
+                    base = "Decoding · \(MalmTheme.formatUInt64(act.outputTokens)) tok"
+                } else {
+                    base = "Decoding…"
+                }
+            default:
+                base = "Answering…"
+            }
+            return base + queueSuffix
+        }
+        if queued > 0 {
+            return "\(queued) queued"
+        }
+        return nil
+    }
+
+    var liveActivityCompactText: String? {
+        let queued = queuedRequestsCount
+        let queueSuffix = queued > 0 ? " · +\(queued)" : ""
+        if let act = liveActiveRequest {
+            let base: String
+            switch act.stage {
+            case "vision":
+                base = "Vision…"
+            case "prefill":
+                base = act.promptTokens > 0
+                    ? "Prefill \(MalmTheme.formatCompactTokens(Int(act.promptTokens)))…"
+                    : "Prefill…"
+            case "decoding":
+                base = act.liveDecodeTokS > 0
+                    ? String(format: "%.0f tok/s", act.liveDecodeTokS)
+                    : "Decoding…"
+            default:
+                base = "Busy"
+            }
+            return base + queueSuffix
+        }
+        if queued > 0 {
+            return "+\(queued) queued"
+        }
+        return nil
     }
 
     var modelName: String {
@@ -758,6 +1088,9 @@ final class MalmStore {
     }
 
     var answeringElapsedSeconds: Double {
+        if let act = liveActiveRequest, act.elapsedMs > 0 {
+            return act.elapsedMs / 1000.0
+        }
         if isGenerating {
             return liveElapsedSeconds
         }
@@ -780,9 +1113,12 @@ final class MalmStore {
         return 310.0
     }
 
-    /// Cold (uncached) prefill throughput estimate: avoids letting a 2,500+ tok/s prefix-cached
-    /// follow-up skew cold turn-1 TTFT estimates.
+    /// Cold (uncached) prefill throughput estimate: prefers authoritative `cold_prefill_tok_s`
+    /// when reported by the engine, falling back to heuristic filtering on older binaries.
     var estimatedColdPrefillTokS: Double {
+        if let authoritative = requests.suffix(12).map(\.coldPrefillTokS).filter({ $0 > 0 }).last {
+            return authoritative
+        }
         let coldCandidates = requests.suffix(12).map(\.prefillTokS).filter { $0 > 0 && $0 <= 650 }
         if let lastCold = coldCandidates.last {
             return lastCold
@@ -847,6 +1183,9 @@ final class MalmStore {
 
     /// Footer status text.
     var footerStatusText: String {
+        if let live = liveActivityText {
+            return live
+        }
         if let phase = streamingPhase, isGenerating {
             return phase.statusText
         }
@@ -860,7 +1199,7 @@ final class MalmStore {
     }
 
     var footerDotKind: StatusDotKind {
-        if isGenerating { return .busy }
+        if isGenerating || liveActiveRequest != nil { return .busy }
         return engineMode.dotKind
     }
 
@@ -974,7 +1313,15 @@ final class MalmStore {
         if engineMode == .loading {
             return .milliseconds(350)
         }
-        if isGenerating || engineMode == .answering || isPopoverVisible || isMainWindowVisible {
+        let visible = isPopoverVisible || isMainWindowVisible
+        let activeInFlight = isGenerating || liveActiveRequest != nil || engineMode == .answering || queuedRequestsCount > 0
+        if visible && activeInFlight {
+            return .milliseconds(300)
+        }
+        if visible {
+            return .seconds(1)
+        }
+        if activeInFlight {
             return .seconds(1)
         }
         return engineMode.isUp ? .seconds(5) : .seconds(8)
@@ -986,12 +1333,12 @@ final class MalmStore {
             while !Task.isCancelled {
                 guard let self else { break }
                 let visible = self.isMainWindowVisible || self.isPopoverVisible
-                let needsFastTick = visible && (self.engineMode == .loading || self.engineMode == .answering || self.isGenerating)
+                let needsFastTick = visible && (self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.liveActiveRequest != nil)
                 let sleepDuration: Duration = needsFastTick ? .milliseconds(250) : .seconds(1)
                 try? await Task.sleep(for: sleepDuration)
                 guard !Task.isCancelled else { break }
                 if self.isMainWindowVisible || self.isPopoverVisible {
-                    if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.engineStartedAt != nil {
+                    if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.liveActiveRequest != nil || self.engineStartedAt != nil {
                         self.nowTick = Date()
                     }
                 }
@@ -1068,7 +1415,8 @@ final class MalmStore {
                 engineStartedAt = Date()
             }
 
-            if isGenerating || decoded.status == "generating" {
+            let activeNow = isGenerating || decoded.status == "generating" || (decoded.activeRequest?.active == true)
+            if activeNow {
                 if engineMode != .answering {
                     busyStartedAt = Date()
                 }
@@ -1151,7 +1499,19 @@ final class MalmStore {
                     prefillTokS: item.prefillTokS,
                     decodeTokS: item.decodeTokS,
                     acceptPercent: item.draftingEnabled ? (item.mtpAcceptRate * 100.0) : nil,
-                    cacheHitPercent: item.engramHitRate * 100.0
+                    cacheHitPercent: item.engramHitRate * 100.0,
+                    cachedTokens: Int(item.cachedTokens ?? 0),
+                    cacheSource: item.cacheSource,
+                    coldPrefillTokS: item.coldPrefillTokS ?? 0,
+                    tokensPerStep: item.tokensPerStep ?? 0,
+                    drafterUsed: item.drafterUsed,
+                    finishReason: item.finishReason,
+                    requestedMaxTokens: Int(item.requestedMaxTokens ?? 0),
+                    thinkingTokens: Int(item.thinkingTokens ?? 0),
+                    replyTokens: Int(item.replyTokens ?? 0),
+                    toolCallCount: Int(item.toolCallCount ?? 0),
+                    imageCount: Int(item.imageCount ?? 0),
+                    visionMs: item.visionMs ?? 0
                 ))
             }
             // Merge by ID so historical requests from prior runs before restart remain if IDs reset?
@@ -1191,6 +1551,52 @@ final class MalmStore {
         }
         lastObservedTotalRequests = decoded.totalRequests
         lastObservedTotalTokens = decoded.totalTokens
+    }
+
+    // MARK: - Prefix Cache Management
+
+    func clearPrefixCache(includeDisk: Bool) {
+        guard engineMode.isUp, !isClearingCache else { return }
+        isClearingCache = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isClearingCache = false }
+
+            var comps = URLComponents(
+                url: self.baseURL.appending(path: "v1/cache/clear"),
+                resolvingAgainstBaseURL: false
+            )
+            if includeDisk {
+                comps?.queryItems = [URLQueryItem(name: "disk", value: "true")]
+            }
+            guard let url = comps?.url else { return }
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 60
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["disk": includeDisk])
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    self.showToast("Failed to clear prefix cache")
+                    return
+                }
+                let res = try? JSONDecoder().decode(CacheClearResponse.self, from: data)
+                let diskCleared = res?.diskCleared ?? includeDisk
+                let scope = diskCleared ? "RAM + NVMe" : "RAM"
+                let freedMib = (res?.ramMibFreed ?? 0) + (res?.diskMibFreed ?? 0)
+                if freedMib >= 1.0 {
+                    self.showToast(String(format: "Cleared prefix %@ (%.0f MiB freed)", scope, freedMib))
+                } else {
+                    self.showToast("Prefix \(scope) cache cleared")
+                }
+                await self.refreshStats()
+            } catch {
+                self.showToast("Could not clear prefix cache")
+            }
+        }
     }
 
     // MARK: - Daemon Lifecycle
@@ -1393,7 +1799,8 @@ final class MalmStore {
             userPrompt: trimmed,
             attachedFiles: files,
             promptTokens: promptEst,
-            draftingOff: false
+            draftingOff: false,
+            requestedMaxTokens: reqMaxTokens
         )
         turns.append(newTurn)
         activeTurnID = turnID
@@ -1661,13 +2068,16 @@ final class MalmStore {
                     }
                     if Task.isCancelled {
                         updated.wasStopped = true
+                        updated.finishReason = "cancelled"
                         updated.mtpAcceptRate = nil
                     } else {
                         let totalOut = streamUsageCompletionTokens ?? (thinkingCount + replyCount)
+                        updated.finishReason = streamFinishReason
                         if totalOut == 0 && updated.errorMessage == nil {
                             updated.errorMessage = "No tokens returned"
                         } else if streamFinishReason == "length" || (streamFinishReason == nil && totalOut >= reqMaxTokens) {
                             updated.hitReplyLimit = true
+                            updated.finishReason = "length"
                         }
                     }
                     turns[idx] = updated
@@ -1700,6 +2110,25 @@ final class MalmStore {
                         }
                         if lastReq.promptTokens > 0 {
                             updated.promptTokens = lastReq.promptTokens
+                        }
+                        if lastReq.cacheSource != nil || lastReq.cachedTokens > 0 {
+                            updated.cachedTokens = lastReq.cachedTokens
+                            updated.cacheSource = lastReq.cacheSource
+                        }
+                        if lastReq.tokensPerStep > 0 {
+                            updated.tokensPerStep = lastReq.tokensPerStep
+                        }
+                        if let drafter = lastReq.drafterUsed, !drafter.isEmpty {
+                            updated.drafterUsed = drafter
+                        }
+                        if let fr = lastReq.finishReason, !fr.isEmpty {
+                            updated.finishReason = fr
+                            if fr == "length" {
+                                updated.hitReplyLimit = true
+                            }
+                        }
+                        if lastReq.requestedMaxTokens > 0 {
+                            updated.requestedMaxTokens = lastReq.requestedMaxTokens
                         }
                         if let pct = lastReq.acceptPercent {
                             updated.draftingOff = false
