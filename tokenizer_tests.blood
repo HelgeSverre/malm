@@ -1,7 +1,20 @@
 namespace malm
 
+priv fn collect_pretokens(text: str) -> Vec<str> {
+    let (cps, offsets) = decode_codepoints_and_offsets(text)
+    let chunks = Vec.with_capacity<str>((text.len() / 4) + 8)
+    let n = cps.len()
+    let i: u64 = 0
+    while i < n {
+        let end_idx = next_pretoken_end(cps, i)
+        chunks.push(text[offsets[i]..offsets[end_idx]].clone())
+        i = end_idx
+    }
+    chunks
+}
+
 test "pretokenize qwen4 handles contractions, digits, utf8, and whitespace" {
-    let c1 = pretokenize_qwen4("I'm 42")
+    let c1 = collect_pretokens("I'm 42")
     assert c1.len() == 5
     assert c1[0] == "I"
     assert c1[1] == "'m"
@@ -9,13 +22,13 @@ test "pretokenize qwen4 handles contractions, digits, utf8, and whitespace" {
     assert c1[3] == "4"
     assert c1[4] == "2"
 
-    let c2 = pretokenize_qwen4("på æøå!")
+    let c2 = collect_pretokens("på æøå!")
     assert c2.len() == 3
     assert c2[0] == "på"
     assert c2[1] == " æøå"
     assert c2[2] == "!"
 
-    let c3 = pretokenize_qwen4("a    b")
+    let c3 = collect_pretokens("a    b")
     assert c3.len() == 3
     assert c3[0] == "a"
     assert c3[1] == "   "

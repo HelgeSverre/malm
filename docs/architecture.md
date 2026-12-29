@@ -51,9 +51,10 @@
                                   │ /v1/chat/completions, /v1/cache/clear
 ┌─────────────────────────────────▼────────────────────────────────────┐
 │  malm daemon (Blood host: main.blood, server.blood, tokenizer.blood) │
-│  - Concurrent HTTP server: 12 HTTP workers + 1 serialized GPU worker │
-│    (FIFO queue, non-blocking stats, instant disconnect cancellation, │
-│     serialized 3 s idle residency unpin + warm wake)                 │
+│  - Concurrent HTTP server: 32 HTTP workers + 1 serialized GPU worker │
+│    (HTTP/1.1 Keep-Alive, chunked requests, single-pass JSON,         │
+│     parallel prompt tokenization + PromptTokenCache, coalesced SSE,  │
+│     FIFO queue, disconnect cancel, serialized 3 s idle unpin)        │
 │  - Single-source-of-truth VERSION + MALM_VERSION (verified by tests) │
 │  - GGUF v3 parser & slab planner (gguf_loader.blood, weights.blood)  │
 │  - 248K BPE + StreamUtf8Decoder + Qwen4 chat/XML tool-call parser    │
@@ -85,8 +86,8 @@
 
 ## Concurrent Request, Scheduling & Telemetry Architecture
 
-- **12 HTTP workers** accept connections, parse requests, and serve `GET /health`, `GET /v1/models`, and `GET /v1/stats` immediately (`<1 ms`) from a mutex-guarded telemetry state + atomic `queued_requests` counter + lock-free engine progress snapshot — never blocking behind prefill or decode.
-- **1 serialized Metal GPU worker** consumes a FIFO `GpuJob` channel for `POST /v1/chat/completions`, `POST /v1/cache/clear`, and idle residency transitions (`malm_qwen4_set_resident`), guaranteeing strict single-owner GPU command-buffer discipline while allowing multiple coding harnesses (`pi`, `opencode`, `Malm.app`) to share the engine safely.
+- **32 HTTP workers** accept connections, decode `Content-Length` or `Transfer-Encoding: chunked` bodies, parse requests in a single `std.json.Cursor` pass, and serve `GET /health`, `GET /v1/models`, and `GET /v1/stats` over persistent HTTP/1.1 `Keep-Alive` sockets (`0.057 ms` p50, capped at `16` concurrent idle Keep-Alive sockets so at least 16 workers stay free for incoming traffic) from a mutex-guarded telemetry state + atomic `queued_requests` counter + lock-free engine progress snapshot — never blocking behind prefill or decode. For `POST /v1/chat/completions`, the HTTP worker also runs prompt BPE tokenization (backed by a bounded content-hashed `PromptTokenCache` for messages, tools, and static chat scaffolding), compiles `<tool_call>` jump hints, and validates `max_ctx` in parallel before enqueueing onto the GPU lane.
+- **1 serialized Metal GPU worker** consumes a FIFO `GpuJob` channel for `POST /v1/chat/completions`, `POST /v1/cache/clear`, and idle residency transitions (`malm_qwen4_set_resident`), coalescing each speculative step's SSE delta frames into a single `send()` syscall with `25 ms`-throttled live telemetry updates — guaranteeing strict single-owner GPU command-buffer discipline while allowing multiple coding harnesses (`pi`, `opencode`, `Malm.app`) to share the engine safely.
 - **120 Hz desktop-friendly GPU & CPU scheduling:** stock macOS Metal queue priority default (opt-in `MALM_GPU_PRIORITY=0..2`), pipelined per-4-layer prefill CBs (`MALM_PREFILL_CB_LAYERS=4`, giving WindowServer ~75 ms preemption windows during 64K cold prefill), and 8-thread `QOS_CLASS_USER_INITIATED` Engram + inference threads (0 `USER_INTERACTIVE` contention).
 - **Disconnect cancellation:** the GPU lane receives the active socket fd (`qwen4_engine_set_cancel_fd_raw`) and polls peer closure during prefill and decode, aborting immediately on client disconnect and recording `finish_reason: "cancelled"`.
 - **Single-source-of-truth versioning & 22 runtime env vars:** root `VERSION` drives `tools/bundle.sh` (`CFBundleShortVersionString` / `CFBundleVersion`), Swift (`Bundle.main.infoDictionary`), and CI/Release guards, kept in lockstep with `package.blood` and `server.blood` (`MALM_VERSION`) via `just bump X.Y.Z` and Blood unit tests.

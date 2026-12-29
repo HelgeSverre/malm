@@ -68,7 +68,7 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 | Vision ViT (`mmproj-F16.gguf`, `768²`) | **314 ms GPU / 336 ms wall** | `0 MiB` idle GPU RAM, `0%` UBC page-cache churn, `cos_sim = 0.999999` |
 | Active Metal RAM (`4K / 24K / 40K / 64K`) | **20,342 / 20,365 / 20,289 / 20,586 MiB** | `113 MiB` `MTLHeap` scratch aliasing + `4K↔64K` lazy KV + zero-copy `mode=2` verify (`-3.1 MiB`) |
 | Post-verify GPU idle gap | **<0.03 ms (`0.04 ms` host stall)** | Async `pending_post_cb` avoids M2 Max's `0.5 ms` GPU DVFS droop cliff |
-| `/v1/stats` & `/health` under load | **<1 ms** | 12 concurrent HTTP workers + lock-free progress snapshot |
+| `/v1/stats` & `/health` under load | **0.057 ms p50** (`<1 ms` active) | 32 HTTP workers, HTTP/1.1 Keep-Alive (16-conn cap) + lock-free progress snapshot |
 
 Full methodology and logs: [v0.5.0 (Sprint U) Benchmarks](docs/benchmarks/2026-12-29-sprint-u.md) · [Sprint T (`v0.3.0`) Benchmarks](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md) · [Sprint S Long-Context](docs/benchmarks/2026-12-28-sprint-s-long-context.md) · [v0.1.0 Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md) · [M2 Max Hardware Research](docs/research/) · [All Benchmarks](docs/benchmarks/).
 
@@ -108,7 +108,7 @@ open ~/Applications/Malm.app  # launch menubar app + local API server on 127.0.0
 | `just fetch-model [quant]` | Download split GGUF shards, MTP, `mmproj-F16.gguf`, and `DFlash2` (converts `dflash2-q4_k.gguf`) |
 | `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
 | `just check` / `just lint` | Run `blood check` and `blood lint` |
-| `just test` | Run the Blood unit test suite (`22` tests, including `VERSION` sync verification) |
+| `just test` | Run the Blood unit test suite (`23` tests, including `VERSION` sync, Keep-Alive, chunked, & `PromptTokenCache`) |
 | `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
 | `tools/bench-qsa.sh <base-dir> target` | Interleaved A/B benchmark and byte-exact output comparison between two builds |
@@ -265,7 +265,7 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 
 ## Features
 
-- **Concurrent Multi-Client Server:** 12 HTTP workers feed a single serialized Metal GPU lane with FIFO queueing, `<1 ms` telemetry during heavy inference, and instant abort on client disconnect (`finish_reason: "cancelled"`).
+- **Concurrent Multi-Client Server:** 32 HTTP workers (HTTP/1.1 `Keep-Alive` capped at 16 idle sockets, `Transfer-Encoding: chunked`, single-pass JSON parsing, and parallel prompt tokenization + `PromptTokenCache`) feed a single serialized Metal GPU lane with FIFO queueing, coalesced per-step SSE writes, `<1 ms` telemetry during heavy inference, and instant abort on client disconnect (`finish_reason: "cancelled"`).
 - **Vision & Tool Calling:** Accepts OpenAI `image_url`, Responses `input_image`, and Anthropic `image.source` (`data:` URIs or `file://` paths) with dynamic resizing and cached image follow-ups; formats OpenAI `tools` into Qwen4 XML and streams `delta.tool_calls` with `finish_reason: "tool_calls"`.
 - **Reasoning Controls:** Maps `reasoning_effort` (`off`, `minimal`, `low`, `medium`, `high`, `max`) and separates `<think>...</think>` into `reasoning_content`.
 - **Multi-Session Prefix Cache:** Alternates cleanly across `pi`, `opencode`, and `Malm.app` via a 6-slot RAM LRU and persistent NVMe `.mpfx` cache without re-prefilling 18K system prompts.
@@ -298,7 +298,7 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 | **Engram Paging** | Async 8-thread `QOS_CLASS_USER_INITIATED` `F_NOCACHE` 64 KiB-coalesced NVMe pager (`B=1024`) + double-buffered chunk overlap + NEON `vqtbl1q_s8` | `metal/engram.c`, `metal/qwen4_engine.m` | Keeps UI QoS and 4 CPU cores free for macOS; `0 ms` Engram stall on prefill chunk 1+; `3.27×` NEON dequant; `85.4%` hot n-gram survival |
 | **Prefix Cache** | 6-slot LRU pageable CPU cache + crash-safe NVMe persistent cache (`F_NOCACHE`, XXH64, format v2 `Q8_0_v2` + BF16, atomic rename, `is_sys_anchor`) | `metal/qwen4_engine.m`, `metal/prefix_disk_cache.h` | `6.6×–8.0×` faster turn saves; `473–742 ms` post-restart 18K TTFT (`24×–39×` faster, bit-exact output) |
 | **Multimodal Vision** | Native Metal 3.1 Qwen3-VL ViT (Direct-RGBA8 + `uint4` loads + FP16 `64×64` MMA + `simdgroup_half8x8` FA2 + 4 KiB-aligned `F_NOCACHE` parallel `pread`) + 3D IMROPE | `metal/vision.m`, `metal/vision_kernels.metal` | `0 MiB` idle GPU RAM, `0%` UBC churn, `314 ms` GPU / `336 ms` wall ViT (`cos_sim = 0.999999`) |
-| **Streaming & Server** | Stateful `StreamUtf8Decoder`, native Qwen4 XML tool-call parser, 12 HTTP workers + 1 GPU lane, socket-poll cancellation, and `POST /v1/cache/clear` | `tokenizer.blood`, `server.blood`, `metal/qwen4_engine.m` | Zero split-emoji UTF-8 corruption, schema-typed `delta.tool_calls`, `<1 ms` stats under load, safe multi-harness concurrency |
+| **Streaming & Server** | 32 HTTP workers (HTTP/1.1 `Keep-Alive` 16-conn cap, `Transfer-Encoding: chunked`, single-pass `std.json.Cursor` parser), parallel HTTP-worker pre-tokenization + `PromptTokenCache`, zero-copy ASCII BPE + `StreamUtf8Decoder`, coalesced per-step SSE writes, XML tool-call parser, socket-poll cancel, and `POST /v1/cache/clear` | `tokenizer.blood`, `server.blood`, `metal/qwen4_engine.m` | `2.16×` faster Keep-Alive `/v1/stats` (`0.057 ms` p50), `2.1×–2.2×` faster 155 KB JSON parsing, `1` TCP write/spec step (`47→31` reads/180t), zero split-emoji UTF-8 corruption, safe multi-harness concurrency |
 
 ---
 

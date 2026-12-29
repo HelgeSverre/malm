@@ -282,135 +282,186 @@ priv fn match_contraction(cps: [u32], i: u64) -> u64 {
 
 // Matches exact qwen35/qwen4 pre-tokenizer regex:
 // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-pub fn pretokenize_qwen4(text: str) -> Vec<str> {
-    let cps: Vec<u32> = []
-    let offsets: Vec<u64> = []
+pub fn decode_codepoints_and_offsets(text: str) -> (Vec<u32>, Vec<u64>) {
+    let nbytes = text.len()
+    let cps = Vec.with_capacity<u32>(nbytes)
+    let offsets = Vec.with_capacity<u64>(nbytes + 1)
+    let bs: [u8] = text
     let pos: u64 = 0
-    while pos < text.len() {
-        let dec = std.text.decode_char(text, pos)
+    while pos < nbytes {
+        let b = bs[pos]
         offsets.push(pos)
-        let cp: u32 = dec.c
-        cps.push(cp)
-        pos += dec.len
+        if b < 0x80u8 {
+            cps.push(b.to_u32())
+            pos += 1
+        } else {
+            let dec = std.text.decode_char(text, pos)
+            let cp: u32 = dec.c
+            cps.push(cp)
+            pos += dec.len
+        }
     }
-    offsets.push(text.len())
+    offsets.push(nbytes)
+    (cps, offsets)
+}
 
-    let chunks: Vec<str> = []
+pub fn next_pretoken_end(cps: [u32], i: u64) -> u64 {
     let n = cps.len()
-    let i: u64 = 0
-    while i < n {
-        let c = cps[i]
-        // 1. Contractions
-        let clen = match_contraction(cps, i)
-        if clen > 0 {
-            chunks.push(text[offsets[i]..offsets[i + clen]].clone())
-            i += clen
-            continue
-        }
+    let c = cps[i]
+    // 1. Contractions
+    let clen = match_contraction(cps, i)
+    if clen > 0 {
+        return i + clen
+    }
 
-        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-        if is_unicode_letter(c) || is_unicode_mark(c) {
-            let j = i + 1
-            while j < n && (is_unicode_letter(cps[j]) || is_unicode_mark(cps[j])) {
-                j += 1
-            }
-            chunks.push(text[offsets[i]..offsets[j]].clone())
-            i = j
-            continue
-        }
-        if c != 0x0Du32 && c != 0x0Au32 && !is_unicode_number(c) && i + 1 < n &&
-           (is_unicode_letter(cps[i + 1]) || is_unicode_mark(cps[i + 1])) {
-            let j = i + 2
-            while j < n && (is_unicode_letter(cps[j]) || is_unicode_mark(cps[j])) {
-                j += 1
-            }
-            chunks.push(text[offsets[i]..offsets[j]].clone())
-            i = j
-            continue
-        }
-
-        // 3. \p{N}
-        if is_unicode_number(c) {
-            chunks.push(text[offsets[i]..offsets[i + 1]].clone())
-            i += 1
-            continue
-        }
-
-        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        let is_punct = !is_unicode_space(c) && !is_unicode_letter(c) && !is_unicode_mark(c) && !is_unicode_number(c)
-        let is_space_punct = c == 0x20u32 && i + 1 < n &&
-            !is_unicode_space(cps[i + 1]) && !is_unicode_letter(cps[i + 1]) &&
-            !is_unicode_mark(cps[i + 1]) && !is_unicode_number(cps[i + 1])
-        if is_punct || is_space_punct {
-            let j = if is_space_punct { i + 2 } else { i + 1 }
-            while j < n && !is_unicode_space(cps[j]) && !is_unicode_letter(cps[j]) &&
-                  !is_unicode_mark(cps[j]) && !is_unicode_number(cps[j]) {
-                j += 1
-            }
-            while j < n && (cps[j] == 0x0Du32 || cps[j] == 0x0Au32) {
-                j += 1
-            }
-            chunks.push(text[offsets[i]..offsets[j]].clone())
-            i = j
-            continue
-        }
-
-        // 5, 6, 7. Whitespace runs: \s*[\r\n]+ | \s+(?!\S) | \s+
-        let j = i
-        let last_nl: u64 = 0
-        let has_nl = false
-        while j < n && is_unicode_space(cps[j]) {
-            if cps[j] == 0x0Du32 || cps[j] == 0x0Au32 {
-                last_nl = j
-                has_nl = true
-            }
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if is_unicode_letter(c) || is_unicode_mark(c) {
+        let j = i + 1
+        while j < n && (is_unicode_letter(cps[j]) || is_unicode_mark(cps[j])) {
             j += 1
         }
-        if has_nl {
-            let end_idx = last_nl + 1
-            chunks.push(text[offsets[i]..offsets[end_idx]].clone())
-            i = end_idx
-            continue
-        }
-        // \s+(?!\S): if followed by non-space and run length > 1, stop 1 before non-space
-        if j < n && j > i + 1 {
-            let end_idx = j - 1
-            chunks.push(text[offsets[i]..offsets[end_idx]].clone())
-            i = end_idx
-            continue
-        }
-        // \s+
-        chunks.push(text[offsets[i]..offsets[j]].clone())
-        i = j
+        return j
     }
-    chunks
+    if c != 0x0Du32 && c != 0x0Au32 && !is_unicode_number(c) && i + 1 < n &&
+       (is_unicode_letter(cps[i + 1]) || is_unicode_mark(cps[i + 1])) {
+        let j = i + 2
+        while j < n && (is_unicode_letter(cps[j]) || is_unicode_mark(cps[j])) {
+            j += 1
+        }
+        return j
+    }
+
+    // 3. \p{N}
+    if is_unicode_number(c) {
+        return i + 1
+    }
+
+    // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+    let is_punct = !is_unicode_space(c) && !is_unicode_letter(c) && !is_unicode_mark(c) && !is_unicode_number(c)
+    let is_space_punct = c == 0x20u32 && i + 1 < n &&
+        !is_unicode_space(cps[i + 1]) && !is_unicode_letter(cps[i + 1]) &&
+        !is_unicode_mark(cps[i + 1]) && !is_unicode_number(cps[i + 1])
+    if is_punct || is_space_punct {
+        let j = if is_space_punct { i + 2 } else { i + 1 }
+        while j < n && !is_unicode_space(cps[j]) && !is_unicode_letter(cps[j]) &&
+              !is_unicode_mark(cps[j]) && !is_unicode_number(cps[j]) {
+            j += 1
+        }
+        while j < n && (cps[j] == 0x0Du32 || cps[j] == 0x0Au32) {
+            j += 1
+        }
+        return j
+    }
+
+    // 5, 6, 7. Whitespace runs: \s*[\r\n]+ | \s+(?!\S) | \s+
+    let j = i
+    let last_nl: u64 = 0
+    let has_nl = false
+    while j < n && is_unicode_space(cps[j]) {
+        if cps[j] == 0x0Du32 || cps[j] == 0x0Au32 {
+            last_nl = j
+            has_nl = true
+        }
+        j += 1
+    }
+    if has_nl {
+        return last_nl + 1
+    }
+    // \s+(?!\S): if followed by non-space and run length > 1, stop 1 before non-space
+    if j < n && j > i + 1 {
+        return j - 1
+    }
+    // \s+
+    j
 }
 
-priv fn bytes_to_gpt2_str(tok: Tokenizer, chunk: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(chunk.len() * 2)
+priv fn is_ascii_direct_byte(b: u8) -> bool {
+    b >= 33u8 && b <= 126u8
+}
+
+priv fn bytes_to_gpt2_str_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes) -> str {
     let bs: [u8] = chunk
-    for i in 0..bs.len() {
-        out.push_str(tok.byte_to_gpt2[bs[i].to_u64()])
+    let n = bs.len()
+    if n == 0 {
+        return ""
     }
-    out.to_str() catch { std.Malformed => chunk.clone() }
+    // Fast path 1: pure printable ASCII (33..126) is identity in GPT-2 byte-level BPE!
+    let all_direct = for i in 0..n {
+        if !is_ascii_direct_byte(bs[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_direct {
+        return chunk.clone()
+    }
+    // Fast path 2: leading space (0x20 -> 0xC4 0xA0 "Ġ") + printable ASCII tail (most common word form)
+    if bs[0] == 32u8 {
+        let tail_direct = for i in 1..n {
+            if !is_ascii_direct_byte(bs[i]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if tail_direct {
+            scratch.clear()
+            scratch.push_byte(0xC4u8)
+            scratch.push_byte(0xA0u8)
+            if n > 1 {
+                scratch.push_bytes(bs[1..n])
+            }
+            return scratch.to_str() catch { std.Malformed => chunk.clone() }
+        }
+    }
+    scratch.clear()
+    for i in 0..n {
+        scratch.push_str(tok.byte_to_gpt2[bs[i].to_u64()])
+    }
+    scratch.to_str() catch { std.Malformed => chunk.clone() }
 }
 
-priv fn bpe_encode_chunk(tok: Tokenizer, chunk: str, mut out_ids: Vec<u32>) {
-    let piece = bytes_to_gpt2_str(tok, chunk)
+priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes, mut key_buf: std.bytes.Bytes, mut out_ids: Vec<u32>) {
+    // Fast direct lookup when chunk is pure printable ASCII (zero Bytes / zero copy)
+    let bs: [u8] = chunk
+    let n = bs.len()
+    let all_direct = for i in 0..n {
+        if !is_ascii_direct_byte(bs[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_direct {
+        if tok.token_to_id.get_cloned(chunk) is .Some(direct_id) {
+            out_ids.push(direct_id)
+            return
+        }
+    }
+
+    let piece = if all_direct {
+        chunk.clone()
+    } else {
+        bytes_to_gpt2_str_fast(tok, chunk, mut scratch)
+    }
 
     // CRITICAL Qwen4 rule (ignore_merges = true): direct whole-chunk lookup FIRST!
-    if tok.token_to_id.get_cloned(piece) is .Some(direct_id) {
-        out_ids.push(direct_id)
-        return
+    if !all_direct {
+        if tok.token_to_id.get_cloned(piece) is .Some(direct_id) {
+            out_ids.push(direct_id)
+            return
+        }
     }
 
     // Split into individual GPT-2 Unicode symbols
-    let syms: Vec<str> = []
+    let syms = Vec.with_capacity<str>(piece.len())
+    let pbs: [u8] = piece
     let pos: u64 = 0
     while pos < piece.len() {
-        let dec = std.text.decode_char(piece, pos)
-        syms.push(piece[pos..(pos + dec.len)].clone())
-        pos += dec.len
+        let clen = if pbs[pos] < 0x80u8 { 1u64 } else { std.text.decode_char(piece, pos).len }
+        syms.push(piece[pos..(pos + clen)].clone())
+        pos += clen
     }
 
     // Greedily merge lowest-rank pair
@@ -422,7 +473,11 @@ priv fn bpe_encode_chunk(tok: Tokenizer, chunk: str, mut out_ids: Vec<u32>) {
         let best_idx: u64 = 0
         let found = false
         for i in 0..(syms.len() - 1) {
-            let key = "${syms[i]} ${syms[i + 1]}"
+            key_buf.clear()
+            key_buf.push_str(syms[i])
+            key_buf.push_byte(32u8)
+            key_buf.push_str(syms[i + 1])
+            let key = key_buf.to_str() catch { std.Malformed => "${syms[i]} ${syms[i + 1]}" }
             if tok.merges.get_cloned(key) is .Some(rank) {
                 if !found || rank < best_rank {
                     best_rank = rank
@@ -436,7 +491,10 @@ priv fn bpe_encode_chunk(tok: Tokenizer, chunk: str, mut out_ids: Vec<u32>) {
         }
         let left = syms[best_idx].clone()
         let right = syms[best_idx + 1].clone()
-        let merged = "$left$right"
+        key_buf.clear()
+        key_buf.push_str(left)
+        key_buf.push_str(right)
+        let merged = key_buf.to_str() catch { std.Malformed => "$left$right" }
         let next_syms = Vec.with_capacity<str>(syms.len())
         let k: u64 = 0
         while k < syms.len() {
@@ -459,6 +517,22 @@ priv fn bpe_encode_chunk(tok: Tokenizer, chunk: str, mut out_ids: Vec<u32>) {
     }
 }
 
+priv fn encode_pretokenized_segment(tok: Tokenizer, text: str, mut scratch: std.bytes.Bytes, mut key_buf: std.bytes.Bytes, mut out: Vec<u32>) {
+    if text.is_empty() {
+        return
+    }
+    let (cps, offsets) = decode_codepoints_and_offsets(text)
+    let n = cps.len()
+    let i: u64 = 0
+    while i < n {
+        let end_idx = next_pretoken_end(cps, i)
+        let b0 = offsets[i]
+        let b1 = offsets[end_idx]
+        bpe_encode_chunk_fast(tok, text[b0..b1], mut scratch, mut key_buf, mut out)
+        i = end_idx
+    }
+}
+
 priv fn match_special_at(tok: Tokenizer, text: str, pos: u64) -> Option<(u32, u64)> {
     let rem = text[pos..text.len()]
     for sp in tok.specials {
@@ -469,43 +543,54 @@ priv fn match_special_at(tok: Tokenizer, text: str, pos: u64) -> Option<(u32, u6
     .None
 }
 
-pub fn tokenizer_encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u32> {
-    let out: Vec<u32> = []
+pub fn tokenizer_encode_into(tok: Tokenizer, text: str, allow_special: bool, mut out: Vec<u32>) {
     if text.is_empty() {
-        return out
+        return
     }
-    if !allow_special {
-        let chunks = pretokenize_qwen4(text)
-        for ch in chunks {
-            bpe_encode_chunk(tok, ch, mut out)
-        }
-        return out
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let key_buf = std.bytes.Bytes.with_capacity(128)
+    if !allow_special || tok.specials.is_empty() {
+        encode_pretokenized_segment(tok, text, mut scratch, mut key_buf, mut out)
+        return
     }
 
+    // Fast first-byte filter: all Qwen4 special tokens begin with '<' (0x3C).
+    let all_start_lt = for sp in tok.specials {
+        if sp.text.is_empty() || sp.text.byte(0) != 0x3Cu8 {
+            break false
+        }
+    } else {
+        true
+    }
+
+    let bs: [u8] = text
     let pos: u64 = 0
     let seg_start: u64 = 0
-    while pos < text.len() {
-        if match_special_at(tok, text, pos) is .Some((sp_id, sp_len)) {
+    let nbytes = bs.len()
+    while pos < nbytes {
+        let b = bs[pos]
+        if (!all_start_lt || b == 0x3Cu8) && match_special_at(tok, text, pos) is .Some((sp_id, sp_len)) {
             if pos > seg_start {
-                let chunks = pretokenize_qwen4(text[seg_start..pos].clone())
-                for ch in chunks {
-                    bpe_encode_chunk(tok, ch, mut out)
-                }
+                encode_pretokenized_segment(tok, text[seg_start..pos], mut scratch, mut key_buf, mut out)
             }
             out.push(sp_id)
             pos += sp_len
             seg_start = pos
+        } else if b < 0x80u8 {
+            pos += 1
         } else {
             let dec = std.text.decode_char(text, pos)
             pos += dec.len
         }
     }
-    if seg_start < text.len() {
-        let chunks = pretokenize_qwen4(text[seg_start..text.len()].clone())
-        for ch in chunks {
-            bpe_encode_chunk(tok, ch, mut out)
-        }
+    if seg_start < nbytes {
+        encode_pretokenized_segment(tok, text[seg_start..nbytes], mut scratch, mut key_buf, mut out)
     }
+}
+
+pub fn tokenizer_encode(tok: Tokenizer, text: str, allow_special: bool) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>((text.len() / 3) + 16)
+    tokenizer_encode_into(tok, text, allow_special, mut out)
     out
 }
 
@@ -533,23 +618,36 @@ pub fn tokenizer_decode_token_bytes(tok: Tokenizer, id_u32: u32, mut out: Vec<u8
         return
     }
     let s = tok.vocab[id]
+    let sbs: [u8] = s
+    let slen = sbs.len()
     if id >= 248044u64 {
-        for j in 0..s.len() {
-            out.push(s.byte(j))
+        for j in 0..slen {
+            out.push(sbs[j])
         }
         return
     }
     let pos: u64 = 0
-    while pos < s.len() {
-        let dec = std.text.decode_char(s, pos)
-        if dec.c < 324u32 && tok.gpt2_cp_to_byte[dec.c.to_u64()] >= 0i32 {
-            out.push(tok.gpt2_cp_to_byte[dec.c.to_u64()].to_u8())
-        } else {
-            for j in pos..(pos + dec.len) {
-                out.push(s.byte(j))
+    while pos < slen {
+        let b0 = sbs[pos]
+        if b0 < 0x80u8 {
+            let mapped = tok.gpt2_cp_to_byte[b0.to_u64()]
+            if mapped >= 0i32 {
+                out.push(mapped.to_u8())
+            } else {
+                out.push(b0)
             }
+            pos += 1
+        } else {
+            let dec = std.text.decode_char(s, pos)
+            if dec.c < 324u32 && tok.gpt2_cp_to_byte[dec.c.to_u64()] >= 0i32 {
+                out.push(tok.gpt2_cp_to_byte[dec.c.to_u64()].to_u8())
+            } else {
+                for j in pos..(pos + dec.len) {
+                    out.push(sbs[j])
+                }
+            }
+            pos += dec.len
         }
-        pos += dec.len
     }
 }
 
@@ -558,6 +656,20 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
     if n == 0 {
         return ""
     }
+    // Fast path: 99% of tokens are pure ASCII; convert directly without Bytes loop or Vec reallocation!
+    let all_ascii = for j in 0..n {
+        if dec.pending[j] >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ascii {
+        let s = std.text.from_utf8_slice(dec.pending) catch { std.Malformed => "\u{FFFD}" }
+        dec.pending.clear()
+        return s
+    }
+
     let out = std.bytes.Bytes.with_capacity(n + 4)
     let i: u64 = 0
     while i < n {
@@ -650,12 +762,16 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
         }
     }
 
-    let rem = Vec.with_capacity<u8>(4)
-    while i < n {
-        rem.push(dec.pending[i])
-        i += 1
+    if i >= n {
+        dec.pending.clear()
+    } else {
+        let rem = Vec.with_capacity<u8>(n - i)
+        while i < n {
+            rem.push(dec.pending[i])
+            i += 1
+        }
+        dec.pending = rem
     }
-    dec.pending = rem
     out.to_str() catch { std.Malformed => "\u{FFFD}" }
 }
 
