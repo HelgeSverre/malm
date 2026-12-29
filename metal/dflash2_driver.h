@@ -144,9 +144,9 @@ static void dflash2_prefix_slot_restore(MalmQwen4Engine *e, const MalmPrefixSlot
 }
 
 static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
-    // Requires certified full-248K Q4_0 LM head sketch so we reuse it with 0 extra LM head RAM!
-    if (!e->use_certified_lm || !e->b_draft_lm_qs || !e->b_draft_lm_sc) {
-        fprintf(stderr, "malm_dflash2: requires certified 248K Q4_0 LM head sketch (unset MALM_NO_CERTIFIED_LM)\n");
+    // Requires certified full-248K Q4_0 LM head sketch so we reuse it with 0 extra LM head RAM.
+    if (!e->b_draft_lm_qs || !e->b_draft_lm_sc) {
+        fprintf(stderr, "malm_dflash2: requires certified 248K Q4_0 LM head sketch\n");
         return 0;
     }
     id<MTLLibrary> lib = load_kernels_library(e->device);
@@ -155,24 +155,23 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         return 0;
     }
 
-    e->p_df_tap_copy  = make_pso(e->device, lib, @"df2_tap_copy_f32");
-    e->p_df_rmsnorm   = make_pso(e->device, lib, @"df2_rmsnorm_batch");
-    e->p_df_kv_ring   = make_pso(e->device, lib, @"df2_kv_norm_rope_ring_store");
-    e->p_df_embed_q5k = make_pso(e->device, lib, @"df2_block_embed_q5k");
-    e->p_df_dyn_conv  = make_pso(e->device, lib, @"df2_dyn_conv_b8");
-    e->p_df_qk_rope   = make_pso(e->device, lib, @"df2_qk_norm_rope_b8");
-    e->p_df_gqa_attn  = make_pso(e->device, lib, @"df2_gqa_attn_b8");
+    e->p_df_tap_copy        = make_pso(e->device, lib, @"df2_tap_copy_f32");
+    e->p_df_rmsnorm         = make_pso(e->device, lib, @"df2_rmsnorm_batch");
+    e->p_df_kv_ring         = make_pso(e->device, lib, @"df2_kv_norm_rope_ring_store");
+    e->p_df_embed_q5k       = make_pso(e->device, lib, @"df2_block_embed_q5k");
+    e->p_df_dyn_conv        = make_pso(e->device, lib, @"df2_dyn_conv_b8");
+    e->p_df_qk_rope         = make_pso(e->device, lib, @"df2_qk_norm_rope_b8");
+    e->p_df_gqa_attn        = make_pso(e->device, lib, @"df2_gqa_attn_b8");
     e->p_df_gqa_attn_v2_sk  = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk");
     e->p_df_gqa_attn_v2_red = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk_red");
-    e->p_df_lm_narrow = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_sg8");
-    e->p_df_lm_narrow_fast = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
-    e->p_df_topk1     = make_pso(e->device, lib, @"df2_topk16_stage1");
-    e->p_df_sel_walk  = make_pso(e->device, lib, @"df2_selector_chain_walk");
-    e->p_df_sel_tree  = make_pso(e->device, lib, @"df2_selector_tree_extract");
+    e->p_df_lm_narrow_fast  = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
+    e->p_df_topk1           = make_pso(e->device, lib, @"df2_topk16_stage1");
+    e->p_df_sel_tree        = make_pso(e->device, lib, @"df2_selector_tree_extract");
 
     if (!e->p_df_tap_copy || !e->p_df_rmsnorm || !e->p_df_kv_ring || !e->p_df_embed_q5k ||
-        !e->p_df_dyn_conv || !e->p_df_qk_rope || !e->p_df_gqa_attn || !e->p_df_lm_narrow ||
-        !e->p_df_topk1 || !e->p_df_sel_walk || !e->p_df_sel_tree) {
+        !e->p_df_dyn_conv || !e->p_df_qk_rope || !e->p_df_gqa_attn ||
+        !e->p_df_gqa_attn_v2_sk || !e->p_df_gqa_attn_v2_red || !e->p_df_lm_narrow_fast ||
+        !e->p_df_topk1 || !e->p_df_sel_tree) {
         fprintf(stderr, "malm_dflash2: one or more DFlash2 PSOs missing\n");
         return 0;
     }
@@ -205,14 +204,13 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     e->b_df_logits   = alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float)); // 2.57 MiB
     e->b_df_part_val = alloc_shared(e->device, 7ULL * 1024ULL * sizeof(float));
     e->b_df_part_idx = alloc_shared(e->device, 7ULL * 1024ULL * sizeof(uint32_t));
-    e->b_df_out_toks  = alloc_shared(e->device, 16ULL * sizeof(uint32_t)); // [0..6]=toks, [7..13]=probs
     e->b_df_tree_cand = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
 
     if (!e->b_df_tap || !e->b_df_hc0 || !e->b_df_hc || !e->b_df_kraw || !e->b_df_vraw ||
         !e->b_df_K_ring || !e->b_df_V_ring || !e->b_df_h || !e->b_df_xn || !e->b_df_dyn ||
         !e->b_df_c0 || !e->b_df_Q || !e->b_df_Qrot || !e->b_df_Kblk || !e->b_df_ao ||
         !e->b_df_oout || !e->b_df_gate || !e->b_df_up || !e->b_df_hmlp || !e->b_df_hfin ||
-        !e->b_df_selh || !e->b_df_logits || !e->b_df_part_val || !e->b_df_part_idx || !e->b_df_out_toks || !e->b_df_tree_cand) {
+        !e->b_df_selh || !e->b_df_logits || !e->b_df_part_val || !e->b_df_part_idx || !e->b_df_tree_cand) {
         fprintf(stderr, "malm_dflash2: scratch buffer allocation failed\n");
         return 0;
     }
@@ -226,7 +224,7 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
                 e->b_df_K_ring, e->b_df_V_ring, e->b_df_h, e->b_df_xn, e->b_df_dyn, e->b_df_c0,
                 e->b_df_Q, e->b_df_Qrot, e->b_df_Kblk, e->b_df_ao, e->b_df_oout,
                 e->b_df_gate, e->b_df_up, e->b_df_hmlp, e->b_df_hfin, e->b_df_selh,
-                e->b_df_logits, e->b_df_part_val, e->b_df_part_idx, e->b_df_out_toks, e->b_df_tree_cand
+                e->b_df_logits, e->b_df_part_val, e->b_df_part_idx, e->b_df_tree_cand
             };
             for (size_t i = 0; i < sizeof(df_bufs) / sizeof(df_bufs[0]); ++i) {
                 if (df_bufs[i]) [rset addAllocation:df_bufs[i]];
@@ -456,31 +454,20 @@ static int encode_dflash2_draft_round(
 
     // 4. Narrow 96,064-vocab Q4_0 SoA LM Head + selector hidden_projection (concurrent!)
     uint32_t lm_dims[4] = { 2048u, MALM_DF2_NARROW_VOCAB, 7u, MALM_DF2_NARROW_BASE };
-    if (e->p_df_lm_narrow_fast) {
-        [enc setComputePipelineState:e->p_df_lm_narrow_fast];
-        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
-        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
-        [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
-        [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
-        [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-    } else {
-        [enc setComputePipelineState:e->p_df_lm_narrow];
-        [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
-        [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
-        [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
-        [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
-        [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-    }
+    [enc setComputePipelineState:e->p_df_lm_narrow_fast];
+    [enc setBuffer:e->b_draft_lm_qs offset:0 atIndex:0];
+    [enc setBuffer:e->b_draft_lm_sc offset:0 atIndex:1];
+    [enc setBuffer:e->b_df_hfin     offset:0 atIndex:2];
+    [enc setBuffer:e->b_df_logits   offset:0 atIndex:3];
+    [enc setBytes:lm_dims length:sizeof(lm_dims) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((MALM_DF2_NARROW_VOCAB + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (!do_sample) {
         encode_gemm_batch(e, enc, R[3], e->b_df_hfin, 0ULL, e->b_df_selh, 0ULL, 2048u, 256u, 7u);
     }
     enc_barrier(enc);
 
-    // 5. Greedy: Exact Top-16 + 7-step Bilinear Candidate Selector (Tree Extractor or Chain Walk!)
-    uint32_t use_tree_sel = (!do_sample && e->env_df2_tree && e->p_df_sel_tree && e->b_df_tree_cand) ? 1u : 0u;
+    // 5. Greedy: Exact Top-16 + 7-step Bilinear Candidate Selector Tree Extractor
     if (!do_sample) {
         uint32_t vnar = MALM_DF2_NARROW_VOCAB;
         [enc setComputePipelineState:e->p_df_topk1];
@@ -491,27 +478,15 @@ static int encode_dflash2_draft_round(
         [enc dispatchThreadgroups:MTLSizeMake(64u, 7u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         enc_barrier(enc);
 
-        if (use_tree_sel) {
-            [enc setComputePipelineState:e->p_df_sel_tree];
-            [enc setBuffer:e->b_df_part_val  offset:0 atIndex:0];
-            [enc setBuffer:e->b_df_part_idx  offset:0 atIndex:1];
-            [enc setBuffer:e->b_df_selh      offset:0 atIndex:2];
-            [enc setBuffer:e->dflash_slab    offset:R[4].offset atIndex:3];
-            [enc setBuffer:e->dflash_slab    offset:R[5].offset atIndex:4];
-            [enc setBuffer:e->b_df_tree_cand offset:0 atIndex:5];
-            [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        } else {
-            [enc setComputePipelineState:e->p_df_sel_walk];
-            [enc setBuffer:e->b_df_part_val offset:0 atIndex:0];
-            [enc setBuffer:e->b_df_part_idx offset:0 atIndex:1];
-            [enc setBuffer:e->b_df_selh     offset:0 atIndex:2];
-            [enc setBuffer:e->dflash_slab   offset:R[4].offset atIndex:3];
-            [enc setBuffer:e->dflash_slab   offset:R[5].offset atIndex:4];
-            [enc setBuffer:e->b_df_out_toks offset:0 atIndex:5];
-            [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        }
+        [enc setComputePipelineState:e->p_df_sel_tree];
+        [enc setBuffer:e->b_df_part_val  offset:0 atIndex:0];
+        [enc setBuffer:e->b_df_part_idx  offset:0 atIndex:1];
+        [enc setBuffer:e->b_df_selh      offset:0 atIndex:2];
+        [enc setBuffer:e->dflash_slab    offset:R[4].offset atIndex:3];
+        [enc setBuffer:e->dflash_slab    offset:R[5].offset atIndex:4];
+        [enc setBuffer:e->b_df_tree_cand offset:0 atIndex:5];
+        [enc setBytes:&anchor_tok length:sizeof(anchor_tok) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     }
 
     [enc endEncoding];
@@ -525,15 +500,11 @@ static int encode_dflash2_draft_round(
     e->spec_tree.N = 0u;
     e->spec_tree.is_branched = 0u;
 
-    if (!do_sample && use_tree_sel) {
+    if (!do_sample) {
         // Cost-Optimal Best-First Speculative Tree Builder (N <= 8, max 3 branch points -> fits 24 KiB TG SRAM!)
-        // Calibrated to Sprint R2a M2 Max latencies: t_draft = 4.3 ms, verify(B=2..8) = 18.4..33.6 ms.
+        // Calibrated to M2 Max latencies: t_draft = 4.3 ms, verify(B=2..8) = 18.4..33.6 ms.
         static const float kVerifyMs[8] = { 0.0f, 18.4f, 21.8f, 24.8f, 27.5f, 29.8f, 31.8f, 33.6f };
-        static float s_alpha = -1.0f;
-        if (s_alpha < 0.0f) {
-            const char *ea = getenv("MALM_DF2_ALPHA");
-            s_alpha = ea ? (float)atof(ea) : 0.90f;
-        }
+        const float s_alpha = 0.90f;
         const uint32_t *tc = (const uint32_t *)e->b_df_tree_cand.contents;
         uint32_t max_nodes = (K + 1u < 8u) ? (K + 1u) : 8u;
 
@@ -726,38 +697,6 @@ static int encode_dflash2_draft_round(
 
         K = (tr->N > 1u) ? (tr->N - 1u) : 1u;
         for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = tr->tokens[i + 1u];
-    } else if (!do_sample) {
-        const uint32_t *ot = (const uint32_t *)e->b_df_out_toks.contents;
-        for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = ot[i];
-
-        static const float kVerifyMs[8] = { 0.0f, 18.4f, 21.8f, 24.8f, 27.5f, 29.8f, 31.8f, 33.6f };
-        static float s_alpha = -1.0f;
-        if (s_alpha < 0.0f) {
-            const char *ea = getenv("MALM_DF2_ALPHA");
-            s_alpha = ea ? (float)atof(ea) : 0.90f;
-        }
-        if (s_alpha > 0.0f && K > 1u) {
-            float t_draft = 4.3f;
-            float surv = 1.0f;
-            float exp_toks = 1.0f;
-            uint32_t best_k = 1u;
-            float best_tps = 0.0f;
-            for (uint32_t k = 1u; k <= K; ++k) {
-                float p1 = 0.0f;
-                memcpy(&p1, &ot[7u + k - 1u], sizeof(float));
-                float q = p1 * s_alpha;
-                if (q > 0.96f) q = 0.96f;
-                if (q < 0.0f)  q = 0.0f;
-                surv *= q;
-                exp_toks += surv;
-                float tps = exp_toks / (t_draft + kVerifyMs[k]);
-                if (tps > best_tps) {
-                    best_tps = tps;
-                    best_k = k;
-                }
-            }
-            K = best_k;
-        }
     } else {
         // Exact lossless speculative sampling from narrow 96K draft logits!
         const float *all_l = (const float *)e->b_df_logits.contents;

@@ -1,5 +1,5 @@
 // ============================================================================
-// Sprint T: High-Occupancy Roofline Dense Decode Kernels (B = 2..8, Apple8)
+// gemm_decode.metal — High-Occupancy Roofline Dense Decode GEMM Kernels (B = 2..8, Apple8)
 // Designed to #include at the bottom of metal/kernels.metal.
 // Zero duplicate symbols; all helpers live in namespace std_dec.
 //

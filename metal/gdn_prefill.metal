@@ -1,4 +1,4 @@
-// sprint_t_gdn_hc.metal — Sprint T Prefill Kernels:
+// gdn_prefill.metal — Chunkwise WY-Representation MMA GDN Prefill & Fused HC-Up/Gate-Collapse Kernels:
 //   1. Chunkwise WY-Representation MMA GDN Prefill (C=32, 16-hk Shared Prep + Split-K=4 4x4 MMA Recurrence)
 //   2. Fused HC Up (Q6_K) + Gate Collapse (BM=32, BN=64, tg=128)
 //   3. Small-M Q8_0 MMA GEMM (ssm_beta_alpha M=64, K=2048)

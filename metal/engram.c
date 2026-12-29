@@ -125,7 +125,6 @@ typedef struct {
 
 struct MalmEngramPager {
     int fd;
-    int use_os_cache;
     uint64_t data_offset;
 
     // 4-way set-associative cache (num_sets is power of 2)
@@ -234,15 +233,8 @@ static void cache_insert(MalmEngramPager *p, uint32_t row_id, const uint8_t *raw
     memcpy(way[victim].data, raw72, 72);
 }
 
-static void read_row_direct(int fd, uint64_t data_offset, int use_os_cache, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
+static void read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
     uint64_t byte_off = data_offset + (uint64_t)row_id * ENGRAM_ROW_BYTES;
-    if (use_os_cache) {
-        ssize_t n = pread(fd, dst72, ENGRAM_ROW_BYTES, (off_t)byte_off);
-        if (n < (ssize_t)ENGRAM_ROW_BYTES) {
-            memset(dst72, 0, ENGRAM_ROW_BYTES);
-        }
-        return;
-    }
     if (!scratch) {
         memset(dst72, 0, ENGRAM_ROW_BYTES);
         return;
@@ -282,7 +274,7 @@ static void *engram_worker_fn(void *arg) {
             int start = (ucount * wa->worker_id) / nworkers;
             int end   = (ucount * (wa->worker_id + 1)) / nworkers;
             for (int u = start; u < end; ) {
-                if (!p->use_os_cache && wa->scratch && (u + 1 < end)) {
+                if (wa->scratch && (u + 1 < end)) {
                     uint64_t off0 = p->data_offset + (uint64_t)p->uniq_jobs[u].row_id * ENGRAM_ROW_BYTES;
                     uint64_t a_start = off0 & ~4095ULL;
                     uint64_t a_end   = (off0 + ENGRAM_ROW_BYTES + 4095ULL) & ~4095ULL;
@@ -321,7 +313,7 @@ static void *engram_worker_fn(void *arg) {
                     }
                 }
                 EngramUniqJob job = p->uniq_jobs[u];
-                read_row_direct(p->fd, p->data_offset, p->use_os_cache, job.row_id, wa->scratch, p->uniq_raw[u]);
+                read_row_direct(p->fd, p->data_offset, job.row_id, wa->scratch, p->uniq_raw[u]);
                 float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
                 dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
                 for (int k = 1; k < job.count; ++k) {
@@ -354,20 +346,15 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
         fprintf(stderr, "malm_engram: failed to open %s\n", shard2_path);
         return NULL;
     }
-    const char *env_cached = getenv("MALM_ENGRAM_CACHED");
-    int use_os_cache = (env_cached && atoi(env_cached) != 0) ? 1 : 0;
-    if (!use_os_cache) {
-        (void)fcntl(fd, F_NOCACHE, 1);
+    (void)fcntl(fd, F_NOCACHE, 1);
 #ifdef F_GLOBAL_NOCACHE
-        (void)fcntl(fd, F_GLOBAL_NOCACHE, 1);
+    (void)fcntl(fd, F_GLOBAL_NOCACHE, 1);
 #endif
-    }
     (void)fcntl(fd, F_RDAHEAD, 0);
 
     MalmEngramPager *p = (MalmEngramPager *)calloc(1, sizeof(MalmEngramPager));
     if (!p) { close(fd); return NULL; }
     p->fd = fd;
-    p->use_os_cache = use_os_cache;
     p->data_offset = data_offset;
     p->prev_tok[0] = -1;
     p->prev_tok[1] = -1;

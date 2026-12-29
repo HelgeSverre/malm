@@ -73,50 +73,20 @@ wired-limit mb="26624":
 
 # ── models ────────────────────────────────────────────────────────────
 
-# Download Qwen4-35B-A3B split GGUF (backbone + engram) and MTP head into models/.
+# Download Qwen4-35B-A3B (backbone + engram + MTP), vision projector, and DFlash2 drafter (converted to GGUF).
 [group('models')]
 fetch-model quant="UD-IQ4_XS":
-    mkdir -p models/Qwen4-35B-A3B
+    mkdir -p models/Qwen4-35B-A3B models/Qwen4-35B-A3B-DFlash2
     huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
-      --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" \
+      --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" "mmproj-F16.gguf" \
       --local-dir models/Qwen4-35B-A3B
-
-# Download Qwen4-35B-A3B vision projector (mmproj-F16.gguf, 858 MiB) into models/.
-[group('models')]
-fetch-mmproj:
-    mkdir -p models/Qwen4-35B-A3B
-    huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
-      --include "mmproj-F16.gguf" \
-      --local-dir models/Qwen4-35B-A3B
-
-# Download Tencent Qwen4-35B-A3B-DSpine2-b8 drafter (BF16 safetensors) into models/.
-[group('models')]
-fetch-dspine2:
-    mkdir -p models/Qwen4-35B-A3B-DSpine2
-    huggingface-cli download tencent/Qwen4-35B-A3B-DSpine2-b8 \
-      --include "config.json" "model.safetensors" \
-      --local-dir models/Qwen4-35B-A3B-DSpine2
-
-# Convert DSpine2-b8 BF16 safetensors to Q4_K/Q8_0/F32 Malm GGUF v3 and verify accuracy.
-[group('models')]
-convert-dspine2 quant="q4_k" min_mb="4.0":
-    uv run --with numpy tools/convert_dspine2.py --self-test
-    uv run --with numpy tools/convert_dspine2.py models/Qwen4-35B-A3B-DSpine2 \
-      --quant "{{quant}}" --min-mb "{{min_mb}}"
-
-# Download incoai Qwen4-35B-A3B-DFlash2 parallel block drafter (BF16 safetensors) into models/.
-[group('models')]
-fetch-dflash2:
-    mkdir -p models/Qwen4-35B-A3B-DFlash2
     huggingface-cli download incoai/Qwen4-35B-A3B-DFlash2 \
       --include "config.json" "model.safetensors" \
       --local-dir models/Qwen4-35B-A3B-DFlash2
-
-# Convert DFlash2 BF16 safetensors to compact 202 MiB Q4_K/Q8_0/F32 Malm GGUF v3.
-[group('models')]
-convert-dflash2:
-    uv run --with numpy tools/convert_dflash2.py --self-test
-    uv run --with numpy tools/convert_dflash2.py models/Qwen4-35B-A3B-DFlash2
+    if [ ! -f models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf ]; then \
+      uv run --with numpy tools/convert_dflash2.py --self-test && \
+      uv run --with numpy tools/convert_dflash2.py models/Qwen4-35B-A3B-DFlash2; \
+    fi
 
 # ── install ───────────────────────────────────────────────────────────
 
@@ -158,7 +128,7 @@ uninstall:
 # Compare Metal QSA paths with the per-head reference using synthetic weights.
 [group('test')]
 @test-qsa: metal
-    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -framework IOSurface -o target/test-qsa
+    xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -o target/test-qsa
     ./target/test-qsa
 
 # ── bench ─────────────────────────────────────────────────────────────

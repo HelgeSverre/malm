@@ -27,7 +27,6 @@ priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
 priv const DEFAULT_SHARD1_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 priv const DEFAULT_SHARD2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 priv const DEFAULT_MMPROJ_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B/mmproj-F16.gguf"
-priv const DEFAULT_DSPINE2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B-DSpine2/Qwen4-35B-A3B-DSpine2-b8-Q4_K.gguf"
 priv const DEFAULT_DFLASH2_PATH: str = "/Users/helge/code/malm/models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf"
 
 priv fn parse_str_arg(args: Vec<str>, flag: str) -> Option<str> {
@@ -92,26 +91,6 @@ priv fn resolve_mmproj_path(args: Vec<str>) -> Option<str> needs { std.sys.Env }
     .Some(DEFAULT_MMPROJ_PATH)
 }
 
-priv fn resolve_dspine2_path(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
-    for i in 0..args.len() {
-        if args[i] == "--dspine" {
-            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                return .Some(args[i + 1].clone())
-            }
-            return .Some(DEFAULT_DSPINE2_PATH)
-        }
-    }
-    if std.sys.Env.var_non_empty("MALM_DSPINE2_PATH") is .Some(p) {
-        return .Some(p)
-    }
-    if std.sys.Env.var_non_empty("MALM_DSPINE2") is .Some(v) {
-        if v == "1" || v == "true" {
-            return .Some(DEFAULT_DSPINE2_PATH)
-        }
-    }
-    .None
-}
-
 priv fn free_opt_weights(dev: MetalDevice, move w: Option<LoadedWeights>) needs { MetalSys } {
     match move w {
         .Some(lw) => loaded_weights_free(dev, move lw)
@@ -119,58 +98,28 @@ priv fn free_opt_weights(dev: MetalDevice, move w: Option<LoadedWeights>) needs 
     }
 }
 
-priv fn try_attach_dspine2(
-    dev: MetalDevice,
-    eng: Qwen4EngineHandle,
-    args: Vec<str>
-) -> (Option<LoadedWeights>, str) needs { IoSys, MetalSys, Qwen4Sys, std.sys.Env } {
-    let .Some(dp) = resolve_dspine2_path(args) else {
-        return (.None, "")
-    }
-    let dw = load_weights_to_metal(dev, dp) catch {
-        GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
-            return (.None, "malm: warning: failed to load DSpine2 GGUF $dp (falling back to blk.40 MTP)\n")
-        }
-        MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-            return (.None, "malm: warning: Metal slab load failed for DSpine2 GGUF $dp (falling back to blk.40 MTP)\n")
-        }
-    }
-    if qwen4_engine_attach_dspine2(eng, dw) {
-        let mb = dw.total_bytes / (1024u64 * 1024u64)
-        return (.Some(move dw), "malm: attached DSpine2-b8 drafter (${mb} MiB, K=7) from $dp\n")
-    }
-    loaded_weights_free(dev, move dw)
-    (.None, "malm: DSpine2-b8 kernels unavailable or init failed for $dp (falling back to blk.40 MTP)\n")
-}
-
-priv fn resolve_dflash2_path(args: Vec<str>) -> Option<str> needs { std.sys.Env } {
-    for i in 0..args.len() {
-        if args[i] == "--no-dflash" {
-            return .None
-        }
+priv fn resolve_dflash2_path(args: Vec<str>) -> (Option<str>, bool) needs { std.sys.Env } {
+    if has_flag(args, "--no-dflash") {
+        return (.None, false)
     }
     if std.sys.Env.var_non_empty("MALM_NO_DFLASH") is .Some(v) {
         if v == "1" || v == "true" {
-            return .None
+            return (.None, false)
         }
     }
     for i in 0..args.len() {
         if args[i] == "--dflash" {
             if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                return .Some(args[i + 1].clone())
+                return (.Some(args[i + 1].clone()), true)
             }
-            return .Some(DEFAULT_DFLASH2_PATH)
+            return (.Some(DEFAULT_DFLASH2_PATH), true)
         }
     }
     if std.sys.Env.var_non_empty("MALM_DFLASH_PATH") is .Some(p) {
-        return .Some(p)
+        return (.Some(p), true)
     }
-    if std.sys.Env.var_non_empty("MALM_DFLASH") is .Some(v) {
-        if v == "1" || v == "true" {
-            return .Some(DEFAULT_DFLASH2_PATH)
-        }
-    }
-    .None
+    // Auto-detect default DFlash2 drafter when present on disk (matches mmproj Vision behavior).
+    (.Some(DEFAULT_DFLASH2_PATH), false)
 }
 
 priv fn try_attach_dflash2(
@@ -178,14 +127,18 @@ priv fn try_attach_dflash2(
     eng: Qwen4EngineHandle,
     args: Vec<str>
 ) -> (Option<LoadedWeights>, str) needs { IoSys, MetalSys, Qwen4Sys, std.sys.Env } {
-    if qwen4_engine_has_dspine2(eng) {
-        return (.None, "")
-    }
-    let .Some(dp) = resolve_dflash2_path(args) else {
+    let (dp_opt, is_explicit) = resolve_dflash2_path(args)
+    let .Some(dp) = dp_opt else {
         return (.None, "")
     }
     let dw = load_weights_to_metal(dev, dp) catch {
-        GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+        GgufLoadError.OpenFailed => {
+            if !is_explicit {
+                return (.None, "")
+            }
+            return (.None, "malm: warning: failed to open DFlash2 GGUF $dp (falling back to blk.40 MTP)\n")
+        }
+        GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
             return (.None, "malm: warning: failed to load DFlash2 GGUF $dp (falling back to blk.40 MTP)\n")
         }
         MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
@@ -273,14 +226,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     }
                 }
                 defer loaded_weights_free(dev, move weights)
-                let (dspine_weights, dspine_msg) = try_attach_dspine2(dev, eng, args)
-                defer free_opt_weights(dev, move dspine_weights)
                 let (dflash_weights, dflash_msg) = try_attach_dflash2(dev, eng, args)
                 defer free_opt_weights(dev, move dflash_weights)
                 defer qwen4_engine_destroy(move eng)
-                if !dspine_msg.is_empty() {
-                    std.sys.Stdio.write_out(dspine_msg)?
-                }
                 if !dflash_msg.is_empty() {
                     std.sys.Stdio.write_out(dflash_msg)?
                 }
@@ -406,14 +354,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     }
                 }
                 defer loaded_weights_free(dev, move weights)
-                let (dspine_weights, dspine_msg) = try_attach_dspine2(dev, eng, args)
-                defer free_opt_weights(dev, move dspine_weights)
                 let (dflash_weights, dflash_msg) = try_attach_dflash2(dev, eng, args)
                 defer free_opt_weights(dev, move dflash_weights)
                 defer qwen4_engine_destroy(move eng)
-                if !dspine_msg.is_empty() {
-                    std.sys.Stdio.write_out(dspine_msg)?
-                }
                 if !dflash_msg.is_empty() {
                     std.sys.Stdio.write_out(dflash_msg)?
                 }
@@ -433,7 +376,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
 
                 let gen_ids: Vec<u32> = []
                 let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
-                let max_draft_cap: u64 = if qwen4_engine_has_dspine2(eng) || qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
+                let max_draft_cap: u64 = if qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
                 let utf8_dec = stream_utf8_new()
                 let t_dec = std.perf.now_ns()
                 let done_gen = false

@@ -29,13 +29,9 @@ uint64_t malm_metal_init(void) {
         if (!dev) return 0;
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (!q) return 0;
-        // High GPU priority (AGXG14XFamilyCommandQueue SPI, no entitlements needed on macOS 15.6):
-        // cuts desktop WindowServer/Chrome preemption (-3% decode, 3x faster cold TTFT).
-        // Escape hatch: MALM_GPU_PRIORITY=-1 disables, or set explicit integer priority.
-        const char *env_prio = getenv("MALM_GPU_PRIORITY");
-        int prio = env_prio ? atoi(env_prio) : 0;
-        if (prio >= 0 && [q respondsToSelector:NSSelectorFromString(@"setGPUPriority:")]) {
-            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, NSSelectorFromString(@"setGPUPriority:"), (NSUInteger)prio);
+        // High GPU priority (AGXG14XFamilyCommandQueue SPI): cuts WindowServer preemption.
+        if ([q respondsToSelector:NSSelectorFromString(@"setGPUPriority:")]) {
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, NSSelectorFromString(@"setGPUPriority:"), (NSUInteger)0);
         }
         MalmMetalCtx *ctx = (MalmMetalCtx *)calloc(1, sizeof(MalmMetalCtx));
         if (!ctx) return 0;
@@ -95,7 +91,14 @@ uint64_t malm_metal_compile_kernel(
 
         NSError *err = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.fastMathEnabled = YES;
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+        }
         id<MTLLibrary> lib = [ctx->device newLibraryWithSource:srcStr options:opts error:&err];
         if (!lib) {
             fprintf(stderr, "malm_metal: shader compile failed: %s\n",
@@ -138,10 +141,6 @@ uint64_t malm_metal_buf_alloc(uint64_t ctx_handle, uint64_t bytes) {
 
 uint64_t malm_metal_buf_mmap_fd(uint64_t ctx_handle, int32_t fd, uint64_t file_offset, uint64_t len) {
     if (!ctx_handle || fd < 0 || len == 0) return 0;
-    const char *env_mmap = getenv("MALM_USE_MMAP");
-    if (env_mmap && atoi(env_mmap) == 0) {
-        return 0;
-    }
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
         // Read-only MAP_SHARED maps clean UBC page-cache pages straight into GPU memory with zero COW storm!

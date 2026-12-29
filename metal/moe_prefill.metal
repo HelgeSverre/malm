@@ -1,7 +1,7 @@
-// sprint_t_moe_prefill.metal — Sprint T Dynamic Tile-Worklist MoE Prefill Kernels
+// moe_prefill.metal — Dynamic Tile-Worklist MoE Prefill Kernels
 // Designed to #include at the bottom of metal/kernels.metal (zero duplicate symbols;
 // reuses block_iq4_xs, block_q4_K, kvalues_iq4nl_f, silu_f, SR_ST_STRIDE, and sgmatrix::*
-// from kernels.metal + sprint_r_kernels.metal).
+// from kernels.metal + gemm_prefill.metal).
 //
 // Eliminates #1 and #2 prefill bottlenecks on M2 Max (38 cores, 32 KiB TG SRAM, 48 MiB SLC):
 //   1. Parallel multi-TG order-preserving grouping + 4-bucket worklist + indirect args:

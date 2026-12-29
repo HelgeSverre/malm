@@ -14,7 +14,7 @@
 //     exponential backoff to recover local bursts, and resets cleanly on new
 //     prompts / prefix restores.
 //
-// Toggle: MALM_HYBRID_SPEC=1 (default when both has_dflash2 && has_mtp).
+// Always active when both has_dflash2 && has_mtp are present.
 // ============================================================================
 
 #ifndef MALM_HYBRID_SPEC_H
@@ -130,43 +130,13 @@ static inline void malm_hybrid_spec_init_ex(
     malm_hybrid_spec_reset(st);
 }
 
-// Initialize scheduler from runtime capabilities + MALM_HYBRID_SPEC env var (default 1).
+// Initialize scheduler from runtime capabilities (always active when both drafters present).
 static inline void malm_hybrid_spec_init(
     MalmHybridSpecState *st,
     uint32_t has_dflash2,
     uint32_t has_mtp
 ) {
-    const char *env_h = getenv("MALM_HYBRID_SPEC");
-    uint32_t enable_hybrid = (!env_h || atoi(env_h) != 0) ? 1u : 0u;
-    malm_hybrid_spec_init_ex(st, has_dflash2, has_mtp, enable_hybrid);
-    if (!st || !st->enabled) return;
-
-    const char *e_pos = getenv("MALM_HYBRID_LONG_POS");
-    if (e_pos) {
-        int v = atoi(e_pos);
-        if (v >= 256 && v <= 131072) st->long_ctx_pos = (uint32_t)v;
-    }
-    const char *e_lo = getenv("MALM_HYBRID_ACC_LO");
-    if (e_lo) {
-        st->acc_demote_thresh = malm_hybrid_clampf((float)atof(e_lo), 0.10f, 0.90f);
-    }
-    const char *e_hi = getenv("MALM_HYBRID_ACC_HI");
-    if (e_hi) {
-        float hi = malm_hybrid_clampf((float)atof(e_hi), 0.15f, 0.95f);
-        if (hi < st->acc_demote_thresh + 0.04f) hi = st->acc_demote_thresh + 0.04f;
-        st->acc_promote_thresh = hi;
-    }
-    const char *e_pi = getenv("MALM_HYBRID_PROBE_INT");
-    if (e_pi) {
-        int v = atoi(e_pi);
-        if (v >= 4 && v <= 512) {
-            st->probe_interval     = (uint32_t)v;
-            st->cur_probe_interval = (uint32_t)v;
-            if (st->probe_max_interval < st->probe_interval) {
-                st->probe_max_interval = st->probe_interval;
-            }
-        }
-    }
+    malm_hybrid_spec_init_ex(st, has_dflash2, has_mtp, 1u);
 }
 
 // Query whether blk.40 MTP KV/h_pending state must be kept warm during prefill/decode.

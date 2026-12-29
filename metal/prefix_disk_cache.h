@@ -53,7 +53,7 @@
 // ============================================================================
 
 #define MALM_DISK_CACHE_MAGIC           0x5846504D4D4C414DULL /* "MALMMPFX" LE */
-#define MALM_DISK_CACHE_VERSION         1u
+#define MALM_DISK_CACHE_VERSION         2u
 #define MALM_DISK_CACHE_PAGE_SIZE       4096u
 #define MALM_DISK_CACHE_ALLOC_ALIGN     16384u
 #define MALM_DISK_CACHE_IO_CHUNK        (4ULL * 1024ULL * 1024ULL) /* 4 MiB */
@@ -74,16 +74,6 @@
 #define MALM_DC_MTP_HPEND_BYTES         (8192ULL * sizeof(float))
 #define MALM_DC_IDX_RAW_SLOT_BYTES      (3ULL * 128ULL * sizeof(float))
 #define MALM_DC_IDX_RAW_TOTAL_BYTES     (11ULL * MALM_DC_IDX_RAW_SLOT_BYTES)
-
-// DSpine2 trunk tap sizes (matching metal/dspine2_driver.h)
-#define MALM_DC_DSP_H_BYTES             (2048ULL * sizeof(float))
-#define MALM_DC_DSP_AUX_BYTES           (5ULL * 2048ULL * sizeof(float))
-#define MALM_DC_DSP_BND_BYTES           (2ULL * 3ULL * 2048ULL * sizeof(float))
-#define MALM_DC_DSP_SEL_POS_BYTES       (5ULL * 2048ULL * sizeof(uint32_t))
-#define MALM_DC_DSP_SEL_LEN_BYTES       (5ULL * sizeof(uint32_t))
-#define MALM_DC_DSP_TOTAL_BYTES         (MALM_DC_DSP_H_BYTES + MALM_DC_DSP_AUX_BYTES + \
-                                         MALM_DC_DSP_BND_BYTES + MALM_DC_DSP_SEL_POS_BYTES + \
-                                         MALM_DC_DSP_SEL_LEN_BYTES)
 
 // DFlash2 sliding KV ring size (matching metal/dflash2_driver.h)
 #define MALM_DC_DF_RING_BYTES           (5ULL * 2048ULL * 2ULL * 128ULL * sizeof(uint16_t))
@@ -118,25 +108,17 @@ typedef struct MalmPrefixSnapshot {
     void     *gdn_cstate;
     void     *ple_hist;
     void     *mtp_h_pending;
-    void     *K_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *V_cache[10];     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *K_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *V_scales[10];    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *mtp_K_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *mtp_V_cache;     // FP16: cap * 1024 B; Q8_0: cap * 512 B
-    void     *mtp_K_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
-    void     *mtp_V_scales;    // Q8_0: cap * 32 B (NULL in FP16 mode)
+    void     *K_cache[10];     // Q8_0: cap * 512 B
+    void     *V_cache[10];     // Q8_0: cap * 512 B
+    void     *K_scales[10];    // Q8_0: cap * 32 B
+    void     *V_scales[10];    // Q8_0: cap * 32 B
+    void     *mtp_K_cache;     // Q8_0: cap * 512 B
+    void     *mtp_V_cache;     // Q8_0: cap * 512 B
+    void     *mtp_K_scales;    // Q8_0: cap * 32 B
+    void     *mtp_V_scales;    // Q8_0: cap * 32 B
     void     *idx_k_raw;       // 11 * 3 * 512 B fixed (trailing unpooled block, max 3 tokens/layer)
     void     *idx_k_pool[11];  // each (cap >> 2) * 256 B (FP16)
-    // Sprint O: DSpine2-b8 trunk tap snapshot (~136 KiB when active, NULL otherwise)
-    uint32_t  dsp_taps_valid;
-    uint32_t  dsp_bnd_valid;
-    void     *dsp_h_prev;
-    void     *dsp_aux_prev;
-    void     *dsp_bnd_x;
-    void     *dsp_sel_pos;
-    void     *dsp_sel_len;
-    // Sprint Q3: DFlash2 sliding KV ring snapshot (10 MiB when active, NULL otherwise)
+    // DFlash2 sliding KV ring snapshot (10 MiB when active, NULL otherwise)
     uint32_t  df_valid;
     uint32_t  df_ring_len;
     void     *df_K_ring;
@@ -149,11 +131,11 @@ typedef struct MalmPrefixSnapshot {
 
 typedef struct MalmDiskCacheCompat {
     uint64_t model_fingerprint; // Hash of weight shard sizes, tensor refs, shard2 offset/size
-    uint32_t kv_q8;             // 0 = FP16 KV, 1 = Q8_0 KV
-    uint32_t gdn_bf16;          // 0 = FP32 GDN S, 1 = BF16 GDN S
+    uint32_t kv_q8;             // Always 1 (Q8_0_v2 KV); non-1 rejected as incompatible
+    uint32_t gdn_bf16;          // Always 1 (BF16 GDN S); non-1 rejected as incompatible
     uint32_t has_indexer;       // 1 if QSA indexer active (has_indexer && ctx_cap > 2051)
     uint32_t has_mtp;           // 1 if blk.40 MTP layer present
-    uint32_t ctx_cap;           // Engine max_ctx (e.g. 4096, 24576, 32768)
+    uint32_t ctx_cap;           // Engine max_ctx (e.g. 4096, 24576, 65536)
     uint32_t n_qsa_layers;      // 0 -> defaults to 10
     uint32_t n_gdn_layers;      // 0 -> defaults to 30
     uint32_t compat_flags;      // Optional extra compatibility flags (default 0)
@@ -170,7 +152,6 @@ typedef struct MalmDiskCacheMatch {
     uint32_t n_tokens;          // Matched prefix length
     uint32_t is_sys_anchor;
     uint32_t mtp_ready;
-    uint32_t dsp_taps_valid;
     uint32_t df_valid;
     int32_t  rope_pos_delta;
     uint64_t img_sig;
@@ -190,15 +171,14 @@ typedef enum {
     MALM_DC_SEC_MTP_H_PENDING = 3u,
     MALM_DC_SEC_K_CACHE_0     = 4u,   // 4..13  (10 QSA layers)
     MALM_DC_SEC_V_CACHE_0     = 14u,  // 14..23 (10 QSA layers)
-    MALM_DC_SEC_K_SCALES_0    = 24u,  // 24..33 (10 QSA layers, kv_q8)
-    MALM_DC_SEC_V_SCALES_0    = 34u,  // 34..43 (10 QSA layers, kv_q8)
+    MALM_DC_SEC_K_SCALES_0    = 24u,  // 24..33 (10 QSA layers, Q8_0_v2)
+    MALM_DC_SEC_V_SCALES_0    = 34u,  // 34..43 (10 QSA layers, Q8_0_v2)
     MALM_DC_SEC_MTP_K_CACHE   = 44u,
     MALM_DC_SEC_MTP_V_CACHE   = 45u,
     MALM_DC_SEC_MTP_K_SCALES  = 46u,
     MALM_DC_SEC_MTP_V_SCALES  = 47u,
     MALM_DC_SEC_IDX_K_RAW     = 48u,
     MALM_DC_SEC_IDX_K_POOL_0  = 49u,  // 49..59 (11 layers)
-    MALM_DC_SEC_DSP_TAPS      = 60u,
     MALM_DC_SEC_DF_K_RING     = 61u,
     MALM_DC_SEC_DF_V_RING     = 62u
 } MalmDiskSectionId;
@@ -234,8 +214,6 @@ typedef struct MalmDiskCacheHeader {
     uint32_t is_sys_anchor;
     int32_t  rope_pos_delta;
     int32_t  engram[2];
-    uint32_t dsp_taps_valid;
-    uint32_t dsp_bnd_valid;
     uint32_t df_valid;
     uint32_t df_ring_len;
     uint32_t n_sections;
@@ -474,11 +452,6 @@ static inline void malm_prefix_snapshot_free(MalmPrefixSnapshot *s) {
     for (uint32_t l = 0; l < 11u; ++l) {
         free(s->idx_k_pool[l]);
     }
-    free(s->dsp_h_prev);
-    free(s->dsp_aux_prev);
-    free(s->dsp_bnd_x);
-    free(s->dsp_sel_pos);
-    free(s->dsp_sel_len);
     free(s->df_K_ring);
     free(s->df_V_ring);
     memset(s, 0, sizeof(*s));
@@ -538,7 +511,7 @@ static inline uint64_t malm_dc_compute_entry_key(
 
 static inline size_t malm_dc_gdn_s_bytes(const MalmDiskCacheCompat *c) {
     return (size_t)c->n_gdn_layers * MALM_DC_GDN_HEADS * MALM_DC_GDN_DIM * MALM_DC_GDN_DIM *
-           (c->gdn_bf16 ? sizeof(uint16_t) : sizeof(float));
+           sizeof(uint16_t);
 }
 
 static inline size_t malm_dc_gdn_cstate_bytes(const MalmDiskCacheCompat *c) {
@@ -546,18 +519,19 @@ static inline size_t malm_dc_gdn_cstate_bytes(const MalmDiskCacheCompat *c) {
 }
 
 static inline size_t malm_dc_kv_tok_bytes(const MalmDiskCacheCompat *c) {
-    return 2ULL * 256ULL * (c->kv_q8 ? sizeof(int8_t) : sizeof(uint16_t));
+    (void)c;
+    return 2ULL * 256ULL * sizeof(int8_t);
 }
 
 static inline size_t malm_dc_sc_tok_bytes(const MalmDiskCacheCompat *c) {
-    return c->kv_q8 ? (2ULL * 8ULL * sizeof(uint16_t)) : 0ULL;
+    (void)c;
+    return 2ULL * 8ULL * sizeof(uint16_t);
 }
 
 static inline size_t malm_prefix_snapshot_bytes_for_cap(
     const MalmDiskCacheCompat *c,
     uint32_t cap,
     uint32_t has_mtp_kv,
-    uint32_t has_dsp,
     uint32_t has_df
 ) {
     size_t tok_bytes = (size_t)cap * sizeof(uint32_t);
@@ -570,10 +544,9 @@ static inline size_t malm_prefix_snapshot_bytes_for_cap(
     size_t n_kv_l    = (size_t)c->n_qsa_layers + (has_mtp_kv ? 1ULL : 0ULL);
     size_t idx_raw   = c->has_indexer ? MALM_DC_IDX_RAW_TOTAL_BYTES : 0ULL;
     size_t idx_pl    = c->has_indexer ? (11ULL * (size_t)(cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
-    size_t dsp_bytes = has_dsp ? MALM_DC_DSP_TOTAL_BYTES : 0ULL;
     size_t df_bytes  = has_df ? (2ULL * MALM_DC_DF_RING_BYTES) : 0ULL;
     return tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
-           2ULL * n_kv_l * (kv_1l + sc_1l) + idx_raw + idx_pl + dsp_bytes + df_bytes;
+           2ULL * n_kv_l * (kv_1l + sc_1l) + idx_raw + idx_pl + df_bytes;
 }
 
 static inline int malm_dc_mkdir_p(const char *path) {
@@ -654,8 +627,8 @@ static inline int malm_dc_compat_matches_header(
     if (h->header_size != (uint32_t)sizeof(MalmDiskCacheHeader)) return 0;
     if (h->model_fingerprint != c->model_fingerprint) return 0;
     if (h->compat_hash != compat_hash) return 0;
-    if (h->kv_q8 != c->kv_q8) return 0;
-    if (h->gdn_bf16 != c->gdn_bf16) return 0;
+    if (h->kv_q8 != 1u || h->kv_q8 != c->kv_q8) return 0;
+    if (h->gdn_bf16 != 1u || h->gdn_bf16 != c->gdn_bf16) return 0;
     if (h->has_indexer != c->has_indexer) return 0;
     if (h->has_mtp != c->has_mtp) return 0;
     if (h->ctx_cap != c->ctx_cap) return 0;
@@ -758,7 +731,6 @@ typedef struct MalmDiskIndexEntry {
     uint32_t  n_tokens;
     uint32_t  is_sys_anchor;
     uint32_t  mtp_ready;
-    uint32_t  dsp_taps_valid;
     uint32_t  df_valid;
     int32_t   rope_pos_delta;
     uint64_t  img_sig;
@@ -844,7 +816,6 @@ static inline int malm_dc_index_upsert_locked(
             e->n_tokens       = h->n_tokens;
             e->is_sys_anchor  = h->is_sys_anchor;
             e->mtp_ready      = h->mtp_ready;
-            e->dsp_taps_valid = h->dsp_taps_valid;
             e->df_valid       = h->df_valid;
             e->rope_pos_delta = h->rope_pos_delta;
             e->img_sig        = h->img_sig;
@@ -879,7 +850,6 @@ static inline int malm_dc_index_upsert_locked(
     e->n_tokens       = h->n_tokens;
     e->is_sys_anchor  = h->is_sys_anchor;
     e->mtp_ready      = h->mtp_ready;
-    e->dsp_taps_valid = h->dsp_taps_valid;
     e->df_valid       = h->df_valid;
     e->rope_pos_delta = h->rope_pos_delta;
     e->img_sig        = h->img_sig;
@@ -1148,7 +1118,6 @@ typedef struct MalmDiskWriteSection {
     uint64_t    disk_size;
     uint64_t    file_offset;
     uint64_t    xxh64;
-    uint32_t    is_packed_dsp;
 } MalmDiskWriteSection;
 
 static inline int malm_dc_write_section_nocache(
@@ -1239,28 +1208,11 @@ static __attribute__((unused)) void *malm_dc_write_worker(void *arg) {
         if (i >= sh->n_secs) break;
 
         MalmDiskWriteSection *ws = &sh->wsecs[i];
-        int rc = MALM_DISK_CACHE_OK;
-        if (ws->is_packed_dsp) {
-            size_t off = 0;
-            memcpy(stage + off, sh->snap->dsp_h_prev,   MALM_DC_DSP_H_BYTES);       off += MALM_DC_DSP_H_BYTES;
-            memcpy(stage + off, sh->snap->dsp_aux_prev, MALM_DC_DSP_AUX_BYTES);     off += MALM_DC_DSP_AUX_BYTES;
-            memcpy(stage + off, sh->snap->dsp_bnd_x,    MALM_DC_DSP_BND_BYTES);     off += MALM_DC_DSP_BND_BYTES;
-            memcpy(stage + off, sh->snap->dsp_sel_pos,  MALM_DC_DSP_SEL_POS_BYTES); off += MALM_DC_DSP_SEL_POS_BYTES;
-            memcpy(stage + off, sh->snap->dsp_sel_len,  MALM_DC_DSP_SEL_LEN_BYTES); off += MALM_DC_DSP_SEL_LEN_BYTES;
-            if (ws->disk_size > off) {
-                memset(stage + off, 0, (size_t)(ws->disk_size - off));
-            }
-            ws->xxh64 = malm_xxh64(stage, (size_t)ws->disk_size, 0x4D414C4D53454331ULL);
-            if (malm_dc_pwrite_all(sh->fd, stage, (size_t)ws->disk_size, ws->file_offset) != 0) {
-                rc = MALM_DISK_CACHE_ERR_IO;
-            }
-        } else {
-            rc = malm_dc_write_section_nocache(
-                sh->fd, stage, MALM_DISK_CACHE_IO_CHUNK,
-                ws->src, ws->raw_size, ws->disk_size,
-                ws->file_offset, &ws->xxh64
-            );
-        }
+        int rc = malm_dc_write_section_nocache(
+            sh->fd, stage, MALM_DISK_CACHE_IO_CHUNK,
+            ws->src, ws->raw_size, ws->disk_size,
+            ws->file_offset, &ws->xxh64
+        );
         if (rc != MALM_DISK_CACHE_OK) {
             __atomic_store_n(&sh->err, rc, __ATOMIC_RELEASE);
             break;
@@ -1275,7 +1227,6 @@ typedef struct MalmDiskReadTask {
     const MalmDiskSectionDesc *desc;
     void                      *dst;
     uint64_t                   dst_cap;
-    uint32_t                   is_packed_dsp;
 } MalmDiskReadTask;
 
 typedef struct MalmDiskReadShared {
@@ -1304,29 +1255,6 @@ static __attribute__((unused)) void *malm_dc_read_worker(void *arg) {
         const MalmDiskSectionDesc *sd = t->desc;
         MalmXXH64State hst;
         malm_xxh64_init(&hst, 0x4D414C4D53454331ULL);
-
-        if (t->is_packed_dsp) {
-            if (sd->disk_size > MALM_DISK_CACHE_IO_CHUNK || sd->raw_size != MALM_DC_DSP_TOTAL_BYTES) {
-                __atomic_store_n(&sh->err, MALM_DISK_CACHE_ERR_CORRUPT, __ATOMIC_RELEASE);
-                break;
-            }
-            if (malm_dc_pread_all(sh->fd, stage, (size_t)sd->disk_size, sd->file_offset) != 0) {
-                __atomic_store_n(&sh->err, MALM_DISK_CACHE_ERR_IO, __ATOMIC_RELEASE);
-                break;
-            }
-            malm_xxh64_update(&hst, stage, (size_t)sd->disk_size);
-            if (malm_xxh64_digest(&hst) != sd->xxh64) {
-                __atomic_store_n(&sh->err, MALM_DISK_CACHE_ERR_CORRUPT, __ATOMIC_RELEASE);
-                break;
-            }
-            size_t off = 0;
-            memcpy(sh->snap->dsp_h_prev,   stage + off, MALM_DC_DSP_H_BYTES);       off += MALM_DC_DSP_H_BYTES;
-            memcpy(sh->snap->dsp_aux_prev, stage + off, MALM_DC_DSP_AUX_BYTES);     off += MALM_DC_DSP_AUX_BYTES;
-            memcpy(sh->snap->dsp_bnd_x,    stage + off, MALM_DC_DSP_BND_BYTES);     off += MALM_DC_DSP_BND_BYTES;
-            memcpy(sh->snap->dsp_sel_pos,  stage + off, MALM_DC_DSP_SEL_POS_BYTES); off += MALM_DC_DSP_SEL_POS_BYTES;
-            memcpy(sh->snap->dsp_sel_len,  stage + off, MALM_DC_DSP_SEL_LEN_BYTES);
-            continue;
-        }
 
         uint8_t *dp = (uint8_t *)t->dst;
         uint64_t pos = 0ULL;
@@ -1401,7 +1329,7 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
     // Build section list
     MalmDiskWriteSection wsecs[MALM_DISK_CACHE_MAX_SECTIONS];
     uint32_t n_secs = 0u;
-    #define ADD_WSEC(id_, ptr_, sz_, dsp_) do { \
+    #define ADD_WSEC(id_, ptr_, sz_) do { \
         if (n_secs >= MALM_DISK_CACHE_MAX_SECTIONS) return MALM_DISK_CACHE_ERR_INVALID; \
         wsecs[n_secs].section_id    = (uint32_t)(id_); \
         wsecs[n_secs].src           = (ptr_); \
@@ -1409,55 +1337,45 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
         wsecs[n_secs].disk_size     = malm_dc_align_up((uint64_t)(sz_), MALM_DISK_CACHE_PAGE_SIZE); \
         wsecs[n_secs].file_offset   = 0ULL; \
         wsecs[n_secs].xxh64         = 0ULL; \
-        wsecs[n_secs].is_packed_dsp = (uint32_t)(dsp_); \
         n_secs++; \
     } while (0)
 
-    ADD_WSEC(MALM_DC_SEC_GDN_S,      snap->gdn_S,      malm_dc_gdn_s_bytes(c),      0u);
-    ADD_WSEC(MALM_DC_SEC_GDN_CSTATE, snap->gdn_cstate, malm_dc_gdn_cstate_bytes(c), 0u);
-    ADD_WSEC(MALM_DC_SEC_PLE_HIST,   snap->ple_hist,   MALM_DC_PLE_HIST_BYTES,      0u);
+    ADD_WSEC(MALM_DC_SEC_GDN_S,      snap->gdn_S,      malm_dc_gdn_s_bytes(c));
+    ADD_WSEC(MALM_DC_SEC_GDN_CSTATE, snap->gdn_cstate, malm_dc_gdn_cstate_bytes(c));
+    ADD_WSEC(MALM_DC_SEC_PLE_HIST,   snap->ple_hist,   MALM_DC_PLE_HIST_BYTES);
     if (snap->mtp_h_pending) {
-        ADD_WSEC(MALM_DC_SEC_MTP_H_PENDING, snap->mtp_h_pending, MALM_DC_MTP_HPEND_BYTES, 0u);
+        ADD_WSEC(MALM_DC_SEC_MTP_H_PENDING, snap->mtp_h_pending, MALM_DC_MTP_HPEND_BYTES);
     }
     for (uint32_t l = 0; l < c->n_qsa_layers; ++l) {
-        ADD_WSEC(MALM_DC_SEC_K_CACHE_0 + l, snap->K_cache[l], kv_1l, 0u);
-        ADD_WSEC(MALM_DC_SEC_V_CACHE_0 + l, snap->V_cache[l], kv_1l, 0u);
-    }
-    if (sc_1l) {
-        for (uint32_t l = 0; l < c->n_qsa_layers; ++l) {
-            ADD_WSEC(MALM_DC_SEC_K_SCALES_0 + l, snap->K_scales[l], sc_1l, 0u);
-            ADD_WSEC(MALM_DC_SEC_V_SCALES_0 + l, snap->V_scales[l], sc_1l, 0u);
-        }
+        ADD_WSEC(MALM_DC_SEC_K_CACHE_0 + l, snap->K_cache[l], kv_1l);
+        ADD_WSEC(MALM_DC_SEC_V_CACHE_0 + l, snap->V_cache[l], kv_1l);
+        ADD_WSEC(MALM_DC_SEC_K_SCALES_0 + l, snap->K_scales[l], sc_1l);
+        ADD_WSEC(MALM_DC_SEC_V_SCALES_0 + l, snap->V_scales[l], sc_1l);
     }
     if (snap->mtp_K_cache && snap->mtp_V_cache) {
-        ADD_WSEC(MALM_DC_SEC_MTP_K_CACHE, snap->mtp_K_cache, kv_1l, 0u);
-        ADD_WSEC(MALM_DC_SEC_MTP_V_CACHE, snap->mtp_V_cache, kv_1l, 0u);
-        if (sc_1l && snap->mtp_K_scales && snap->mtp_V_scales) {
-            ADD_WSEC(MALM_DC_SEC_MTP_K_SCALES, snap->mtp_K_scales, sc_1l, 0u);
-            ADD_WSEC(MALM_DC_SEC_MTP_V_SCALES, snap->mtp_V_scales, sc_1l, 0u);
+        ADD_WSEC(MALM_DC_SEC_MTP_K_CACHE, snap->mtp_K_cache, kv_1l);
+        ADD_WSEC(MALM_DC_SEC_MTP_V_CACHE, snap->mtp_V_cache, kv_1l);
+        if (snap->mtp_K_scales && snap->mtp_V_scales) {
+            ADD_WSEC(MALM_DC_SEC_MTP_K_SCALES, snap->mtp_K_scales, sc_1l);
+            ADD_WSEC(MALM_DC_SEC_MTP_V_SCALES, snap->mtp_V_scales, sc_1l);
         }
     }
     if (c->has_indexer) {
         if (!snap->idx_k_raw) return MALM_DISK_CACHE_ERR_INVALID;
-        ADD_WSEC(MALM_DC_SEC_IDX_K_RAW, snap->idx_k_raw, MALM_DC_IDX_RAW_TOTAL_BYTES, 0u);
+        ADD_WSEC(MALM_DC_SEC_IDX_K_RAW, snap->idx_k_raw, MALM_DC_IDX_RAW_TOTAL_BYTES);
         uint32_t n_pool = len >> 2;
         if (n_pool > 0u) {
             size_t pl_1l = (size_t)n_pool * 128ULL * sizeof(uint16_t);
             for (uint32_t l = 0; l < MALM_DISK_CACHE_IDX_LAYERS; ++l) {
                 if (!snap->idx_k_pool[l]) return MALM_DISK_CACHE_ERR_INVALID;
-                ADD_WSEC(MALM_DC_SEC_IDX_K_POOL_0 + l, snap->idx_k_pool[l], pl_1l, 0u);
+                ADD_WSEC(MALM_DC_SEC_IDX_K_POOL_0 + l, snap->idx_k_pool[l], pl_1l);
             }
         }
     }
-    uint32_t save_dsp = (snap->dsp_taps_valid && snap->dsp_h_prev && snap->dsp_aux_prev &&
-                         snap->dsp_bnd_x && snap->dsp_sel_pos && snap->dsp_sel_len) ? 1u : 0u;
-    if (save_dsp) {
-        ADD_WSEC(MALM_DC_SEC_DSP_TAPS, NULL, MALM_DC_DSP_TOTAL_BYTES, 1u);
-    }
     uint32_t save_df = (snap->df_valid && snap->df_K_ring && snap->df_V_ring) ? 1u : 0u;
     if (save_df) {
-        ADD_WSEC(MALM_DC_SEC_DF_K_RING, snap->df_K_ring, MALM_DC_DF_RING_BYTES, 0u);
-        ADD_WSEC(MALM_DC_SEC_DF_V_RING, snap->df_V_ring, MALM_DC_DF_RING_BYTES, 0u);
+        ADD_WSEC(MALM_DC_SEC_DF_K_RING, snap->df_K_ring, MALM_DC_DF_RING_BYTES);
+        ADD_WSEC(MALM_DC_SEC_DF_V_RING, snap->df_V_ring, MALM_DC_DF_RING_BYTES);
     }
     #undef ADD_WSEC
 
@@ -1584,8 +1502,6 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
     hdr.rope_pos_delta    = snap->rope_pos_delta;
     hdr.engram[0]         = snap->engram[0];
     hdr.engram[1]         = snap->engram[1];
-    hdr.dsp_taps_valid    = save_dsp;
-    hdr.dsp_bnd_valid     = save_dsp ? snap->dsp_bnd_valid : 0u;
     hdr.df_valid          = save_df;
     hdr.df_ring_len       = save_df ? snap->df_ring_len : 0u;
     hdr.n_sections        = n_secs;
@@ -1679,8 +1595,6 @@ static inline int malm_dc_snapshot_clone(
     dst->bytes_used     = src->bytes_used;
     dst->engram[0]      = src->engram[0];
     dst->engram[1]      = src->engram[1];
-    dst->dsp_taps_valid = src->dsp_taps_valid;
-    dst->dsp_bnd_valid  = src->dsp_bnd_valid;
     dst->df_valid       = src->df_valid;
     dst->df_ring_len    = src->df_ring_len;
 
@@ -1728,18 +1642,6 @@ static inline int malm_dc_snapshot_clone(
                 if (!dst->idx_k_pool[l]) goto fail;
             }
         }
-    }
-    if (src->dsp_taps_valid && src->dsp_h_prev && src->dsp_aux_prev &&
-        src->dsp_bnd_x && src->dsp_sel_pos && src->dsp_sel_len) {
-        dst->dsp_h_prev   = malm_dc_clone_buf(src->dsp_h_prev,   MALM_DC_DSP_H_BYTES);
-        dst->dsp_aux_prev = malm_dc_clone_buf(src->dsp_aux_prev, MALM_DC_DSP_AUX_BYTES);
-        dst->dsp_bnd_x    = malm_dc_clone_buf(src->dsp_bnd_x,    MALM_DC_DSP_BND_BYTES);
-        dst->dsp_sel_pos  = malm_dc_clone_buf(src->dsp_sel_pos,  MALM_DC_DSP_SEL_POS_BYTES);
-        dst->dsp_sel_len  = malm_dc_clone_buf(src->dsp_sel_len,  MALM_DC_DSP_SEL_LEN_BYTES);
-        if (!dst->dsp_h_prev || !dst->dsp_aux_prev || !dst->dsp_bnd_x ||
-            !dst->dsp_sel_pos || !dst->dsp_sel_len) goto fail;
-    } else {
-        dst->dsp_taps_valid = 0u;
     }
     if (src->df_valid && src->df_K_ring && src->df_V_ring) {
         dst->df_K_ring = malm_dc_clone_buf(src->df_K_ring, MALM_DC_DF_RING_BYTES);
@@ -1992,7 +1894,6 @@ static inline int malm_disk_cache_find_best_ex(
     uint32_t max_match_len,
     uint64_t img_sig,
     uint32_t require_mtp_ready,
-    uint32_t require_dsp_taps,
     MalmDiskCacheMatch *out_match
 ) {
     if (!cache || !cache->enabled || !tokens || n_tokens == 0u) return 0;
@@ -2006,7 +1907,6 @@ static inline int malm_disk_cache_find_best_ex(
         if (e->n_tokens == 0u || e->n_tokens > cap_len || !e->tokens) continue;
         if (e->img_sig != img_sig) continue;
         if (require_mtp_ready && !e->mtp_ready) continue;
-        if (require_dsp_taps && !e->dsp_taps_valid) continue;
 
         // Fast reject on endpoints before full memcmp
         if (e->tokens[0] != tokens[0] || e->tokens[e->n_tokens - 1u] != tokens[e->n_tokens - 1u]) {
@@ -2032,7 +1932,6 @@ static inline int malm_disk_cache_find_best_ex(
             out_match->n_tokens       = best->n_tokens;
             out_match->is_sys_anchor  = best->is_sys_anchor;
             out_match->mtp_ready      = best->mtp_ready;
-            out_match->dsp_taps_valid = best->dsp_taps_valid;
             out_match->df_valid       = best->df_valid;
             out_match->rope_pos_delta = best->rope_pos_delta;
             out_match->img_sig        = best->img_sig;
@@ -2051,7 +1950,7 @@ static inline int malm_disk_cache_find_best(
     uint32_t n_tokens,
     MalmDiskCacheMatch *out_match
 ) {
-    return malm_disk_cache_find_best_ex(cache, tokens, n_tokens, n_tokens, 0ULL, 0u, 0u, out_match);
+    return malm_disk_cache_find_best_ex(cache, tokens, n_tokens, n_tokens, 0ULL, 0u, out_match);
 }
 
 static inline int malm_dc_load_file(
@@ -2182,7 +2081,6 @@ static inline int malm_dc_load_file(
         void *dst = NULL;
         uint64_t dst_cap = 0ULL;
         uint64_t expect_raw = 0ULL;
-        uint32_t is_dsp = 0u;
 
         uint32_t sid = sd->section_id;
         if (sid >= MALM_DISK_CACHE_MAX_SECTIONS || (seen_mask & (1ULL << sid)) != 0ULL) {
@@ -2253,20 +2151,6 @@ static inline int malm_dc_load_file(
             expect_raw = (uint64_t)pl_raw_1l;
             dst_cap    = malm_dc_align_up((uint64_t)pl_cap_1l, MALM_DISK_CACHE_PAGE_SIZE);
             dst        = out_snap->idx_k_pool[l] = malm_dc_alloc_aligned((size_t)dst_cap);
-        } else if (sid == MALM_DC_SEC_DSP_TAPS) {
-            expect_raw = MALM_DC_DSP_TOTAL_BYTES;
-            is_dsp     = 1u;
-            out_snap->dsp_h_prev   = malloc(MALM_DC_DSP_H_BYTES);
-            out_snap->dsp_aux_prev = malloc(MALM_DC_DSP_AUX_BYTES);
-            out_snap->dsp_bnd_x    = malloc(MALM_DC_DSP_BND_BYTES);
-            out_snap->dsp_sel_pos  = malloc(MALM_DC_DSP_SEL_POS_BYTES);
-            out_snap->dsp_sel_len  = malloc(MALM_DC_DSP_SEL_LEN_BYTES);
-            if (!out_snap->dsp_h_prev || !out_snap->dsp_aux_prev || !out_snap->dsp_bnd_x ||
-                !out_snap->dsp_sel_pos || !out_snap->dsp_sel_len) {
-                alloc_err = MALM_DISK_CACHE_ERR_OOM;
-                break;
-            }
-            dst = out_snap->dsp_h_prev;
         } else if (sid == MALM_DC_SEC_DF_K_RING) {
             expect_raw = MALM_DC_DF_RING_BYTES;
             dst_cap    = malm_dc_align_up(expect_raw, MALM_DISK_CACHE_PAGE_SIZE);
@@ -2292,7 +2176,6 @@ static inline int malm_dc_load_file(
         tasks[n_tasks].desc          = sd;
         tasks[n_tasks].dst           = dst;
         tasks[n_tasks].dst_cap       = dst_cap;
-        tasks[n_tasks].is_packed_dsp = is_dsp;
         n_tasks++;
     }
 
@@ -2370,12 +2253,10 @@ static inline int malm_dc_load_file(
     out_snap->img_sig        = hdr.img_sig;
     out_snap->engram[0]      = hdr.engram[0];
     out_snap->engram[1]      = hdr.engram[1];
-    out_snap->dsp_taps_valid = (hdr.dsp_taps_valid && out_snap->dsp_h_prev) ? 1u : 0u;
-    out_snap->dsp_bnd_valid  = out_snap->dsp_taps_valid ? hdr.dsp_bnd_valid : 0u;
     out_snap->df_valid       = (hdr.df_valid && out_snap->df_K_ring && out_snap->df_V_ring) ? 1u : 0u;
     out_snap->df_ring_len    = out_snap->df_valid ? hdr.df_ring_len : 0u;
     out_snap->bytes_used     = malm_prefix_snapshot_bytes_for_cap(
-        c, cap, has_mtp_kv, out_snap->dsp_taps_valid, out_snap->df_valid
+        c, cap, has_mtp_kv, out_snap->df_valid
     );
 
     uint64_t now_ns = malm_dc_now_realtime_ns();
@@ -2401,7 +2282,6 @@ static inline int malm_disk_cache_find_and_load_ex(
     uint32_t max_match_len,
     uint64_t img_sig,
     uint32_t require_mtp_ready,
-    uint32_t require_dsp_taps,
     MalmPrefixSnapshot *out_snap
 ) {
     if (!cache || !tokens || n_tokens == 0u || !out_snap) return MALM_DISK_CACHE_ERR_INVALID;
@@ -2411,7 +2291,7 @@ static inline int malm_disk_cache_find_and_load_ex(
     MalmDiskCacheMatch m;
     if (!malm_disk_cache_find_best_ex(
             cache, tokens, n_tokens, max_match_len, img_sig,
-            require_mtp_ready, require_dsp_taps, &m)) {
+            require_mtp_ready, &m)) {
         return MALM_DISK_CACHE_ERR_NOT_FOUND;
     }
 
@@ -2432,7 +2312,7 @@ static inline int malm_disk_cache_find_and_load(
     MalmPrefixSnapshot *out_snap
 ) {
     return malm_disk_cache_find_and_load_ex(
-        cache, tokens, n_tokens, n_tokens, 0ULL, 0u, 0u, out_snap
+        cache, tokens, n_tokens, n_tokens, 0ULL, 0u, out_snap
     );
 }
 

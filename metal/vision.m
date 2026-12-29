@@ -682,7 +682,7 @@ int malm_vision_encode_url(
 
         close(mfd);
         double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
-        if (getenv("MALM_VISION_DEBUG") || getenv("MALM_PREFIX_DEBUG")) {
+        if (getenv("MALM_DEBUG") || getenv("MALM_PREFIX_DEBUG")) {
             fprintf(stderr, "[VISION] %ux%u -> grid %ux%u (%u tokens) encoded in %.1f ms (GPU %.1f ms)\n",
                     W, H, pw, ph, n_tokens, ms, gpu_ms_total);
         }

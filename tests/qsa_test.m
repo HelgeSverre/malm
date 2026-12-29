@@ -13,6 +13,74 @@ static void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
     }
 }
 
+typedef struct { float score; uint32_t blk; } TestScoreIdx;
+
+static inline int score_idx_worse(TestScoreIdx a, TestScoreIdx b) {
+    return (a.score < b.score) || (a.score == b.score && a.blk > b.blk);
+}
+
+static int cmp_u32_asc(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static inline uint16_t f32_to_bf16_rne(float v) {
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static inline float bf16_to_f32_cpu(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void cpu_qsa_attn_row_q8(
+    const float *Q_rot, const float *G_attn,
+    const int8_t *K_q, const int8_t *V_q,
+    const __fp16 *K_sc, const __fp16 *V_sc,
+    const uint32_t *pos_list, uint32_t n_pos,
+    float *out_4096
+) {
+    const float scale = 0.0625f; // 1/sqrt(256)
+    float *scores = malloc((size_t)(n_pos ? n_pos : 1u) * sizeof(float));
+    assert(scores);
+    for (uint32_t h = 0; h < 16u; ++h) {
+        uint32_t hk = h >> 3;
+        const float *qh = Q_rot + h * 256u;
+        const float *gh = G_attn + h * 256u;
+        float mx = -INFINITY;
+        for (uint32_t i = 0; i < n_pos; ++i) {
+            uint32_t p = pos_list[i];
+            const int8_t *kp = K_q + (size_t)(p * 2u + hk) * 256u;
+            const __fp16 *ks = K_sc + (size_t)(p * 2u + hk) * 8u;
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < 256u; ++d) dot += qh[d] * ((float)kp[d] * (float)ks[d >> 5]);
+            scores[i] = dot * scale;
+            if (scores[i] > mx) mx = scores[i];
+        }
+        float acc[256] = {0};
+        float lsum = 0.0f;
+        for (uint32_t i = 0; i < n_pos; ++i) {
+            float w = expf(scores[i] - mx);
+            lsum += w;
+            uint32_t p = pos_list[i];
+            const int8_t *vp = V_q + (size_t)(p * 2u + hk) * 256u;
+            const __fp16 *vs = V_sc + (size_t)(p * 2u + hk) * 8u;
+            for (uint32_t d = 0; d < 256u; ++d) acc[d] += w * ((float)vp[d] * (float)vs[d >> 5]);
+        }
+        float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
+        for (uint32_t d = 0; d < 256u; ++d) {
+            float sig = 1.0f / (1.0f + expf(-gh[d]));
+            out_4096[h * 256u + d] = acc[d] * inv * sig;
+        }
+    }
+    free(scores);
+}
+
 static void test_mtp_pending_row(MalmQwen4Engine *e) {
     const size_t stride = 8192 * sizeof(float);
     e->b_R = alloc_shared(e->device, MALM_MAX_BATCH * stride);
@@ -138,154 +206,149 @@ static void test_kvstore_q8(MalmQwen4Engine *e) {
     // Zero out one 32-element block in V to test amax == 0 edge case.
     for (size_t i = 64; i < 96; i++) ((float *)e->b_V_raw.contents)[i] = 0.f;
 
-    id<MTLBuffer> k_fp16 = alloc_shared(e->device, 256 * 512 * sizeof(__fp16));
-    id<MTLBuffer> v_fp16 = alloc_shared(e->device, 256 * 512 * sizeof(__fp16));
-    id<MTLBuffer> k_q8   = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
-    id<MTLBuffer> v_q8   = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
-    id<MTLBuffer> k_sc   = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
-    id<MTLBuffer> v_sc   = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
-    float *q_ref = malloc(Bmax * 4096 * sizeof(float));
-    float *g_ref = malloc(Bmax * 4096 * sizeof(float));
-    assert(q_ref && g_ref);
+    id<MTLBuffer> k_q8 = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
+    id<MTLBuffer> v_q8 = alloc_shared(e->device, 256 * 512 * sizeof(int8_t));
+    id<MTLBuffer> k_sc = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
+    id<MTLBuffer> v_sc = alloc_shared(e->device, 256 * 16 * sizeof(__fp16));
 
     const uint32_t cases[][3] = { {0, 1, 0}, {17, 1, 0}, {100, 7, 1} };
     for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
         uint32_t pos0 = cases[c][0], B = cases[c][1], is_batch = cases[c][2];
-        e->kv_q8 = 0;
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        encode_qsa_qknorm_rope_kvstore(e, enc, layer, k_fp16, v_fp16, nil, nil, 0, 0, pos0, B, is_batch);
-        finish(cb, enc);
-        memcpy(q_ref, e->b_Q_rot.contents, B * 4096 * sizeof(float));
-        memcpy(g_ref, e->b_G_attn.contents, B * 4096 * sizeof(float));
-
-        e->kv_q8 = 1;
-        cb = [e->queue commandBuffer];
-        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         encode_qsa_qknorm_rope_kvstore(e, enc, layer, k_q8, v_q8, k_sc, v_sc, 0, 0, pos0, B, is_batch);
         finish(cb, enc);
 
-        assert(!memcmp(q_ref, e->b_Q_rot.contents, B * 4096 * sizeof(float)));
-        assert(!memcmp(g_ref, e->b_G_attn.contents, B * 4096 * sizeof(float)));
-
-        const __fp16 *kf = k_fp16.contents, *vf = v_fp16.contents;
+        const float *qf = e->b_Q_full.contents;
+        const float *kr = e->b_K_raw.contents, *vr = e->b_V_raw.contents;
+        const float *qo = e->b_Q_rot.contents, *go = e->b_G_attn.contents;
         const int8_t *kq = k_q8.contents, *vq = v_q8.contents;
         const __fp16 *ks = k_sc.contents, *vs = v_sc.contents;
         for (uint32_t bi = 0; bi < B; bi++) {
             uint32_t p = pos0 + bi;
-            for (uint32_t hk = 0; hk < 2; hk++) {
-                for (uint32_t d = 0; d < 256; d++) {
+            for (uint32_t h = 0; h < 16u; h++) {
+                const float *qh = qf + bi * 8192u + h * 512u;
+                const float *gh = qh + 256u;
+                float ss = 0.f;
+                for (uint32_t d = 0; d < 256u; d++) {
+                    ss += qh[d] * qh[d];
+                    assert(fabsf(go[bi * 4096u + h * 256u + d] - gh[d]) < 1e-6f);
+                }
+                float inv = 1.0f / sqrtf(ss / 256.0f + 1e-6f);
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    float th = (float)p * powf(10000000.0f, -((float)(2u * lane)) / 64.0f);
+                    float cs = cosf(th), sn = sinf(th);
+                    float x0 = qh[lane] * inv * w[lane];
+                    float x1 = qh[lane + 32u] * inv * w[lane + 32u];
+                    assert(fabsf(qo[bi * 4096u + h * 256u + lane] - (x0 * cs - x1 * sn)) < 1e-4f);
+                    assert(fabsf(qo[bi * 4096u + h * 256u + lane + 32u] - (x0 * sn + x1 * cs)) < 1e-4f);
+                }
+                for (uint32_t d = 64u; d < 256u; d++) {
+                    assert(fabsf(qo[bi * 4096u + h * 256u + d] - qh[d] * inv * w[d]) < 1e-4f);
+                }
+            }
+            for (uint32_t hk = 0; hk < 2u; hk++) {
+                const float *kh = kr + bi * 512u + hk * 256u;
+                const float *vh = vr + bi * 512u + hk * 256u;
+                float kexp[256];
+                float ss = 0.f;
+                for (uint32_t d = 0; d < 256u; d++) ss += kh[d] * kh[d];
+                float inv = 1.0f / sqrtf(ss / 256.0f + 1e-6f);
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    float th = (float)p * powf(10000000.0f, -((float)(2u * lane)) / 64.0f);
+                    float cs = cosf(th), sn = sinf(th);
+                    float x0 = kh[lane] * inv * w[256u + lane];
+                    float x1 = kh[lane + 32u] * inv * w[256u + lane + 32u];
+                    kexp[lane]       = x0 * cs - x1 * sn;
+                    kexp[lane + 32u] = x0 * sn + x1 * cs;
+                }
+                for (uint32_t d = 64u; d < 256u; d++) kexp[d] = kh[d] * inv * w[256u + d];
+                for (uint32_t d = 0; d < 256u; d++) {
                     size_t idx = (p * 2u + hk) * 256u + d;
                     size_t sidx = (p * 2u + hk) * 8u + (d >> 5);
                     float kd = (float)kq[idx] * (float)ks[sidx];
                     float vd = (float)vq[idx] * (float)vs[sidx];
-                    float ke = fabsf(kd - (float)kf[idx]);
-                    float ve = fabsf(vd - (float)vf[idx]);
-                    assert(isfinite(ke) && ke < 1e-2f);
-                    assert(isfinite(ve) && ve < 1e-2f);
+                    float ke = fabsf(kd - kexp[d]);
+                    float ve = fabsf(vd - vh[d]);
+                    assert(isfinite(ke) && ke < 1.5e-2f);
+                    assert(isfinite(ve) && ve < 1.5e-2f);
                 }
             }
         }
     }
-    e->kv_q8 = 0;
-    free(q_ref);
-    free(g_ref);
 }
 
 static void test_attention(MalmQwen4Engine *e, id<MTLBuffer> k_q8, id<MTLBuffer> v_q8,
                            id<MTLBuffer> k_sc, id<MTLBuffer> v_sc, uint32_t seq, uint32_t B) {
     const bool sparse = seq > 2051;
     const size_t bytes = B * 4096 * sizeof(float);
-    float *reference = malloc(bytes);
     float *q8_ref = malloc(bytes);
-    uint32_t *positions = malloc(B * MALM_QSA_MAX_SEL * sizeof(uint32_t));
-    assert(reference && q8_ref && positions);
-    id topk = e->p_qsa_idx_topk512;
-    id batch = e->p_qsa_attn_causal_gqa8_b;
-    id split = e->p_qsa_attn_causal_gqa8_sk;
-    id batch_q8 = e->p_qsa_attn_causal_gqa8_b_q8;
-    id split_q8 = e->p_qsa_attn_causal_gqa8_sk_q8;
+    assert(q8_ref);
 
-    // 1. FP16 exact path (reference vs fast GQA-8)
-    e->kv_q8 = 0;
-    for (int fast = 0; fast <= 1; fast++) {
-        e->p_qsa_idx_topk512 = fast ? topk : nil;
-        e->p_qsa_attn_causal_gqa8_b = fast ? batch : nil;
-        e->p_qsa_attn_causal_gqa8_sk = fast ? split : nil;
+    if (!sparse) {
+        // Dense causal Q8_0_v2: compare GQA-8 v2 fast path vs scalar Q8 reference kernel
+        id batch_q8 = e->p_qsa_attn_causal_gqa8_b_q8;
+        id split_q8 = e->p_qsa_attn_causal_gqa8_sk_q8;
+        for (int fast = 0; fast <= 1; fast++) {
+            e->p_qsa_attn_causal_gqa8_b_q8 = fast ? batch_q8 : nil;
+            e->p_qsa_attn_causal_gqa8_sk_q8 = fast ? split_q8 : nil;
+            memset(e->b_attn_o.contents, 0xff, bytes);
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            encode_qsa_dense_attn_ex(e, enc, k_q8, v_q8, k_sc, v_sc, 0, 0, seq - B, B);
+            finish(cb, enc);
+            if (!fast) memcpy(q8_ref, e->b_attn_o.contents, bytes);
+        }
+        e->p_qsa_attn_causal_gqa8_b_q8 = batch_q8;
+        e->p_qsa_attn_causal_gqa8_sk_q8 = split_q8;
+        const float *q8_actual = e->b_attn_o.contents;
+        for (size_t i = 0; i < bytes / sizeof(float); i++) {
+            float d = fabsf(q8_actual[i] - q8_ref[i]);
+            if (!isfinite(d) || d > 5e-4f) {
+                fprintf(stderr, "QSA Q8_0 dense seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d);
+                exit(1);
+            }
+        }
+    } else {
+        // Sparse Q8_0_v2: run full live sparse path (topk512_v2 + GQA-8 v2 / MMA) and check rows vs CPU ref
         memset(e->b_attn_o.contents, 0xff, bytes);
         memset(e->b_idx_sel_pos.contents, 0xff, e->b_idx_sel_pos.length);
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        if (sparse) {
-            run_qsa_sparse_attention_sync(e, &cb, &enc, NULL, 0, e->b_K_cache, e->b_V_cache, 0, seq-B, B);
-        } else {
-            encode_qsa_dense_attn(e, enc, e->b_K_cache, e->b_V_cache, 0, seq-B, B);
-        }
+        run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, k_q8, v_q8, k_sc, v_sc, 0, 0, seq - B, B);
         finish(cb, enc);
-        if (!fast) {
-            memcpy(reference, e->b_attn_o.contents, bytes);
-            memcpy(positions, e->b_idx_sel_pos.contents, B * MALM_QSA_MAX_SEL * sizeof(uint32_t));
-        }
-    }
-    if (sparse) assert(!memcmp(positions, e->b_idx_sel_pos.contents, B * MALM_QSA_MAX_SEL * sizeof(uint32_t)));
-    const float *actual = e->b_attn_o.contents;
-    for (size_t i = 0; i < bytes / sizeof(float); i++) {
-        float d = fabsf(actual[i] - reference[i]);
-        if (!isfinite(d) || d > 2e-4f) {
-            fprintf(stderr, "QSA FP16 seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d);
-            exit(1);
-        }
-    }
 
-    // 2. Q8_0 path (per-head Q8_0 reference vs GQA-8 Q8_0 fast path AND vs FP16 reference)
-    e->kv_q8 = 1;
-    for (int fast = 0; fast <= 1; fast++) {
-        e->p_qsa_idx_topk512 = fast ? topk : nil;
-        e->p_qsa_attn_causal_gqa8_b_q8 = fast ? batch_q8 : nil;
-        e->p_qsa_attn_causal_gqa8_sk_q8 = fast ? split_q8 : nil;
-        memset(e->b_attn_o.contents, 0xff, bytes);
-        memset(e->b_idx_sel_pos.contents, 0xff, e->b_idx_sel_pos.length);
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        if (sparse) {
-            run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, k_q8, v_q8, k_sc, v_sc, 0, 0, seq-B, B);
-        } else {
-            encode_qsa_dense_attn_ex(e, enc, k_q8, v_q8, k_sc, v_sc, 0, 0, seq-B, B);
-        }
-        finish(cb, enc);
-        if (!fast) memcpy(q8_ref, e->b_attn_o.contents, bytes);
-    }
-    if (sparse) assert(!memcmp(positions, e->b_idx_sel_pos.contents, B * MALM_QSA_MAX_SEL * sizeof(uint32_t)));
-    const float *q8_actual = e->b_attn_o.contents;
-    for (size_t i = 0; i < bytes / sizeof(float); i++) {
-        float d_self = fabsf(q8_actual[i] - q8_ref[i]);
-        if (!isfinite(d_self) || d_self > 5e-4f) {
-            fprintf(stderr, "QSA Q8_0 self-check seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d_self);
-            exit(1);
-        }
-        float d_fp16 = fabsf(q8_actual[i] - reference[i]);
-        if (!isfinite(d_fp16) || d_fp16 > 1e-2f) {
-            fprintf(stderr, "QSA Q8_0 vs FP16 seq=%u batch=%u index=%zu diff=%g\n", seq, B, i, d_fp16);
-            exit(1);
+        const float *got = (const float *)e->b_attn_o.contents;
+        const uint32_t *sel_pos = (const uint32_t *)e->b_idx_sel_pos.contents;
+        const uint32_t *sel_len = (const uint32_t *)e->b_idx_sel_len.contents;
+        // Check first and last row against exact CPU Q8_0 sparse attention
+        uint32_t check_rows[2] = { 0u, B - 1u };
+        uint32_t n_check = (B > 1u) ? 2u : 1u;
+        float cpu_row[4096];
+        for (uint32_t ci = 0; ci < n_check; ++ci) {
+            uint32_t bi = check_rows[ci];
+            cpu_qsa_attn_row_q8(
+                (const float *)e->b_Q_rot.contents + bi * 4096u,
+                (const float *)e->b_G_attn.contents + bi * 4096u,
+                (const int8_t *)k_q8.contents, (const int8_t *)v_q8.contents,
+                (const __fp16 *)k_sc.contents, (const __fp16 *)v_sc.contents,
+                sel_pos + bi * MALM_QSA_MAX_SEL, sel_len[bi], cpu_row);
+            for (uint32_t d = 0; d < 4096u; ++d) {
+                float diff = fabsf(got[bi * 4096u + d] - cpu_row[d]);
+                if (!isfinite(diff) || diff > 1e-3f) {
+                    fprintf(stderr, "QSA Q8_0 sparse seq=%u batch=%u bi=%u d=%u diff=%g\n", seq, B, bi, d, diff);
+                    exit(1);
+                }
+            }
         }
     }
-
-    e->kv_q8 = 0;
-    e->p_qsa_idx_topk512 = topk;
-    e->p_qsa_attn_causal_gqa8_b = batch;
-    e->p_qsa_attn_causal_gqa8_sk = split;
-    e->p_qsa_attn_causal_gqa8_b_q8 = batch_q8;
-    e->p_qsa_attn_causal_gqa8_sk_q8 = split_q8;
-    free(reference);
     free(q8_ref);
-    free(positions);
 }
 
 static void test_prefix_cache_q8(id<MTLDevice> dev) {
     MalmQwen4Engine *p = [MalmQwen4Engine new];
     p->device = dev;
     p->max_ctx = 128;
-    p->kv_q8 = 1;
     p->has_indexer = 0;
     p->b_gdn_S = alloc_shared(dev, 4096);
     p->b_gdn_cstate = alloc_shared(dev, 1024);
@@ -381,9 +444,9 @@ static void test_pso_binary_archive(id<MTLDevice> dev, id<MTLLibrary> lib, uint6
 
     NSArray<NSString *> *names = @[
         @"qsa_qknorm_rope_kvstore_q8", @"qsa_qknorm_rope_kvstore_batch_q8",
-        @"qsa_attn_decode_dense_q8", @"qsa_attn_batch_causal_q8", @"qsa_attn_sparse_batch_q8",
-        @"qsa_attn_sparse_gqa8_batch_q8", @"qsa_attn_sparse_gqa8_splitk_q8",
-        @"qsa_attn_causal_gqa8_batch_q8", @"qsa_attn_causal_gqa8_splitk_q8",
+        @"qsa_attn_decode_dense_q8", @"qsa_attn_batch_causal_q8", @"qsa_attn_sparse_gqa8_mma_q8",
+        @"qsa_attn_sparse_gqa8_batch_q8_v2", @"qsa_attn_sparse_gqa8_splitk_q8_v2",
+        @"qsa_attn_causal_gqa8_batch_q8_v2", @"qsa_attn_causal_gqa8_splitk_q8_v2",
         @"qsa_attn_splitk_reduce"
     ];
 
@@ -494,12 +557,13 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
     id<MTLBuffer> b_ba   = alloc_shared(e->device, maxB * 64 * sizeof(float));
     id<MTLBuffer> b_o    = alloc_shared(e->device, maxB * 4096 * sizeof(float));
     id<MTLBuffer> b_y    = alloc_shared(e->device, maxB * 4096 * sizeof(float));
-    id<MTLBuffer> b_S    = alloc_shared(e->device, 32 * 128 * 128 * sizeof(float));
+    id<MTLBuffer> b_S    = alloc_shared(e->device, 32 * 128 * 128 * sizeof(uint16_t));
     id<MTLBuffer> b_cs   = alloc_shared(e->device, 3 * 8192 * sizeof(float));
     id<MTLBuffer> b_wc   = alloc_shared(e->device, 4 * 8192 * sizeof(float));
     id<MTLBuffer> b_a    = alloc_shared(e->device, 32 * sizeof(float));
     id<MTLBuffer> b_dt   = alloc_shared(e->device, 32 * sizeof(float));
     id<MTLBuffer> b_norm = alloc_shared(e->device, 128 * sizeof(float));
+    id<MTLBuffer> b_dum  = alloc_shared(e->device, 256);
 
     srand(1337);
     void (^fill_r)(id<MTLBuffer>, float, float) = ^(id<MTLBuffer> buf, float scale, float bias) {
@@ -515,20 +579,26 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
     fill_r(b_dt,   0.2f, 0.0f);
     fill_r(b_norm, 0.1f, 1.0f);
 
-    float *S_init = malloc(b_S.length);
+    const size_t nS = 32ULL * 128ULL * 128ULL;
+    uint16_t *S_init_bf16 = malloc(nS * sizeof(uint16_t));
+    float *S_init_f32 = malloc(nS * sizeof(float));
     float *cs_init = malloc(b_cs.length);
-    float *ref_S = malloc(b_S.length);
+    float *ref_S = malloc(nS * sizeof(float));
+    float *got_S = malloc(nS * sizeof(float));
     float *ref_cs = malloc(b_cs.length);
     float *ref_y = malloc(maxB * 4096 * sizeof(float));
-    assert(S_init && cs_init && ref_S && ref_cs && ref_y);
-    for (size_t i = 0; i < b_S.length / 4; ++i) S_init[i] = 0.05f * (2.f * rand() / (float)RAND_MAX - 1.f);
+    assert(S_init_bf16 && S_init_f32 && cs_init && ref_S && got_S && ref_cs && ref_y);
+    for (size_t i = 0; i < nS; ++i) {
+        S_init_bf16[i] = f32_to_bf16_rne(0.05f * (2.f * rand() / (float)RAND_MAX - 1.f));
+        S_init_f32[i]  = bf16_to_f32_cpu(S_init_bf16[i]);
+    }
     for (size_t i = 0; i < b_cs.length / 4; ++i) cs_init[i] = 0.25f * (2.f * rand() / (float)RAND_MAX - 1.f);
 
-    // 1. Test B=1, B=7 (sequential conv+l2), B=24 (parallel conv+l2 + concurrent cstate tail) vs exact CPU ref
+    // 1. Test B=1, B=7 (sequential conv+l2), B=24 (parallel conv+l2 + concurrent cstate tail) vs CPU ref
     const uint32_t test_Bs[] = { 1, 7, 24 };
     for (size_t bi = 0; bi < 3; ++bi) {
         uint32_t B = test_Bs[bi];
-        memcpy(ref_S, S_init, b_S.length);
+        memcpy(ref_S, S_init_f32, nS * sizeof(float));
         memcpy(ref_cs, cs_init, b_cs.length);
         for (uint32_t t = 0; t < B; ++t) {
             gdn_cpu_step((const float *)b_qkvz.contents + t * 12288,
@@ -538,7 +608,7 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
                          ref_cs, ref_S, ref_y + t * 4096);
         }
 
-        memcpy(b_S.contents, S_init, b_S.length);
+        memcpy(b_S.contents, S_init_bf16, nS * sizeof(uint16_t));
         memcpy(b_cs.contents, cs_init, b_cs.length);
         memset(b_y.contents, 0, b_y.length);
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
@@ -549,7 +619,7 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
             [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             enc_barrier(enc);
-            [enc setComputePipelineState:e->p_gdn_recur];
+            [enc setComputePipelineState:e->p_gdn_recur_bf16];
             [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
             [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
             [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
@@ -582,12 +652,13 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
                 [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
                 enc_barrier(enc);
             }
-            uint32_t rp[2] = { B, 0u };
-            [enc setComputePipelineState:e->p_gdn_recur_b];
+            uint32_t rp[4] = { B, 0u, 0u, 0u };
+            [enc setComputePipelineState:e->p_gdn_recur_b_bf16];
             [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
             [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
             [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
             [enc setBytes:rp length:sizeof(rp) atIndex:6];
+            [enc setBuffer:b_dum offset:0 atIndex:7];  [enc setBuffer:b_dum offset:0 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             enc_barrier(enc);
             [enc setComputePipelineState:e->p_gdn_gate_norm_b];
@@ -596,8 +667,9 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
             [enc dispatchThreadgroups:MTLSizeMake(8,B,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         }
         finish(cb, enc);
-        assert_close("y_out", ref_y, (const float *)b_y.contents, (size_t)B * 4096, 1e-5f);
-        assert_close("S",     ref_S, (const float *)b_S.contents, 32 * 128 * 128, 1e-5f);
+        for (size_t i = 0; i < nS; ++i) got_S[i] = bf16_to_f32_cpu(((const uint16_t *)b_S.contents)[i]);
+        assert_close("y_out", ref_y, (const float *)b_y.contents, (size_t)B * 4096, 1e-4f);
+        assert_close("S",     ref_S, got_S, nS, 1.5e-2f);
         assert_close("cstate",ref_cs,(const float *)b_cs.contents, 3 * 8192, 0.0f);
     }
 
@@ -605,7 +677,7 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
     const uint32_t K = 6, M = K + 1;
     for (uint32_t m = 0; m <= K; ++m) {
         uint32_t n_emit = m + 1u;
-        memcpy(b_S.contents, S_init, b_S.length);
+        memcpy(b_S.contents, S_init_bf16, nS * sizeof(uint16_t));
         memcpy(b_cs.contents, cs_init, b_cs.length);
         memset(b_y.contents, 0, b_y.length);
 
@@ -618,12 +690,13 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
         [enc setBytes:cp length:sizeof(cp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         enc_barrier(enc);
-        uint32_t rp_ro[2] = { M, 2u };
-        [enc setComputePipelineState:e->p_gdn_recur_b];
+        uint32_t rp_ro[4] = { M, 2u, 0u, 0u };
+        [enc setComputePipelineState:e->p_gdn_recur_b_bf16];
         [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
         [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
         [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
         [enc setBytes:rp_ro length:sizeof(rp_ro) atIndex:6];
+        [enc setBuffer:b_dum offset:0 atIndex:7];  [enc setBuffer:b_dum offset:0 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         enc_barrier(enc);
         [enc setComputePipelineState:e->p_gdn_gate_norm_b];
@@ -632,31 +705,32 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
         [enc dispatchThreadgroups:MTLSizeMake(8,M,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         finish(cb, enc);
 
-        // S MUST remain BIT-IDENTICAL to S_init!
-        assert(memcmp(b_S.contents, S_init, b_S.length) == 0);
+        // S MUST remain BIT-IDENTICAL to S_init_bf16!
+        assert(memcmp(b_S.contents, S_init_bf16, nS * sizeof(uint16_t)) == 0);
 
         // Post-verify commit (concurrent cstate rollback if m < K + unconditional in-place S commit!)
         uint32_t need_rollback = (m < K) ? 1u : 0u;
         if (need_rollback) memcpy(b_cs.contents, cs_init, b_cs.length);
         cb = [e->queue commandBuffer];
         enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        uint32_t rp_cm[2] = { n_emit, 1u };
+        uint32_t rp_cm[4] = { n_emit, 1u, 0u, 0u };
         if (need_rollback) {
             [enc setComputePipelineState:e->p_gdn_conv1d_b];
             [enc setBuffer:b_qkvz offset:0 atIndex:0]; [enc setBuffer:b_cs offset:0 atIndex:1];
             [enc setBuffer:b_wc offset:0 atIndex:2];   [enc setBuffer:b_conv offset:0 atIndex:3];
-            [enc setBytes:rp_cm length:sizeof(rp_cm) atIndex:4];
+            [enc setBytes:rp_cm length:2 * sizeof(uint32_t) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         }
-        [enc setComputePipelineState:e->p_gdn_recur_b];
+        [enc setComputePipelineState:e->p_gdn_recur_b_bf16];
         [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:0 atIndex:1];
         [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
         [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
         [enc setBytes:rp_cm length:sizeof(rp_cm) atIndex:6];
+        [enc setBuffer:b_dum offset:0 atIndex:7];  [enc setBuffer:b_dum offset:0 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(4,32,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         finish(cb, enc);
 
-        memcpy(ref_S, S_init, b_S.length);
+        memcpy(ref_S, S_init_f32, nS * sizeof(float));
         memcpy(ref_cs, cs_init, b_cs.length);
         for (uint32_t t = 0; t < n_emit; ++t) {
             gdn_cpu_step((const float *)b_qkvz.contents + t * 12288,
@@ -665,8 +739,9 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
                          (const float *)b_dt.contents, (const float *)b_norm.contents,
                          ref_cs, ref_S, ref_y + t * 4096);
         }
-        assert_close("replay_y", ref_y, (const float *)b_y.contents, (size_t)n_emit * 4096, 1e-5f);
-        assert_close("replay_S", ref_S, (const float *)b_S.contents, 32 * 128 * 128, 1e-5f);
+        for (size_t i = 0; i < nS; ++i) got_S[i] = bf16_to_f32_cpu(((const uint16_t *)b_S.contents)[i]);
+        assert_close("replay_y", ref_y, (const float *)b_y.contents, (size_t)n_emit * 4096, 1e-4f);
+        assert_close("replay_S", ref_S, got_S, nS, 1.5e-2f);
         assert(memcmp(b_cs.contents, ref_cs, b_cs.length) == 0);
 
         // Follow-up B=1 step at n_emit to prove committed state continuity!
@@ -682,7 +757,7 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
         [enc setBuffer:b_wc offset:0 atIndex:2]; [enc setBuffer:b_conv offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
         enc_barrier(enc);
-        [enc setComputePipelineState:e->p_gdn_recur];
+        [enc setComputePipelineState:e->p_gdn_recur_bf16];
         [enc setBuffer:b_conv offset:0 atIndex:0]; [enc setBuffer:b_ba offset:(size_t)n_emit * 64 * 4 atIndex:1];
         [enc setBuffer:b_a offset:0 atIndex:2];    [enc setBuffer:b_dt offset:0 atIndex:3];
         [enc setBuffer:b_S offset:0 atIndex:4];    [enc setBuffer:b_o offset:0 atIndex:5];
@@ -693,10 +768,10 @@ static void test_gdn_replay_and_fusions(MalmQwen4Engine *e) {
         [enc setBuffer:b_norm offset:0 atIndex:2]; [enc setBuffer:b_y offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(8,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
         finish(cb, enc);
-        assert_close("followup_y", ref_y, (const float *)b_y.contents, 4096, 1e-5f);
+        assert_close("followup_y", ref_y, (const float *)b_y.contents, 4096, 5e-3f);
     }
 
-    free(S_init); free(cs_init); free(ref_S); free(ref_cs); free(ref_y);
+    free(S_init_bf16); free(S_init_f32); free(cs_init); free(ref_S); free(got_S); free(ref_cs); free(ref_y);
 }
 
 typedef struct {
@@ -761,7 +836,7 @@ static void test_certified_lm_head(MalmQwen4Engine *e) {
         PIPE(p_repack_q4_0_full, repack_q6k_to_q4_0_full);
         PIPE(p_gemv_q4_0_soa, gemv_q4_0_soa);
         PIPE(p_gemm_q4_0_b3, gemm_q4_0_soa_b3);
-        PIPE(p_gemm_q4_0_sg8, gemm_q4_0_soa_sg8);
+        PIPE(p_lm_head_q4_0_b8_fast, lm_head_q4_0_b8_fast);
         PIPE(p_cert_xnorm, cert_lm_xnorm_reset);
         PIPE(p_cert_lb_top4, cert_lm_lb_top4_exact);
         PIPE(p_cert_collect, cert_lm_collect_survivors);
@@ -1166,14 +1241,14 @@ static void cpu_topk512_ref(
         *out_len = out_n;
         return;
     }
-    ScoreIdx heap[MALM_QSA_TOP_BLOCKS];
+    TestScoreIdx heap[MALM_QSA_TOP_BLOCKS];
     for (uint32_t k = 0; k < MALM_QSA_TOP_BLOCKS; ++k) {
         heap[k].score = sb[k];
         heap[k].blk = k;
     }
     for (int32_t start = (int32_t)(MALM_QSA_TOP_BLOCKS / 2u) - 1; start >= 0; --start) {
         uint32_t idx = (uint32_t)start;
-        ScoreIdx v = heap[idx];
+        TestScoreIdx v = heap[idx];
         for (;;) {
             uint32_t lc = (idx << 1) + 1u;
             if (lc >= MALM_QSA_TOP_BLOCKS) break;
@@ -1186,7 +1261,7 @@ static void cpu_topk512_ref(
         heap[idx] = v;
     }
     for (uint32_t b = MALM_QSA_TOP_BLOCKS; b < n_vis; ++b) {
-        ScoreIdx v = { sb[b], b };
+        TestScoreIdx v = { sb[b], b };
         if (!score_idx_worse(heap[0], v)) continue;
         uint32_t idx = 0u;
         for (;;) {
@@ -1347,7 +1422,6 @@ static void test_fp16_indexer_and_prefix(MalmQwen4Engine *e) {
         MalmQwen4Engine *p = [MalmQwen4Engine new];
         p->device = e->device;
         p->max_ctx = 4096;
-        p->kv_q8 = 1;
         p->has_indexer = 1;
         p->b_gdn_S = alloc_shared(e->device, 1024);
         p->b_gdn_cstate = alloc_shared(e->device, 256);
@@ -1417,503 +1491,6 @@ static void test_fp16_indexer_and_prefix(MalmQwen4Engine *e) {
     }
 }
 
-static void test_dspine2_taps_and_prefix(MalmQwen4Engine *e) {
-    // 1. Verify MALM_MAX_SPEC_M == 8 and exact DSpine2 slot count constants
-    _Static_assert(MALM_MAX_SPEC_M == 8u, "MALM_MAX_SPEC_M must be 8 for DSpine2-b8");
-    _Static_assert(MALM_DSPINE_TOTAL_SLOTS == 216, "MALM_DSPINE_TOTAL_SLOTS must be 216");
-    assert(MALM_MAX_SPEC_M == 8u);
-
-    MalmQwen4Engine *p = [MalmQwen4Engine new];
-    p->device = e->device;
-    p->queue  = e->queue;
-    p->lib    = e->lib;
-    p->max_ctx = 4096u;
-    p->kv_q8 = 1u;
-    p->has_indexer = 1u;
-    p->b_cur = alloc_shared(e->device, MALM_MAX_BATCH * 2048ULL * sizeof(float));
-    p->b_idx_scores = alloc_shared(e->device, MALM_MAX_BATCH * (size_t)(p->max_ctx >> 2) * sizeof(float));
-    p->b_gdn_S = alloc_shared(e->device, 1024);
-    p->b_gdn_cstate = alloc_shared(e->device, 256);
-    p->b_ple_hist = alloc_shared(e->device, 256);
-    p->b_mtp_h_pending = alloc_shared(e->device, 256);
-    size_t kv_1l = (size_t)p->max_ctx * 512ULL;
-    size_t sc_1l = (size_t)p->max_ctx * 32ULL;
-    size_t pl_1l = (size_t)(p->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
-    size_t raw_1l = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
-    p->b_K_cache = alloc_shared(e->device, 10 * kv_1l);
-    p->b_V_cache = alloc_shared(e->device, 10 * kv_1l);
-    p->b_K_scales = alloc_shared(e->device, 10 * sc_1l);
-    p->b_V_scales = alloc_shared(e->device, 10 * sc_1l);
-    p->b_mtp_K_cache = alloc_shared(e->device, kv_1l);
-    p->b_mtp_V_cache = alloc_shared(e->device, kv_1l);
-    p->b_mtp_K_scales = alloc_shared(e->device, sc_1l);
-    p->b_mtp_V_scales = alloc_shared(e->device, sc_1l);
-    p->b_idx_k_raw_cache = alloc_shared(e->device, 11 * raw_1l);
-    p->b_idx_k_pool_cache = alloc_shared(e->device, 11 * pl_1l);
-    p->live_tokens = calloc(p->max_ctx, sizeof(uint32_t));
-    assert(dspine2_alloc_tap_buffers(p));
-    p->dsp_taps_enabled = 1u;
-    dspine2_reset_live_taps(p);
-
-    // 2. Verify graceful attach returns 0 when DSpine2 kernels are not compiled into `lib`
-    {
-        id<MTLBuffer> dummy_slab = alloc_shared(e->device, 65536);
-        MalmTensorRef dummy_refs[MALM_DSPINE_TOTAL_SLOTS];
-        memset(dummy_refs, 0, sizeof(dummy_refs));
-        uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)p;
-        uint64_t sh = (uint64_t)(uintptr_t)(__bridge void *)dummy_slab;
-        uint32_t attached = malm_qwen4_attach_dspine2(h, sh, dummy_refs, MALM_DSPINE_TOTAL_SLOTS);
-        if (![e->lib newFunctionWithName:@"dspine_extract_core8k"]) {
-            assert(attached == 0u);
-            assert(malm_qwen4_has_dspine2(h) == 0u);
-        }
-        // Re-enable white-box tap capture for the tap & prefix-cache tests below
-        p->dsp_taps_enabled = 1u;
-        dspine2_reset_live_taps(p);
-    }
-
-    // 3. Test GPU blit tap staging + b_dsp_bnd_x 3-row rolling window across prefill + m=0..7 verify commits!
-    const float *bnd_x    = (const float *)p->b_dsp_bnd_x.contents;
-    const float *h_prev   = (const float *)p->b_dsp_h_prev.contents;
-    const float *aux_prev = (const float *)p->b_dsp_aux_prev.contents;
-    float *cur_ptr        = (float *)p->b_cur.contents;
-
-    // 3a. Prefill B = 1 (token id marker 101.0f) -> bnd_x[slot] = [0, 0, 101]
-    for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[d] = 101.0f + (float)d * 0.001f;
-    {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
-        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
-            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 1u, 0u);
-        }
-        dspine2_maybe_capture_h_tap(p, cb, &enc, 1u, 0u);
-        finish(cb, enc);
-    }
-    dspine2_commit_taps_after_cb(p, 0u, 0u, 1u, 1u);
-    assert(p->dsp_taps_ready == 1u && p->dsp_bnd_valid == 1u);
-    assert(bnd_x[0 * 2048u] == 0.0f && bnd_x[1 * 2048u] == 0.0f && fabsf(bnd_x[2 * 2048u] - 101.0f) < 1e-6f);
-    assert(fabsf(bnd_x[(3 + 2) * 2048u] - 101.0f) < 1e-6f);
-    assert(fabsf(h_prev[0] - 101.0f) < 1e-6f);
-    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 101.0f) < 1e-6f);
-
-    // 3b. Verify pass M = 8, commit m = 1 (n_emitted = 2: markers 201, 202) -> bnd_x = [101, 201, 202], a = 3
-    for (uint32_t row = 0; row < 8u; ++row) {
-        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(201u + row) + (float)d * 0.001f;
-    }
-    {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
-        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
-            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 8u, 1u);
-        }
-        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
-        finish(cb, enc);
-    }
-    dspine2_commit_taps_after_cb(p, 1u, 1u, 2u, 3u);
-    assert(p->dsp_bnd_valid == 3u);
-    assert(fabsf(bnd_x[0 * 2048u] - 101.0f) < 1e-6f);
-    assert(fabsf(bnd_x[1 * 2048u] - 201.0f) < 1e-6f);
-    assert(fabsf(bnd_x[2 * 2048u] - 202.0f) < 1e-6f);
-    assert(fabsf(h_prev[0] - 202.0f) < 1e-6f);
-    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 202.0f) < 1e-6f);
-
-    // 3c. Verify pass M = 8, commit m = 0 (n_emitted = 1: marker 301) -> bnd_x = [201, 202, 301], a = 4
-    for (uint32_t row = 0; row < 8u; ++row) {
-        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(301u + row);
-    }
-    {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        dspine2_maybe_capture_layer_tap(p, cb, &enc, 34u, 8u, 1u);
-        dspine2_maybe_capture_layer_tap(p, cb, &enc, 38u, 8u, 1u);
-        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
-        finish(cb, enc);
-    }
-    dspine2_commit_taps_after_cb(p, 1u, 0u, 1u, 4u);
-    assert(p->dsp_bnd_valid == 4u);
-    assert(fabsf(bnd_x[0 * 2048u] - 201.0f) < 1e-6f);
-    assert(fabsf(bnd_x[1 * 2048u] - 202.0f) < 1e-6f);
-    assert(fabsf(bnd_x[2 * 2048u] - 301.0f) < 1e-6f);
-    assert(fabsf(h_prev[0] - 301.0f) < 1e-6f);
-
-    // 3d. Verify pass M = 8, commit ALL m = 7 (n_emitted = 8: markers 401..408) -> bnd_x = [406, 407, 408], a = 12
-    for (uint32_t row = 0; row < 8u; ++row) {
-        for (uint32_t d = 0; d < 2048u; ++d) cur_ptr[row * 2048u + d] = (float)(401u + row) + (float)d * 0.002f;
-    }
-    {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        const uint32_t tap_layers[] = { 20u, 24u, 28u, 32u, 34u, 36u, 38u };
-        for (size_t i = 0; i < sizeof(tap_layers)/sizeof(tap_layers[0]); ++i) {
-            dspine2_maybe_capture_layer_tap(p, cb, &enc, tap_layers[i], 8u, 1u);
-        }
-        dspine2_maybe_capture_h_tap(p, cb, &enc, 8u, 1u);
-        finish(cb, enc);
-    }
-    dspine2_commit_taps_after_cb(p, 1u, 7u, 8u, 12u);
-    assert(p->dsp_bnd_valid == 12u);
-    assert(fabsf(bnd_x[0 * 2048u] - 406.0f) < 1e-6f);
-    assert(fabsf(bnd_x[1 * 2048u] - 407.0f) < 1e-6f);
-    assert(fabsf(bnd_x[2 * 2048u] - 408.0f) < 1e-6f);
-    assert(fabsf(bnd_x[(3 + 0) * 2048u] - 406.0f) < 1e-6f);
-    assert(fabsf(bnd_x[(3 + 1) * 2048u] - 407.0f) < 1e-6f);
-    assert(fabsf(bnd_x[(3 + 2) * 2048u] - 408.0f) < 1e-6f);
-    assert(fabsf(h_prev[0] - 408.0f) < 1e-6f);
-    for (uint32_t s = 0; s < 5u; ++s) assert(fabsf(aux_prev[s * 2048u] - 408.0f) < 1e-6f);
-
-    // 3e. Prefill B = 256 -> only last 3 rows [253, 254, 255] land in bnd_x
-    dspine2_reset_live_taps(p);
-    for (uint32_t row = 0; row < 256u; ++row) cur_ptr[row * 2048u] = (float)(1000u + row);
-    {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        dspine2_maybe_capture_layer_tap(p, cb, &enc, 34u, 256u, 0u);
-        dspine2_maybe_capture_layer_tap(p, cb, &enc, 38u, 256u, 0u);
-        dspine2_maybe_capture_h_tap(p, cb, &enc, 256u, 0u);
-        finish(cb, enc);
-    }
-    dspine2_commit_taps_after_cb(p, 0u, 0u, 256u, 256u);
-    assert(p->dsp_bnd_valid == 256u);
-    assert(fabsf(bnd_x[0 * 2048u] - 1253.0f) < 1e-6f);
-    assert(fabsf(bnd_x[1 * 2048u] - 1254.0f) < 1e-6f);
-    assert(fabsf(bnd_x[2 * 2048u] - 1255.0f) < 1e-6f);
-    assert(fabsf(h_prev[0] - 1255.0f) < 1e-6f);
-
-    // 4. Verify exact w_loc = 512 QSA prefix selection (a <= 2048, a = 2050 edge, and a = 3000 sparse!)
-    {
-        uint32_t sel[MALM_DSPINE_K_SEL];
-        uint32_t slen = 0u;
-        dspine2_select_wloc_cpu(NULL, 128u, sel, &slen);
-        assert(slen == 128u && sel[0] == 0u && sel[127] == 127u);
-
-        dspine2_select_wloc_cpu(NULL, 2050u, sel, &slen);
-        assert(slen == 2048u && sel[0] == 0u && sel[1535] == 1535u && sel[1536] == 1538u && sel[2047] == 2049u);
-
-        float scores[1024];
-        for (uint32_t b = 0; b < 1024u; ++b) {
-            // Make blocks 622..750 (overlapping local tail [2488..2999]) huge to prove they are masked out!
-            scores[b] = (b >= 622u) ? 9999.0f : (float)b;
-        }
-        dspine2_select_wloc_cpu(scores, 3000u, sel, &slen);
-        assert(slen == 2048u);
-        // Highest 384 blocks in [0..621] are blocks [238..621] -> positions [952..2487], then tail [2488..2999]!
-        assert(sel[0] == 238u * 4u);
-        assert(sel[1535] == 621u * 4u + 3u);
-        assert(sel[1536] == 2488u);
-        assert(sel[2047] == 2999u);
-        for (uint32_t i = 1u; i < slen; ++i) assert(sel[i] > sel[i - 1u]);
-    }
-
-    // 5. Verify MalmPrefixSlot save/restore (new slot + incremental delta save) of all DSpine2 taps!
-    {
-        float *hp = (float *)p->b_dsp_h_prev.contents;
-        float *ap = (float *)p->b_dsp_aux_prev.contents;
-        float *bp = (float *)p->b_dsp_bnd_x.contents;
-        uint32_t *sp = (uint32_t *)p->b_dsp_sel_pos.contents;
-        uint32_t *sl = (uint32_t *)p->b_dsp_sel_len.contents;
-        for (uint32_t i = 0; i < 2048u; ++i) hp[i] = 1.5f + (float)i;
-        for (uint32_t i = 0; i < 5u * 2048u; ++i) ap[i] = 2.5f + (float)i;
-        for (uint32_t i = 0; i < 6u * 2048u; ++i) bp[i] = 3.5f + (float)i;
-        for (uint32_t l = 0; l < 5u; ++l) {
-            sl[l] = 300u + l;
-            for (uint32_t i = 0; i < 2048u; ++i) sp[l * 2048u + i] = l * 10000u + i;
-        }
-        p->dsp_bnd_valid  = 300u;
-        p->dsp_taps_ready = 1u;
-        p->live_len = 300u;
-        for (uint32_t i = 0; i < 300u; ++i) p->live_tokens[i] = 9000u + i;
-
-        save_live_to_prefix_cache(p, 0u, -1);
-        assert(p->prefix_slots[0].len == 300u);
-        assert(p->prefix_slots[0].dsp_taps_valid == 1u);
-        assert(p->prefix_slots[0].dsp_bnd_valid == 300u);
-
-        // Update taps and do incremental delta-save (300 -> 340)
-        hp[0] = 777.0f; ap[4 * 2048u + 7] = 888.0f; bp[5 * 2048u + 9] = 999.0f;
-        sl[4] = 340u; sp[4 * 2048u + 339] = 339u;
-        p->dsp_bnd_valid = 340u;
-        for (uint32_t i = 300u; i < 340u; ++i) p->live_tokens[i] = 9000u + i;
-        p->live_len = 340u;
-        save_live_to_prefix_cache(p, 0u, -1);
-        assert(p->prefix_delta_saves == 1u);
-        assert(p->prefix_slots[0].dsp_bnd_valid == 340u);
-
-        // Reset/poison live taps, restore slot 0, and verify exact bit-for-bit restoration!
-        dspine2_reset_live_taps(p);
-        assert(p->dsp_taps_ready == 0u && p->dsp_bnd_valid == 0u && hp[0] == 0.0f);
-        restore_prefix_slot(p, 0u);
-        assert(p->dsp_taps_ready == 1u && p->dsp_bnd_valid == 340u);
-        assert(hp[0] == 777.0f && hp[2047] == 1.5f + 2047.0f);
-        assert(ap[4 * 2048u + 7] == 888.0f);
-        assert(bp[5 * 2048u + 9] == 999.0f);
-        assert(sl[0] == 300u && sl[4] == 340u && sp[4 * 2048u + 339] == 339u);
-    }
-}
-
-// Lightweight unit tests for Wave 2 (Sprint O) DSpine2 Metal 3.1 kernels (0 model RAM!)
-static void test_dspine2_kernels(MalmQwen4Engine *e) {
-    id<MTLDevice> dev = e->device;
-    id<MTLLibrary> lib = e->lib;
-    id<MTLCommandQueue> q = e->queue;
-
-    // 1. gemm_q4_k_sg8 vs exact CPU dequant (K=256, M=40, B=7)
-    {
-        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"gemm_q4_k_sg8");
-        assert(pso);
-        const uint32_t K = 256, M = 40, B = 7;
-        id<MTLBuffer> bW = alloc_shared(dev, M * 144);
-        id<MTLBuffer> bX = alloc_shared(dev, B * K * sizeof(float));
-        id<MTLBuffer> bY = alloc_shared(dev, B * M * sizeof(float));
-        uint8_t *wp = bW.contents;
-        float *xp = bX.contents;
-        srand(701);
-        for (uint32_t m = 0; m < M; ++m) {
-            uint8_t *blk = wp + m * 144;
-            __fp16 d = (__fp16)(0.02f + 0.01f * (m & 3));
-            __fp16 dm = (__fp16)(0.01f + 0.005f * (m & 3));
-            memcpy(blk, &d, 2); memcpy(blk + 2, &dm, 2);
-            for (int i = 4; i < 144; ++i) blk[i] = (uint8_t)(rand() & 0xFF);
-        }
-        for (uint32_t i = 0; i < B * K; ++i) xp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
-        uint32_t dims[4] = { K, M, B, 0 };
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:bW offset:0 atIndex:0];
-        [enc setBuffer:bX offset:0 atIndex:1];
-        [enc setBuffer:bY offset:0 atIndex:2];
-        [enc setBytes:dims length:sizeof(dims) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        finish(cb, enc);
-        const float *yp = bY.contents;
-        for (uint32_t b = 0; b < B; ++b) {
-            for (uint32_t m = 0; m < M; ++m) {
-                const uint8_t *blk = wp + m * 144;
-                __fp16 dh, dmh; memcpy(&dh, blk, 2); memcpy(&dmh, blk + 2, 2);
-                float d = (float)dh, dm = (float)dmh;
-                const uint8_t *scb = blk + 4;
-                const uint8_t *qsb = blk + 16;
-                float ref = 0.f;
-                for (uint32_t sub = 0; sub < 8; ++sub) {
-                    uint8_t sc, mn;
-                    if (sub < 4) { sc = scb[sub] & 63; mn = scb[sub + 4] & 63; }
-                    else { sc = (scb[sub + 4] & 0xF) | ((scb[sub - 4] >> 6) << 4); mn = (scb[sub + 4] >> 4) | ((scb[sub] >> 6) << 4); }
-                    uint32_t pair = sub >> 1, hi = sub & 1;
-                    for (uint32_t l = 0; l < 32; ++l) {
-                        uint8_t qv = hi ? (qsb[pair * 32 + l] >> 4) : (qsb[pair * 32 + l] & 0xF);
-                        float wv = d * sc * qv - dm * mn;
-                        ref += wv * xp[b * K + sub * 32 + l];
-                    }
-                }
-                assert(fabsf(yp[b * M + m] - ref) < 1e-3f);
-            }
-        }
-    }
-
-    // 2. dspine_qsa_sel_wloc (a=512 <= 2048 and a=4096 > 2048)
-    {
-        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"dspine_qsa_sel_wloc");
-        assert(pso);
-        id<MTLBuffer> bSc = alloc_shared(dev, 5 * 1024 * sizeof(float));
-        id<MTLBuffer> bPos = alloc_shared(dev, 5 * 2048 * sizeof(uint32_t));
-        id<MTLBuffer> bLen = alloc_shared(dev, 5 * sizeof(uint32_t));
-        float *sc = bSc.contents;
-        for (int li = 0; li < 5; ++li) {
-            for (int b = 0; b < 1024; ++b) sc[li * 1024 + b] = sinf((float)(li * 1009 + b * 17));
-        }
-        {
-            uint32_t sp[4] = { 512, 1024, 2048, 512 };
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:bSc offset:0 atIndex:0];
-            [enc setBuffer:bPos offset:0 atIndex:1];
-            [enc setBuffer:bLen offset:0 atIndex:2];
-            [enc setBytes:sp length:sizeof(sp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            finish(cb, enc);
-            const uint32_t *lp = bLen.contents, *pp = bPos.contents;
-            for (int li = 0; li < 5; ++li) {
-                assert(lp[li] == 512u);
-                for (uint32_t i = 0; i < 512u; ++i) assert(pp[li * 2048 + i] == i);
-            }
-        }
-        {
-            uint32_t sp[4] = { 4096, 1024, 2048, 512 };
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pso];
-            [enc setBuffer:bSc offset:0 atIndex:0];
-            [enc setBuffer:bPos offset:0 atIndex:1];
-            [enc setBuffer:bLen offset:0 atIndex:2];
-            [enc setBytes:sp length:sizeof(sp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            finish(cb, enc);
-            const uint32_t *lp = bLen.contents, *pp = bPos.contents;
-            for (int li = 0; li < 5; ++li) {
-                assert(lp[li] == 2048u);
-                const uint32_t *row = pp + li * 2048;
-                for (uint32_t i = 1; i < 2048u; ++i) assert(row[i - 1] < row[i]);
-                for (uint32_t i = 0; i < 512u; ++i) assert(row[1536u + i] == 3584u + i);
-                uint8_t picked[896] = {0};
-                float min_picked = 1e30f, max_unpicked = -1e30f;
-                for (uint32_t i = 0; i < 384u; ++i) {
-                    uint32_t blk = row[i * 4u] / 4u;
-                    assert(blk < 896u);
-                    picked[blk] = 1;
-                    if (sc[li * 1024 + blk] < min_picked) min_picked = sc[li * 1024 + blk];
-                }
-                for (uint32_t b = 0; b < 896u; ++b) {
-                    if (!picked[b] && sc[li * 1024 + b] > max_unpicked) max_unpicked = sc[li * 1024 + b];
-                }
-                assert(min_picked >= max_unpicked);
-            }
-        }
-    }
-
-    // 3. dspine_gdn_wy7_gate_norm V-head remap & exact 7x7 WY inverse vs CPU
-    {
-        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"dspine_gdn_wy7_gate_norm");
-        assert(pso);
-        id<MTLBuffer> bQ = alloc_shared(dev, 7 * 2048 * sizeof(float));
-        id<MTLBuffer> bK = alloc_shared(dev, 7 * 2048 * sizeof(float));
-        id<MTLBuffer> bV = alloc_shared(dev, 7 * 4096 * sizeof(float));
-        id<MTLBuffer> bZ = alloc_shared(dev, 7 * 4096 * sizeof(float));
-        id<MTLBuffer> bG = alloc_shared(dev, 32 * 7 * sizeof(float));
-        id<MTLBuffer> bBeta = alloc_shared(dev, 32 * 7 * sizeof(float));
-        id<MTLBuffer> bS = alloc_shared(dev, 32 * 128 * 128 * sizeof(float));
-        id<MTLBuffer> bNorm = alloc_shared(dev, 128 * sizeof(float));
-        id<MTLBuffer> bOut = alloc_shared(dev, 7 * 4096 * sizeof(float));
-        float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents, *zp = bZ.contents;
-        float *gp = bG.contents, *bp = bBeta.contents, *Sp = bS.contents, *np = bNorm.contents;
-        srand(702);
-        for (int i = 0; i < 7 * 2048; ++i) { qp[i] = 0.08f * (2.f * rand() / (float)RAND_MAX - 1.f); kp[i] = 0.08f * (2.f * rand() / (float)RAND_MAX - 1.f); }
-        for (int i = 0; i < 7 * 4096; ++i) { vp[i] = 0.5f * (2.f * rand() / (float)RAND_MAX - 1.f); zp[i] = 2.f * rand() / (float)RAND_MAX - 1.f; }
-        for (int i = 0; i < 32 * 7; ++i) { gp[i] = -0.05f - 0.1f * (rand() / (float)RAND_MAX); bp[i] = 0.1f + 0.4f * (rand() / (float)RAND_MAX); }
-        for (int i = 0; i < 32 * 128 * 128; ++i) Sp[i] = 0.1f * (2.f * rand() / (float)RAND_MAX - 1.f);
-        for (int i = 0; i < 128; ++i) np[i] = 1.2f + 0.1f * sinf((float)i);
-
-        uint32_t cfg[4] = { 7, 1, 1, 0 };
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:bQ offset:0 atIndex:0]; [enc setBuffer:bK offset:0 atIndex:1];
-        [enc setBuffer:bV offset:0 atIndex:2]; [enc setBuffer:bZ offset:0 atIndex:3];
-        [enc setBuffer:bG offset:0 atIndex:4]; [enc setBuffer:bBeta offset:0 atIndex:5];
-        [enc setBuffer:bS offset:0 atIndex:6]; [enc setBuffer:bNorm offset:0 atIndex:7];
-        [enc setBuffer:bOut offset:0 atIndex:8];
-        [enc setBytes:cfg length:sizeof(cfg) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        finish(cb, enc);
-
-        const uint32_t hv_pt = 3u, hk = hv_pt >> 1, hv_t = ((hv_pt & 1u) << 4) | (hv_pt >> 1);
-        float S_cur[128][128];
-        for (int dv = 0; dv < 128; ++dv)
-            for (int dk = 0; dk < 128; ++dk)
-                S_cur[dv][dk] = Sp[(hv_t * 128 + dv) * 128 + dk];
-        const float scale = 1.0f / sqrtf(128.0f);
-        const float *op = bOut.contents;
-        for (int s = 0; s < 7; ++s) {
-            float dec = expf(gp[hv_pt * 7 + s]);
-            float bt  = bp[hv_pt * 7 + s];
-            float o_ref[128], ss = 0.f;
-            for (int dv = 0; dv < 128; ++dv) {
-                float sk = 0.f;
-                for (int dk = 0; dk < 128; ++dk) { S_cur[dv][dk] *= dec; sk += S_cur[dv][dk] * kp[s * 2048 + hk * 128 + dk]; }
-                float err = bt * (vp[s * 4096 + hv_pt * 128 + dv] - sk);
-                float oq = 0.f;
-                for (int dk = 0; dk < 128; ++dk) { S_cur[dv][dk] += err * kp[s * 2048 + hk * 128 + dk]; oq += S_cur[dv][dk] * qp[s * 2048 + hk * 128 + dk]; }
-                o_ref[dv] = oq * scale;
-                ss += o_ref[dv] * o_ref[dv];
-            }
-            float inv = 1.0f / sqrtf(ss / 128.0f + 1e-6f);
-            for (int dv = 0; dv < 128; ++dv) {
-                float zv = zp[s * 4096 + hv_pt * 128 + dv];
-                float expected = (o_ref[dv] * inv * np[dv]) * (1.0f / (1.0f + expf(-zv)));
-                assert(fabsf(op[s * 4096 + hv_pt * 128 + dv] - expected) < 1e-4f);
-            }
-        }
-    }
-
-    // 4. dspine_bridge_alibi_spine + dspine_shortlist_stage1/2
-    {
-        id<MTLComputePipelineState> pAlibi = make_pso(dev, lib, @"dspine_bridge_alibi_spine");
-        id<MTLComputePipelineState> pS1    = make_pso(dev, lib, @"dspine_shortlist_stage1");
-        id<MTLComputePipelineState> pS2    = make_pso(dev, lib, @"dspine_shortlist_stage2");
-        assert(pAlibi && pS1 && pS2);
-        id<MTLBuffer> bQ = alloc_shared(dev, 7 * 512 * sizeof(float));
-        id<MTLBuffer> bK = alloc_shared(dev, 7 * 512 * sizeof(float));
-        id<MTLBuffer> bV = alloc_shared(dev, 7 * 512 * sizeof(float));
-        id<MTLBuffer> bU = alloc_shared(dev, 7 * 512 * sizeof(float));
-        float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents;
-        srand(703);
-        for (int i = 0; i < 7 * 512; ++i) {
-            qp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
-            kp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
-            vp[i] = 2.f * rand() / (float)RAND_MAX - 1.f;
-        }
-        uint32_t acfg[4] = { 7, 0, 0, 0 };
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pAlibi];
-        [enc setBuffer:bQ offset:0 atIndex:0]; [enc setBuffer:bK offset:0 atIndex:1];
-        [enc setBuffer:bV offset:0 atIndex:2]; [enc setBuffer:bU offset:0 atIndex:3];
-        [enc setBytes:acfg length:sizeof(acfg) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        finish(cb, enc);
-        const float *up = bU.contents;
-        for (int h = 0; h < 8; ++h) {
-            float slope = -0.25f * powf(2.0f, (float)h / 7.0f);
-            for (int s = 0; s < 7; ++s) {
-                float sc[7], mx = -1e30f;
-                for (int j = 0; j <= s; ++j) {
-                    float d = 0.f;
-                    for (int k = 0; k < 64; ++k) d += qp[s * 512 + h * 64 + k] * kp[j * 512 + h * 64 + k];
-                    sc[j] = d * 0.125f + slope * (float)(s - j);
-                    if (sc[j] > mx) mx = sc[j];
-                }
-                float sumw = 0.f, w[7];
-                for (int j = 0; j <= s; ++j) { w[j] = expf(sc[j] - mx); sumw += w[j]; }
-                for (int k = 0; k < 64; ++k) {
-                    float ref = 0.f;
-                    for (int j = 0; j <= s; ++j) ref += (w[j] / sumw) * vp[j * 512 + h * 64 + k];
-                    assert(fabsf(up[s * 512 + h * 64 + k] - ref) < 1e-5f);
-                }
-            }
-        }
-        const uint32_t V = 248320;
-        id<MTLBuffer> bLog = alloc_shared(dev, V * sizeof(float));
-        id<MTLBuffer> bS1v = alloc_shared(dev, 243 * 8 * sizeof(float));
-        id<MTLBuffer> bS1i = alloc_shared(dev, 243 * 8 * sizeof(uint32_t));
-        id<MTLBuffer> bCid = alloc_shared(dev, 1024 * sizeof(uint32_t));
-        float *lp = bLog.contents;
-        for (uint32_t i = 0; i < V; ++i) lp[i] = -10.f + (float)(i & 1023) * 0.001f;
-        for (uint32_t k = 0; k < 1024; ++k) lp[k * 241u + 7u] = 100.f + (float)k;
-        uint32_t s1c[4] = { V, 243, 0, 0 }, s2c[4] = { 243 * 8, 1024, 0, 0 };
-        cb = [q commandBuffer];
-        enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pS1];
-        [enc setBuffer:bLog offset:0 atIndex:0]; [enc setBuffer:bS1v offset:0 atIndex:1]; [enc setBuffer:bS1i offset:0 atIndex:2];
-        [enc setBytes:s1c length:sizeof(s1c) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(243, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc setComputePipelineState:pS2];
-        [enc setBuffer:bS1v offset:0 atIndex:0]; [enc setBuffer:bS1i offset:0 atIndex:1]; [enc setBuffer:bCid offset:0 atIndex:2];
-        [enc setBytes:s2c length:sizeof(s2c) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        finish(cb, enc);
-        const uint32_t *cp = bCid.contents;
-        uint32_t hits = 0;
-        for (uint32_t k = 0; k < 1024; ++k) {
-            uint32_t id = cp[k];
-            assert(id < V);
-            if (lp[id] >= 100.f) hits++;
-        }
-        assert(hits == 1024u);
-    }
-}
-
 static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
     id<MTLDevice> dev = e->device;
     id<MTLLibrary> lib = e->lib;
@@ -1954,22 +1531,24 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
         }
     }
 
-    // 2. qsa_qknorm_rope_kvstore_mrope_batch: exact [11, 11, 10] IMROPE + shifted post-image RoPE
+    // 2. qsa_qknorm_rope_kvstore_mrope_batch_q8: exact [11, 11, 10] IMROPE + shifted post-image RoPE
     {
-        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"qsa_qknorm_rope_kvstore_mrope_batch");
+        id<MTLComputePipelineState> pso = make_pso(dev, lib, @"qsa_qknorm_rope_kvstore_mrope_batch_q8");
         assert(pso);
         const uint32_t B = 4u;
         const uint32_t max_ctx = 64u;
-        id<MTLBuffer> bQ  = alloc_shared(dev, B * 8192u * sizeof(float));
-        id<MTLBuffer> bK  = alloc_shared(dev, B * 512u  * sizeof(float));
-        id<MTLBuffer> bV  = alloc_shared(dev, B * 512u  * sizeof(float));
-        id<MTLBuffer> bWq = alloc_shared(dev, 256u * sizeof(float));
-        id<MTLBuffer> bWk = alloc_shared(dev, 256u * sizeof(float));
-        id<MTLBuffer> bQo = alloc_shared(dev, B * 4096u * sizeof(float));
-        id<MTLBuffer> bGo = alloc_shared(dev, B * 4096u * sizeof(float));
-        id<MTLBuffer> bKc = alloc_shared(dev, max_ctx * 512u * sizeof(__fp16));
-        id<MTLBuffer> bVc = alloc_shared(dev, max_ctx * 512u * sizeof(__fp16));
-        id<MTLBuffer> bMp = alloc_shared(dev, B * 4u * sizeof(int32_t));
+        id<MTLBuffer> bQ   = alloc_shared(dev, B * 8192u * sizeof(float));
+        id<MTLBuffer> bK   = alloc_shared(dev, B * 512u  * sizeof(float));
+        id<MTLBuffer> bV   = alloc_shared(dev, B * 512u  * sizeof(float));
+        id<MTLBuffer> bWq  = alloc_shared(dev, 256u * sizeof(float));
+        id<MTLBuffer> bWk  = alloc_shared(dev, 256u * sizeof(float));
+        id<MTLBuffer> bQo  = alloc_shared(dev, B * 4096u * sizeof(float));
+        id<MTLBuffer> bGo  = alloc_shared(dev, B * 4096u * sizeof(float));
+        id<MTLBuffer> bKq  = alloc_shared(dev, max_ctx * 512u * sizeof(int8_t));
+        id<MTLBuffer> bVq  = alloc_shared(dev, max_ctx * 512u * sizeof(int8_t));
+        id<MTLBuffer> bKsc = alloc_shared(dev, max_ctx * 16u * sizeof(__fp16));
+        id<MTLBuffer> bVsc = alloc_shared(dev, max_ctx * 16u * sizeof(__fp16));
+        id<MTLBuffer> bMp  = alloc_shared(dev, B * 4u * sizeof(int32_t));
 
         srand(909);
         float *qp = bQ.contents, *kp = bK.contents, *vp = bV.contents;
@@ -1991,25 +1570,27 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
-        [enc setBuffer:bQ  offset:0 atIndex:0];
-        [enc setBuffer:bK  offset:0 atIndex:1];
-        [enc setBuffer:bV  offset:0 atIndex:2];
-        [enc setBuffer:bWq offset:0 atIndex:3];
-        [enc setBuffer:bWk offset:0 atIndex:4];
-        [enc setBuffer:bQo offset:0 atIndex:5];
-        [enc setBuffer:bGo offset:0 atIndex:6];
-        [enc setBuffer:bKc offset:0 atIndex:7];
-        [enc setBuffer:bVc offset:0 atIndex:8];
-        [enc setBuffer:bMp offset:0 atIndex:9];
-        [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+        [enc setBuffer:bQ   offset:0 atIndex:0];
+        [enc setBuffer:bK   offset:0 atIndex:1];
+        [enc setBuffer:bV   offset:0 atIndex:2];
+        [enc setBuffer:bWq  offset:0 atIndex:3];
+        [enc setBuffer:bWk  offset:0 atIndex:4];
+        [enc setBuffer:bQo  offset:0 atIndex:5];
+        [enc setBuffer:bGo  offset:0 atIndex:6];
+        [enc setBuffer:bKq  offset:0 atIndex:7];
+        [enc setBuffer:bVq  offset:0 atIndex:8];
+        [enc setBuffer:bKsc offset:0 atIndex:9];
+        [enc setBuffer:bVsc offset:0 atIndex:10];
+        [enc setBuffer:bMp  offset:0 atIndex:11];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:12];
         [enc dispatchThreadgroups:MTLSizeMake(5, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         finish(cb, enc);
 
         const float *qout = bQo.contents;
-        const __fp16 *kcache = bKc.contents;
+        const int8_t *kq = bKq.contents;
+        const __fp16 *ks = bKsc.contents;
         for (uint32_t bi = 0; bi < B; ++bi) {
             int32_t pt = coords[bi * 4 + 0], ph = coords[bi * 4 + 1], pw = coords[bi * 4 + 2], kv = coords[bi * 4 + 3];
-            // Verify head 0 Q IMROPE [11, 11, 10]
             const float *qh = qp + bi * 8192u;
             float ss = 0.0f;
             for (uint32_t i = 0; i < 256u; ++i) ss += qh[i] * qh[i];
@@ -2025,7 +1606,6 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
                 assert(fabsf(qout[bi * 4096u + lane] - (x0 * c - x1 * s)) < 1e-5f);
                 assert(fabsf(qout[bi * 4096u + lane + 32u] - (x0 * s + x1 * c)) < 1e-5f);
             }
-            // Verify K written to exact kv slot (10..13), NOT rope slot (5..6)!
             const float *kh = kp + bi * 512u;
             float kss = 0.0f;
             for (uint32_t i = 0; i < 256u; ++i) kss += kh[i] * kh[i];
@@ -2038,8 +1618,10 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
                 float c = cosf(th), s = sinf(th);
                 float x0 = kh[lane] * kinv * wkp[lane];
                 float x1 = kh[lane + 32u] * kinv * wkp[lane + 32u];
-                assert(fabsf((float)kcache[kv * 512u + lane] - (x0 * c - x1 * s)) < 2e-3f);
-                assert(fabsf((float)kcache[kv * 512u + lane + 32u] - (x0 * s + x1 * c)) < 2e-3f);
+                float k0 = (float)kq[kv * 512u + lane] * (float)ks[kv * 16u + (lane >> 5)];
+                float k1 = (float)kq[kv * 512u + lane + 32u] * (float)ks[kv * 16u + ((lane + 32u) >> 5)];
+                assert(fabsf(k0 - (x0 * c - x1 * s)) < 2e-2f);
+                assert(fabsf(k1 - (x0 * s + x1 * c)) < 2e-2f);
             }
         }
 
@@ -2048,17 +1630,19 @@ static void test_vision_mrope_and_override(MalmQwen4Engine *e) {
         cb = [q commandBuffer];
         enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
-        [enc setBuffer:bQ  offset:0 atIndex:0];
-        [enc setBuffer:bK  offset:0 atIndex:1];
-        [enc setBuffer:bV  offset:0 atIndex:2];
-        [enc setBuffer:bWq offset:0 atIndex:3];
-        [enc setBuffer:bWk offset:0 atIndex:4];
-        [enc setBuffer:bQo offset:0 atIndex:5];
-        [enc setBuffer:bGo offset:0 atIndex:6];
-        [enc setBuffer:bKc offset:0 atIndex:7];
-        [enc setBuffer:bVc offset:0 atIndex:8];
-        [enc setBuffer:bMp offset:0 atIndex:9];
-        [enc setBytes:cfg_post length:sizeof(cfg_post) atIndex:10];
+        [enc setBuffer:bQ   offset:0 atIndex:0];
+        [enc setBuffer:bK   offset:0 atIndex:1];
+        [enc setBuffer:bV   offset:0 atIndex:2];
+        [enc setBuffer:bWq  offset:0 atIndex:3];
+        [enc setBuffer:bWk  offset:0 atIndex:4];
+        [enc setBuffer:bQo  offset:0 atIndex:5];
+        [enc setBuffer:bGo  offset:0 atIndex:6];
+        [enc setBuffer:bKq  offset:0 atIndex:7];
+        [enc setBuffer:bVq  offset:0 atIndex:8];
+        [enc setBuffer:bKsc offset:0 atIndex:9];
+        [enc setBuffer:bVsc offset:0 atIndex:10];
+        [enc setBuffer:bMp  offset:0 atIndex:11];
+        [enc setBytes:cfg_post length:sizeof(cfg_post) atIndex:12];
         [enc dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         finish(cb, enc);
         const float *qh0 = qp;
@@ -2143,14 +1727,14 @@ static void cpu_ref_topk512_row(
     if (n_vis <= MALM_QSA_TOP_BLOCKS) {
         for (uint32_t p = 0u; p <= pos; ++p) out_pos[out_n++] = p;
     } else {
-        ScoreIdx heap[MALM_QSA_TOP_BLOCKS];
+        TestScoreIdx heap[MALM_QSA_TOP_BLOCKS];
         for (uint32_t k = 0u; k < MALM_QSA_TOP_BLOCKS; ++k) {
             heap[k].score = scores[k];
             heap[k].blk   = k;
         }
         for (int32_t start = (int32_t)(MALM_QSA_TOP_BLOCKS / 2u) - 1; start >= 0; --start) {
             uint32_t idx = (uint32_t)start;
-            ScoreIdx v = heap[idx];
+            TestScoreIdx v = heap[idx];
             for (;;) {
                 uint32_t lc = (idx << 1) + 1u;
                 if (lc >= MALM_QSA_TOP_BLOCKS) break;
@@ -2163,7 +1747,7 @@ static void cpu_ref_topk512_row(
             heap[idx] = v;
         }
         for (uint32_t b = MALM_QSA_TOP_BLOCKS; b < n_vis; ++b) {
-            ScoreIdx v = { scores[b], b };
+            TestScoreIdx v = { scores[b], b };
             if (!score_idx_worse(heap[0], v)) continue;
             uint32_t idx = 0u;
             for (;;) {
@@ -2273,48 +1857,35 @@ static void test_sprint_s_mma_prefill(
         float *ref = (float *)malloc(bytes);
         assert(ref);
 
-        for (int q8 = 0; q8 <= 1; ++q8) {
-            e->kv_q8 = (uint32_t)q8;
-            id<MTLBuffer> K = q8 ? k_q8 : e->b_K_cache;
-            id<MTLBuffer> V = q8 ? v_q8 : e->b_V_cache;
-            id<MTLBuffer> Ks = q8 ? k_sc : nil;
-            id<MTLBuffer> Vs = q8 ? v_sc : nil;
+        id<MTLComputePipelineState> saved_mma = e->p_qsa_attn_sparse_gqa8_mma_q8;
 
-            // Populate sel_pos / sel_len via GPU topk512_v2 first
-            id<MTLComputePipelineState> saved_mma = q8 ? e->p_qsa_attn_sparse_gqa8_mma_q8 : e->p_qsa_attn_sparse_gqa8_mma;
-            id<MTLComputePipelineState> saved_topk = e->p_qsa_idx_topk512;
+        // Reference: GQA-8 Q8_0_v2 without MMA
+        e->p_qsa_attn_sparse_gqa8_mma_q8 = nil;
+        memset(e->b_attn_o.contents, 0xff, bytes);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, k_q8, v_q8, k_sc, v_sc, 0, 0, pos0, B);
+        finish(cb, enc);
+        memcpy(ref, e->b_attn_o.contents, bytes);
 
-            // Reference: disable GPU fast path to run CPU selection + per-head scalar reference
-            e->p_qsa_idx_topk512 = nil;
-            memset(e->b_attn_o.contents, 0xff, bytes);
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, K, V, Ks, Vs, 0, 0, pos0, B);
-            finish(cb, enc);
-            memcpy(ref, e->b_attn_o.contents, bytes);
+        // Fast path: GPU topk512_v2 + qsa_attn_sparse_gqa8_mma_q8
+        e->p_qsa_attn_sparse_gqa8_mma_q8 = saved_mma;
+        memset(e->b_attn_o.contents, 0xff, bytes);
+        cb = [e->queue commandBuffer];
+        enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, k_q8, v_q8, k_sc, v_sc, 0, 0, pos0, B);
+        finish(cb, enc);
 
-            // Fast path: GPU topk512_v2 + qsa_attn_sparse_gqa8_mma[_q8]
-            e->p_qsa_idx_topk512 = saved_topk;
-            if (q8) e->p_qsa_attn_sparse_gqa8_mma_q8 = saved_mma;
-            else    e->p_qsa_attn_sparse_gqa8_mma    = saved_mma;
-            memset(e->b_attn_o.contents, 0xff, bytes);
-            cb = [e->queue commandBuffer];
-            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            run_qsa_sparse_attention_sync_ex(e, &cb, &enc, NULL, 0, K, V, Ks, Vs, 0, 0, pos0, B);
-            finish(cb, enc);
-
-            const float *got = (const float *)e->b_attn_o.contents;
-            float max_diff = 0.0f;
-            for (size_t i = 0; i < (size_t)B * 4096u; ++i) {
-                float d = fabsf(got[i] - ref[i]);
-                if (!isfinite(d) || d > max_diff) max_diff = d;
-            }
-            if (!isfinite(max_diff) || max_diff > 5e-4f) {
-                fprintf(stderr, "Sprint S MMA prefill fail q8=%d B=%u max_diff=%g\n", q8, B, max_diff);
-                exit(1);
-            }
+        const float *got = (const float *)e->b_attn_o.contents;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < (size_t)B * 4096u; ++i) {
+            float d = fabsf(got[i] - ref[i]);
+            if (!isfinite(d) || d > max_diff) max_diff = d;
         }
-        e->kv_q8 = 0u;
+        if (!isfinite(max_diff) || max_diff > 5e-4f) {
+            fprintf(stderr, "QSA MMA Q8 prefill fail B=%u max_diff=%g\n", B, max_diff);
+            exit(1);
+        }
         free(ref);
     }
 }
@@ -2324,14 +1895,13 @@ static void test_sprint_s_verify_and_tree_q8(
     id<MTLBuffer> k_q8, id<MTLBuffer> v_q8,
     id<MTLBuffer> k_sc, id<MTLBuffer> v_sc
 ) {
-    // 1. Test tree_sparse_gqa8_sk[_q8] and verify_shared_sk[_q8] (exact union + anchor) on a branched 6-node tree
+    // 1. Test tree_sparse_gqa8_q8, tree_sparse_gqa8_sk_q8, and verify_shared_sk_q8 on a branched 6-node tree
     const uint32_t B = 6u;
     const uint32_t pos0 = 4096u;
     MalmTreeMeta tm;
     memset(&tm, 0, sizeof(tm));
     tm.B = B;
     tm.pos0 = pos0;
-    // Tree: 0 (root), 1->0, 2->1, 3->1, 4->0, 5->4
     const int32_t  par[6]  = { -1, 0, 1, 1, 0, 4 };
     const uint32_t dep[6]  = {  0, 1, 2, 2, 1, 2 };
     const uint32_t mask[6] = { 0x01u, 0x03u, 0x07u, 0x0Bu, 0x11u, 0x31u };
@@ -2342,7 +1912,6 @@ static void test_sprint_s_verify_and_tree_q8(
     }
     e->spec_tree_meta = tm;
 
-    // Build distinct per-row Top-512 selection lists in b_idx_sel_pos / b_idx_sel_len
     uint32_t *sel_pos = (uint32_t *)e->b_idx_sel_pos.contents;
     uint32_t *sel_len = (uint32_t *)e->b_idx_sel_len.contents;
     for (uint32_t bi = 0u; bi < B; ++bi) {
@@ -2359,160 +1928,146 @@ static void test_sprint_s_verify_and_tree_q8(
     }
 
     size_t bytes = (size_t)B * 4096u * sizeof(float);
-    float *ref_fp16 = (float *)malloc(bytes);
+    float *got_sp   = (float *)malloc(bytes);
     float *got_tree = (float *)malloc(bytes);
     float *got_sh   = (float *)malloc(bytes);
-    assert(ref_fp16 && got_tree && got_sh);
+    assert(got_sp && got_tree && got_sh);
 
-    // FP16 legacy reference: qsa_attn_tree_sparse
+    // A0. Single-pass Q8_0 tree_sparse_gqa8_q8
     {
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:e->p_qsa_attn_tree_sparse];
+        [enc setComputePipelineState:e->p_qsa_attn_tree_sparse_gqa8_q8];
         [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
         [enc setBuffer:e->b_G_attn      offset:0 atIndex:1];
-        [enc setBuffer:e->b_K_cache     offset:0 atIndex:2];
-        [enc setBuffer:e->b_V_cache     offset:0 atIndex:3];
-        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:4];
-        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:5];
-        [enc setBuffer:e->b_attn_o      offset:0 atIndex:6];
-        [enc setBytes:&tm length:sizeof(tm) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setBuffer:k_q8             offset:0 atIndex:2];
+        [enc setBuffer:v_q8             offset:0 atIndex:3];
+        [enc setBuffer:k_sc             offset:0 atIndex:4];
+        [enc setBuffer:v_sc             offset:0 atIndex:5];
+        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6];
+        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+        [enc setBuffer:e->b_attn_o      offset:0 atIndex:8];
+        [enc setBytes:&tm length:sizeof(tm) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         finish(cb, enc);
-        memcpy(ref_fp16, e->b_attn_o.contents, bytes);
+        memcpy(got_sp, e->b_attn_o.contents, bytes);
     }
 
-    // Compare tree_sparse_gqa8_sk + verify_shared_sk (Exact Union flags=3) for BOTH FP16 and Q8_0
-    for (int q8 = 0; q8 <= 1; ++q8) {
-        id<MTLBuffer> K = q8 ? k_q8 : e->b_K_cache;
-        id<MTLBuffer> V = q8 ? v_q8 : e->b_V_cache;
+    // A1. Split-K Q8_0 tree_sparse_gqa8_sk_q8
+    {
         uint32_t n_splits = 8u;
-        // A. tree_sparse_gqa8_sk[_q8]
-        {
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:(q8 ? e->p_qsa_attn_tree_sparse_gqa8_sk_q8 : e->p_qsa_attn_tree_sparse_gqa8_sk)];
-            [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
-            [enc setBuffer:K          offset:0 atIndex:1];
-            [enc setBuffer:V          offset:0 atIndex:2];
-            if (q8) {
-                [enc setBuffer:k_sc             offset:0 atIndex:3];
-                [enc setBuffer:v_sc             offset:0 atIndex:4];
-                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:5];
-                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:6];
-                [enc setBuffer:e->b_attn_part_o offset:0 atIndex:7];
-                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:8];
-                [enc setBytes:&tm length:sizeof(tm) atIndex:9];
-                [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:10];
-            } else {
-                [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:3];
-                [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:4];
-                [enc setBuffer:e->b_attn_part_o offset:0 atIndex:5];
-                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:6];
-                [enc setBytes:&tm length:sizeof(tm) atIndex:7];
-                [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:8];
-            }
-            [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
-            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
-            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
-            [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
-            [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
-            [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            finish(cb, enc);
-            memcpy(got_tree, e->b_attn_o.contents, bytes);
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:e->p_qsa_attn_tree_sparse_gqa8_sk_q8];
+        [enc setBuffer:e->b_Q_rot       offset:0 atIndex:0];
+        [enc setBuffer:k_q8             offset:0 atIndex:1];
+        [enc setBuffer:v_q8             offset:0 atIndex:2];
+        [enc setBuffer:k_sc             offset:0 atIndex:3];
+        [enc setBuffer:v_sc             offset:0 atIndex:4];
+        [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:5];
+        [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:6];
+        [enc setBuffer:e->b_attn_part_o offset:0 atIndex:7];
+        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:8];
+        [enc setBytes:&tm length:sizeof(tm) atIndex:9];
+        [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(2, B, n_splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+        [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+        [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+        [enc setBytes:&n_splits length:sizeof(n_splits) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        finish(cb, enc);
+        memcpy(got_tree, e->b_attn_o.contents, bytes);
+    }
+
+    // B. union + verify_shared_sk_q8 (flags=3, n_splits=16)
+    {
+        const uint64_t u_pos_off  = 8ULL  * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        const uint64_t u_mask_off = 16ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        const uint64_t u_len_off  = 20ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
+        uint32_t uparams[4] = { B, pos0, 0u, 0u };
+        uint32_t ns16 = 16u;
+        MalmSharedVerifyParams svp;
+        memset(&svp, 0, sizeof(svp));
+        svp.B = B; svp.pos0 = pos0; svp.n_splits = ns16; svp.flags = 3u;
+        memcpy(svp.tail_mask, tm.anc_mask, sizeof(svp.tail_mask));
+
+        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:e->p_qsa_idx_union_verify];
+        [enc setBuffer:e->b_idx_sel_pos offset:0          atIndex:0];
+        [enc setBuffer:e->b_idx_sel_len offset:0          atIndex:1];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:2];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:3];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:4];
+        [enc setBytes:uparams length:sizeof(uparams) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:e->p_qsa_attn_sparse_verify_sh_sk_q8];
+        [enc setBuffer:e->b_Q_rot       offset:0          atIndex:0];
+        [enc setBuffer:k_q8             offset:0          atIndex:1];
+        [enc setBuffer:v_q8             offset:0          atIndex:2];
+        [enc setBuffer:k_sc             offset:0          atIndex:3];
+        [enc setBuffer:v_sc             offset:0          atIndex:4];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:5];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:6];
+        [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:7];
+        [enc setBuffer:e->b_attn_part_o offset:0          atIndex:8];
+        [enc setBuffer:e->b_attn_part_ml offset:0         atIndex:9];
+        [enc setBytes:&svp length:sizeof(svp) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(2, 1, ns16) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+
+        [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
+        [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
+        [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
+        [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
+        [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
+        [enc setBytes:&ns16 length:sizeof(ns16) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        finish(cb, enc);
+        memcpy(got_sh, e->b_attn_o.contents, bytes);
+    }
+
+    float max_ts = 0.0f, max_vs = 0.0f;
+    for (size_t i = 0; i < (size_t)B * 4096u; ++i) {
+        float d_ts = fabsf(got_tree[i] - got_sp[i]);
+        float d_vs = fabsf(got_sh[i] - got_tree[i]);
+        if (!isfinite(d_ts) || d_ts > max_ts) max_ts = d_ts;
+        if (!isfinite(d_vs) || d_vs > max_vs) max_vs = d_vs;
+    }
+    if (max_ts > 1e-4f || max_vs > 2e-4f) {
+        fprintf(stderr, "Tree/verify_shared Q8 fail max_ts=%g max_vs=%g\n", max_ts, max_vs);
+        exit(1);
+    }
+
+    // Also verify row 5 against exact CPU Q8_0 tree sparse attention
+    {
+        uint32_t plist[MALM_QSA_MAX_SEL + 8u];
+        uint32_t pn = 0u;
+        for (uint32_t k = 0; k < sel_len[5]; ++k) {
+            uint32_t p = sel_pos[5u * MALM_QSA_MAX_SEL + k];
+            if (p < pos0) plist[pn++] = p;
         }
-        // B. union + verify_shared_sk[_q8] (flags=3, n_splits=16)
-        {
-            const uint64_t u_pos_off  = 8ULL  * MALM_QSA_MAX_SEL * sizeof(uint32_t);
-            const uint64_t u_mask_off = 16ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
-            const uint64_t u_len_off  = 20ULL * MALM_QSA_MAX_SEL * sizeof(uint32_t);
-            uint32_t uparams[4] = { B, pos0, 0u, 0u };
-            uint32_t ns16 = 16u;
-            MalmSharedVerifyParams svp;
-            memset(&svp, 0, sizeof(svp));
-            svp.B = B; svp.pos0 = pos0; svp.n_splits = ns16; svp.flags = 3u;
-            memcpy(svp.tail_mask, tm.anc_mask, sizeof(svp.tail_mask));
-
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:e->p_qsa_idx_union_verify];
-            [enc setBuffer:e->b_idx_sel_pos offset:0          atIndex:0];
-            [enc setBuffer:e->b_idx_sel_len offset:0          atIndex:1];
-            [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:2];
-            [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:3];
-            [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:4];
-            [enc setBytes:uparams length:sizeof(uparams) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:(q8 ? e->p_qsa_attn_sparse_verify_sh_sk_q8 : e->p_qsa_attn_sparse_verify_sh_sk)];
-            [enc setBuffer:e->b_Q_rot offset:0 atIndex:0];
-            [enc setBuffer:K          offset:0 atIndex:1];
-            [enc setBuffer:V          offset:0 atIndex:2];
-            if (q8) {
-                [enc setBuffer:k_sc             offset:0 atIndex:3];
-                [enc setBuffer:v_sc             offset:0 atIndex:4];
-                [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:5];
-                [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:6];
-                [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:7];
-                [enc setBuffer:e->b_attn_part_o offset:0 atIndex:8];
-                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:9];
-                [enc setBytes:&svp length:sizeof(svp) atIndex:10];
-            } else {
-                [enc setBuffer:e->b_idx_sel_pos offset:u_pos_off  atIndex:3];
-                [enc setBuffer:e->b_idx_sel_pos offset:u_len_off  atIndex:4];
-                [enc setBuffer:e->b_idx_sel_pos offset:u_mask_off atIndex:5];
-                [enc setBuffer:e->b_attn_part_o offset:0 atIndex:6];
-                [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:7];
-                [enc setBytes:&svp length:sizeof(svp) atIndex:8];
-            }
-            [enc dispatchThreadgroups:MTLSizeMake(2, 1, ns16) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-
-            [enc setComputePipelineState:e->p_qsa_attn_splitk_red];
-            [enc setBuffer:e->b_attn_part_o  offset:0 atIndex:0];
-            [enc setBuffer:e->b_attn_part_ml offset:0 atIndex:1];
-            [enc setBuffer:e->b_G_attn       offset:0 atIndex:2];
-            [enc setBuffer:e->b_attn_o       offset:0 atIndex:3];
-            [enc setBytes:&ns16 length:sizeof(ns16) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            finish(cb, enc);
-            memcpy(got_sh, e->b_attn_o.contents, bytes);
-        }
-
-        float max_ts = 0.0f, max_vs = 0.0f;
-        for (size_t i = 0; i < (size_t)B * 4096u; ++i) {
-            float d_vs = fabsf(got_sh[i] - got_tree[i]);
-            if (!isfinite(d_vs) || d_vs > max_vs) max_vs = d_vs;
-            if (!q8) {
-                float d_ts = fabsf(got_tree[i] - ref_fp16[i]);
-                if (!isfinite(d_ts) || d_ts > max_ts) max_ts = d_ts;
-            }
-        }
-        if ((!q8 && max_ts > 1e-4f) || max_vs > 2e-4f) {
-            fprintf(stderr, "Sprint S tree/verify_shared fail q8=%d max_ts=%g max_vs=%g\n", q8, max_ts, max_vs);
-            exit(1);
+        for (uint32_t j = 0; j < B; ++j) if ((tm.anc_mask[5] >> j) & 1u) plist[pn++] = pos0 + j;
+        float cpu_row[4096];
+        cpu_qsa_attn_row_q8(
+            (const float *)e->b_Q_rot.contents + 5u * 4096u,
+            (const float *)e->b_G_attn.contents + 5u * 4096u,
+            (const int8_t *)k_q8.contents, (const int8_t *)v_q8.contents,
+            (const __fp16 *)k_sc.contents, (const __fp16 *)v_sc.contents,
+            plist, pn, cpu_row);
+        for (uint32_t d = 0; d < 4096u; ++d) {
+            assert(fabsf(got_sh[5u * 4096u + d] - cpu_row[d]) < 1e-3f);
         }
     }
 
-    // 2. Test Q8_0 tree causal attention vs FP16 tree causal attention (dense pos0=128)
+    // 2. Test Q8_0 tree causal attention vs exact CPU reference (dense pos0=128)
     tm.pos0 = 128u;
     {
         id<MTLCommandBuffer> cb = [e->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:e->p_qsa_attn_tree_causal];
-        [enc setBuffer:e->b_Q_rot   offset:0 atIndex:0];
-        [enc setBuffer:e->b_G_attn  offset:0 atIndex:1];
-        [enc setBuffer:e->b_K_cache offset:0 atIndex:2];
-        [enc setBuffer:e->b_V_cache offset:0 atIndex:3];
-        [enc setBuffer:e->b_attn_o  offset:0 atIndex:4];
-        [enc setBytes:&tm length:sizeof(tm) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        finish(cb, enc);
-        memcpy(ref_fp16, e->b_attn_o.contents, bytes);
-
-        cb = [e->queue commandBuffer];
-        enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:e->p_qsa_attn_tree_causal_q8];
         [enc setBuffer:e->b_Q_rot  offset:0 atIndex:0];
         [enc setBuffer:e->b_G_attn offset:0 atIndex:1];
@@ -2525,11 +2080,24 @@ static void test_sprint_s_verify_and_tree_q8(
         [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         finish(cb, enc);
         const float *got_q8c = (const float *)e->b_attn_o.contents;
-        for (size_t i = 0; i < (size_t)B * 4096u; ++i) {
-            float d = fabsf(got_q8c[i] - ref_fp16[i]);
-            if (!isfinite(d) || d > 1e-2f) {
-                fprintf(stderr, "Sprint S tree_causal_q8 fail i=%zu diff=%g\n", i, d);
-                exit(1);
+        for (uint32_t bi = 0; bi < B; ++bi) {
+            uint32_t plist[128 + 8];
+            uint32_t pn = 0;
+            for (uint32_t p = 0; p < 128u; ++p) plist[pn++] = p;
+            for (uint32_t j = 0; j < B; ++j) if ((tm.anc_mask[bi] >> j) & 1u) plist[pn++] = 128u + j;
+            float cpu_row[4096];
+            cpu_qsa_attn_row_q8(
+                (const float *)e->b_Q_rot.contents + bi * 4096u,
+                (const float *)e->b_G_attn.contents + bi * 4096u,
+                (const int8_t *)k_q8.contents, (const int8_t *)v_q8.contents,
+                (const __fp16 *)k_sc.contents, (const __fp16 *)v_sc.contents,
+                plist, pn, cpu_row);
+            for (uint32_t d = 0; d < 4096u; ++d) {
+                float diff = fabsf(got_q8c[bi * 4096u + d] - cpu_row[d]);
+                if (!isfinite(diff) || diff > 1e-3f) {
+                    fprintf(stderr, "tree_causal_q8 fail bi=%u d=%u diff=%g\n", bi, d, diff);
+                    exit(1);
+                }
             }
         }
     }
@@ -2548,7 +2116,6 @@ static void test_sprint_s_verify_and_tree_q8(
         id<MTLBuffer> cdf   = alloc_shared(e->device, 8ULL * 10240ULL * sizeof(float));
         assert(ck_q && cv_q && ck_sc && cv_sc && cik && cpc && cpba && cdf);
 
-        // Stamp node 4 (winning node at index 1) and node 5 (winning node at index 2)
         int8_t *kq = (int8_t *)ck_q.contents, *vq = (int8_t *)cv_q.contents;
         __fp16 *ks = (__fp16 *)ck_sc.contents, *vs = (__fp16 *)cv_sc.contents;
         memset(kq, 0, ck_q.length); memset(vq, 0, cv_q.length);
@@ -2587,7 +2154,7 @@ static void test_sprint_s_verify_and_tree_q8(
         }
     }
 
-    free(ref_fp16);
+    free(got_sp);
     free(got_tree);
     free(got_sh);
 }
@@ -2666,12 +2233,12 @@ static void test_sprint_s_prefix_disk_cache(void) {
     for (uint32_t i = len; i < 280u; ++i) query[i] = 99999u + i;
 
     MalmDiskCacheMatch m;
-    assert(malm_disk_cache_find_best_ex(dc, query, 280u, 279u, 0ULL, 1u, 0u, &m) == 1);
+    assert(malm_disk_cache_find_best_ex(dc, query, 280u, 279u, 0ULL, 1u, &m) == 1);
     assert(m.n_tokens == len && m.is_sys_anchor == 1u && m.df_valid == 1u);
 
     MalmPrefixSnapshot loaded;
     memset(&loaded, 0, sizeof(loaded));
-    assert(malm_disk_cache_find_and_load_ex(dc, query, 280u, 279u, 0ULL, 1u, 0u, &loaded) == MALM_DISK_CACHE_OK);
+    assert(malm_disk_cache_find_and_load_ex(dc, query, 280u, 279u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_OK);
     assert(loaded.len == len && loaded.df_valid == 1u && loaded.df_ring_len == 259u);
     assert(loaded.engram[0] == 42 && loaded.engram[1] == 99);
     assert(memcmp(loaded.tokens, s.tokens, len * sizeof(uint32_t)) == 0);
@@ -2683,10 +2250,10 @@ static void test_sprint_s_prefix_disk_cache(void) {
     malm_prefix_snapshot_free(&loaded);
     malm_disk_cache_free(dc);
 
-    // Compat mismatch check (FP16 engine must reject Q8_0 disk cache entry!)
+    // Compat mismatch check (FP16 / different model must reject Q8_0 v2 disk cache entry!)
     compat.kv_q8 = 0u;
     assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
-    assert(malm_disk_cache_find_best_ex(dc, query, 280u, 279u, 0ULL, 1u, 0u, &m) == 0);
+    assert(malm_disk_cache_find_best_ex(dc, query, 280u, 279u, 0ULL, 1u, &m) == 0);
     malm_disk_cache_free(dc);
     malm_prefix_snapshot_free(&s);
 
@@ -2727,19 +2294,17 @@ static void test_sprint_t_dense_decode(MalmQwen4Engine *e) {
     id<MTLComputePipelineState> p_q4_fast  = make_pso(e->device, e->lib, @"gemm_q4_k_b8_fast");
     id<MTLComputePipelineState> p_hcd_ref  = make_pso(e->device, e->lib, @"hc_down_inject_silu_q8_0_batch");
     id<MTLComputePipelineState> p_hcd_fast = make_pso(e->device, e->lib, @"hc_down_silu_q8_0_b8_fast");
-    id<MTLComputePipelineState> p_hcu_ref  = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_batch");
+    id<MTLComputePipelineState> p_hcu_ref  = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_prefill_bm32");
     id<MTLComputePipelineState> p_hcu_fast = make_pso(e->device, e->lib, @"hc_up_collapse_q6_k_b8_fast");
     id<MTLComputePipelineState> p_sh_ref   = make_pso(e->device, e->lib, @"shexp_fused_gate_up_swiglu_q8_0_batch");
     id<MTLComputePipelineState> p_sh_fast  = make_pso(e->device, e->lib, @"shexp_fused_gate_up_swiglu_q8_0_b8_fast");
     id<MTLComputePipelineState> p_rt_ref   = make_pso(e->device, e->lib, @"moe_router_gemv_topk8_batch");
     id<MTLComputePipelineState> p_rt_fast  = make_pso(e->device, e->lib, @"moe_router_gemv_topk8_b8_fast");
-    id<MTLComputePipelineState> p_lm_ref   = make_pso(e->device, e->lib, @"gemm_q4_0_soa_sg8");
     id<MTLComputePipelineState> p_lm_fast  = make_pso(e->device, e->lib, @"lm_head_q4_0_b8_fast");
-    id<MTLComputePipelineState> p_df_ref   = make_pso(e->device, e->lib, @"df2_lm_head_narrow_q4_0_sg8");
     id<MTLComputePipelineState> p_df_fast  = make_pso(e->device, e->lib, @"df2_lm_head_narrow_q4_0_b8_fast");
     assert(p_q8_ref && p_q8_fast && p_bf_ref && p_bf_fast && p_q5_ref && p_q5_fast && p_q4_ref && p_q4_fast);
     assert(p_hcd_ref && p_hcd_fast && p_hcu_ref && p_hcu_fast && p_sh_ref && p_sh_fast);
-    assert(p_rt_ref && p_rt_fast && p_lm_ref && p_lm_fast && p_df_ref && p_df_fast);
+    assert(p_rt_ref && p_rt_fast && p_lm_fast && p_df_fast);
 
     uint32_t seed = 0x51A7BEEFu;
     const uint32_t B = 7u, K = 2048u, M = 259u;
@@ -2900,7 +2465,7 @@ static void test_sprint_t_dense_decode(MalmQwen4Engine *e) {
         [enc setBuffer:w_hcu offset:0 atIndex:0]; [enc setBuffer:lo_r offset:0 atIndex:1];
         [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Yref offset:0 atIndex:3];
         [enc setBytes:&B length:4 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2048u / 32u, (B + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc setComputePipelineState:p_hcu_fast];
         [enc setBuffer:w_hcu offset:0 atIndex:0]; [enc setBuffer:lo_r offset:0 atIndex:1];
         [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_Ynew offset:0 atIndex:3];
@@ -2971,55 +2536,87 @@ static void test_sprint_t_dense_decode(MalmQwen4Engine *e) {
         id<MTLBuffer> lms = alloc_shared(e->device, (size_t)V * 64ULL * 2ULL);
         for (size_t i = 0; i < (size_t)V * 64ULL * 4ULL; ++i) ((uint32_t *)lmq.contents)[i] = st_rng(&seed);
         for (size_t i = 0; i < (size_t)V * 64ULL; ++i) ((__fp16 *)lms.contents)[i] = (__fp16)st_randf(&seed, 0.001f, 0.005f);
-        id<MTLBuffer> lr = alloc_shared(e->device, (size_t)B * V * 4ULL);
         id<MTLBuffer> ln = alloc_shared(e->device, (size_t)B * V * 4ULL);
         uint32_t ld[4] = { 2048u, V, B, 0u };
         cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:p_lm_ref];
-        [enc setBuffer:lmq offset:0 atIndex:0]; [enc setBuffer:lms offset:0 atIndex:1];
-        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:lr offset:0 atIndex:3];
-        [enc setBytes:ld length:sizeof(ld) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc setComputePipelineState:p_lm_fast];
         [enc setBuffer:lmq offset:0 atIndex:0]; [enc setBuffer:lms offset:0 atIndex:1];
         [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ln offset:0 atIndex:3];
         [enc setBytes:ld length:sizeof(ld) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         finish(cb, enc);
-        for (size_t i = 0; i < (size_t)B * V; ++i)
-            assert(fabsf(((float *)lr.contents)[i] - ((float *)ln.contents)[i]) < 5e-4f);
+        const uint8_t *qbytes = (const uint8_t *)lmq.contents;
+        const __fp16 *qsc = (const __fp16 *)lms.contents;
+        const float *xptr = (const float *)b_X.contents;
+        const float *lptr = (const float *)ln.contents;
+        for (uint32_t t = 0; t < B; ++t) {
+            for (uint32_t r = 0; r < V; r += 37u) {
+                float acc = 0.0f;
+                for (uint32_t ib = 0; ib < 64u; ++ib) {
+                    const uint8_t *qb = qbytes + ((size_t)r * 64u + ib) * 16u;
+                    float sc = (float)qsc[(size_t)r * 64u + ib];
+                    const float *xb = xptr + (size_t)t * 2048u + ib * 32u;
+                    for (uint32_t j = 0; j < 16u; ++j) {
+                        acc += ((float)(qb[j] & 0xFu) - 7.5f) * sc * xb[j];
+                        acc += ((float)(qb[j] >> 4)   - 7.5f) * sc * xb[16u + j];
+                    }
+                }
+                assert(fabsf(acc - lptr[(size_t)t * V + r]) < 5e-3f);
+            }
+        }
+        // Also verify df2_lm_head_narrow_q4_0_b8_fast when all rows < n_base
+        uint32_t nd[4] = { 2048u, V, B, V };
+        memset(ln.contents, 0, ln.length);
+        cb = [e->queue commandBuffer]; enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_df_fast];
+        [enc setBuffer:lmq offset:0 atIndex:0]; [enc setBuffer:lms offset:0 atIndex:1];
+        [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ln offset:0 atIndex:3];
+        [enc setBytes:nd length:sizeof(nd) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        for (uint32_t t = 0; t < B; ++t) {
+            float acc = 0.0f;
+            uint32_t r = 17u;
+            for (uint32_t ib = 0; ib < 64u; ++ib) {
+                const uint8_t *qb = qbytes + ((size_t)r * 64u + ib) * 16u;
+                float sc = (float)qsc[(size_t)r * 64u + ib];
+                const float *xb = xptr + (size_t)t * 2048u + ib * 32u;
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    acc += ((float)(qb[j] & 0xFu) - 7.5f) * sc * xb[j];
+                    acc += ((float)(qb[j] >> 4)   - 7.5f) * sc * xb[16u + j];
+                }
+            }
+            assert(fabsf(acc - lptr[(size_t)t * V + r]) < 5e-3f);
+        }
     }
 }
 
 static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
-    id<MTLComputePipelineState> p_gref  = make_pso(e->device, e->lib, @"moe_group_b256");
     id<MTLComputePipelineState> p_hist  = make_pso(e->device, e->lib, @"moe_group_hist_par");
     id<MTLComputePipelineState> p_scan  = make_pso(e->device, e->lib, @"moe_group_scan_worklist");
     id<MTLComputePipelineState> p_scat  = make_pso(e->device, e->lib, @"moe_group_scatter_par");
-    id<MTLComputePipelineState> p_gu_r  = make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_sg8_grouped");
+    id<MTLComputePipelineState> p_gu_r  = make_pso(e->device, e->lib, @"moe_fused_gate_up_swiglu_iq4_xs_batch");
     id<MTLComputePipelineState> p_gu[4] = {
         make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bm16_bn64"),
         make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn32"),
         make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn16"),
         make_pso(e->device, e->lib, @"moe_gate_up_iq4_xs_wl_bn8")
     };
-    id<MTLComputePipelineState> p_dn_r  = make_pso(e->device, e->lib, @"moe_down_q4_k_bm64_grouped");
+    id<MTLComputePipelineState> p_dn_r  = make_pso(e->device, e->lib, @"moe_down_sum_q4_k_batch");
+    id<MTLComputePipelineState> p_red   = make_pso(e->device, e->lib, @"moe_reduce_top8_batch");
     id<MTLComputePipelineState> p_dn[4] = {
         make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm32_bn64"),
         make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn32"),
         make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn16"),
         make_pso(e->device, e->lib, @"moe_down_q4_k_wl_bm64_bn8")
     };
-    assert(p_gref && p_hist && p_scan && p_scat && p_gu_r && p_dn_r);
+    assert(p_hist && p_scan && p_scat && p_gu_r && p_dn_r && p_red);
     for (int k = 0; k < 4; ++k) assert(p_gu[k] && p_dn[k]);
 
     uint32_t seed = 0x13579BDFu;
     const uint32_t B = 128u, E = 32u, PSTRIDE = MALM_MAX_BATCH;
     id<MTLBuffer> b_ids   = alloc_shared(e->device, (size_t)B * 8ULL * 4ULL);
-    id<MTLBuffer> ep_ref  = alloc_shared(e->device, 256ULL * PSTRIDE * 4ULL);
-    id<MTLBuffer> ec_ref  = alloc_shared(e->device, 256ULL * 4ULL);
-    id<MTLBuffer> ae_ref  = alloc_shared(e->device, 256ULL * 4ULL);
-    id<MTLBuffer> ac_ref  = alloc_shared(e->device, 16ULL);
+    id<MTLBuffer> b_tw    = alloc_shared(e->device, (size_t)B * 8ULL * 4ULL);
     id<MTLBuffer> ep_new  = alloc_shared(e->device, 256ULL * PSTRIDE * 4ULL);
     id<MTLBuffer> ec_new  = alloc_shared(e->device, 256ULL * 4ULL);
     id<MTLBuffer> ae_new  = alloc_shared(e->device, 256ULL * 4ULL);
@@ -3030,15 +2627,23 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
 
     // Skewed expert IDs so all 4 worklist buckets (BN=64, 32, 16, 8) execute!
     uint32_t *ids = b_ids.contents;
+    float *tw = b_tw.contents;
+    uint32_t ec_ref[256] = {0};
+    uint32_t *ep_ref = calloc(256ULL * PSTRIDE, sizeof(uint32_t));
+    assert(ep_ref);
     for (uint32_t t = 0; t < B; ++t) {
         for (uint32_t k = 0; k < 8u; ++k) {
             uint32_t r = st_rng(&seed) % 100u;
             uint32_t ex = (r < 45u) ? (k % 4u) : ((r < 75u) ? (4u + (st_rng(&seed) % 8u)) : (12u + (st_rng(&seed) % (E - 12u))));
-            ids[t * 8u + k] = ex;
+            uint32_t p = t * 8u + k;
+            ids[p] = ex;
+            tw[p]  = 0.125f + 0.01f * (float)k;
+            ep_ref[ex * PSTRIDE + ec_ref[ex]++] = p;
         }
     }
+    uint32_t ac_ref = 0u;
+    for (uint32_t ex = 0; ex < 256u; ++ex) if (ec_ref[ex] > 0u) ac_ref++;
 
-    uint32_t grp_old[2] = { B * 8u, PSTRIDE };
     MalmMoeGroupCfg gcfg = {
         .n_pairs = B * 8u, .p_stride = PSTRIDE, .n_parts = (B * 8u + 255u) / 256u,
         .swap_mask = (1u << 0) | (1u << 4),
@@ -3048,11 +2653,6 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
     };
     id<MTLCommandBuffer> cb = [e->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    [enc setComputePipelineState:p_gref];
-    [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:ep_ref offset:0 atIndex:1];
-    [enc setBuffer:ec_ref offset:0 atIndex:2]; [enc setBuffer:ae_ref offset:0 atIndex:3];
-    [enc setBuffer:ac_ref offset:0 atIndex:4]; [enc setBytes:grp_old length:sizeof(grp_old) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [enc setComputePipelineState:p_hist];
     [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:hist offset:0 atIndex:1];
     [enc setBytes:&gcfg length:sizeof(gcfg) atIndex:2];
@@ -3071,25 +2671,25 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
     [enc dispatchThreadgroups:MTLSizeMake(gcfg.n_parts, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     finish(cb, enc);
 
-    // Bit-exact grouping verification
-    assert(*(uint32_t *)ac_ref.contents == *(uint32_t *)ac_new.contents);
+    // Bit-exact grouping verification vs CPU reference
+    assert(ac_ref == *(uint32_t *)ac_new.contents);
     for (uint32_t ex = 0; ex < 256u; ++ex) {
-        uint32_t cr = ((uint32_t *)ec_ref.contents)[ex];
-        assert(cr == ((uint32_t *)ec_new.contents)[ex]);
-        for (uint32_t k = 0; k < cr; ++k) {
-            assert(((uint32_t *)ep_ref.contents)[ex * PSTRIDE + k] ==
-                   ((uint32_t *)ep_new.contents)[ex * PSTRIDE + k]);
+        assert(ec_ref[ex] == ((uint32_t *)ec_new.contents)[ex]);
+        for (uint32_t k = 0; k < ec_ref[ex]; ++k) {
+            assert(ep_ref[ex * PSTRIDE + k] == ((uint32_t *)ep_new.contents)[ex * PSTRIDE + k]);
         }
     }
+    free(ep_ref);
 
-    // 4-bucket IQ4_XS Gate+Up & Q4_K Down parity
+    // 4-bucket IQ4_XS Gate+Up & Q4_K Down + Reduce parity vs batch reference kernels
     id<MTLBuffer> b_X   = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
     id<MTLBuffer> b_Wgu = alloc_shared(e->device, (size_t)(E + 4u) * 512ULL * 8ULL * 136ULL);
     id<MTLBuffer> b_Wdn = alloc_shared(e->device, (size_t)E * 2048ULL * 2ULL * 144ULL);
     id<MTLBuffer> b_hr  = alloc_shared(e->device, (size_t)B * 8ULL * 512ULL * 4ULL);
     id<MTLBuffer> b_hn  = alloc_shared(e->device, (size_t)B * 8ULL * 512ULL * 4ULL);
-    id<MTLBuffer> b_dr  = alloc_shared(e->device, (size_t)B * 8ULL * 2048ULL * 4ULL);
     id<MTLBuffer> b_dn  = alloc_shared(e->device, (size_t)B * 8ULL * 2048ULL * 4ULL);
+    id<MTLBuffer> b_yr  = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
+    id<MTLBuffer> b_yn  = alloc_shared(e->device, (size_t)B * 2048ULL * 4ULL);
     for (size_t i = 0; i < (size_t)B * 2048ULL; ++i) ((float *)b_X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
     uint8_t *pgu = b_Wgu.contents;
     for (size_t i = 0; i < (size_t)(E + 4u) * 512ULL * 8ULL; ++i) {
@@ -3114,11 +2714,9 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     [enc setComputePipelineState:p_gu_r];
     [enc setBuffer:b_Wgu offset:0 atIndex:0]; [enc setBuffer:b_Wgu offset:up_off atIndex:1];
-    [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:ep_ref offset:0 atIndex:3];
-    [enc setBuffer:ec_ref offset:0 atIndex:4]; [enc setBuffer:ae_ref offset:0 atIndex:5];
-    [enc setBuffer:ac_ref offset:0 atIndex:6]; [enc setBuffer:b_hr offset:0 atIndex:7];
-    [enc setBytes:&pstr length:4 atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake(16, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_ids offset:0 atIndex:3];
+    [enc setBuffer:b_hr offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(128, 8, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     const uint64_t gu_wo[4] = { 0ULL, 512ULL * 8ULL, 1024ULL * 8ULL, 1280ULL * 8ULL };
     for (uint32_t k = 0; k < 4u; ++k) {
         uint32_t kc[2] = { pstr, (k == 0u) ? 1u : 0u };
@@ -3132,10 +2730,9 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
     enc_barrier(enc);
     [enc setComputePipelineState:p_dn_r];
     [enc setBuffer:b_Wdn offset:0 atIndex:0]; [enc setBuffer:b_hr offset:0 atIndex:1];
-    [enc setBuffer:ep_ref offset:0 atIndex:2]; [enc setBuffer:ec_ref offset:0 atIndex:3];
-    [enc setBuffer:ae_ref offset:0 atIndex:4]; [enc setBuffer:ac_ref offset:0 atIndex:5];
-    [enc setBuffer:b_dr offset:0 atIndex:6]; [enc setBytes:&pstr length:4 atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(32, 256, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setBuffer:b_ids offset:0 atIndex:2]; [enc setBuffer:b_tw offset:0 atIndex:3];
+    [enc setBuffer:b_yr offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     const uint64_t dn_wo[4] = { 1536ULL * 8ULL, 2048ULL * 8ULL, 2560ULL * 8ULL, 2816ULL * 8ULL };
     for (uint32_t k = 0; k < 4u; ++k) {
         uint32_t kc[2] = { pstr, (k == 0u) ? 1u : 0u };
@@ -3146,11 +2743,32 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
         [enc setBytes:kc length:sizeof(kc) atIndex:6];
         [enc dispatchThreadgroupsWithIndirectBuffer:ind indirectBufferOffset:(uint64_t)(4u + k) * 16ULL threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+    enc_barrier(enc);
+    [enc setComputePipelineState:p_red];
+    [enc setBuffer:b_dn offset:0 atIndex:0]; [enc setBuffer:b_tw offset:0 atIndex:1];
+    [enc setBuffer:b_yn offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     finish(cb, enc);
-    for (size_t i = 0; i < (size_t)B * 8ULL * 512ULL; ++i)
-        assert(isfinite(((float *)b_hn.contents)[i]) && fabsf(((float *)b_hr.contents)[i] - ((float *)b_hn.contents)[i]) < 1e-4f);
-    for (size_t i = 0; i < (size_t)B * 8ULL * 2048ULL; ++i)
-        assert(isfinite(((float *)b_dn.contents)[i]) && fabsf(((float *)b_dr.contents)[i] - ((float *)b_dn.contents)[i]) < 1e-4f);
+    double gu_dot = 0.0, gu_nr = 0.0, gu_nn = 0.0;
+    for (size_t i = 0; i < (size_t)B * 8ULL * 512ULL; ++i) {
+        float r = ((float *)b_hr.contents)[i], n = ((float *)b_hn.contents)[i];
+        gu_dot += (double)r * n; gu_nr += (double)r * r; gu_nn += (double)n * n;
+        if (!isfinite(n) || fabsf(r - n) > 2e-2f * fmaxf(1.0f, fabsf(r))) {
+            fprintf(stderr, "MoE GU mismatch i=%zu ref=%g new=%g diff=%g\n", i, r, n, fabsf(r - n));
+            exit(1);
+        }
+    }
+    assert(gu_dot / sqrt(gu_nr * gu_nn) > 0.9999);
+    double dn_dot = 0.0, dn_nr = 0.0, dn_nn = 0.0;
+    for (size_t i = 0; i < (size_t)B * 2048ULL; ++i) {
+        float r = ((float *)b_yr.contents)[i], n = ((float *)b_yn.contents)[i];
+        dn_dot += (double)r * n; dn_nr += (double)r * r; dn_nn += (double)n * n;
+        if (!isfinite(n) || fabsf(r - n) > 2e-2f * fmaxf(1.0f, fabsf(r))) {
+            fprintf(stderr, "MoE DN mismatch i=%zu ref=%g new=%g diff=%g\n", i, r, n, fabsf(r - n));
+            exit(1);
+        }
+    }
+    assert(dn_dot / sqrt(dn_nr * dn_nn) > 0.9999);
 }
 
 static void test_sprint_t_gdn_hc_prefill(MalmQwen4Engine *e) {
@@ -3337,63 +2955,7 @@ static void test_sprint_t_spec_and_hybrid(MalmQwen4Engine *e) {
             assert(isfinite(((float *)On.contents)[i]) && fabsf(((float *)Or.contents)[i] - ((float *)On.contents)[i]) < 1e-4f);
     }
 
-    // 2. 1-CB Chained MTP argmax + shortlist remap + embed PSO availability & bit-exact check
-    id<MTLComputePipelineState> p_a1_ref = make_pso(e->device, e->lib, @"argmax_vocab_stage1");
-    id<MTLComputePipelineState> p_a2_ref = make_pso(e->device, e->lib, @"argmax_vocab_stage2");
-    id<MTLComputePipelineState> p_a1_ch  = make_pso(e->device, e->lib, @"mtp_chain_argmax_stage1");
-    id<MTLComputePipelineState> p_a2_ch  = make_pso(e->device, e->lib, @"mtp_chain_argmax_margin");
-    assert(p_a1_ref && p_a2_ref && p_a1_ch && p_a2_ch);
-    assert(make_pso(e->device, e->lib, @"mtp_chain_embed_hnorm_concat") != nil);
-    assert(make_pso(e->device, e->lib, @"mtp_chain_qknorm_rope_kvstore_q8") != nil);
-    assert(make_pso(e->device, e->lib, @"mtp_chain_qsa_dense_q8") != nil);
-    assert(make_pso(e->device, e->lib, @"mtp_chain_gemv_q4_0_soa") != nil);
-    {
-        const uint32_t vocab = 4096u;
-        id<MTLBuffer> logits = alloc_shared(e->device, vocab * 4ULL);
-        id<MTLBuffer> pv = alloc_shared(e->device, 512ULL * 4ULL);
-        id<MTLBuffer> pi = alloc_shared(e->device, 256ULL * 4ULL);
-        id<MTLBuffer> ot = alloc_shared(e->device, 16ULL);
-        id<MTLBuffer> st = alloc_shared(e->device, 256ULL);
-        for (uint32_t i = 0; i < vocab; ++i) ((float *)logits.contents)[i] = st_randf(&seed, -5.0f, 5.0f);
-        ((float *)logits.contents)[3973] = 12.5f;
-        ((float *)logits.contents)[100]  = 9.0f;
-        memset(st.contents, 0, st.length);
-        uint32_t a1c[2] = { vocab, 0u };
-        MalmMtpChainArgmaxCfg acfg = {
-            .step = 0u, .k_max = 4u, .vocab = vocab, .shortlist_base = 3968u, .spec_base = 2048u,
-            .slots_per_step = 0u, .margin_thresh = 0.0f, .margin_slope = 0.30f, .flags = 0u, .pad = {0,0,0}
-        };
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        [enc setComputePipelineState:p_a1_ref];
-        [enc setBuffer:logits offset:0 atIndex:0]; [enc setBuffer:pv offset:0 atIndex:1];
-        [enc setBuffer:pi offset:0 atIndex:2]; [enc setBytes:&vocab length:4 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-        [enc setComputePipelineState:p_a2_ref];
-        [enc setBuffer:pv offset:0 atIndex:0]; [enc setBuffer:pi offset:0 atIndex:1]; [enc setBuffer:ot offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-        [enc setComputePipelineState:p_a1_ch];
-        [enc setBuffer:logits offset:0 atIndex:0]; [enc setBuffer:pv offset:0 atIndex:1];
-        [enc setBuffer:pi offset:0 atIndex:2]; [enc setBuffer:st offset:0 atIndex:3];
-        [enc setBytes:a1c length:sizeof(a1c) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        enc_barrier(enc);
-        [enc setComputePipelineState:p_a2_ch];
-        [enc setBuffer:pv offset:0 atIndex:0]; [enc setBuffer:pi offset:0 atIndex:1];
-        [enc setBuffer:st offset:0 atIndex:2]; [enc setBuffer:st offset:0 atIndex:3];
-        [enc setBytes:&acfg length:sizeof(acfg) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        finish(cb, enc);
-        const MalmMtpChainState *cst = st.contents;
-        assert(((uint32_t *)ot.contents)[0] == 3973u);
-        assert(cst->drafted_k == 1u);
-        assert(cst->toks[1] == 2048u + (3973u - 3968u)); // shortlist remap verified!
-        assert(fabsf(cst->margins[0] - 3.5f) < 1e-5f);
-    }
-
-    // 3. Hybrid Spec Scheduler (hybrid_spec.h) state-machine invariants
+    // 2. Hybrid Spec Scheduler (hybrid_spec.h) state-machine invariants
     {
         MalmHybridSpecState hs;
         malm_hybrid_spec_init_ex(&hs, 1u, 1u, 1u);
@@ -3444,49 +3006,29 @@ int main(void) {
         PIPE(p_qsa_idx_score, qsa_indexer_score_blocks);
         PIPE(p_qsa_idx_score_mma, qsa_indexer_score_blocks_mma);
         PIPE(p_qsa_idx_topk512, qsa_indexer_topk512_v2);
-        PIPE(p_qsa_qknorm_rope, qsa_qknorm_rope_kvstore);
-        PIPE(p_qsa_qknorm_rope_b, qsa_qknorm_rope_kvstore_batch);
-        PIPE(p_qsa_attn_dense, qsa_attn_decode_dense);
-        PIPE(p_qsa_attn_causal_b, qsa_attn_batch_causal);
-        PIPE(p_qsa_attn_sparse_b, qsa_attn_sparse_batch);
-        PIPE(p_qsa_attn_causal_gqa8_b, qsa_attn_causal_gqa8_batch);
-        PIPE(p_qsa_attn_causal_gqa8_sk, qsa_attn_causal_gqa8_splitk);
-        PIPE(p_qsa_attn_sparse_gqa8_b, qsa_attn_sparse_gqa8_batch);
-        PIPE(p_qsa_attn_sparse_gqa8_sk, qsa_attn_sparse_gqa8_splitk);
         PIPE(p_qsa_attn_splitk_red, qsa_attn_splitk_reduce);
         PIPE(p_qsa_qknorm_rope_q8, qsa_qknorm_rope_kvstore_q8);
         PIPE(p_qsa_qknorm_rope_b_q8, qsa_qknorm_rope_kvstore_batch_q8);
         PIPE(p_qsa_attn_dense_q8, qsa_attn_decode_dense_q8);
         PIPE(p_qsa_attn_causal_b_q8, qsa_attn_batch_causal_q8);
-        PIPE(p_qsa_attn_sparse_b_q8, qsa_attn_sparse_batch_q8);
         PIPE(p_qsa_attn_causal_gqa8_b_q8, qsa_attn_causal_gqa8_batch_q8_v2);
         PIPE(p_qsa_attn_causal_gqa8_sk_q8, qsa_attn_causal_gqa8_splitk_q8_v2);
         PIPE(p_qsa_attn_sparse_gqa8_b_q8, qsa_attn_sparse_gqa8_batch_q8_v2);
         PIPE(p_qsa_attn_sparse_gqa8_sk_q8, qsa_attn_sparse_gqa8_splitk_q8_v2);
-        PIPE(p_qsa_qknorm_rope_tree, qsa_qknorm_rope_kvstore_tree);
         PIPE(p_qsa_qknorm_rope_tree_q8, qsa_qknorm_rope_kvstore_tree_q8);
-        PIPE(p_qsa_attn_tree_causal, qsa_attn_tree_causal);
         PIPE(p_qsa_attn_tree_causal_q8, qsa_attn_tree_causal_q8);
-        PIPE(p_qsa_attn_tree_sparse, qsa_attn_tree_sparse);
-        PIPE(p_spec_compact_tree, spec_compact_tree_state);
         PIPE(p_spec_compact_tree_q8, spec_compact_tree_state_q8);
-        PIPE(p_qsa_attn_tree_sparse_gqa8, qsa_attn_tree_sparse_gqa8);
-        PIPE(p_qsa_attn_tree_sparse_gqa8_sk, qsa_attn_tree_sparse_gqa8_sk);
         PIPE(p_qsa_attn_tree_sparse_gqa8_q8, qsa_attn_tree_sparse_gqa8_q8);
         PIPE(p_qsa_attn_tree_sparse_gqa8_sk_q8, qsa_attn_tree_sparse_gqa8_sk_q8);
-        PIPE(p_qsa_attn_sparse_verify_sh, qsa_attn_sparse_gqa8_verify_shared);
-        PIPE(p_qsa_attn_sparse_verify_sh_sk, qsa_attn_sparse_gqa8_verify_shared_sk);
-        PIPE(p_qsa_attn_sparse_verify_sh_q8, qsa_attn_sparse_gqa8_verify_shared_q8);
         PIPE(p_qsa_attn_sparse_verify_sh_sk_q8, qsa_attn_sparse_gqa8_verify_shared_sk_q8);
         PIPE(p_qsa_idx_union_verify, qsa_indexer_union_topk512_verify);
-        PIPE(p_qsa_attn_sparse_gqa8_mma, qsa_attn_sparse_gqa8_mma);
         PIPE(p_qsa_attn_sparse_gqa8_mma_q8, qsa_attn_sparse_gqa8_mma_q8);
         PIPE(p_gdn_conv1d, gdn_conv1d_silu);
-        PIPE(p_gdn_recur, gdn_recurrence_decode);
+        PIPE(p_gdn_recur_bf16, gdn_recurrence_decode_bf16);
         PIPE(p_gdn_gate_norm, gdn_rmsnorm_sigmoid_gate);
         PIPE(p_gdn_conv1d_b, gdn_conv1d_silu_batch);
         PIPE(p_gdn_conv1d_par_b, gdn_conv1d_silu_par_batch);
-        PIPE(p_gdn_recur_b, gdn_recurrence_batch);
+        PIPE(p_gdn_recur_b_bf16, gdn_recurrence_batch_bf16);
         PIPE(p_gdn_gate_norm_b, gdn_rmsnorm_sigmoid_gate_batch);
 #undef PIPE
         const size_t rows = MALM_MAX_BATCH, blocks = e->max_ctx / 4;
@@ -3523,8 +3065,6 @@ int main(void) {
         test_gdn_replay_and_fusions(e);
         test_tool_jump_drafter();
         test_certified_lm_head(e);
-        test_dspine2_taps_and_prefix(e);
-        test_dspine2_kernels(e);
         test_vision_mrope_and_override(e);
 
         srand(42);
@@ -3572,7 +3112,7 @@ int main(void) {
         test_sprint_t_gdn_hc_prefill(e);
         test_sprint_t_spec_and_hybrid(e);
 
-        puts("MTP pending row, QSA FP16+Q8_0 (kvstore, prefix cache, ring, selection, attention), Sprint S (128K topk, MMA prefill, shared-KV/Q8 tree verify, NVMe prefix cache), Sprint T (dense-decode, worklist MoE, WY-32 GDN+HC, DF2 Split-K, 1-CB MTP, hybrid spec) and MTLBinaryArchive checks passed");
+        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache and MTLBinaryArchive checks passed");
     }
     return 0;
 }

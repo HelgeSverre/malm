@@ -27,31 +27,35 @@ static Kernels load(id<MTLDevice> device, const char *path) {
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
     if (!lib) { NSLog(@"%@", error); exit(1); }
     return (Kernels){
-        pipeline(lib, @"qsa_attn_causal_gqa8_batch"), pipeline(lib, @"qsa_attn_sparse_gqa8_batch"),
-        pipeline(lib, @"qsa_attn_causal_gqa8_splitk"), pipeline(lib, @"qsa_attn_sparse_gqa8_splitk"),
+        pipeline(lib, @"qsa_attn_causal_gqa8_batch_q8_v2"), pipeline(lib, @"qsa_attn_sparse_gqa8_batch_q8_v2"),
+        pipeline(lib, @"qsa_attn_causal_gqa8_splitk_q8_v2"), pipeline(lib, @"qsa_attn_sparse_gqa8_splitk_q8_v2"),
         pipeline(lib, @"qsa_attn_splitk_reduce")
     };
 }
 
 typedef struct {
-    Buffer q, gate, k, v, positions, lengths, out, partial, ml;
+    Buffer q, gate, k, v, k_sc, v_sc, positions, lengths, out, partial, ml;
 } Inputs;
 
 static float sample(void) { return 2.f * rand() / (float)RAND_MAX - 1.f; }
 
 static Inputs inputs(id<MTLDevice> device) {
-    const size_t rows = 256, kv = 8192 * 512, q = rows * 4096;
+    const size_t rows = 256, kv = 8192 * 512, sc = 8192 * 16, q = rows * 4096;
 #define BUF(bytes) [device newBufferWithLength:(bytes) options:MTLResourceStorageModeShared]
     Inputs a = {
-        BUF(q * 4), BUF(q * 4), BUF(kv * 2), BUF(kv * 2),
+        BUF(q * 4), BUF(q * 4), BUF(kv), BUF(kv), BUF(sc * 2), BUF(sc * 2),
         BUF(rows * 2056 * 4), BUF(rows * 4), BUF(q * 4),
         BUF(MALM_QSA_PARTIAL_SLOTS * 4096 * 4), BUF(MALM_QSA_PARTIAL_SLOTS * 16 * 8)
     };
 #undef BUF
     srand(1254);
     for (size_t i = 0; i < kv; i++) {
-        ((__fp16 *)a.k.contents)[i] = sample();
-        ((__fp16 *)a.v.contents)[i] = sample();
+        ((int8_t *)a.k.contents)[i] = (int8_t)((rand() % 255) - 127);
+        ((int8_t *)a.v.contents)[i] = (int8_t)((rand() % 255) - 127);
+    }
+    for (size_t i = 0; i < sc; i++) {
+        ((__fp16 *)a.k_sc.contents)[i] = (__fp16)(0.004f + 0.004f * rand() / (float)RAND_MAX);
+        ((__fp16 *)a.v_sc.contents)[i] = (__fp16)(0.004f + 0.004f * rand() / (float)RAND_MAX);
     }
     for (size_t i = 0; i < q; i++) {
         ((float *)a.q.contents)[i] = sample();
@@ -81,6 +85,8 @@ static double measure(id<MTLCommandQueue> queue, const Kernels *k, const Inputs 
         if (!split) BIND(gate);
         BIND(k);
         BIND(v);
+        BIND(k_sc);
+        BIND(v_sc);
         if (sparse) { BIND(positions); BIND(lengths); }
         if (split) { BIND(partial); BIND(ml); }
         else BIND(out);
