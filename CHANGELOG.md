@@ -4,6 +4,18 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-29
+
+### Added
+- **Portable Model Auto-Discovery & CLI UX (`main.blood`):** Replaced hardcoded developer paths with portable search across `./models`, `~/Library/Application Support/Malm/models`, and `~/.cache/malm/models`, with full `--model-dir` / `MALM_MODEL_DIR` support across flat, `UD-IQ4_XS/`, and `Qwen4-35B-A3B/UD-IQ4_XS/` layouts (including auto-discovery of `mmproj-F16.gguf` and `dflash2-q4_k.gguf`), clear missing-model diagnostics before stub fallback, `--help` / `--version` CLI flags, and unit tests (`26` Blood tests total).
+- **Data-Driven SVG Visuals (`tools/generate_visuals.py`, `just visuals`):** Added zero-dependency SVG generation from `docs/benchmarks/benchmarks.json` for `assets/banner.svg` (Swiss Monolith header), `assets/benchmarks.svg`, `assets/memory-residency.svg`, and `assets/pipeline.svg`.
+
+### Changed
+- **Consumer Quickstart & Homebrew Packaging (`README.md`, `packaging/malm.rb`, `justfile`):** Added an end-to-end Homebrew + `hf` Quickstart before Benchmarks, separated developer/contributor `just` recipes and source-build instructions into a dedicated `Development` section, linked all benchmark table rows to their primary sources, updated `just fetch-model` to support `hf` / `huggingface-cli` / `uvx` and drop the unused 1.5 GB standalone MTP file, and updated Homebrew `caveats`.
+
+### Fixed
+- **Symlink-Safe Metal Shader Lookup (`metal/qwen4_engine.m`):** Switched `load_kernels_library_ex` to `_NSGetExecutablePath` + symlink resolution so `/opt/homebrew/bin/malm` reliably finds `Malm.app/Contents/Resources/malm.metallib` regardless of `argv[0]`, and removed remaining hardcoded `/Users/helge` fallback paths across `metal/qwen4_engine.m`, `app/Sources/MalmApp/MalmClient.swift`, and `tools/convert_dflash2.py`.
+
 ## [0.5.2] - 2026-12-29
 
 ### Changed
@@ -71,6 +83,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
   - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
 
+[0.5.3]: https://github.com/HelgeSverre/malm/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/HelgeSverre/malm/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/HelgeSverre/malm/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/HelgeSverre/malm/compare/v0.4.0...v0.5.0

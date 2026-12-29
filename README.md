@@ -43,7 +43,7 @@ Or run headless from the terminal and check readiness:
 ```sh
 malm serve --port 7420
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.2","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.3","gpu":"Apple M2 Max"}
 ```
 
 - **Out-of-the-box speed:** The 2-shard GGUF already embeds Qwen4's `blk.40` MTP head (**177 tok/s** mean) and `mmproj-F16.gguf` enables Vision with zero conversion steps. To add the optional `201 MiB` `DFlash2` block drafter (**204 tok/s** mean, **326 tok/s** peak), see [Optional `DFlash2` Drafter](#optional-dflash2-drafter).
@@ -117,7 +117,7 @@ Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.2","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.3","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
