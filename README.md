@@ -28,18 +28,18 @@ Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3
 
 ### Head-to-Head on Identical Hardware and GGUF
 
-Measured sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** with the identical `UD-IQ4_XS` shards, `temperature=0`, thinking off, and one Metal process at a time (Sprint U measured under the default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`; earlier rows at `--ctx 24576`):
+Measured sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** with the identical `UD-IQ4_XS` shards, `temperature=0`, thinking off, and one Metal process at a time (`v0.5.0` measured under the default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`; earlier rows at `--ctx 24576`):
 
 | Engine & Configuration | Gorilla-6 Mean | `prose` | `code` | `json` | `edit` | `math` | `sql` | **4K Prefill** | **18K Prefill** | **4K Decode** | **18K Decode** | Metal Alloc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Malm `main` (Sprint U: DFlash2 + Hybrid MTP Tree)** | **203.5 tok/s** *(4.44×)* | 103.5 | **200.8** | **213.2** | **241.1** | **240.1** | **222.4** | **1,203** | **1,240–1,282** *(2.70×)* | **117.4*** | **133.3–137.8*** | **20,342 MiB** |
-| **Malm `main` (Sprint U: `--no-dflash`, `blk.40` MTP Tree)** | **176.9 tok/s** *(3.86×)* | **115.7** | 178.8 | 189.4 | 193.0 | 208.4 | 176.4 | — | — | — | — | **20,116 MiB** |
+| **Malm v0.5.0 (default: DFlash2 + Hybrid MTP Tree)** | **203.5 tok/s** *(4.44×)* | 103.5 | **200.8** | **213.2** | **241.1** | **240.1** | **222.4** | **1,203** | **1,240–1,282** *(2.70×)* | **117.4*** | **133.3–137.8*** | **20,342 MiB** |
+| **Malm v0.5.0 (`--no-dflash`, `blk.40` MTP Tree)** | **176.9 tok/s** *(3.86×)* | **115.7** | 178.8 | 189.4 | 193.0 | 208.4 | 176.4 | — | — | — | — | **20,116 MiB** |
 | Malm v0.4.0 (default: DFlash2 + Hybrid MTP) | 187.8 tok/s *(4.10×)* | 106.5 | 180.9 | 192.2 | 240.5 | 190.6 | 216.3 | 1,255 | 1,271 *(2.68×)* | 116.5* | 116.7* | 20,957 MiB |
 | Malm v0.1.0 (`--dflash` Tree `B≤8`) | 127.4 tok/s *(2.78×)* | 79.9 | 122.3 | 130.5 | 148.5 | 142.5 | 140.4 | 690 *(878 iso)* | 762 *(1.61×)* | 74.4 | 83.9 | 20,957 MiB |
 | `llama-server 1.2.0` (`--spec-type draft-mtp`) | 63.7 tok/s *(1.39×)* | 53.5 | 62.5 | 62.1 | 70.2 | 68.5 | 65.8 | 476 | 458 | 47.7 | 29.0 | — |
 | `llama-server 1.2.0` (Spec OFF, `-fa on`) | 45.8 tok/s *(1.00×)* | 53.8 | 44.7 | 44.6 | 43.6 | 44.1 | 43.6 | 462 *(1.00×)* | 474 *(1.00×)* | 42.9 | 40.0 | — |
 
-*\*Sprint U hits `203.5 tok/s` clean 1-round (`204.3 tok/s` 2-round median, `326.1 tok/s` peak) inside `DFlash2`'s 2K window and switches to branching `blk.40` MTP trees (`MALM_MTP_TREE=1`) past `pos > 2048`, reaching `1,240–1,282 tok/s` cold prefill and `133.3–137.8 tok/s` decode at 18K (`1,228–1,272 tok/s` cold prefill at 36K) under `--ctx 65536`.*
+*\*`v0.5.0` hits `203.5 tok/s` clean 1-round (`204.3 tok/s` 2-round median, `326.1 tok/s` peak) inside `DFlash2`'s 2K window and switches to branching `blk.40` MTP trees (`MALM_MTP_TREE=1`) past `pos > 2048`, reaching `1,240–1,282 tok/s` cold prefill and `133.3–137.8 tok/s` decode at 18K (`1,228–1,272 tok/s` cold prefill at 36K) under `--ctx 65536`.*
 
 ### External M2 Max Reference Numbers
 
@@ -47,7 +47,7 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 
 | Engine | Hardware / Quant | Decode tok/s | Cold Prefill tok/s |
 | --- | --- | ---: | ---: |
-| **Malm (`main`, Sprint U)** | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **203–204 mean (326.1 peak) · 133–138 @ 18K** | **1,203–1,260 @ 4K · 1,240–1,282 @ 18K · 1,272 @ 36K** |
+| **Malm v0.5.0** | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **203–204 mean (326.1 peak) · 133–138 @ 18K** | **1,203–1,260 @ 4K · 1,240–1,282 @ 18K · 1,272 @ 36K** |
 | Splash-M1 1.8.2 | M2 Max 64 GB · macOS 26.4+ · modified `UD-Q4_K_M` | 115 avg (21 turns) · 236 peak | 1,003 @ 18.6K |
 | Splash-M1 | M2 Max 32 GB · MLX 4-bit | ~96–100 median · 177 peak | — |
 | oMLX | M2 Max 30c · 32 GB · `oQ4h` / 38c · 64 GB · `oQ4e` | 63–82 *(32 GB)* / 85–99 *(64 GB)* | 1,210 @ 4K *(64 GB)* |
@@ -70,7 +70,7 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 | Post-verify GPU idle gap | **<0.03 ms (`0.04 ms` host stall)** | Async `pending_post_cb` avoids M2 Max's `0.5 ms` GPU DVFS droop cliff |
 | `/v1/stats` & `/health` under load | **<1 ms** | 12 concurrent HTTP workers + lock-free progress snapshot |
 
-Full methodology and logs: [Sprint U Benchmarks](docs/benchmarks/2026-12-29-sprint-u.md) · [Sprint T (`v0.3.0`) Benchmarks](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md) · [Sprint S Long-Context](docs/benchmarks/2026-12-28-sprint-s-long-context.md) · [v0.1.0 Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md) · [M2 Max Hardware Research](docs/research/) · [All Benchmarks](docs/benchmarks/).
+Full methodology and logs: [v0.5.0 (Sprint U) Benchmarks](docs/benchmarks/2026-12-29-sprint-u.md) · [Sprint T (`v0.3.0`) Benchmarks](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md) · [Sprint S Long-Context](docs/benchmarks/2026-12-28-sprint-s-long-context.md) · [v0.1.0 Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md) · [M2 Max Hardware Research](docs/research/) · [All Benchmarks](docs/benchmarks/).
 
 ---
 
@@ -183,7 +183,7 @@ Verify `Malm.app` or `./target/malm serve` is running:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.4.0","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.0","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)

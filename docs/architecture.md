@@ -1,4 +1,4 @@
-# Malm Architecture (`v0.4.0`)
+# Malm Architecture (`v0.5.0`)
 
 ## Target Hardware Baseline
 
@@ -18,14 +18,14 @@
   - **Embedded `blk.40` MTP head** (native multi-token prediction) + **auto-detected `DFlash2`** (`dflash2-q4_k.gguf`, 5-layer parallel branching-tree drafter, `B≤8`) with automatic hybrid long-context handoff at `pos > 2048`
   - **Auto-detected Vision (`mmproj-F16.gguf`):** native Metal 3.1 Qwen3-VL ViT + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM)
 
-## 32 GB Memory Budget & Dynamic Residency (Measured `v0.4.0`, Stock macOS)
+## 32 GB Memory Budget & Dynamic Residency (Measured `v0.5.0`, Stock macOS)
 
 | Component | Precision / Strategy | Active Footprint | Idle (`resident: false`) |
 | :--- | :--- | ---: | ---: |
 | 35B MoE Backbone + `blk.40` MTP (`Shard 1`) | Zero-copy `RO MAP_SHARED` `mmap` + 5× parallel `MTLResidencySet` | ~19,556 MiB | **Unpinned (`0` wired)** |
 | Prefill & Spec Verify Scratch (`B=1024`) | Single `113.0 MiB` `MTLHeapTypePlacement` aliasing 8 strictly disjoint phases (`-363 MiB`) + direct MoE/CertLM dispatches (zero AGX indirect-compute pools) | 113 MiB | **`MTLPurgeableStateEmpty`** |
 | Certified 248K `Q4_0` LM Head Sketch | Shared by main, `blk.40` MTP, and `DFlash2`; shed `>24K` on `<=24 GiB` working-set Macs (`-274 MiB`, exact `Q6_K` fallback, ~12 ms GPU repack on return) | 274 MiB (`0` at `>24K`) | **`MTLPurgeableStateVolatile`** |
-| 30× GDN Recurrent State + Fixed State | Unconditional BF16 GDN (`30 MiB`) + 512-slot `b_idx_k_raw_cache` ring (`11 MiB`) + `b_spec_qkvz` aliased into scratch heap | ~70 MiB | **Unpinned** |
+| 30× GDN Recurrent State + Fixed State | Unconditional BF16 GDN (`30 MiB`), 512-slot `b_idx_k_raw_cache` ring (`11 MiB`), `b_spec_qkvz` aliased into scratch heap, and zero-copy `mode=2` verify (`-3.10 MiB`, no `b_ple_hist_ckpt`/`b_gdn_cstate_ckpt`) | ~67 MiB | **Unpinned** |
 | 10× QSA + MTP KV Cache (`4K ↔ 64K`) | Unconditional `Q8_0_v2` FP16-ALU KV, granular lazy ladder `4K→8K→16K→24K→32K→40K→48K→56K→64K`, auto-shrinks back to `4K` on short prompts or idle unpin | 49.5 MiB (`4K`) → 792 MiB (`64K`) | **Shrunk to `4K` + unpinned** |
 | `DFlash2` Branching-Tree Drafter | Auto-detected `dflash2-q4_k.gguf` (`Q4_K`/`Q8_0`), `b_df_tap` starts at `256` rows (`10 MiB`), shed `>8K` (`-224 MiB`, hybrid spec uses MTP `>2048` anyway) | ~224 MiB (`0` at `>8K`) | **Unpinned** |
 | **Total Active Metal Allocation (`4K / 24K / 40K / 64K`)** | **Fits cleanly under `21,845 MiB` cap with WindowServer headroom** | **20,342 / 20,365 / 20,289 / 20,586 MiB** | **`~508–892 MiB` system baseline (`~20.6 GiB` freed)** |
@@ -97,4 +97,4 @@
 - **`v0.2.0` (Sprint S):** 128K GPU-resident Top-512 radix selector, exact GQA-8 MMA sparse prefill (`B=1024`), multi-row Shared-KV verify, unconditional `Q8_0_v2` KV / BF16 GDN, and crash-safe `.mpfx` v2 NVMe persistent prefix cache.
 - **`v0.3.0` (Sprint T):** Register-direct K-split `B=2..8` dense decode (`188–195` mean / `326.1` peak tok/s), 4-bucket Dynamic Tile-Worklist MoE prefill (`1,260–1,275 tok/s`), WY-32 GDN prefill, `DFlash2` Split-K attention, hybrid long-context `DFlash2 ↔ blk.40` MTP routing, and 64K default context.
 - **`v0.4.0`:** Engine consolidation (`-12,929` LOC, exact `160` live Metal kernels across 9 domain files, auto-DFlash2 by default, one-command `just fetch-model`), macOS desktop-responsiveness overhaul (zero-GPU unpinned startup, `3 s` idle unpin releasing `~20.6 GiB` with `232–280 ms` warm wake, `113 MiB` `MTLHeapTypePlacement` scratch aliasing, `4K↔64K` granular lazy KV + proportional shedding + auto-shrink, per-4-layer yielding prefill CBs, stock GPU priority, `USER_INITIATED` Engram, `0` WindowServer OOMs on stock 32 GB macOS), concurrent multi-client HTTP server (12 HTTP workers + 1 GPU worker, `<1 ms` `/v1/stats`, disconnect cancellation, `POST /v1/cache/clear`), jitter-free sticky-bottom `Malm.app` Chat (`8,192` reply cap, `⌘N`/`⌘.`), full Monitor/MenuBar/Chat telemetry (`resident` unpinned status, `Engram hits`, Prefix RAM/NVMe bars + Clear popover, `×/step`), animated icon-only menubar busy dots, and single-source-of-truth `VERSION` + `just bump`.
-- **Sprint U (`main`):** Expert-deduplicated `B=4..8` register-direct `sgmatrix` MoE (`165 == 165` live kernels), adaptive wavefront branching `blk.40` MTP tree (`metal/mtp_tree.h`, `MALM_MTP_TREE=1` default, lossless greedy & stochastic rejection, `+5.5%` at 36K, `133–138 tok/s` at 18K), bit-exact FP32-acc Apple8 Splash prefill (`+7.18%` dense Splash; empirically rejected `half`-acc at `13.33` vs `13.30 TFLOPS`), zero-copy `mode=2` async post-verify (`-3.10 MiB` net wired RAM, `<0.03 ms` GPU DVFS gap), resident-only HTTP DVFS warm-up kick, FP16 magic-bias decode kernels (`1.06×–1.39×`), `0` runtime `pow()`, and `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` → **`203.5–204.3 tok/s`** Gorilla-6 mean (`20,342 MiB` active, `0` WindowServer OOMs).
+- **`v0.5.0` (Sprint U):** Expert-deduplicated `B=4..8` register-direct `sgmatrix` MoE (`165 == 165` live kernels), adaptive wavefront branching `blk.40` MTP tree (`metal/mtp_tree.h`, `MALM_MTP_TREE=1` default, lossless greedy & stochastic rejection, `+5.5%` at 36K, `133–138 tok/s` at 18K), bit-exact FP32-acc Apple8 Splash prefill (`+7.18%` dense Splash; empirically rejected `half`-acc at `13.33` vs `13.30 TFLOPS`), zero-copy `mode=2` async post-verify (`-3.10 MiB` net wired RAM, `<0.03 ms` GPU DVFS gap), resident-only HTTP DVFS warm-up kick, FP16 magic-bias decode kernels (`1.06×–1.39×`), `0` runtime `pow()`, and `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` → **`203.5–204.3 tok/s`** Gorilla-6 mean (`20,342 MiB` active, `0` WindowServer OOMs).
