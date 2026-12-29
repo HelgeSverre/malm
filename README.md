@@ -183,7 +183,7 @@ Verify `Malm.app` or `./target/malm serve` is running:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.0","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.1","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
@@ -304,7 +304,7 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 
 ## Layout
 
-- `VERSION`, `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `gguf_loader.blood`, `weights.blood`, `engine.blood`, `metal.blood` — version source of truth (`just bump`), Blood engine host, GGUF loader & slab planner, BPE + streaming UTF-8 tokenizer, concurrent OpenAI HTTP/SSE server, telemetry, and XML tool-call parser
+- `VERSION`, `CHANGELOG.md`, `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `gguf_loader.blood`, `weights.blood`, `engine.blood`, `metal.blood` — version source of truth (`just bump`), release history, Blood engine host, GGUF loader & slab planner, BPE + streaming UTF-8 tokenizer, concurrent OpenAI HTTP/SSE server, telemetry, and XML tool-call parser
 - `metal/` — **165** Metal 3.1 compute shaders across 9 modules:
   - `kernels.metal` — shader hub + core `B=1` quantized GEMV/GEMM, GDN, QSA, MoE, and Certified LM Head (90 kernels)
   - `gemm_prefill.metal` — Apple7/8 `sgmatrix` `BM=32, BN=64` prefill GEMMs (5 kernels)

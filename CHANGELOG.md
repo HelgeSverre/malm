@@ -1,0 +1,73 @@
+# Changelog
+
+All notable changes to **malm** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.5.1] - 2026-12-29
+
+### Added
+- **HTTP/1.1 Keep-Alive & Chunked Request Support:** Expanded HTTP worker pool to 32 workers with persistent `Keep-Alive` (`timeout=5, max=1000`, capped at 16 concurrent idle sockets to prevent worker starvation) and RFC-compliant `Transfer-Encoding: chunked` request decoding.
+- **Parallel HTTP-Worker Tokenization & `PromptTokenCache`:** Moved prompt tokenization, `<tool_call>` jump-hint compilation, and `max_ctx` validation onto parallel HTTP workers ahead of the serialized GPU lane, backed by a lock-free immutable `PromptScaffold` and a single-lock batched 256-entry content-hashed message & tool token cache.
+- **Unit & Live Server Regression Tests:** Added coverage for `u64`-packed BPE rank ordering, pure-ASCII byte pre-tokenizer parity, `stats_json_fast` cache invalidation/splicing, `Transfer-Encoding: chunked`, single-socket `Keep-Alive`, and `PromptTokenCache` anti-injection parity (`25` Blood tests total).
+
+### Changed
+- **Packed `u64` In-Place BPE & Byte-Direct Pre-Tokenizer (`tokenizer.blood`):** Replaced 247,587 heap-allocated merge strings (`Map<str, u32>`) with `Map<u64, u64>` packed ID merges + 256-entry `byte_to_id`, running BPE merges strictly in-place on `Vec<u32>` (`3.98×` faster merge-heavy BPE at `15.5M tok/s`; `-14.5 MiB` idle RSS; SHA-256 bit-exact across all corpora). Added byte-direct pure-ASCII pre-tokenization (`next_pretoken_end_ascii`) and fast `"Ġ"`/ASCII decode + zero-alloc ASCII `StreamUtf8Decoder` paths.
+- **Parallel Tokenizer/Metal Startup & Adaptive GGUF Headers (`main.blood`, `gguf_loader.blood`, `weights.blood`, `metal.blood`):** Replaced the byte-by-byte `zero_bytes` loop with `Vec.filled`, added `64 KiB` adaptive GGUF header prefix reads, read `shard1`'s header once, and forked tokenizer construction in parallel with Metal slab/PSO/DFlash2/Vision initialization (`~370 ms → 100–120 ms` warm boot).
+- **Zero-Copy HTTP Framing, Stats Caching & Coalesced SSE (`server.blood`):** Replaced 3× header splits with a single zero-allocation `[u8]` parser (`parse_http_head_bytes`), switched JSON parsing to single-pass `std.json.Cursor.next_field()` directly on `[u8]` slices with reusable per-connection buffers (`512 KiB` recv chunks, `2.81×` faster 5 MB base64 image POSTs, `2.1×–2.2×` faster 155 KB JSON), deduped `configure_client` syscalls, added idle/spliced `/v1/stats` caching (`0.051–0.059 ms` p50 across 0–96 requests; `0.324 ms` p95 during active 268 tok/s generation — `45×` tighter tail latency), and coalesced pre-formatted SSE deltas to 1 `send()` per speculative step (`47 → 30` TCP reads for 180 tokens) with `25 ms`-throttled live telemetry updates.
+
+### Fixed
+- Fixed `Transfer-Encoding: chunked` POST requests previously failing with `HTTP/1.1 400 Bad Request`.
+
+## [0.5.0] - 2026-12-29
+
+### Added
+- **Expert-Deduplicated `B=4..8` MoE Decode (`metal/gemm_decode.metal`):** Added 5 register-direct `sgmatrix` expert-deduplicated MoE kernels (`165 == 165` live Metal kernels), delivering `1.25×–1.50×` faster `B=8` MoE decode with `0 MiB` extra RAM.
+- **Adaptive Wavefront Branching `blk.40` MTP Tree (`metal/mtp_tree.h`):** Enabled branching MTP trees by default (`MALM_MTP_TREE=1`, `B≤8`, lossless greedy & without-replacement stochastic rejection), pushing 18K decode to `133.3–137.8 tok/s` and 36K decode `+5.5%`.
+- **Zero-Copy `mode=2` Async Post-Verify & Resident-Only DVFS Warm-Up:** Eliminated `b_ple_hist_ckpt` and `b_gdn_cstate_ckpt` (`-3.10 MiB` wired Metal RAM), kept post-verify GPU idle gaps `<0.03 ms` to avoid M2 Max DVFS droop, and overlapped Apple8 clock ramp behind HTTP setup only when resident.
+
+### Changed
+- **Apple8 Splash Prefill & Decode Micro-Optimizations:** Bit-exact FP32-acc coalesced `float4` epilogue Splash prefill (`+7.18%` dense Splash), FP16 magic-bias decode unpack (`1.06×–1.39×`), zero runtime `pow()`, and `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` — lifting Gorilla-6 mean decode to **`203.5–204.3 tok/s`** (`326.1 tok/s` peak) at `20,342 MiB` active Metal RAM with `0` WindowServer OOMs.
+- Renamed the compiled release CLI binary from `target/malm-release` to `target/malm` and refreshed `assets/benchmarks.png` and docs.
+
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Desktop Responsiveness & Dynamic Residency on 32 GB Macs:** Zero-GPU unpinned startup (`resident: false`, `0 MiB` wired GPU RAM), serialized `3 s` idle residency release (`MALM_IDLE_UNPIN_SEC=3`, freeing `~20.6 GiB` back to macOS with `232–280 ms` warm wake), `113 MiB` `MTLHeapTypePlacement` scratch aliasing (`-363 MiB`), `4K↔64K` granular lazy KV growth/shrink, proportional DFlash2 (`>8K`) / CertLM (`>24K`) shedding, per-4-layer yielding prefill CBs (`MALM_PREFILL_CB_LAYERS=4`), stock macOS GPU priority default (`MALM_GPU_PRIORITY`), and `QOS_CLASS_USER_INITIATED` Engram workers (`0` WindowServer OOMs).
+- **Concurrent Multi-Client HTTP Server:** 12 HTTP workers feeding 1 serialized Metal GPU worker with FIFO queueing, `<1 ms` non-blocking `/health` & `/v1/stats`, instant socket-poll disconnect cancellation (`finish_reason: "cancelled"`), and `POST /v1/cache/clear` (`?disk=true` option).
+- **Single-Source-of-Truth Versioning:** Added root `VERSION` file + `just bump X.Y.Z` + unit test and CI guards syncing `VERSION`, `package.blood`, `server.blood`, and `Info.plist`.
+- **Native `Malm.app` Polish:** Free sticky-bottom Chat scroll, jitter-free streaming markdown/syntax highlighting, `8,192`-token reply cap, keyboard shortcuts (`⌘1`, `⌘2`, `⌘N`, `⌘.`, `⇧⌘C`), icon-only menubar mark with animated busy dots, and Monitor telemetry for residency, Engram hit rate, Prefix RAM/NVMe bars + Clear popover, queue depth, and `×/step` gain.
+
+### Changed
+- **Engine Consolidation:** Removed `-12,929` LOC of dead flags and legacy paths, reorganized shaders into 9 domain `.metal` modules (`160` live kernels), auto-enabled `DFlash2` by default, and consolidated model/vision/DFlash2 downloads into `just fetch-model`.
+
+## [0.3.0] - 2026-12-29
+
+### Added
+- **Sprint T Decode & Prefill Kernels:** Register-direct Strided K-Split `B=2..8` dense decode (`188–195` mean / `326.1` peak tok/s), 4-bucket Dynamic Tile-Worklist MoE prefill (`1,260–1,275 tok/s` cold prefill), chunkwise WY-32 BF16 GDN prefill (`2.18×`), fused `Q6_K` HC collapse, `DFlash2` Split-K MMA attention (`5.96×`), and automatic hybrid `DFlash2 ↔ blk.40` MTP handoff past `pos > 2048`.
+- **64K Default Context:** Raised default server context window to `65,536` tokens (`--ctx 65536`) to match `pi` and OpenCode without premature compaction.
+
+### Fixed
+- Emitted `finish_reason: "length"` accurately on `max_tokens` cutoffs and fixed single-token `decode_tok_s` spike calculations.
+
+## [0.2.0] - 2026-12-28
+
+### Added
+- **Sprint S Long-Context Engine:** 128K GPU-resident adaptive-radix Top-512 QSA selector (`qsa_indexer_topk512_v2`, eliminating the 32K GPU→CPU cliff), exact GQA-8 MMA sparse prefill (`B=1024`, `2.58×–2.74×`), 2-way D-split MMA Shared-KV multi-row verify (`4×–8×` fewer KV DRAM reads), unconditional `Q8_0_v2` FP16-ALU KV and BF16 GDN state, and crash-safe NVMe persistent `.mpfx` v2 prefix cache (`F_NOCACHE`, XXH64, `473–742 ms` post-restart 18K TTFT).
+
+## [0.1.0] - 2026-12-28
+
+### Added
+- **Initial Release:** Bare-metal Blood + Metal 3.1 inference engine for `Qwen/Qwen4-35B-A3B` (`UD-IQ4_XS`) on Apple M2 Max (32 GB):
+  - 40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention backbone, 256-expert MoE, 4-stream Hyper-Connections, and Certified Two-Stage Exact 248K LM Head.
+  - Async NVMe Engram PLE pager with NEON `vqtbl1q_s8` dequantization (`F_NOCACHE`, 64 KiB coalescing).
+  - Embedded `blk.40` MTP + native Metal 3.1 `DFlash2` branching-tree speculative decoding, `SAM-Decoding` suffix automaton, and 14-state `<tool_call>` XML jump-forward drafter.
+  - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
+  - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
+
+[0.5.1]: https://github.com/HelgeSverre/malm/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/HelgeSverre/malm/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/HelgeSverre/malm/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/HelgeSverre/malm/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/HelgeSverre/malm/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/HelgeSverre/malm/releases/tag/v0.1.0
