@@ -210,6 +210,7 @@ void     malm_qwen4_set_cancel_fd(uint64_t eng_handle, int32_t fd);
 void     malm_qwen4_clear_prefix_cache(uint64_t eng_handle, uint32_t clear_disk, MalmCacheClearResult *out);
 void     malm_qwen4_set_resident(uint64_t eng_handle, uint32_t resident);
 uint32_t malm_qwen4_is_resident(uint64_t eng_handle);
+uint32_t malm_qwen4_dvfs_warmup_async(uint64_t eng_handle, uint32_t hint_bytes);
 uint64_t malm_qwen4_metal_allocated_bytes(uint64_t eng_handle);
 uint32_t malm_qwen4_idle_unpin_sec(void);
 

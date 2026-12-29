@@ -91,6 +91,7 @@ priv shareable extern service Qwen4Sys {
     fn clear_prefix_cache(eng: u64, clear_disk: u32, mut out: CacheClearResultC) = "malm_qwen4_clear_prefix_cache"
     fn set_resident(eng: u64, resident: u32) = "malm_qwen4_set_resident"
     fn is_resident(eng: u64) -> u32 = "malm_qwen4_is_resident"
+    fn dvfs_warmup_async(eng: u64, hint_bytes: u32) -> u32 = "malm_qwen4_dvfs_warmup_async"
     fn metal_allocated_bytes(eng: u64) -> u64 = "malm_qwen4_metal_allocated_bytes"
     fn idle_unpin_sec() -> u32 = "malm_qwen4_idle_unpin_sec"
     fn attach_dflash2(eng: u64, dflash_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dflash2"
@@ -565,6 +566,10 @@ pub fn qwen4_engine_set_resident_raw(eng_h: u64, resident: bool) needs { Qwen4Sy
 
 pub fn qwen4_engine_is_resident_raw(eng_h: u64) -> bool needs { Qwen4Sys } {
     eng_h != 0u64 && Qwen4Sys.is_resident(eng_h) != 0u32
+}
+
+pub fn qwen4_engine_dvfs_warmup_async_raw(eng_h: u64, hint_bytes: u32) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.dvfs_warmup_async(eng_h, hint_bytes) != 0u32
 }
 
 pub fn qwen4_engine_metal_allocated_bytes_raw(eng_h: u64) -> u64 needs { Qwen4Sys } {

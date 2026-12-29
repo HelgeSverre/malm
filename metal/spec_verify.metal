@@ -15,7 +15,7 @@ struct MalmTreeMeta {
     uint B;
     uint pos0;
     uint pend_B;
-    uint pad0;
+    uint kv_off;          // KV slot offset from pos0 (0 for full tree verify; wave_kv_base for blk.40 wavefront)
     int  parent[8];       // parent[0] = -1, parent[i] < i
     uint depth[8];        // depth[0] = 0
     uint anc_mask[8];     // bitmask of ancestors including self
@@ -328,7 +328,7 @@ kernel void qsa_qknorm_rope_kvstore_tree_q8(
     uint bi  = tg_id.y;
     if (idx >= 18u || bi >= tm.B) return;
     uint rope_pos = tm.pos0 + tm.depth[bi];
-    uint kv_pos   = tm.pos0 + bi;
+    uint kv_pos   = tm.pos0 + tm.kv_off + bi;
 
     if (idx < 16u) {
         device const float *qh = Q_full + bi * 8192u + idx * 512u;

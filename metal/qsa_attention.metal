@@ -232,7 +232,7 @@ kernel void qsa_indexer_topk512_v2(
     uint sg                     [[simdgroup_index_in_threadgroup]])
 {
     uint bi    = tg_id;
-    uint pos   = params.x + bi;
+    uint pos   = (params.w != 0u) ? params.x : (params.x + bi);
     uint max_b = params.y;
     uint n_vis = (pos + 1u) >> 2;
     device uint *dst = sel_pos + bi * 2056u;

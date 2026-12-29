@@ -1797,6 +1797,19 @@ priv fn serve_qwen4_chat_concurrent(
         (cap, st.stats.vision_ready)
     })
     let needs_vision_note = parsed.total_images > 0 && !vision_ready
+    // Overlap Apple8 GPU DVFS clock ramp (444 -> 1398 MHz) behind CPU chat-template & BPE tokenization
+    // (strictly a no-op when unpinned; never called on /health or /v1/stats!).
+    let prompt_hint_bytes: u64 = 0u64
+    for mi in 0..parsed.messages.len() {
+        let mb: [u8] = parsed.messages[mi].content
+        prompt_hint_bytes += mb.len()
+    }
+    for ti in 0..parsed.tools.len() {
+        let tb: [u8] = parsed.tools[ti]
+        prompt_hint_bytes += tb.len()
+    }
+    let hint_u32: u32 = if prompt_hint_bytes > 1048576u64 { 1048576u32 } else { prompt_hint_bytes.to_u32() }
+    let _ = qwen4_engine_dvfs_warmup_async_raw(eng_raw, hint_u32)
     let (prompt_ids, sys_prefix_len) = encode_qwen4_chat_prompt(tok, parsed.messages, parsed.tools, effort)
     if prompt_ids.len() >= ctx_cap {
         let err_resp = http_json_response("400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}")

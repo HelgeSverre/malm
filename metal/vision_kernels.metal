@@ -281,6 +281,29 @@ kernel void vis_gemm_f16_sg64_impl<float>(
 //    head_dim = 72, n_head = 16, n_dims = 36, theta = 10000.0
 //    Launch: gridTG = (16, n_patches, 1), tg = (64, 1, 1) (lanes 0..35 active)
 // ----------------------------------------------------------------------------
+// Precomputed exact FP32 inverse frequencies pow(10000.0, -2*k/36) for k=0..17
+// (eliminates runtime @air.fast_pow.f32 in vis_rope_2d with <= 0.5 ULP accuracy).
+constant float kVisRopeInvFreq18[18] = {
+    1.000000000e+00f, // k=0
+    5.994842649e-01f, // k=1
+    3.593813777e-01f, // k=2
+    2.154434621e-01f, // k=3
+    1.291549653e-01f, // k=4
+    7.742636651e-02f, // k=5
+    4.641588777e-02f, // k=6
+    2.782559395e-02f, // k=7
+    1.668100618e-02f, // k=8
+    9.999999776e-03f, // k=9
+    5.994842388e-03f, // k=10
+    3.593813628e-03f, // k=11
+    2.154434798e-03f, // k=12
+    1.291549648e-03f, // k=13
+    7.742636953e-04f, // k=14
+    4.641588894e-04f, // k=15
+    2.782559313e-04f, // k=16
+    1.668100595e-04f, // k=17
+};
+
 kernel void vis_rope_2d(
     device half    *qkv [[buffer(0)]], // [n_patches, 3456] F16 (in-place Q and K)
     constant uint4 &cfg [[buffer(1)]], // (grid_w, grid_h, 0, 0)
@@ -300,7 +323,7 @@ kernel void vis_rope_2d(
 
     uint  k    = (tid < 18u) ? tid : (tid - 18u);
     float pos  = (tid < 18u) ? float(py) : float(px);
-    float freq = pow(10000.0f, -float(2u * k) / 36.0f);
+    float freq = kVisRopeInvFreq18[k];
     float th   = pos * freq;
     float cs   = cos(th);
     float sn   = sin(th);

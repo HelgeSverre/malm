@@ -4,7 +4,7 @@
 
 - **Machine:** MacBook Pro (`Mac14,6`), Apple M2 Max
 - **CPU:** 12-core (8 Performance, 4 Efficiency), ARMv8.5-A + NEON
-- **GPU:** 38-core Apple8 GPU, Metal 3.1 (~13.6 TFLOPS FP32 / ~27.2 TFLOPS FP16, 32-wide SIMDgroups, `simdgroup_matrix`)
+- **GPU:** 38-core Apple8 GPU, Metal 3.1 (~13.6 TFLOPS shared FP32 / FP16 MMA ceiling on Apple8, 32-wide SIMDgroups, `simdgroup_matrix`)
 - **Memory:** 32 GB LPDDR5 unified memory @ 400 GB/s peak, 16 KB page size
 - **Wired Metal Budget:** macOS defaults to `21,845 MiB` (`21.33 GiB`, `iogpu.wired_limit_mb=0`), shared across ALL GPU processes including `WindowServer` (`~700–900 MiB`); Malm runs cleanly inside the stock default cap with `0` WindowServer OOMs (optional override via `just wired-limit`)
 - **NVMe SSD:** ~5–7 GB/s sequential, sub-100 µs random reads
@@ -28,7 +28,7 @@
 | 30× GDN Recurrent State + Fixed State | Unconditional BF16 GDN (`30 MiB`) + 512-slot `b_idx_k_raw_cache` ring (`11 MiB`) + `b_spec_qkvz` aliased into scratch heap | ~70 MiB | **Unpinned** |
 | 10× QSA + MTP KV Cache (`4K ↔ 64K`) | Unconditional `Q8_0_v2` FP16-ALU KV, granular lazy ladder `4K→8K→16K→24K→32K→40K→48K→56K→64K`, auto-shrinks back to `4K` on short prompts or idle unpin | 49.5 MiB (`4K`) → 792 MiB (`64K`) | **Shrunk to `4K` + unpinned** |
 | `DFlash2` Branching-Tree Drafter | Auto-detected `dflash2-q4_k.gguf` (`Q4_K`/`Q8_0`), `b_df_tap` starts at `256` rows (`10 MiB`), shed `>8K` (`-224 MiB`, hybrid spec uses MTP `>2048` anyway) | ~224 MiB (`0` at `>8K`) | **Unpinned** |
-| **Total Active Metal Allocation (`4K / 24K / 40K / 64K`)** | **Fits cleanly under `21,845 MiB` cap with WindowServer headroom** | **20,345 / 20,368 / 20,292 / 20,589 MiB** | **`~508–812 MiB` system baseline (`~20.6 GiB` freed)** |
+| **Total Active Metal Allocation (`4K / 24K / 40K / 64K`)** | **Fits cleanly under `21,845 MiB` cap with WindowServer headroom** | **20,342 / 20,365 / 20,289 / 20,586 MiB** | **`~508–892 MiB` system baseline (`~20.6 GiB` freed)** |
 | Engram Hot Cache (CPU RAM) | 8-thread `QOS_CLASS_USER_INITIATED` `F_NOCACHE` NVMe pager + NEON `vqtbl1q_s8` | Pageable CPU RAM | Idle threads sleeping |
 | Multi-Session Prefix Cache | 6-slot LRU pageable CPU RAM (`MALM_CACHE_MAX_MB=1024`) + crash-safe NVMe `.mpfx` v2 (`MALM_DISK_CACHE_MB=4096`, `F_NOCACHE`, XXH64) | Up to 1 GiB RAM + 4 GiB SSD | Retained for instant follow-ups |
 | Vision ViT (`mmproj-F16.gguf`) | Dedicated lightweight queue, on-demand `F_NOCACHE` parallel `pread` + transient Metal buffers | Transient (~314 ms) | **0 MiB idle** |
@@ -61,20 +61,21 @@
                                   │ Ffi.macos (engine.blood, metal.blood)
 ┌─────────────────────────────────▼────────────────────────────────────┐
 │  Native C/ObjC Engine & Metal 3.1 Shaders (metal/)                   │
-│  - qwen4_engine.{h,m}, bridge.{h,m}, dflash2_driver.h, hybrid_spec.h │
+│  - qwen4_engine.{h,m}, bridge.{h,m}, dflash2_driver.h, mtp_tree.h,   │
+│    hybrid_spec.h                                                     │
 │  - engram.{h,c} (8-thread USER_INITIATED F_NOCACHE pager + NEON)     │
 │  - prefix_disk_cache.h (.mpfx v2), sam_draft.h, qsa_splitk.h         │
 │  - vision.{h,m} (on-demand Qwen3-VL ViT + 3D IMROPE)                 │
-│  - 160 Metal 3.1 compute shaders across 9 domain .metal files        │
+│  - 165 Metal 3.1 compute shaders across 9 domain .metal files        │
 │    (MTLBinaryArchive PSO cache in ~/Library/Caches/malm/)            │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-## Metal 3.1 Shader Modules (`160` Kernels Across `9` Files)
+## Metal 3.1 Shader Modules (`165` Kernels Across `9` Files)
 
 - `metal/kernels.metal` (90) — shader hub (`#include`ing the 8 domain files) + core `B=1` / small-batch quantized GEMV/GEMM, GDN, QSA, MoE, cooperative 64-TG router, and Certified 248K LM Head
-- `metal/gemm_prefill.metal` (5) — Apple7/8 `sgmatrix` Splash `BM=32, BN=64` zero-repack prefill GEMMs
-- `metal/gemm_decode.metal` (10) — register-direct K-Split `B=2..8` dense decode & fused HC/shexp/router/LM kernels
+- `metal/gemm_prefill.metal` (5) — Apple7/8 `sgmatrix` Splash `BM=32, BN=64` zero-repack prefill GEMMs (coalesced `float4` epilogue, magic-bias `Q5_K`/`Q6_K`, `packed_char4` `Q8_0`, `M<512` `swap_xy`)
+- `metal/gemm_decode.metal` (15) — register-direct K-Split `B=2..8` dense decode with magic-bias unpack, fused HC/shexp/router/LM kernels, & 5 expert-deduplicated `B=4..8` MoE kernels (`moe_dedup_b8`, `*_b8_c12`, `*_b8_sgmat`)
 - `metal/gdn_prefill.metal` (4) — chunkwise WY-32 BF16 GDN prefill, fused `Q6_K` HC collapse, & small-`M` `Q8_0` GEMM
 - `metal/moe_prefill.metal` (11) — 3-stage parallel grouping + 4-bucket Dynamic Tile-Worklist `IQ4_XS` / `Q4_K` MoE prefill (direct upper-bound dispatch, zero indirect buffers)
 - `metal/qsa_attention.metal` (6) — 128K GPU-resident adaptive-radix Top-512 + `Q8_0_v2` GQA-8 FlashAttention-2 & MMA sparse prefill
@@ -88,11 +89,12 @@
 - **1 serialized Metal GPU worker** consumes a FIFO `GpuJob` channel for `POST /v1/chat/completions`, `POST /v1/cache/clear`, and idle residency transitions (`malm_qwen4_set_resident`), guaranteeing strict single-owner GPU command-buffer discipline while allowing multiple coding harnesses (`pi`, `opencode`, `Malm.app`) to share the engine safely.
 - **120 Hz desktop-friendly GPU & CPU scheduling:** stock macOS Metal queue priority default (opt-in `MALM_GPU_PRIORITY=0..2`), pipelined per-4-layer prefill CBs (`MALM_PREFILL_CB_LAYERS=4`, giving WindowServer ~75 ms preemption windows during 64K cold prefill), and 8-thread `QOS_CLASS_USER_INITIATED` Engram + inference threads (0 `USER_INTERACTIVE` contention).
 - **Disconnect cancellation:** the GPU lane receives the active socket fd (`qwen4_engine_set_cancel_fd_raw`) and polls peer closure during prefill and decode, aborting immediately on client disconnect and recording `finish_reason: "cancelled"`.
-- **Single-source-of-truth versioning & 21 runtime env vars:** root `VERSION` drives `tools/bundle.sh` (`CFBundleShortVersionString` / `CFBundleVersion`), Swift (`Bundle.main.infoDictionary`), and CI/Release guards, kept in lockstep with `package.blood` and `server.blood` (`MALM_VERSION`) via `just bump X.Y.Z` and Blood unit tests.
+- **Single-source-of-truth versioning & 22 runtime env vars:** root `VERSION` drives `tools/bundle.sh` (`CFBundleShortVersionString` / `CFBundleVersion`), Swift (`Bundle.main.infoDictionary`), and CI/Release guards, kept in lockstep with `package.blood` and `server.blood` (`MALM_VERSION`) via `just bump X.Y.Z` and Blood unit tests.
 
 ## Release History
 
 - **`v0.1.0`:** End-to-end Metal 3.1 Qwen4-35B-A3B engine, Engram NVMe pager, QSA + MTP/DFlash2 branching-tree speculation, Qwen3-VL Vision, OpenAI HTTP/SSE API, signed & notarized `Malm.app`, CI/Release + Homebrew cask.
 - **`v0.2.0` (Sprint S):** 128K GPU-resident Top-512 radix selector, exact GQA-8 MMA sparse prefill (`B=1024`), multi-row Shared-KV verify, unconditional `Q8_0_v2` KV / BF16 GDN, and crash-safe `.mpfx` v2 NVMe persistent prefix cache.
 - **`v0.3.0` (Sprint T):** Register-direct K-split `B=2..8` dense decode (`188–195` mean / `326.1` peak tok/s), 4-bucket Dynamic Tile-Worklist MoE prefill (`1,260–1,275 tok/s`), WY-32 GDN prefill, `DFlash2` Split-K attention, hybrid long-context `DFlash2 ↔ blk.40` MTP routing, and 64K default context.
-- **`v0.4.0`:** Engine consolidation (`-12,929` LOC, exact `160` live Metal kernels across 9 domain files, auto-DFlash2 by default, one-command `just fetch-model`), macOS desktop-responsiveness overhaul (zero-GPU unpinned startup, `3 s` idle unpin releasing `~20.6 GiB` with `232–280 ms` warm wake, `113 MiB` `MTLHeapTypePlacement` scratch aliasing, `4K↔64K` granular lazy KV + proportional shedding + auto-shrink, per-4-layer yielding prefill CBs, stock GPU priority, `USER_INITIATED` Engram, `0` WindowServer OOMs on stock 32 GB macOS), concurrent multi-client HTTP server (12 HTTP workers + 1 GPU worker, `<1 ms` `/v1/stats`, disconnect cancellation, `POST /v1/cache/clear`), jitter-free sticky-bottom `Malm.app` Chat (`8,192` reply cap, `⌘N`/`⌘.`), full Monitor/MenuBar/Chat telemetry (`resident` unpinned status, `Engram hits`, Prefix RAM/NVMe bars + Clear popover, `×/step`), and single-source-of-truth `VERSION` + `just bump`.
+- **`v0.4.0`:** Engine consolidation (`-12,929` LOC, exact `160` live Metal kernels across 9 domain files, auto-DFlash2 by default, one-command `just fetch-model`), macOS desktop-responsiveness overhaul (zero-GPU unpinned startup, `3 s` idle unpin releasing `~20.6 GiB` with `232–280 ms` warm wake, `113 MiB` `MTLHeapTypePlacement` scratch aliasing, `4K↔64K` granular lazy KV + proportional shedding + auto-shrink, per-4-layer yielding prefill CBs, stock GPU priority, `USER_INITIATED` Engram, `0` WindowServer OOMs on stock 32 GB macOS), concurrent multi-client HTTP server (12 HTTP workers + 1 GPU worker, `<1 ms` `/v1/stats`, disconnect cancellation, `POST /v1/cache/clear`), jitter-free sticky-bottom `Malm.app` Chat (`8,192` reply cap, `⌘N`/`⌘.`), full Monitor/MenuBar/Chat telemetry (`resident` unpinned status, `Engram hits`, Prefix RAM/NVMe bars + Clear popover, `×/step`), animated icon-only menubar busy dots, and single-source-of-truth `VERSION` + `just bump`.
+- **Sprint U (`main`):** Expert-deduplicated `B=4..8` register-direct `sgmatrix` MoE (`165 == 165` live kernels), adaptive wavefront branching `blk.40` MTP tree (`metal/mtp_tree.h`, `MALM_MTP_TREE=1` default, lossless greedy & stochastic rejection, `+5.5%` at 36K, `133–138 tok/s` at 18K), bit-exact FP32-acc Apple8 Splash prefill (`+7.18%` dense Splash; empirically rejected `half`-acc at `13.33` vs `13.30 TFLOPS`), zero-copy `mode=2` async post-verify (`-3.10 MiB` net wired RAM, `<0.03 ms` GPU DVFS gap), resident-only HTTP DVFS warm-up kick, FP16 magic-bias decode kernels (`1.06×–1.39×`), `0` runtime `pow()`, and `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` → **`203.5–204.3 tok/s`** Gorilla-6 mean (`20,342 MiB` active, `0` WindowServer OOMs).

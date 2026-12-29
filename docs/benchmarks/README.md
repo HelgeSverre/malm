@@ -2,7 +2,7 @@
 
 Every benchmark run committed here follows a single standardized format so regressions and speedups against `llama.cpp` / `mlx-lm` are directly comparable across commits.
 
-Current reference baseline: [`2026-12-29-sprint-t-v0.3.0.md`](2026-12-29-sprint-t-v0.3.0.md) (shared by `v0.4.0` zero-flag defaults: auto-DFlash2 + Hybrid MTP, unconditional `Q8_0_v2` KV, 64K default context, 160 Metal 3.1 kernels).
+Current reference baseline: [`2026-12-29-sprint-u.md`](2026-12-29-sprint-u.md) (default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`, auto-DFlash2 + Hybrid branching MTP tree, `B=4..8` deduplicated MoE, zero-copy async post-verify, unconditional `Q8_0_v2` KV, 165 Metal 3.1 kernels; prior `v0.3.0`/`v0.4.0` baseline: [`2026-12-29-sprint-t-v0.3.0.md`](2026-12-29-sprint-t-v0.3.0.md)).
 
 ## Naming
 

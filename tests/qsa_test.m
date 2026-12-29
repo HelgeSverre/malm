@@ -2771,6 +2771,245 @@ static void test_sprint_t_moe_prefill(MalmQwen4Engine *e) {
     assert(dn_dot / sqrt(dn_nr * dn_nn) > 0.9999);
 }
 
+static void test_sprint_u_moe_dedup_b8(MalmQwen4Engine *e) {
+    typedef struct {
+        uint16_t expert;
+        uint8_t  tok_mask;
+        uint8_t  cnt;
+        uint8_t  pairs[8];
+        uint32_t pad;
+    } MoeDedupB8Entry;
+
+    id<MTLComputePipelineState> p_dedup  = make_pso(e->device, e->lib, @"moe_dedup_b8");
+    id<MTLComputePipelineState> p_gu_c12 = make_pso(e->device, e->lib, @"moe_gate_up_swiglu_iq4_xs_b8_c12");
+    id<MTLComputePipelineState> p_gu_sgm = make_pso(e->device, e->lib, @"moe_gate_up_swiglu_iq4_xs_b8_sgmat");
+    id<MTLComputePipelineState> p_dn_c12 = make_pso(e->device, e->lib, @"moe_down_q4_k_b8_c12");
+    id<MTLComputePipelineState> p_dn_sgm = make_pso(e->device, e->lib, @"moe_down_q4_k_b8_sgmat");
+    id<MTLComputePipelineState> p_gu_ref = make_pso(e->device, e->lib, @"moe_fused_gate_up_swiglu_iq4_xs_batch");
+    id<MTLComputePipelineState> p_dn_ref = make_pso(e->device, e->lib, @"moe_down_sum_q4_k_batch");
+    id<MTLComputePipelineState> p_red    = make_pso(e->device, e->lib, @"moe_reduce_top8_batch");
+    assert(p_dedup && p_gu_c12 && p_gu_sgm && p_dn_c12 && p_dn_sgm && p_gu_ref && p_dn_ref && p_red);
+    assert(p_dedup.maxTotalThreadsPerThreadgroup >= 1024u);
+    assert(p_gu_sgm.maxTotalThreadsPerThreadgroup >= 1024u);
+    assert(p_dn_sgm.maxTotalThreadsPerThreadgroup >= 832u);
+
+    uint32_t seed = 0x2468ACE1u;
+    const uint32_t E = 64u; // synthetic 64 experts (enough for 0% overlap at B=8 -> 64 unique)
+    id<MTLBuffer> b_X     = alloc_shared(e->device, 8ULL * 2048ULL * sizeof(float));
+    id<MTLBuffer> b_Wg    = alloc_shared(e->device, (size_t)E * 512ULL * 8ULL * 136ULL);
+    id<MTLBuffer> b_Wu    = alloc_shared(e->device, (size_t)E * 512ULL * 8ULL * 136ULL);
+    id<MTLBuffer> b_Wd    = alloc_shared(e->device, (size_t)E * 2048ULL * 2ULL * 144ULL);
+    id<MTLBuffer> b_ids   = alloc_shared(e->device, 64ULL * sizeof(uint32_t));
+    id<MTLBuffer> b_tw    = alloc_shared(e->device, 64ULL * sizeof(float));
+    id<MTLBuffer> b_pool  = alloc_shared(e->device, 3072ULL * 8ULL); // matches b_moe_work_pool (24 KiB)
+    id<MTLBuffer> b_cnts  = alloc_shared(e->device, 8ULL * 16ULL);   // matches b_moe_indirect (128 B)
+    id<MTLBuffer> b_hr    = alloc_shared(e->device, 64ULL * 512ULL * sizeof(float));
+    id<MTLBuffer> b_hn    = alloc_shared(e->device, 64ULL * 512ULL * sizeof(float));
+    id<MTLBuffer> b_hd    = alloc_shared(e->device, 64ULL * 2048ULL * sizeof(float));
+    id<MTLBuffer> b_yr    = alloc_shared(e->device, 8ULL * 2048ULL * sizeof(float));
+    id<MTLBuffer> b_yn    = alloc_shared(e->device, 8ULL * 2048ULL * sizeof(float));
+
+    for (size_t i = 0; i < 8ULL * 2048ULL; ++i) ((float *)b_X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+    uint8_t *pg = b_Wg.contents, *pu = b_Wu.contents;
+    for (size_t i = 0; i < (size_t)E * 512ULL * 8ULL; ++i) {
+        uint8_t *bg = pg + i * 136ULL, *bu = pu + i * 136ULL;
+        __fp16 dg = (__fp16)0.0001f, du = (__fp16)0.0001f;
+        memcpy(bg, &dg, 2); memcpy(bu, &du, 2);
+        uint16_t shg = (uint16_t)(st_rng(&seed) & 0xFFFFu), shu = (uint16_t)(st_rng(&seed) & 0xFFFFu);
+        memcpy(bg + 2, &shg, 2); memcpy(bu + 2, &shu, 2);
+        for (int j = 4; j < 8; ++j) { bg[j] = (uint8_t)(st_rng(&seed) & 0x33u); bu[j] = (uint8_t)(st_rng(&seed) & 0x33u); }
+        for (int j = 8; j < 136; ++j) { bg[j] = (uint8_t)(st_rng(&seed) & 0xFFu); bu[j] = (uint8_t)(st_rng(&seed) & 0xFFu); }
+    }
+    uint8_t *pd = b_Wd.contents;
+    for (size_t i = 0; i < (size_t)E * 2048ULL * 2ULL; ++i) {
+        uint8_t *bd = pd + i * 144ULL;
+        __fp16 d = (__fp16)0.0002f, dm = (__fp16)0.0015f;
+        memcpy(bd, &d, 2); memcpy(bd + 2, &dm, 2);
+        for (int j = 4; j < 16; ++j) bd[j] = (uint8_t)(st_rng(&seed) & 0x3Fu);
+        for (int j = 16; j < 144; ++j) bd[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+    }
+
+    const uint32_t Bs[] = { 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+    double worst_gu_err = 0.0, worst_y_err = 0.0, min_gu_cos = 1.0, min_y_cos = 1.0;
+
+    for (size_t bi = 0; bi < sizeof(Bs) / sizeof(Bs[0]); ++bi) {
+        uint32_t B = Bs[bi];
+        // Test 3 regimes: 0=0% overlap (all cnt=1), 1=mixed (~50% overlap), 2=max overlap (all cnt=B)
+        for (int regime = 0; regime < 3; ++regime) {
+            uint32_t *ids = (uint32_t *)b_ids.contents;
+            float *tw = (float *)b_tw.contents;
+            if (regime == 0) {
+                for (uint32_t p = 0; p < B * 8u; ++p) ids[p] = p;
+            } else if (regime == 2) {
+                for (uint32_t t = 0; t < B; ++t) {
+                    for (uint32_t s = 0; s < 8u; ++s) ids[t * 8u + s] = (s * 7u + 3u) % E;
+                }
+            } else {
+                uint32_t target_U = (B * 8u) / 2u;
+                if (target_U < 8u) target_U = 8u;
+                uint8_t used[8][64]; memset(used, 0, sizeof(used));
+                uint32_t filled[8] = {0};
+                for (uint32_t s = 0; s < 8u; ++s) { ids[s] = s; used[0][s] = 1; filled[0]++; }
+                uint32_t cur_tok = 1u;
+                for (uint32_t p = 8u; p < target_U; ++p) {
+                    while (filled[cur_tok] >= 8u) cur_tok = 1u + (cur_tok % (B - 1u));
+                    ids[cur_tok * 8u + filled[cur_tok]] = p; used[cur_tok][p] = 1; filled[cur_tok]++;
+                    cur_tok = 1u + (cur_tok % (B - 1u));
+                }
+                for (uint32_t t = 1u; t < B; ++t) {
+                    while (filled[t] < 8u) {
+                        uint32_t idx = (st_rng(&seed) % 100u < 65u) ? (st_rng(&seed) % 8u) : (st_rng(&seed) % target_U);
+                        while (used[t][idx]) idx = (idx + 1u) % target_U;
+                        ids[t * 8u + filled[t]] = idx; used[t][idx] = 1; filled[t]++;
+                    }
+                }
+            }
+            for (uint32_t t = 0; t < B; ++t) {
+                float sum = 0.0f;
+                for (uint32_t s = 0; s < 8u; ++s) { tw[t * 8u + s] = 0.05f + st_randf(&seed, 0.0f, 0.3f); sum += tw[t * 8u + s]; }
+                for (uint32_t s = 0; s < 8u; ++s) tw[t * 8u + s] /= sum;
+            }
+
+            // CPU reference dedup
+            MoeDedupB8Entry ref_12[64], ref_3p[24];
+            uint32_t ref_u12 = 0u, ref_u3p = 0u;
+            for (uint32_t ex = 0; ex < 256u; ++ex) {
+                uint8_t mask = 0u, cnt = 0u, pairs[8] = {0};
+                for (uint32_t t = 0; t < B; ++t) {
+                    for (uint32_t s = 0; s < 8u; ++s) {
+                        if (ids[t * 8u + s] == ex) {
+                            mask |= (uint8_t)(1u << t);
+                            pairs[cnt++] = (uint8_t)(t * 8u + s);
+                        }
+                    }
+                }
+                if (cnt == 0u) continue;
+                for (uint32_t k = cnt; k < 8u; ++k) pairs[k] = pairs[cnt - 1u];
+                MoeDedupB8Entry ent = { .expert = (uint16_t)ex, .tok_mask = mask, .cnt = cnt, .pad = 0u };
+                memcpy(ent.pairs, pairs, 8);
+                if (cnt <= 2u) ref_12[ref_u12++] = ent;
+                else           ref_3p[ref_u3p++] = ent;
+            }
+
+            memset(b_pool.contents, 0xCC, 88ULL * sizeof(MoeDedupB8Entry));
+            memset(b_cnts.contents, 0xCC, 16ULL);
+            memset(b_hr.contents, 0, (size_t)B * 8ULL * 512ULL * sizeof(float));
+            memset(b_hn.contents, 0, (size_t)B * 8ULL * 512ULL * sizeof(float));
+            memset(b_hd.contents, 0, (size_t)B * 8ULL * 2048ULL * sizeof(float));
+            memset(b_yr.contents, 0, (size_t)B * 2048ULL * sizeof(float));
+            memset(b_yn.contents, 0, (size_t)B * 2048ULL * sizeof(float));
+
+            const uint32_t max_u12 = B * 8u, max_u3p = max_u12 / 3u;
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+            // Reference baseline path
+            [enc setComputePipelineState:p_gu_ref];
+            [enc setBuffer:b_Wg offset:0 atIndex:0]; [enc setBuffer:b_Wu offset:0 atIndex:1];
+            [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_ids offset:0 atIndex:3];
+            [enc setBuffer:b_hr offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(128, 8, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            // New B=2..8 dedup path (direct dispatch, zero indirect buffers)
+            [enc setComputePipelineState:p_dedup];
+            [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:b_pool offset:0 atIndex:1];
+            [enc setBuffer:b_cnts offset:0 atIndex:2]; [enc setBytes:&B length:sizeof(B) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:p_gu_c12];
+            [enc setBuffer:b_Wg offset:0 atIndex:0]; [enc setBuffer:b_Wu offset:0 atIndex:1];
+            [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_pool offset:0 atIndex:3];
+            [enc setBuffer:b_cnts offset:0 atIndex:4]; [enc setBuffer:b_hn offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(64u, max_u12, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (B >= 3u) {
+                [enc setComputePipelineState:p_gu_sgm];
+                [enc setBuffer:b_Wg offset:0 atIndex:0]; [enc setBuffer:b_Wu offset:0 atIndex:1];
+                [enc setBuffer:b_X offset:0 atIndex:2]; [enc setBuffer:b_pool offset:64ULL * 16ULL atIndex:3];
+                [enc setBuffer:b_cnts offset:4ULL atIndex:4]; [enc setBuffer:b_hn offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(64u, max_u3p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:p_dn_ref];
+            [enc setBuffer:b_Wd offset:0 atIndex:0]; [enc setBuffer:b_hr offset:0 atIndex:1];
+            [enc setBuffer:b_ids offset:0 atIndex:2]; [enc setBuffer:b_tw offset:0 atIndex:3];
+            [enc setBuffer:b_yr offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:p_dn_c12];
+            [enc setBuffer:b_Wd offset:0 atIndex:0]; [enc setBuffer:b_hn offset:0 atIndex:1];
+            [enc setBuffer:b_pool offset:0 atIndex:2]; [enc setBuffer:b_cnts offset:0 atIndex:3];
+            [enc setBuffer:b_hd offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64u, max_u12, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            if (B >= 3u) {
+                [enc setComputePipelineState:p_dn_sgm];
+                [enc setBuffer:b_Wd offset:0 atIndex:0]; [enc setBuffer:b_hn offset:0 atIndex:1];
+                [enc setBuffer:b_pool offset:64ULL * 16ULL atIndex:2]; [enc setBuffer:b_cnts offset:4ULL atIndex:3];
+                [enc setBuffer:b_hd offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(32u, max_u3p, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            enc_barrier(enc);
+
+            [enc setComputePipelineState:p_red];
+            [enc setBuffer:b_hd offset:0 atIndex:0]; [enc setBuffer:b_tw offset:0 atIndex:1];
+            [enc setBuffer:b_yn offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(8, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            finish(cb, enc);
+
+            // 1. Bit-exact dedup check
+            const uint32_t *got_cnts = (const uint32_t *)b_cnts.contents;
+            const MoeDedupB8Entry *got_ent = (const MoeDedupB8Entry *)b_pool.contents;
+            assert(got_cnts[0] == ref_u12);
+            assert(got_cnts[1] == ref_u3p);
+            for (uint32_t u = 0; u < ref_u12; ++u) {
+                assert(memcmp(&got_ent[u], &ref_12[u], sizeof(MoeDedupB8Entry)) == 0);
+            }
+            for (uint32_t u = 0; u < ref_u3p; ++u) {
+                assert(memcmp(&got_ent[64u + u], &ref_3p[u], sizeof(MoeDedupB8Entry)) == 0);
+            }
+
+            // 2. End-to-end Gate+Up+SwiGLU parity
+            double dot = 0.0, nr = 0.0, nn = 0.0, max_e = 0.0;
+            const float *hr = (const float *)b_hr.contents, *hn = (const float *)b_hn.contents;
+            for (size_t i = 0; i < (size_t)B * 8ULL * 512ULL; ++i) {
+                float r = hr[i], n = hn[i];
+                double d = fabs((double)r - (double)n);
+                if (d > max_e) max_e = d;
+                dot += (double)r * n; nr += (double)r * r; nn += (double)n * n;
+                if (!isfinite(n) || fabsf(r - n) > 2e-2f * fmaxf(1.0f, fabsf(r))) {
+                    fprintf(stderr, "MoE B=%u regime=%d GU mismatch i=%zu ref=%g new=%g diff=%g\n", B, regime, i, r, n, fabsf(r - n));
+                    exit(1);
+                }
+            }
+            double gu_cos = dot / sqrt(nr * nn);
+            assert(gu_cos > 0.99999);
+            if (max_e > worst_gu_err) worst_gu_err = max_e;
+            if (gu_cos < min_gu_cos) min_gu_cos = gu_cos;
+
+            // 3. End-to-end Down+Reduce parity
+            dot = 0.0; nr = 0.0; nn = 0.0; max_e = 0.0;
+            const float *yr = (const float *)b_yr.contents, *yn = (const float *)b_yn.contents;
+            for (size_t i = 0; i < (size_t)B * 2048ULL; ++i) {
+                float r = yr[i], n = yn[i];
+                double d = fabs((double)r - (double)n);
+                if (d > max_e) max_e = d;
+                dot += (double)r * n; nr += (double)r * r; nn += (double)n * n;
+                if (!isfinite(n) || fabsf(r - n) > 2e-2f * fmaxf(1.0f, fabsf(r))) {
+                    fprintf(stderr, "MoE B=%u regime=%d DN mismatch i=%zu ref=%g new=%g diff=%g\n", B, regime, i, r, n, fabsf(r - n));
+                    exit(1);
+                }
+            }
+            double y_cos = dot / sqrt(nr * nn);
+            assert(y_cos > 0.99999);
+            if (max_e > worst_y_err) worst_y_err = max_e;
+            if (y_cos < min_y_cos) min_y_cos = y_cos;
+        }
+    }
+    printf("MoE B=2..8 dedup parity PASS (21 configs): GU max_abs=%.3e min_cos=%.9f | Y max_abs=%.3e min_cos=%.9f\n",
+           worst_gu_err, min_gu_cos, worst_y_err, min_y_cos);
+}
+
 static void test_sprint_t_gdn_hc_prefill(MalmQwen4Engine *e) {
     id<MTLComputePipelineState> p_gdn_ref  = make_pso(e->device, e->lib, @"gdn_recurrence_batch_bf16");
     id<MTLComputePipelineState> p_wy_prep  = make_pso(e->device, e->lib, @"gdn_wy32_prep_hk");
@@ -3204,7 +3443,8 @@ static void test_scratch_heap_aliasing(id<MTLDevice> dev, id<MTLCommandQueue> qu
         uintptr_t sq1 = sq0 + (uintptr_t)se->b_spec_qkvz.length;
         uintptr_t pm1 = (uintptr_t)se->b_attn_part_ml.contents + (uintptr_t)se->b_attn_part_ml.length;
         uintptr_t h32 = (uintptr_t)se->b_K_raw.contents;
-        assert(sq0 >= pm1 && sq1 <= h32);
+        uintptr_t hd_b8_end = (uintptr_t)se->b_moe_h_down.contents + (8ULL * 8ULL * 2048ULL * sizeof(float));
+        assert(hd_b8_end <= sq0 && sq0 >= pm1 && sq1 <= h32);
     }
 
     // Real GPU compute parity through aliased heap buffers (SwiGLU on b_shexp_g/u -> b_shexp_h!)
@@ -3664,6 +3904,1744 @@ static void test_residency_toggle(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     }
 }
 
+static void sprint_u_check_parity(
+    const char *tag,
+    const float *ref,
+    const float *got,
+    size_t n,
+    double max_rel_limit,
+    double min_cos)
+{
+    double max_abs = 0.0, max_rel = 0.0, dot = 0.0, n0 = 0.0, n1 = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        float a = ref[i], b = got[i];
+        assert(isfinite(a) && isfinite(b));
+        double d = fabs((double)a - (double)b);
+        if (d > max_abs) max_abs = d;
+        dot += (double)a * (double)b;
+        n0  += (double)a * (double)a;
+        n1  += (double)b * (double)b;
+    }
+    double rms = sqrt(n0 / (double)(n ? n : 1u));
+    double floor_d = fmax(rms * 0.05, 1e-3);
+    for (size_t i = 0; i < n; ++i) {
+        double a = (double)ref[i], b = (double)got[i];
+        double rel = fabs(a - b) / fmax(fabs(a), floor_d);
+        if (rel > max_rel) max_rel = rel;
+    }
+    double cos_sim = (n0 > 0.0 && n1 > 0.0) ? dot / sqrt(n0 * n1) : 1.0;
+    if (!(max_rel < max_rel_limit && cos_sim >= min_cos)) {
+        fprintf(stderr, "sprint_u_check_parity FAIL [%s]: max_abs=%.3e max_rel=%.3e (lim %.3e) cos=%.7f (min %.7f)\n",
+                tag, max_abs, max_rel, max_rel_limit, cos_sim, min_cos);
+        assert(0);
+    }
+}
+
+static void test_sprint_u_prefill_outlier_parity(MalmQwen4Engine *e) {
+    @autoreleasepool {
+        id<MTLComputePipelineState> p_q5_sp  = make_pso(e->device, e->lib, @"gemm_q5_k_splash_bm32");
+        id<MTLComputePipelineState> p_q8_sp  = make_pso(e->device, e->lib, @"gemm_q8_0_splash_bm32");
+        id<MTLComputePipelineState> p_q6_sp  = make_pso(e->device, e->lib, @"gemm_q6_k_splash_bm32");
+        id<MTLComputePipelineState> p_bf_sp  = make_pso(e->device, e->lib, @"gemm_bf16_splash_bm32");
+        id<MTLComputePipelineState> p_f32_sp = make_pso(e->device, e->lib, @"gemm_f32_splash_bm32");
+
+        id<MTLComputePipelineState> p_q5_sg64 = make_pso(e->device, e->lib, @"gemm_q5_k_sg64");
+        id<MTLComputePipelineState> p_q8_sg64 = make_pso(e->device, e->lib, @"gemm_q8_0_sg64");
+        id<MTLComputePipelineState> p_q6_sg64 = make_pso(e->device, e->lib, @"gemm_q6_k_sg64");
+        id<MTLComputePipelineState> p_f32_sg32 = make_pso(e->device, e->lib, @"gemm_f32_sg32");
+
+        id<MTLComputePipelineState> p_q5_ref  = make_pso(e->device, e->lib, @"gemm_q5_k_batch");
+        id<MTLComputePipelineState> p_q8_ref  = make_pso(e->device, e->lib, @"gemm_q8_0_batch");
+        id<MTLComputePipelineState> p_q6_ref  = make_pso(e->device, e->lib, @"gemm_q6_k_batch");
+        id<MTLComputePipelineState> p_bf_ref  = make_pso(e->device, e->lib, @"gemm_bf16_batch");
+        id<MTLComputePipelineState> p_f32_ref = make_pso(e->device, e->lib, @"gemm_f32_batch");
+        assert(p_q5_sp && p_q8_sp && p_q6_sp && p_bf_sp && p_f32_sp);
+        assert(p_q5_sg64 && p_q8_sg64 && p_q6_sg64 && p_f32_sg32);
+        assert(p_q5_ref && p_q8_ref && p_q6_ref && p_bf_ref && p_f32_ref);
+
+        // Occupancy guard: Q8_0 / Q6_K / BF16 / F32 must keep >= 768 maxTG (6 TGs/core); Q5_K >= 640 (5 TGs/core)
+        assert(p_q5_sp.maxTotalThreadsPerThreadgroup  >= 640u);
+        assert(p_q8_sp.maxTotalThreadsPerThreadgroup  >= 768u);
+        assert(p_q6_sp.maxTotalThreadsPerThreadgroup  >= 768u);
+        assert(p_bf_sp.maxTotalThreadsPerThreadgroup  >= 768u);
+        assert(p_f32_sp.maxTotalThreadsPerThreadgroup >= 768u);
+
+        uint32_t seed = 0x5017A001u;
+        const uint32_t K = 2048u;
+        // Test BOTH 4-aligned non-32-multiple (M=260, B=130 -> hc_down fast_f4 + tail)
+        // AND non-4-aligned odd shape (M=129, B=77 -> scalar alignment-safe path!)
+        const uint32_t test_M[2] = { 260u, 129u };
+        const uint32_t test_B[2] = { 130u,  77u };
+
+        id<MTLBuffer> b_X   = alloc_shared(e->device, 130ULL * K * sizeof(float));
+        id<MTLBuffer> b_W   = alloc_shared(e->device, 260ULL * K * sizeof(float));
+        id<MTLBuffer> b_Ref = alloc_shared(e->device, 130ULL * 260ULL * sizeof(float));
+        id<MTLBuffer> b_Sg  = alloc_shared(e->device, 130ULL * 260ULL * sizeof(float));
+        id<MTLBuffer> b_Sp0 = alloc_shared(e->device, 130ULL * 260ULL * sizeof(float));
+        id<MTLBuffer> b_Sp2 = alloc_shared(e->device, 130ULL * 260ULL * sizeof(float));
+        assert(b_X && b_W && b_Ref && b_Sg && b_Sp0 && b_Sp2);
+
+        // Heavy-tailed Qwen4 outlier activations: realistic outlier channels in +/-30..100
+        // (paired opposing signs to stress cancellation, where FP16 acc fails with max_rel > 0.1!)
+        float *xp = (float *)b_X.contents;
+        for (uint32_t t = 0u; t < 130u; ++t) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                float v;
+                if ((k & 511u) == 0u)      v =  st_randf(&seed, 30.0f, 100.0f);
+                else if ((k & 511u) == 1u) v = -st_randf(&seed, 30.0f, 100.0f);
+                else                       v =  st_randf(&seed, -1.5f, 1.5f);
+                xp[(size_t)t * K + k] = (float)(__fp16)v;
+            }
+        }
+
+        void (^run_splash)(id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t, uint32_t, uint32_t, uint32_t) =
+        ^(id<MTLComputePipelineState> pso, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+          uint32_t k_, uint32_t m_, uint32_t b_, uint32_t flags) {
+            uint32_t dims[4] = { k_, m_, b_, flags };
+            MTLSize g = (flags & 2u)
+                ? MTLSizeMake((b_ + 63u) / 64u, (m_ + 31u) / 32u, 1)
+                : MTLSizeMake((m_ + 31u) / 32u, (b_ + 63u) / 64u, 1);
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setBuffer:x offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:g threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            finish(cb, enc);
+        };
+
+        void (^run_sg64)(id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t, uint32_t, uint32_t) =
+        ^(id<MTLComputePipelineState> pso, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+          uint32_t k_, uint32_t m_, uint32_t b_) {
+            uint32_t dims[4] = { k_, m_, b_, 0u };
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setBuffer:x offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((m_ + 63u) / 64u, (b_ + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            finish(cb, enc);
+        };
+
+        void (^run_sg32)(id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t, uint32_t, uint32_t) =
+        ^(id<MTLComputePipelineState> pso, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+          uint32_t k_, uint32_t m_, uint32_t b_) {
+            uint32_t dims[4] = { k_, m_, b_, 0u };
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setBuffer:x offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((m_ + 31u) / 32u, (b_ + 31u) / 32u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            finish(cb, enc);
+        };
+
+        void (^run_ref)(id<MTLComputePipelineState>, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
+        ^(id<MTLComputePipelineState> pso, id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+          uint32_t k_, uint32_t m_, uint32_t b_, uint32_t rptg, uint32_t tptg, uint32_t btile) {
+            uint32_t dims[4] = { k_, m_, b_, 0u };
+            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setBuffer:x offset:0 atIndex:1];
+            [enc setBuffer:y offset:0 atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((m_ + rptg - 1u) / rptg, (b_ + btile - 1u) / btile, 1)
+                threadsPerThreadgroup:MTLSizeMake(tptg, 1, 1)];
+            finish(cb, enc);
+        };
+
+        for (int s = 0; s < 2; ++s) {
+            uint32_t M = test_M[s], B = test_B[s];
+            size_t ne = (size_t)M * B;
+
+            // 1. Q5_K (zero-mean realistic d/dmin + strict parity vs BOTH sg64 half-MMA and scalar FP32 batch!)
+            {
+                uint8_t *wp = (uint8_t *)b_W.contents;
+                for (size_t i = 0; i < (size_t)M * (K / 256u); ++i) {
+                    __fp16 dh = (__fp16)0.00048828125f; // 2^-11 (exact in half -> isolates acc & unpack precision)
+                    __fp16 dm = (__fp16)0.0078125f;     // 2^-7 (~16*dh -> zero-mean weights like trained Qwen4!)
+                    memcpy(wp + i * 176u + 0u, &dh, 2);
+                    memcpy(wp + i * 176u + 2u, &dm, 2);
+                    for (uint32_t j = 4u; j < 176u; ++j) wp[i * 176u + j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+                }
+                run_ref(p_q5_ref, b_W, b_X, b_Ref, K, M, B, 4u, 64u, 4u);
+                run_sg64(p_q5_sg64, b_W, b_X, b_Sg, K, M, B);
+                run_splash(p_q5_sp, b_W, b_X, b_Sp0, K, M, B, 0u);
+                run_splash(p_q5_sp, b_W, b_X, b_Sp2, K, M, B, 2u);
+                sprint_u_check_parity("q5k_splash_vs_sg64", (const float *)b_Sg.contents,  (const float *)b_Sp0.contents, ne, 1e-4, 0.999999);
+                sprint_u_check_parity("q5k_splash_vs_f32",  (const float *)b_Ref.contents, (const float *)b_Sp0.contents, ne, 1e-3, 0.99995);
+                assert(memcmp(b_Sp0.contents, b_Sp2.contents, ne * sizeof(float)) == 0);
+            }
+
+            // 2. Q8_0
+            {
+                uint8_t *wp = (uint8_t *)b_W.contents;
+                for (size_t i = 0; i < (size_t)M * (K / 32u); ++i) {
+                    __fp16 dh = (__fp16)0.00048828125f;
+                    memcpy(wp + i * 34u, &dh, 2);
+                    for (uint32_t j = 2u; j < 34u; ++j) wp[i * 34u + j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+                }
+                run_ref(p_q8_ref, b_W, b_X, b_Ref, K, M, B, 4u, 64u, 4u);
+                run_sg64(p_q8_sg64, b_W, b_X, b_Sg, K, M, B);
+                run_splash(p_q8_sp, b_W, b_X, b_Sp0, K, M, B, 0u);
+                run_splash(p_q8_sp, b_W, b_X, b_Sp2, K, M, B, 2u);
+                sprint_u_check_parity("q8_0_splash_vs_sg64", (const float *)b_Sg.contents,  (const float *)b_Sp0.contents, ne, 1e-4, 0.999999);
+                sprint_u_check_parity("q8_0_splash_vs_f32",  (const float *)b_Ref.contents, (const float *)b_Sp0.contents, ne, 1e-3, 0.99995);
+                assert(memcmp(b_Sp0.contents, b_Sp2.contents, ne * sizeof(float)) == 0);
+            }
+
+            // 3. Q6_K (exact match vs sg64 half-MMA + strict <1e-3 parity vs FP32 scalar batch!)
+            {
+                TestBlockQ6K *wp = (TestBlockQ6K *)b_W.contents;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    fill_q6k_row(wp + (size_t)r * 8u, st_rng(&seed));
+                    __fp16 dh = (__fp16)0.000244140625f; // 2^-12
+                    for (uint32_t ib = 0u; ib < 8u; ++ib) {
+                        memcpy(&wp[(size_t)r * 8u + ib].d, &dh, 2);
+                        for (uint32_t j = 0u; j < 16u; ++j)
+                            wp[(size_t)r * 8u + ib].scales[j] = (int8_t)((int)(st_rng(&seed) & 31u) - 16);
+                    }
+                }
+                run_ref(p_q6_ref, b_W, b_X, b_Ref, K, M, B, 8u, 128u, 4u);
+                run_sg64(p_q6_sg64, b_W, b_X, b_Sg, K, M, B);
+                run_splash(p_q6_sp, b_W, b_X, b_Sp0, K, M, B, 0u);
+                run_splash(p_q6_sp, b_W, b_X, b_Sp2, K, M, B, 2u);
+                sprint_u_check_parity("q6k_splash_vs_sg64", (const float *)b_Sg.contents,  (const float *)b_Sp0.contents, ne, 1e-4, 0.999999);
+                sprint_u_check_parity("q6k_splash_vs_f32",  (const float *)b_Ref.contents, (const float *)b_Sp0.contents, ne, 1e-3, 0.99995);
+                assert(memcmp(b_Sp0.contents, b_Sp2.contents, ne * sizeof(float)) == 0);
+            }
+
+            // 4. BF16
+            {
+                uint16_t *wp = (uint16_t *)b_W.contents;
+                for (size_t i = 0; i < (size_t)M * K; ++i) {
+                    float v = (float)(__fp16)st_randf(&seed, -0.25f, 0.25f);
+                    uint32_t bits; memcpy(&bits, &v, 4);
+                    wp[i] = (uint16_t)(bits >> 16);
+                }
+                run_ref(p_bf_ref, b_W, b_X, b_Ref, K, M, B, 4u, 128u, 7u);
+                run_splash(p_bf_sp, b_W, b_X, b_Sp0, K, M, B, 0u);
+                run_splash(p_bf_sp, b_W, b_X, b_Sp2, K, M, B, 2u);
+                sprint_u_check_parity("bf16_splash_outliers", (const float *)b_Ref.contents, (const float *)b_Sp0.contents, ne, 1e-3, 0.99995);
+                assert(memcmp(b_Sp0.contents, b_Sp2.contents, ne * sizeof(float)) == 0);
+            }
+
+            // 5. F32
+            {
+                float *wp = (float *)b_W.contents;
+                for (size_t i = 0; i < (size_t)M * K; ++i) wp[i] = (float)(__fp16)st_randf(&seed, -0.25f, 0.25f);
+                run_ref(p_f32_ref, b_W, b_X, b_Ref, K, M, B, 2u, 64u, 7u);
+                run_sg32(p_f32_sg32, b_W, b_X, b_Sg, K, M, B);
+                run_splash(p_f32_sp, b_W, b_X, b_Sp0, K, M, B, 0u);
+                run_splash(p_f32_sp, b_W, b_X, b_Sp2, K, M, B, 2u);
+                sprint_u_check_parity("f32_splash_vs_sg32", (const float *)b_Sg.contents,  (const float *)b_Sp0.contents, ne, 1e-4, 0.999999);
+                sprint_u_check_parity("f32_splash_vs_f32",  (const float *)b_Ref.contents, (const float *)b_Sp0.contents, ne, 1e-3, 0.99995);
+                assert(memcmp(b_Sp0.contents, b_Sp2.contents, ne * sizeof(float)) == 0);
+            }
+        }
+
+        // 6. Q8_0 qsa_q_only=1 (flags=1 and flags=3 = qsa_q_only | swap_xy) on M=4096, B=77, K=256!
+        {
+            const uint32_t Kq = 256u, Mq = 4096u, Bq = 77u;
+            id<MTLBuffer> b_Wq   = alloc_shared(e->device, 8192ULL * (Kq / 32u) * 34u);
+            id<MTLBuffer> b_Xq   = alloc_shared(e->device, (size_t)Bq * Kq * sizeof(float));
+            id<MTLBuffer> b_Yref = alloc_shared(e->device, (size_t)Bq * 8192ULL * sizeof(float));
+            id<MTLBuffer> b_Y1   = alloc_shared(e->device, (size_t)Bq * 8192ULL * sizeof(float));
+            id<MTLBuffer> b_Y3   = alloc_shared(e->device, (size_t)Bq * 8192ULL * sizeof(float));
+            assert(b_Wq && b_Xq && b_Yref && b_Y1 && b_Y3);
+            uint8_t *wp = (uint8_t *)b_Wq.contents;
+            for (size_t i = 0; i < 8192ULL * (Kq / 32u); ++i) {
+                __fp16 dh = (__fp16)0.00048828125f;
+                memcpy(wp + i * 34u, &dh, 2);
+                for (uint32_t j = 2u; j < 34u; ++j) wp[i * 34u + j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+            }
+            for (size_t i = 0; i < (size_t)Bq * Kq; ++i) {
+                float v = ((i & 127u) == 0u) ? st_randf(&seed, 30.0f, 80.0f)
+                        : ((i & 127u) == 1u) ? -st_randf(&seed, 30.0f, 80.0f)
+                        : st_randf(&seed, -1.5f, 1.5f);
+                ((float *)b_Xq.contents)[i] = (float)(__fp16)v;
+            }
+            memset(b_Y1.contents, 0, b_Y1.length);
+            memset(b_Y3.contents, 0, b_Y3.length);
+            run_ref(p_q8_ref, b_Wq, b_Xq, b_Yref, Kq, 8192u, Bq, 4u, 64u, 4u);
+            run_splash(p_q8_sp, b_Wq, b_Xq, b_Y1, Kq, Mq, Bq, 1u);
+            run_splash(p_q8_sp, b_Wq, b_Xq, b_Y3, Kq, Mq, Bq, 3u);
+            assert(memcmp(b_Y1.contents, b_Y3.contents, b_Y1.length) == 0);
+            // Verify interleaved Q halves match full reference and gate halves stay untouched (0.0f)
+            const float *yr = (const float *)b_Yref.contents;
+            const float *y1 = (const float *)b_Y1.contents;
+            float *q_ref = (float *)malloc((size_t)Bq * Mq * sizeof(float));
+            float *q_got = (float *)malloc((size_t)Bq * Mq * sizeof(float));
+            assert(q_ref && q_got);
+            for (uint32_t t = 0u; t < Bq; ++t) {
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    for (uint32_t d = 0u; d < 256u; ++d) {
+                        size_t full_q = (size_t)t * 8192u + h * 512u + d;
+                        size_t full_g = full_q + 256u;
+                        assert(y1[full_g] == 0.0f);
+                        q_ref[(size_t)t * Mq + h * 256u + d] = yr[full_q];
+                        q_got[(size_t)t * Mq + h * 256u + d] = y1[full_q];
+                    }
+                }
+            }
+            sprint_u_check_parity("q8_0_qsa_q_only_outliers", q_ref, q_got, (size_t)Bq * Mq, 1e-3, 0.99995);
+            free(q_ref);
+            free(q_got);
+        }
+    }
+}
+
+static void test_sprint_u_agx_micro_opts(MalmQwen4Engine *e) {
+    id<MTLDevice> dev = e->device;
+    id<MTLCommandQueue> q = e->queue;
+    id<MTLLibrary> lib = e->lib;
+    uint32_t seed = 0x50117001u;
+
+    // 1. vis_rope_2d exact parity vs FP64 pow(10000.0, -2*k/36) (verifies 0 runtime pow() regression!)
+    {
+        id<MTLComputePipelineState> p_vis_rope = make_pso(dev, lib, @"vis_rope_2d");
+        assert(p_vis_rope != nil);
+        const uint32_t grid_w = 16u, grid_h = 16u, n_patches = grid_w * grid_h;
+        const size_t n_elems = (size_t)n_patches * 3456ULL;
+        id<MTLBuffer> b_qkv = alloc_shared(dev, n_elems * sizeof(__fp16));
+        __fp16 *qkv_ref = (__fp16 *)malloc(n_elems * sizeof(__fp16));
+        assert(b_qkv && qkv_ref);
+        __fp16 *qkv = (__fp16 *)b_qkv.contents;
+        for (size_t i = 0; i < n_elems; ++i) {
+            __fp16 v = (__fp16)st_randf(&seed, -2.0f, 2.0f);
+            qkv[i] = v;
+            qkv_ref[i] = v;
+        }
+        uint32_t cfg[4] = { grid_w, grid_h, 0u, 0u };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_vis_rope];
+        [enc setBuffer:b_qkv offset:0 atIndex:0];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(16u, n_patches, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+        finish(cb, enc);
+
+        float max_err = 0.0f;
+        uint32_t pw = grid_w >> 1;
+        for (uint32_t p = 0u; p < n_patches; ++p) {
+            uint32_t blk = p >> 2, sub = p & 3u;
+            uint32_t py = (blk / pw) * 2u + (sub >> 1);
+            uint32_t px = (blk % pw) * 2u + (sub & 1u);
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                size_t bq = (size_t)p * 3456ULL + (size_t)h * 72ULL;
+                size_t bk = bq + 1152ULL;
+                for (uint32_t tid = 0u; tid < 36u; ++tid) {
+                    uint32_t k = (tid < 18u) ? tid : (tid - 18u);
+                    double pos = (tid < 18u) ? (double)py : (double)px;
+                    double th = pos * pow(10000.0, -2.0 * (double)k / 36.0);
+                    double cs = cos(th), sn = sin(th);
+                    double q0 = (double)qkv_ref[bq + tid], q1 = (double)qkv_ref[bq + tid + 36u];
+                    float eq0 = (float)(__fp16)(q0 * cs - q1 * sn);
+                    float eq1 = (float)(__fp16)(q0 * sn + q1 * cs);
+                    float dq0 = fabsf((float)qkv[bq + tid] - eq0);
+                    float dq1 = fabsf((float)qkv[bq + tid + 36u] - eq1);
+                    if (dq0 > max_err) max_err = dq0;
+                    if (dq1 > max_err) max_err = dq1;
+                    double k0 = (double)qkv_ref[bk + tid], k1 = (double)qkv_ref[bk + tid + 36u];
+                    float ek0 = (float)(__fp16)(k0 * cs - k1 * sn);
+                    float ek1 = (float)(__fp16)(k0 * sn + k1 * cs);
+                    float dk0 = fabsf((float)qkv[bk + tid] - ek0);
+                    float dk1 = fabsf((float)qkv[bk + tid + 36u] - ek1);
+                    if (dk0 > max_err) max_err = dk0;
+                    if (dk1 > max_err) max_err = dk1;
+                }
+            }
+        }
+        free(qkv_ref);
+        assert(max_err <= 2.0e-3f);
+    }
+
+    // 2. PSO occupancy floors & exact parity for Sprint U kernels (gemm_q6_k_b5, gemv_q5_k, magic-bias LM/Q5_K/Q4_K)
+    {
+        id<MTLComputePipelineState> p_lm_fast  = make_pso(dev, lib, @"lm_head_q4_0_b8_fast");
+        id<MTLComputePipelineState> p_df_fast  = make_pso(dev, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
+        id<MTLComputePipelineState> p_q5_fast  = make_pso(dev, lib, @"gemm_q5_k_b8_fast");
+        id<MTLComputePipelineState> p_q4_b     = make_pso(dev, lib, @"gemm_q4_k_batch");
+        id<MTLComputePipelineState> p_q5_b     = make_pso(dev, lib, @"gemm_q5_k_batch");
+        id<MTLComputePipelineState> p_q5_v     = make_pso(dev, lib, @"gemv_q5_k");
+        id<MTLComputePipelineState> p_q6_b     = make_pso(dev, lib, @"gemm_q6_k_batch");
+        id<MTLComputePipelineState> p_q6_b5    = make_pso(dev, lib, @"gemm_q6_k_b5");
+        assert(p_lm_fast && p_df_fast && p_q5_fast && p_q4_b && p_q5_b && p_q5_v && p_q6_b && p_q6_b5);
+        assert(p_lm_fast.maxTotalThreadsPerThreadgroup >= 768u);
+        assert(p_df_fast.maxTotalThreadsPerThreadgroup >= 768u);
+        assert(p_q6_b5.maxTotalThreadsPerThreadgroup   >= 768u);
+        assert(p_q5_fast.maxTotalThreadsPerThreadgroup >= 512u);
+        assert(p_q5_v.maxTotalThreadsPerThreadgroup    >= 512u);
+        assert(p_q4_b.maxTotalThreadsPerThreadgroup    >= 512u);
+
+        const uint32_t K = 2048u, M = 259u, nb = K / 256u;
+        id<MTLBuffer> b_X  = alloc_shared(dev, 5ULL * K * sizeof(float));
+        id<MTLBuffer> b_Y0 = alloc_shared(dev, 5ULL * M * sizeof(float));
+        id<MTLBuffer> b_Y1 = alloc_shared(dev, 5ULL * M * sizeof(float));
+        for (size_t i = 0; i < 5ULL * K; ++i) ((float *)b_X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+
+        // gemm_q6_k_b5 vs gemm_q6_k_batch for B in {2, 3, 5}
+        id<MTLBuffer> wq6 = alloc_shared(dev, (size_t)M * nb * 210ULL);
+        uint8_t *p6 = (uint8_t *)wq6.contents;
+        for (size_t i = 0; i < (size_t)M * nb; ++i) {
+            uint8_t *blk = p6 + i * 210ULL;
+            for (int j = 0; j < 192; ++j) blk[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+            for (int j = 0; j < 16; ++j) ((int8_t *)(blk + 192))[j] = (int8_t)((int)(st_rng(&seed) % 61u) - 30);
+            __fp16 d = (__fp16)0.0005f;
+            memcpy(blk + 208, &d, 2);
+        }
+        const uint32_t bs[3] = { 2u, 3u, 5u };
+        for (int bi = 0; bi < 3; ++bi) {
+            uint32_t B = bs[bi];
+            uint32_t dims[4] = { K, M, B, 0u };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            [enc setComputePipelineState:p_q6_b];
+            [enc setBuffer:wq6 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+            [enc setBuffer:b_Y0 offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, (B + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:p_q6_b5];
+            [enc setBuffer:wq6 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+            [enc setBuffer:b_Y1 offset:0 atIndex:2]; [enc setBytes:dims length:sizeof(dims) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, (B + 4u) / 5u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            finish(cb, enc);
+            const float *y0 = (const float *)b_Y0.contents, *y1 = (const float *)b_Y1.contents;
+            for (size_t i = 0; i < (size_t)B * M; ++i) {
+                assert(isfinite(y1[i]) && fabsf(y0[i] - y1[i]) <= 1e-4f * fmaxf(1.0f, fabsf(y0[i])));
+            }
+        }
+
+        // gemv_q5_k vs gemm_q5_k_batch(B=1) bit-exact check
+        id<MTLBuffer> wq5 = alloc_shared(dev, (size_t)M * nb * 176ULL);
+        uint8_t *p5 = (uint8_t *)wq5.contents;
+        for (size_t i = 0; i < (size_t)M * nb; ++i) {
+            uint8_t *b5 = p5 + i * 176ULL;
+            __fp16 d5 = (__fp16)0.0002f, dm5 = (__fp16)0.0015f;
+            memcpy(b5, &d5, 2); memcpy(b5 + 2, &dm5, 2);
+            for (int j = 4; j < 16; ++j) b5[j] = (uint8_t)(st_rng(&seed) & 0x3Fu);
+            for (int j = 16; j < 176; ++j) b5[j] = (uint8_t)(st_rng(&seed) & 0xFFu);
+        }
+        uint32_t d2[2] = { K, M }, d4[4] = { K, M, 1u, 0u };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_q5_v];
+        [enc setBuffer:wq5 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Y0 offset:0 atIndex:2]; [enc setBytes:d2 length:sizeof(d2) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc setComputePipelineState:p_q5_b];
+        [enc setBuffer:wq5 offset:0 atIndex:0]; [enc setBuffer:b_X offset:0 atIndex:1];
+        [enc setBuffer:b_Y1 offset:0 atIndex:2]; [enc setBytes:d4 length:sizeof(d4) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        finish(cb, enc);
+        const float *yv = (const float *)b_Y0.contents, *yb = (const float *)b_Y1.contents;
+        for (size_t i = 0; i < M; ++i) {
+            assert(isfinite(yv[i]) && fabsf(yv[i] - yb[i]) == 0.0f);
+        }
+    }
+
+    // 3. Zero-copy mode=2 read-only linear verify + 2-dispatch advance bit-exact parity (PLE + 30L GDN)
+    {
+        id<MTLComputePipelineState> p_ple_b   = make_pso(dev, lib, @"ple_dilated_conv_inject_batch");
+        id<MTLComputePipelineState> p_ple_adv = make_pso(dev, lib, @"ple_hist_advance_path");
+        id<MTLComputePipelineState> p_gdn_b   = make_pso(dev, lib, @"gdn_conv1d_silu_batch");
+        id<MTLComputePipelineState> p_gdn_adv = make_pso(dev, lib, @"gdn_conv1d_advance_path_all30");
+        assert(p_ple_b && p_ple_adv && p_gdn_b && p_gdn_adv);
+
+        const uint32_t B = 8u, n_emitted = 5u;
+        // 3a. PLE mode=2 leaves hist untouched & produces bit-exact R; ple_hist_advance_path matches mode=0(B=5)!
+        id<MTLBuffer> R0 = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        id<MTLBuffer> R2 = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        id<MTLBuffer> G  = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        id<MTLBuffer> Gh = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        id<MTLBuffer> h0 = alloc_shared(dev, 9ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> h2 = alloc_shared(dev, 9ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> h_orig = alloc_shared(dev, 9ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> wc = alloc_shared(dev, 4ULL * 8192ULL * sizeof(__fp16));
+        for (size_t i = 0; i < B * 8192ULL; ++i) {
+            float r = st_randf(&seed, -1.0f, 1.0f);
+            ((float *)R0.contents)[i] = r; ((float *)R2.contents)[i] = r;
+            ((float *)G.contents)[i]  = st_randf(&seed, -1.0f, 1.0f);
+            ((float *)Gh.contents)[i] = st_randf(&seed, -1.0f, 1.0f);
+        }
+        for (size_t i = 0; i < 9ULL * 8192ULL; ++i) {
+            float v = st_randf(&seed, -1.0f, 1.0f);
+            ((float *)h0.contents)[i] = v; ((float *)h2.contents)[i] = v; ((float *)h_orig.contents)[i] = v;
+        }
+        for (size_t i = 0; i < 4ULL * 8192ULL; ++i) ((__fp16 *)wc.contents)[i] = (__fp16)st_randf(&seed, -0.5f, 0.5f);
+
+        uint32_t p_m0[2] = { B, 0u }, p_m2[2] = { B, 2u };
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_ple_b];
+        [enc setBuffer:R0 offset:0 atIndex:0]; [enc setBuffer:G offset:0 atIndex:1];
+        [enc setBuffer:Gh offset:0 atIndex:2]; [enc setBuffer:h0 offset:0 atIndex:3];
+        [enc setBuffer:wc offset:0 atIndex:4]; [enc setBytes:p_m0 length:sizeof(p_m0) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setBuffer:R2 offset:0 atIndex:0]; [enc setBuffer:h2 offset:0 atIndex:3];
+        [enc setBytes:p_m2 length:sizeof(p_m2) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        assert(memcmp(R0.contents, R2.contents, B * 8192ULL * sizeof(float)) == 0);
+        assert(memcmp(h2.contents, h_orig.contents, 9ULL * 8192ULL * sizeof(float)) == 0);
+
+        // Now advance h0 via mode=1(n_emitted) from h_orig vs h2 via ple_hist_advance_path(win_nodes=0..4)
+        memcpy(h0.contents, h_orig.contents, 9ULL * 8192ULL * sizeof(float));
+        uint32_t p_rep[2] = { n_emitted, 1u };
+        MalmTreePath tp; memset(&tp, 0, sizeof(tp));
+        tp.n_emitted = n_emitted;
+        for (uint32_t k = 0u; k < n_emitted; ++k) tp.win_nodes[k] = k;
+        cb = [q commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_ple_b];
+        [enc setBuffer:R0 offset:0 atIndex:0]; [enc setBuffer:G offset:0 atIndex:1];
+        [enc setBuffer:Gh offset:0 atIndex:2]; [enc setBuffer:h0 offset:0 atIndex:3];
+        [enc setBuffer:wc offset:0 atIndex:4]; [enc setBytes:p_rep length:sizeof(p_rep) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:p_ple_adv];
+        [enc setBuffer:Gh offset:0 atIndex:0]; [enc setBuffer:h2 offset:0 atIndex:1];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb, enc);
+        assert(memcmp(h0.contents, h2.contents, 9ULL * 8192ULL * sizeof(float)) == 0);
+
+        // 3b. GDN mode=2 leaves cstate untouched & produces bit-exact qkv_out; gdn_conv1d_advance_path_all30 matches mode=1!
+        const size_t qkvz_layer = 8ULL * 12288ULL, cs_layer = 3ULL * 8192ULL;
+        id<MTLBuffer> spec_qkvz = alloc_shared(dev, 30ULL * qkvz_layer * sizeof(float));
+        id<MTLBuffer> cs0       = alloc_shared(dev, 30ULL * cs_layer * sizeof(float));
+        id<MTLBuffer> cs2       = alloc_shared(dev, 30ULL * cs_layer * sizeof(float));
+        id<MTLBuffer> cs_orig   = alloc_shared(dev, 30ULL * cs_layer * sizeof(float));
+        id<MTLBuffer> w_gdn     = alloc_shared(dev, 8192ULL * 4ULL * sizeof(float));
+        id<MTLBuffer> out0      = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        id<MTLBuffer> out2      = alloc_shared(dev, B * 8192ULL * sizeof(float));
+        for (size_t i = 0; i < 30ULL * qkvz_layer; ++i) ((float *)spec_qkvz.contents)[i] = st_randf(&seed, -1.0f, 1.0f);
+        for (size_t i = 0; i < 30ULL * cs_layer; ++i) {
+            float v = st_randf(&seed, -1.0f, 1.0f);
+            ((float *)cs0.contents)[i] = v; ((float *)cs2.contents)[i] = v; ((float *)cs_orig.contents)[i] = v;
+        }
+        for (size_t i = 0; i < 8192ULL * 4ULL; ++i) ((float *)w_gdn.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+
+        cb = [q commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:p_gdn_b];
+        [enc setBuffer:spec_qkvz offset:0 atIndex:0]; [enc setBuffer:cs0 offset:0 atIndex:1];
+        [enc setBuffer:w_gdn offset:0 atIndex:2]; [enc setBuffer:out0 offset:0 atIndex:3];
+        [enc setBytes:p_m0 length:sizeof(p_m0) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setBuffer:cs2 offset:0 atIndex:1]; [enc setBuffer:out2 offset:0 atIndex:3];
+        [enc setBytes:p_m2 length:sizeof(p_m2) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        finish(cb, enc);
+        assert(memcmp(out0.contents, out2.contents, B * 8192ULL * sizeof(float)) == 0);
+        assert(memcmp(cs2.contents, cs_orig.contents, cs_layer * sizeof(float)) == 0);
+
+        memcpy(cs0.contents, cs_orig.contents, 30ULL * cs_layer * sizeof(float));
+        cb = [q commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        for (uint32_t g = 0u; g < 30u; ++g) {
+            [enc setComputePipelineState:p_gdn_b];
+            [enc setBuffer:spec_qkvz offset:(uint64_t)g * qkvz_layer * sizeof(float) atIndex:0];
+            [enc setBuffer:cs0       offset:(uint64_t)g * cs_layer   * sizeof(float) atIndex:1];
+            [enc setBuffer:w_gdn     offset:0 atIndex:2];
+            [enc setBuffer:out0      offset:0 atIndex:3];
+            [enc setBytes:p_rep length:sizeof(p_rep) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        [enc setComputePipelineState:p_gdn_adv];
+        [enc setBuffer:spec_qkvz offset:0 atIndex:0];
+        [enc setBuffer:cs2       offset:0 atIndex:1];
+        [enc setBytes:&tp length:sizeof(tp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 30, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        finish(cb, enc);
+        assert(memcmp(cs0.contents, cs2.contents, 30ULL * cs_layer * sizeof(float)) == 0);
+    }
+
+    // 4. DVFS async warm-up kick regression: ZERO wake when unpinned; clean async MMA + swiglu kick when resident!
+    {
+        MalmQwen4Engine *we = [MalmQwen4Engine new];
+        we->device = dev;
+        we->lib = lib;
+        we->queue = nil;
+        __atomic_store_n(&we->is_resident, 0u, __ATOMIC_RELEASE);
+        we->p_swiglu = make_pso(dev, lib, @"swiglu_vec");
+        we->p_shexp_gate_up_q8_b8_fast = make_pso(dev, lib, @"shexp_fused_gate_up_swiglu_q8_0_b8_fast");
+        we->b_cur     = alloc_shared(dev, 8ULL * 2048ULL * sizeof(float));
+        we->b_shexp_g = alloc_shared(dev, 8ULL * 512ULL * sizeof(float));
+        we->b_shexp_u = alloc_shared(dev, 8ULL * 512ULL * sizeof(float));
+        we->b_shexp_h = alloc_shared(dev, 8ULL * 512ULL * sizeof(float));
+        uint64_t wh = (uint64_t)(uintptr_t)(__bridge void *)we;
+
+        // Unpinned: MUST return 0, NEVER pin GPU or create queue!
+        assert(malm_qwen4_dvfs_warmup_async(wh, 4096u) == 0u);
+        assert(malm_qwen4_is_resident(wh) == 0u);
+        assert(we->queue == nil && we->pending_warmup_cb == nil);
+
+        // Resident without Q8_0 slab -> swiglu fallback path
+        we->queue = q;
+        __atomic_store_n(&we->is_resident, 1u, __ATOMIC_RELEASE);
+        assert(malm_qwen4_dvfs_warmup_async(wh, 256u) == 1u);
+        assert(we->pending_warmup_cb != nil);
+        id<MTLCommandBuffer> wcb1 = we->pending_warmup_cb;
+        flush_pending_warmup_cb(we);
+        assert(wcb1.error == nil && we->pending_warmup_cb == nil);
+
+        // Resident WITH Q8_0 Layer-0 shared-expert slab -> MMA kick path (both small & large hints!)
+        const size_t q8_row = (2048ULL / 32ULL) * 34ULL;
+        id<MTLBuffer> mock_slab = alloc_shared(dev, 2ULL * 512ULL * q8_row);
+        we->slabs[0] = mock_slab;
+        we->n_slabs = 1u;
+        we->refs[MALM_GLOBAL_SLOTS + 11u] = (MalmTensorRef){ 0u, 8u, 0ULL };
+        we->refs[MALM_GLOBAL_SLOTS + 12u] = (MalmTensorRef){ 0u, 8u, 512ULL * q8_row };
+        assert(malm_qwen4_dvfs_warmup_async(wh, 128u) == 1u);
+        assert(malm_qwen4_dvfs_warmup_async(wh, 8192u) == 1u);
+        id<MTLCommandBuffer> wcb2 = we->pending_warmup_cb;
+        assert(wcb2 != nil);
+        // Unpin must drain pending_warmup_cb cleanly and leave unpinned!
+        malm_qwen4_set_resident(wh, 0u);
+        assert(wcb2.status == MTLCommandBufferStatusCompleted && wcb2.error == nil);
+        assert(we->pending_warmup_cb == nil && malm_qwen4_is_resident(wh) == 0u);
+        assert(malm_qwen4_dvfs_warmup_async(wh, 8192u) == 0u);
+    }
+}
+
+// ============================================================================
+// Sprint U: Branching blk.40 MTP Tree Tests
+//   1. Tree topology construction (high-conf linear vs low-conf branching,
+//      mid-chain branching, 3-way root, diffuse stop, EOS stop, env toggle,
+//      exact parent array, depth <= 6, B <= 8, causal anc_mask, 3-slot GDN)
+//   2. Batched blk.40 GPU kernel parity (B=2..3 Q5_K MoE, Q4_0 narrow LM head,
+//      kv_off > 0 tree QK-norm/RoPE/KV-store + dense/sparse tree attn @ pos0%4!=0)
+//   3. Exact tree compaction & GDN / QSA / PLE state rollback across EVERY
+//      branch path (root only, primary deep leaf, branch A side, branch B shallow,
+//      branch B deep leaf — with both compact_tgs=40 (df2 shed) & 50)
+//   4. Lossless greedy & stochastic (temp > 0) tree rejection sampling
+//      equivalence (1,000 greedy trees + 400K-trial single-step & multi-step
+//      joint distribution Monte Carlo chi-squared / L1 tests!)
+// ============================================================================
+
+static void assert_valid_mtp_tree(const MalmMtpTreeFinal *tr, uint32_t max_nodes, uint32_t max_depth) {
+    assert(tr->N >= 1u && tr->N <= max_nodes && tr->N <= MALM_MTP_TREE_MAX_NODES);
+    assert(tr->parent[0] == -1);
+    assert(tr->depth[0] == 0u);
+    assert(tr->anc_mask[0] == 1u);
+    assert(tr->max_depth_reached <= max_depth && tr->max_depth_reached <= MALM_MTP_TREE_MAX_DEPTH);
+    assert(tr->n_branch_pts <= MALM_MTP_TREE_MAX_BRANCHES);
+
+    uint32_t calc_branched = 0u;
+    uint32_t calc_max_d = 0u;
+    for (uint32_t i = 1u; i < tr->N; ++i) {
+        int32_t p = tr->parent[i];
+        assert(p >= 0 && p < (int32_t)i);
+        assert(tr->depth[i] == tr->depth[p] + 1u);
+        assert(tr->depth[i] <= max_depth && tr->depth[i] <= MALM_MTP_TREE_MAX_DEPTH);
+        if (tr->depth[i] > calc_max_d) calc_max_d = tr->depth[i];
+        assert(tr->anc_mask[i] == (tr->anc_mask[p] | (1u << i)));
+        // Exact causal mask check: popcount(anc_mask[i]) == depth[i] + 1 (no siblings visible!)
+        assert((uint32_t)__builtin_popcount(tr->anc_mask[i]) == tr->depth[i] + 1u);
+        // Siblings must have distinct tokens
+        for (uint32_t j = 1u; j < i; ++j) {
+            if (tr->parent[j] == p) assert(tr->tokens[j] != tr->tokens[i]);
+        }
+        if (p != (int32_t)(i - 1u)) calc_branched = 1u;
+    }
+    assert(tr->max_depth_reached == calc_max_d);
+    assert(tr->is_branched == calc_branched);
+
+    // Simulate 3-slot GDN TG-SRAM branch restore/save across the DFS walk!
+    if (tr->is_branched) {
+        int32_t snap_owner[3] = { -1, -1, -1 };
+        int32_t cur_state = -1; // before root
+        for (uint32_t i = 0u; i < tr->N; ++i) {
+            uint32_t rs = tr->gdn_restore[i];
+            if (rs < 3u) {
+                cur_state = snap_owner[rs];
+            } else {
+                assert(rs == 0xFFu);
+            }
+            assert(cur_state == tr->parent[i]);
+            cur_state = (int32_t)i;
+            uint32_t ss = tr->gdn_save[i];
+            if (ss < 3u) {
+                snap_owner[ss] = (int32_t)i;
+            } else {
+                assert(ss == 0xFFu);
+            }
+        }
+    }
+}
+
+static MalmMtpNodeCands make_test_cands(
+    uint32_t n, uint32_t t0, float p0, uint32_t t1, float p1, uint32_t t2, float p2, float margin12, float ent
+) {
+    MalmMtpNodeCands c;
+    memset(&c, 0, sizeof(c));
+    c.n_cands  = n;
+    c.tok[0]   = t0; c.tok[1]  = t1; c.tok[2]  = t2;
+    c.prob[0]  = p0; c.prob[1] = p1; c.prob[2] = p2;
+    c.dist_p1  = p0; c.dist_p2 = p1; c.dist_p3 = p2;
+    c.margin12 = margin12;
+    c.entropy  = ent;
+    return c;
+}
+
+static void test_sprint_u_mtp_tree(
+    MalmQwen4Engine *e,
+    id<MTLBuffer> k_q8, id<MTLBuffer> v_q8,
+    id<MTLBuffer> k_sc, id<MTLBuffer> v_sc
+) {
+    // ------------------------------------------------------------------------
+    // 1. Tree Topology Construction & Env Gating Tests
+    // ------------------------------------------------------------------------
+    {
+        assert(malm_mtp_tree_env_enabled(NULL) == 1u);
+        assert(malm_mtp_tree_env_enabled("") == 1u);
+        assert(malm_mtp_tree_env_enabled("1") == 1u);
+        assert(malm_mtp_tree_env_enabled("0") == 0u);
+
+        // 1a. High-confidence linear (p1 = 0.94) -> linear chain K=6, N=7, depth=6, 0 branches!
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            uint32_t tok_gen = 200u;
+            while (b.cur_wave.count > 0u) {
+                assert(b.cur_wave.count == 1u);
+                uint32_t tb = tok_gen++;
+                MalmMtpNodeCands c = make_test_cands(3u, tb, 0.94f, tb + 100u, 0.03f, tb + 200u, 0.01f, 3.4f, 0.25f);
+                malm_mtp_tree_step_wave(&b, &c, 0u);
+            }
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(tr.is_branched == 0u);
+            assert(tr.N == 7u);
+            assert(tr.max_depth_reached == 6u);
+            assert(b.n_waves == 6u);
+        }
+
+        // 1b. Uncertain root (p1=0.52, p2=0.36) + high-conf continuations -> batched B=2 waves, N=8!
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            uint32_t saw_b2_wave = 0u;
+            uint32_t tok_gen = 300u;
+            while (b.cur_wave.count > 0u) {
+                uint32_t wc = b.cur_wave.count;
+                if (wc == 2u) {
+                    saw_b2_wave++;
+                    // Verify contiguous kv_slots & disjoint sibling ancestor masks!
+                    assert(b.cur_wave.total_kv_slots == b.cur_wave.wave_kv_base + 2u);
+                    assert(b.cur_wave.depth[0] == b.cur_wave.depth[1]);
+                    uint32_t bit0 = 1u << b.cur_wave.wave_kv_base;
+                    uint32_t bit1 = 1u << (b.cur_wave.wave_kv_base + 1u);
+                    assert((b.cur_wave.eval_anc_mask[0] & bit0) != 0u && (b.cur_wave.eval_anc_mask[0] & bit1) == 0u);
+                    assert((b.cur_wave.eval_anc_mask[1] & bit1) != 0u && (b.cur_wave.eval_anc_mask[1] & bit0) == 0u);
+                }
+                MalmMtpNodeCands c[3];
+                for (uint32_t w = 0u; w < wc; ++w) {
+                    if (b.cur_wave.depth[w] == 0u) {
+                        c[w] = make_test_cands(3u, 301u, 0.52f, 302u, 0.36f, 303u, 0.05f, 0.37f, 0.95f);
+                    } else {
+                        uint32_t tb = tok_gen++;
+                        c[w] = make_test_cands(3u, tb, 0.90f, tb + 50u, 0.05f, tb + 100u, 0.02f, 2.89f, 0.35f);
+                    }
+                }
+                malm_mtp_tree_step_wave(&b, c, 0u);
+            }
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(tr.is_branched == 1u);
+            assert(tr.N == 8u);
+            assert(saw_b2_wave >= 2u);
+            assert(b.n_waves <= 4u); // 8 nodes drafted in <= 4 waves via B=2 batching!
+        }
+
+        // 1c. Mid-chain branching (d=0 high conf, d=1 uncertain 0.50/0.38, d=2+ confident)
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            uint32_t tok_gen = 500u;
+            while (b.cur_wave.count > 0u) {
+                uint32_t wc = b.cur_wave.count;
+                MalmMtpNodeCands c[3];
+                for (uint32_t w = 0u; w < wc; ++w) {
+                    if (b.cur_wave.depth[w] == 1u) {
+                        c[w] = make_test_cands(3u, 510u, 0.50f, 511u, 0.38f, 512u, 0.05f, 0.27f, 0.98f);
+                    } else {
+                        uint32_t tb = tok_gen++;
+                        c[w] = make_test_cands(3u, tb, 0.92f, tb + 50u, 0.04f, tb + 100u, 0.01f, 3.1f, 0.30f);
+                    }
+                }
+                malm_mtp_tree_step_wave(&b, c, 0u);
+            }
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(tr.is_branched == 1u);
+            assert(tr.parent[1] == 0 && tr.parent[2] == 1);
+            assert(tr.N >= 6u && tr.N <= 8u);
+        }
+
+        // 1d. 3-way high-entropy root tie (0.36 / 0.32 / 0.24, H=1.32) -> 3 depth-1 children!
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            uint32_t tok_gen = 700u;
+            uint32_t saw_b3_wave = 0u;
+            while (b.cur_wave.count > 0u) {
+                uint32_t wc = b.cur_wave.count;
+                if (wc == 3u) saw_b3_wave++;
+                MalmMtpNodeCands c[3];
+                for (uint32_t w = 0u; w < wc; ++w) {
+                    if (b.cur_wave.depth[w] == 0u) {
+                        c[w] = make_test_cands(3u, 701u, 0.36f, 702u, 0.32f, 703u, 0.24f, 0.12f, 1.32f);
+                    } else {
+                        uint32_t tb = tok_gen++;
+                        c[w] = make_test_cands(3u, tb, 0.88f, tb + 50u, 0.06f, tb + 100u, 0.02f, 2.7f, 0.40f);
+                    }
+                }
+                malm_mtp_tree_step_wave(&b, c, 0u);
+            }
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(tr.is_branched == 1u);
+            assert(saw_b3_wave >= 1u);
+            uint32_t root_kids = 0u;
+            for (uint32_t i = 1u; i < tr.N; ++i) if (tr.parent[i] == 0) root_kids++;
+            assert(root_kids == 3u);
+        }
+
+        // 1e. Diffuse high-entropy noise (0.16 / 0.14 / 0.12) -> cost-optimal early stop (1 wave)!
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            while (b.cur_wave.count > 0u) {
+                MalmMtpNodeCands c[3];
+                for (uint32_t w = 0u; w < b.cur_wave.count; ++w) {
+                    c[w] = make_test_cands(3u, 801u + w, 0.16f, 811u + w, 0.14f, 821u + w, 0.12f, 0.13f, 2.80f);
+                }
+                malm_mtp_tree_step_wave(&b, c, 0u);
+            }
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(b.n_waves == 1u && tr.N <= 3u);
+        }
+
+        // 1f. EOS stop token at depth 1 is never expanded!
+        {
+            MalmMtpTreeBuilder b;
+            malm_mtp_tree_init(&b, 100u, 8u, 6u, NULL);
+            MalmMtpNodeCands c0 = make_test_cands(2u, MALM_MTP_TREE_TOK_EOS, 0.95f, 99u, 0.03f, 0u, 0.0f, 3.4f, 0.2f);
+            uint32_t nw = malm_mtp_tree_step_wave(&b, &c0, 0u);
+            assert(nw == 0u);
+            MalmMtpTreeFinal tr;
+            malm_mtp_tree_finalize(&b, &tr);
+            assert_valid_mtp_tree(&tr, 8u, 6u);
+            assert(tr.N == 2u && tr.tokens[1] == MALM_MTP_TREE_TOK_EOS);
+        }
+
+        // 1g. Greedy NEON top-32 extraction with narrow-vocab special token remap
+        {
+            const uint32_t V = MALM_MTP_TREE_NARROW_VOCAB;
+            float *logits = (float *)malloc((size_t)V * sizeof(float));
+            assert(logits);
+            for (uint32_t i = 0u; i < V; ++i) logits[i] = -10.0f + 0.00001f * (float)(i & 255u);
+            logits[42u]    = 8.50f; // rank 1 (regular)
+            logits[81966u] = 8.10f; // rank 2 (maps to 248000 + 46 = 248046 EOS!)
+            logits[12345u] = 7.20f; // rank 3 (regular)
+            MalmMtpNodeCands gc;
+            malm_mtp_tree_extract_greedy_cands(logits, V, MALM_MTP_TREE_NARROW_BASE, MALM_MTP_TREE_NARROW_SPEC, &gc);
+            assert(gc.n_cands == 3u);
+            assert(gc.tok[0] == 42u);
+            assert(gc.tok[1] == MALM_MTP_TREE_TOK_EOS);
+            assert(gc.tok[2] == 12345u);
+            assert(fabsf(gc.margin12 - 0.40f) < 1e-4f);
+            float e0 = 1.0f, e1 = expf(-0.40f), e2 = expf(-1.30f);
+            float es = e0 + e1 + e2;
+            assert(fabsf(gc.prob[0] - e0 / es) < 1e-3f);
+            assert(fabsf(gc.prob[1] - e1 / es) < 1e-3f);
+            assert(gc.entropy > 0.7f && gc.entropy < 1.2f);
+            free(logits);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Batched blk.40 GPU Kernel Parity (B=2..3 vs B=1 reference)
+    // ------------------------------------------------------------------------
+    {
+        __block uint32_t seed = 0x7051A311u;
+
+        // 2a. Batched Q5_K MoE (moe_fused_gate_up_swiglu_q5_k + moe_down_sum_q5_k) B=2, 3 vs B=1
+        {
+            id<MTLComputePipelineState> p_gu = make_pso(e->device, e->lib, @"moe_fused_gate_up_swiglu_q5_k");
+            id<MTLComputePipelineState> p_dn = make_pso(e->device, e->lib, @"moe_down_sum_q5_k");
+            assert(p_gu && p_dn);
+
+            const uint32_t n_exp = 16u;
+            const size_t blk_sz = 176ULL; // sizeof(block_q5_K)
+            const size_t exp_gu_bytes = (size_t)n_exp * 512ULL * 8ULL * blk_sz;   // 11.5 MiB
+            const size_t exp_dn_bytes = (size_t)n_exp * 2048ULL * 2ULL * blk_sz;  // 11.5 MiB
+            id<MTLBuffer> Wg = alloc_shared(e->device, exp_gu_bytes);
+            id<MTLBuffer> Wu = alloc_shared(e->device, exp_gu_bytes);
+            id<MTLBuffer> Wd = alloc_shared(e->device, exp_dn_bytes);
+            id<MTLBuffer> X  = alloc_shared(e->device, 3ULL * 2048ULL * sizeof(float));
+            id<MTLBuffer> tids = alloc_shared(e->device, 3ULL * 8ULL * sizeof(uint32_t));
+            id<MTLBuffer> tw   = alloc_shared(e->device, 3ULL * 8ULL * sizeof(float));
+            id<MTLBuffer> h_ref = alloc_shared(e->device, 3ULL * 8ULL * 512ULL * sizeof(float));
+            id<MTLBuffer> h_bat = alloc_shared(e->device, 3ULL * 8ULL * 512ULL * sizeof(float));
+            id<MTLBuffer> y_ref = alloc_shared(e->device, 3ULL * 2048ULL * sizeof(float));
+            id<MTLBuffer> y_bat = alloc_shared(e->device, 3ULL * 2048ULL * sizeof(float));
+            assert(Wg && Wu && Wd && X && tids && tw && h_ref && h_bat && y_ref && y_bat);
+
+            void (^fill_q5k)(id<MTLBuffer>, size_t) = ^(id<MTLBuffer> buf, size_t n_blks) {
+                uint8_t *p = (uint8_t *)buf.contents;
+                for (size_t ib = 0; ib < n_blks; ++ib) {
+                    uint8_t *blk = p + ib * blk_sz;
+                    __fp16 d = (__fp16)st_randf(&seed, 0.0005f, 0.002f);
+                    __fp16 dm = (__fp16)st_randf(&seed, 0.0002f, 0.001f);
+                    memcpy(blk + 0, &d, 2);
+                    memcpy(blk + 2, &dm, 2);
+                    for (int k = 4; k < 176; ++k) blk[k] = (uint8_t)(st_rng(&seed) & 0xFFu);
+                }
+            };
+            fill_q5k(Wg, exp_gu_bytes / blk_sz);
+            fill_q5k(Wu, exp_gu_bytes / blk_sz);
+            fill_q5k(Wd, exp_dn_bytes / blk_sz);
+            for (size_t i = 0; i < 3ULL * 2048ULL; ++i) ((float *)X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+            for (uint32_t bi = 0u; bi < 3u; ++bi) {
+                float wsum = 0.0f;
+                for (uint32_t s = 0u; s < 8u; ++s) {
+                    // Intentionally overlap half the experts across siblings!
+                    ((uint32_t *)tids.contents)[bi * 8u + s] = (s < 4u) ? (s * 2u) : ((bi * 3u + s) % n_exp);
+                    float w = st_randf(&seed, 0.05f, 0.25f);
+                    ((float *)tw.contents)[bi * 8u + s] = w;
+                    wsum += w;
+                }
+                for (uint32_t s = 0u; s < 8u; ++s) ((float *)tw.contents)[bi * 8u + s] /= wsum;
+            }
+
+            // Reference: B=1 per row
+            for (uint32_t bi = 0u; bi < 3u; ++bi) {
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_gu];
+                [enc setBuffer:Wg   offset:0 atIndex:0];
+                [enc setBuffer:Wu   offset:0 atIndex:1];
+                [enc setBuffer:X    offset:(uint64_t)bi * 2048ULL * 4ULL atIndex:2];
+                [enc setBuffer:tids offset:(uint64_t)bi * 8ULL * 4ULL atIndex:3];
+                [enc setBuffer:h_ref offset:(uint64_t)bi * 8ULL * 512ULL * 4ULL atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(256u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                [enc setComputePipelineState:p_dn];
+                [enc setBuffer:Wd   offset:0 atIndex:0];
+                [enc setBuffer:h_ref offset:(uint64_t)bi * 8ULL * 512ULL * 4ULL atIndex:1];
+                [enc setBuffer:tids offset:(uint64_t)bi * 8ULL * 4ULL atIndex:2];
+                [enc setBuffer:tw   offset:(uint64_t)bi * 8ULL * 4ULL atIndex:3];
+                [enc setBuffer:y_ref offset:(uint64_t)bi * 2048ULL * 4ULL atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(256u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                finish(cb, enc);
+            }
+
+            // Batched B=2 and B=3
+            for (uint32_t B = 2u; B <= 3u; ++B) {
+                memset(h_bat.contents, 0, h_bat.length);
+                memset(y_bat.contents, 0, y_bat.length);
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_gu];
+                [enc setBuffer:Wg offset:0 atIndex:0]; [enc setBuffer:Wu offset:0 atIndex:1];
+                [enc setBuffer:X  offset:0 atIndex:2]; [enc setBuffer:tids offset:0 atIndex:3];
+                [enc setBuffer:h_bat offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(256u, 8u, B) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                [enc setComputePipelineState:p_dn];
+                [enc setBuffer:Wd offset:0 atIndex:0]; [enc setBuffer:h_bat offset:0 atIndex:1];
+                [enc setBuffer:tids offset:0 atIndex:2]; [enc setBuffer:tw offset:0 atIndex:3];
+                [enc setBuffer:y_bat offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(256u, B, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                finish(cb, enc);
+                assert_close("moe_q5k_h", (const float *)h_ref.contents, (const float *)h_bat.contents, (size_t)B * 8u * 512u, 1e-5f);
+                assert_close("moe_q5k_y", (const float *)y_ref.contents, (const float *)y_bat.contents, (size_t)B * 2048u, 1e-5f);
+            }
+        }
+
+        // 2b. Batched Q4_0 narrow LM head (M=82240, n_base=81920 -> spec_base=248000) B=2..3 vs gemv_q4_0_soa B=1
+        {
+            id<MTLComputePipelineState> p_q4_v1 = make_pso(e->device, e->lib, @"gemv_q4_0_soa");
+            id<MTLComputePipelineState> p_q4_bn = make_pso(e->device, e->lib, @"df2_lm_head_narrow_q4_0_b8_fast");
+            assert(p_q4_v1 && p_q4_bn);
+
+            const uint32_t M = MALM_MTP_TREE_NARROW_VOCAB;
+            const uint32_t n_base = MALM_MTP_TREE_NARROW_BASE;
+            const uint32_t spec_base = MALM_MTP_TREE_NARROW_SPEC;
+            id<MTLBuffer> Wqs = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * 16ULL);
+            id<MTLBuffer> Wsc = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * sizeof(__fp16));
+            id<MTLBuffer> X   = alloc_shared(e->device, 3ULL * 2048ULL * sizeof(float));
+            id<MTLBuffer> Yr  = alloc_shared(e->device, 3ULL * (size_t)M * sizeof(float));
+            id<MTLBuffer> Yb  = alloc_shared(e->device, 3ULL * (size_t)M * sizeof(float));
+            assert(Wqs && Wsc && X && Yr && Yb);
+
+            for (size_t i = 0; i < 3ULL * 2048ULL; ++i) ((float *)X.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+            uint32_t *qp = (uint32_t *)Wqs.contents;
+            __fp16   *sp = (__fp16 *)Wsc.contents;
+            // Populate sample rows across regular range [0..81919] and special range [248000..248319]
+            for (uint32_t r = 0u; r < 512u; ++r) {
+                uint32_t rr = (r < 256u) ? (r * 319u) : (spec_base + (r - 256u));
+                for (uint32_t b = 0u; b < 64u; ++b) {
+                    sp[(size_t)rr * 64u + b] = (__fp16)st_randf(&seed, 0.001f, 0.01f);
+                    for (uint32_t w = 0u; w < 4u; ++w) qp[((size_t)rr * 64u + b) * 4u + w] = st_rng(&seed);
+                }
+            }
+            for (uint32_t bi = 0u; bi < 3u; ++bi) {
+                uint32_t dims[4] = { 2048u, M, n_base, spec_base };
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_q4_v1];
+                [enc setBuffer:Wqs offset:0 atIndex:0]; [enc setBuffer:Wsc offset:0 atIndex:1];
+                [enc setBuffer:X   offset:(uint64_t)bi * 2048ULL * 4ULL atIndex:2];
+                [enc setBuffer:Yr  offset:(uint64_t)bi * (size_t)M * 4ULL atIndex:3];
+                [enc setBytes:dims length:sizeof(dims) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                finish(cb, enc);
+            }
+            for (uint32_t B = 2u; B <= 3u; ++B) {
+                uint32_t dims[4] = { 2048u, M, B, n_base };
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_q4_bn];
+                [enc setBuffer:Wqs offset:0 atIndex:0]; [enc setBuffer:Wsc offset:0 atIndex:1];
+                [enc setBuffer:X   offset:0 atIndex:2]; [enc setBuffer:Yb  offset:0 atIndex:3];
+                [enc setBytes:dims length:sizeof(dims) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                finish(cb, enc);
+                assert_close("q4_narrow_lm", (const float *)Yr.contents, (const float *)Yb.contents, (size_t)B * M, 3e-3f);
+            }
+        }
+
+        // 2c. Wavefront kv_off > 0 tree QK-norm/RoPE/KV-store + tree causal & sparse (pos0%4 != 0!)
+        {
+            const uint32_t pos0_dense  = 130u;
+            const uint32_t pos0_sparse = 4094u; // NOT divisible by 4! Exercises params.w=1 tree-prefix mode!
+            id<MTLBuffer> bQf = alloc_shared(e->device, 4ULL * 8192ULL * sizeof(float));
+            id<MTLBuffer> bKr = alloc_shared(e->device, 4ULL * 512ULL * sizeof(float));
+            id<MTLBuffer> bVr = alloc_shared(e->device, 4ULL * 512ULL * sizeof(float));
+            id<MTLBuffer> bWq = alloc_shared(e->device, 256ULL * sizeof(float));
+            id<MTLBuffer> bWk = alloc_shared(e->device, 256ULL * sizeof(float));
+            id<MTLBuffer> bQ_w = alloc_shared(e->device, 4ULL * 4096ULL * sizeof(float));
+            id<MTLBuffer> bG_w = alloc_shared(e->device, 4ULL * 4096ULL * sizeof(float));
+            id<MTLBuffer> bO_w = alloc_shared(e->device, 4ULL * 4096ULL * sizeof(float));
+            for (size_t i = 0; i < 4ULL * 8192ULL; ++i) ((float *)bQf.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+            for (size_t i = 0; i < 4ULL * 512ULL; ++i) {
+                ((float *)bKr.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+                ((float *)bVr.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+            }
+            for (uint32_t i = 0u; i < 256u; ++i) {
+                ((float *)bWq.contents)[i] = st_randf(&seed, 0.8f, 1.2f);
+                ((float *)bWk.contents)[i] = st_randf(&seed, 0.8f, 1.2f);
+            }
+
+            // Copy k_q8/v_q8 into private scratch so we don't mutate shared test buffers
+            id<MTLBuffer> tk_q = alloc_shared(e->device, k_q8.length);
+            id<MTLBuffer> tv_q = alloc_shared(e->device, v_q8.length);
+            id<MTLBuffer> tk_s = alloc_shared(e->device, k_sc.length);
+            id<MTLBuffer> tv_s = alloc_shared(e->device, v_sc.length);
+            memcpy(tk_q.contents, k_q8.contents, k_q8.length);
+            memcpy(tv_q.contents, v_q8.contents, v_q8.length);
+            memcpy(tk_s.contents, k_sc.contents, k_sc.length);
+            memcpy(tv_s.contents, v_sc.contents, v_sc.length);
+
+            // Simulate Wave 0 (kv_off=0, B=1, depth=0), Wave 1 (kv_off=1, B=2, depth={1,1}), Wave 2 (kv_off=3, B=2, depth={2,2})
+            const uint32_t test_pos0s[2] = { pos0_dense, pos0_sparse };
+            for (int pi = 0; pi < 2; ++pi) {
+                uint32_t p0 = test_pos0s[pi];
+                // Wave 0 at p0 + 0 (depth 0)
+                MalmTreeMeta tm0; memset(&tm0, 0, sizeof(tm0));
+                tm0.B = 1u; tm0.pos0 = p0; tm0.kv_off = 0u; tm0.depth[0] = 0u;
+                // Wave 1 at kv_off=1 (slots p0+1, p0+2; BOTH depth 1 -> RoPE p0+1!)
+                MalmTreeMeta tm1; memset(&tm1, 0, sizeof(tm1));
+                tm1.B = 2u; tm1.pos0 = p0; tm1.kv_off = 1u; tm1.depth[0] = 1u; tm1.depth[1] = 1u;
+                // Wave 2 at kv_off=3 (slots p0+3, p0+4; BOTH depth 2 -> RoPE p0+2!)
+                MalmTreeMeta tm2; memset(&tm2, 0, sizeof(tm2));
+                tm2.B = 2u; tm2.pos0 = p0; tm2.kv_off = 3u; tm2.depth[0] = 2u; tm2.depth[1] = 2u;
+
+                // Attention meta for Wave 2: total_kv_slots = 5, node 3 has parent 1 (mask 0x0B), node 4 has parent 2 (mask 0x15)
+                MalmTreeMeta tm2_attn; memset(&tm2_attn, 0, sizeof(tm2_attn));
+                tm2_attn.B = 5u; tm2_attn.pos0 = p0;
+                tm2_attn.anc_mask[0] = (1u << 0) | (1u << 1) | (1u << 3);
+                tm2_attn.anc_mask[1] = (1u << 0) | (1u << 2) | (1u << 4);
+
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:e->p_qsa_qknorm_rope_tree_q8];
+                [enc setBuffer:bQf offset:0 atIndex:0]; [enc setBuffer:bKr offset:0 atIndex:1]; [enc setBuffer:bVr offset:0 atIndex:2];
+                [enc setBuffer:bWq offset:0 atIndex:3]; [enc setBuffer:bWk offset:0 atIndex:4];
+                [enc setBuffer:bQ_w offset:0 atIndex:5]; [enc setBuffer:bG_w offset:0 atIndex:6];
+                [enc setBuffer:tk_q offset:0 atIndex:7]; [enc setBuffer:tv_q offset:0 atIndex:8];
+                [enc setBuffer:tk_s offset:0 atIndex:9]; [enc setBuffer:tv_s offset:0 atIndex:10];
+                [enc setBytes:&tm0 length:sizeof(tm0) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                [enc setBytes:&tm1 length:sizeof(tm1) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(5u, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                [enc setBytes:&tm2 length:sizeof(tm2) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(5u, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                if (pi == 0) {
+                    [enc setComputePipelineState:e->p_qsa_attn_tree_causal_q8];
+                    [enc setBuffer:bQ_w offset:0 atIndex:0]; [enc setBuffer:bG_w offset:0 atIndex:1];
+                    [enc setBuffer:tk_q offset:0 atIndex:2]; [enc setBuffer:tv_q offset:0 atIndex:3];
+                    [enc setBuffer:tk_s offset:0 atIndex:4]; [enc setBuffer:tv_s offset:0 atIndex:5];
+                    [enc setBuffer:bO_w offset:0 atIndex:6]; [enc setBytes:&tm2_attn length:sizeof(tm2_attn) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(16u, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                } else {
+                    // Sparse tree-prefix indexer (params.w=1) at pos0=4094 (NOT divisible by 4!)
+                    uint32_t max_b = e->max_ctx >> 2;
+                    uint32_t n_vis_max = p0 >> 2;
+                    uint32_t iparams[4] = { p0 - 1u, max_b, 2u, 1u };
+                    [enc setComputePipelineState:e->p_qsa_idx_score];
+                    [enc setBuffer:e->b_idx_q_rot offset:0 atIndex:0];
+                    [enc setBuffer:e->b_idx_k_pool_cache offset:0 atIndex:1];
+                    [enc setBuffer:e->b_idx_scores offset:0 atIndex:2];
+                    [enc setBytes:iparams length:sizeof(iparams) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((n_vis_max + 7u) / 8u, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+                    [enc setComputePipelineState:e->p_qsa_idx_topk512];
+                    [enc setBuffer:e->b_idx_scores offset:0 atIndex:0];
+                    [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:1];
+                    [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:2];
+                    [enc setBytes:iparams length:sizeof(iparams) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                    [enc setComputePipelineState:e->p_qsa_attn_tree_sparse_gqa8_q8];
+                    [enc setBuffer:bQ_w offset:0 atIndex:0]; [enc setBuffer:bG_w offset:0 atIndex:1];
+                    [enc setBuffer:tk_q offset:0 atIndex:2]; [enc setBuffer:tv_q offset:0 atIndex:3];
+                    [enc setBuffer:tk_s offset:0 atIndex:4]; [enc setBuffer:tv_s offset:0 atIndex:5];
+                    [enc setBuffer:e->b_idx_sel_pos offset:0 atIndex:6]; [enc setBuffer:e->b_idx_sel_len offset:0 atIndex:7];
+                    [enc setBuffer:bO_w offset:0 atIndex:8]; [enc setBytes:&tm2_attn length:sizeof(tm2_attn) atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(2u, 2u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                }
+                finish(cb, enc);
+
+                // Verify BOTH wave-2 rows against exact CPU Q8_0 reference!
+                for (uint32_t bi = 0u; bi < 2u; ++bi) {
+                    uint32_t plist[MALM_QSA_MAX_SEL + 8u];
+                    uint32_t pn = 0u;
+                    if (pi == 0) {
+                        for (uint32_t t = 0u; t < p0; ++t) plist[pn++] = t;
+                    } else {
+                        const uint32_t *sp = (const uint32_t *)e->b_idx_sel_pos.contents + bi * MALM_QSA_MAX_SEL;
+                        uint32_t sl = ((const uint32_t *)e->b_idx_sel_len.contents)[bi];
+                        // Every selected prefix position MUST be strictly < pos0 (no unpooled block 1023!)
+                        for (uint32_t k = 0u; k < sl; ++k) {
+                            assert(sp[k] < p0);
+                            plist[pn++] = sp[k];
+                        }
+                        // Unpooled prefix tail {4092, 4093} MUST be present!
+                        assert(sl == 2050u && sp[2048] == 4092u && sp[2049] == 4093u);
+                    }
+                    for (uint32_t j = 0u; j < tm2_attn.B; ++j) {
+                        if ((tm2_attn.anc_mask[bi] >> j) & 1u) plist[pn++] = p0 + j;
+                    }
+                    float cpu_row[4096];
+                    cpu_qsa_attn_row_q8(
+                        (const float *)bQ_w.contents + bi * 4096u,
+                        (const float *)bG_w.contents + bi * 4096u,
+                        (const int8_t *)tk_q.contents, (const int8_t *)tv_q.contents,
+                        (const __fp16 *)tk_s.contents, (const __fp16 *)tv_s.contents,
+                        plist, pn, cpu_row);
+                    assert_close("mtp_wave_qsa", cpu_row, (const float *)bO_w.contents + bi * 4096u, 4096u, 1e-3f);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Exact Tree Compaction & GDN / QSA / PLE State Rollback Across EVERY Branch Path!
+    // ------------------------------------------------------------------------
+    {
+        id<MTLComputePipelineState> p_ple_tree = make_pso(e->device, e->lib, @"ple_dilated_conv_inject_tree");
+        id<MTLComputePipelineState> p_ple_adv  = make_pso(e->device, e->lib, @"ple_hist_advance_path");
+        id<MTLComputePipelineState> p_gdn_ct   = make_pso(e->device, e->lib, @"gdn_conv1d_silu_tree");
+        id<MTLComputePipelineState> p_gdn_adv  = make_pso(e->device, e->lib, @"gdn_conv1d_advance_path_all30");
+        id<MTLComputePipelineState> p_gdn_rt   = make_pso(e->device, e->lib, @"gdn_recurrence_tree_bf16");
+        assert(p_ple_tree && p_ple_adv && p_gdn_ct && p_gdn_adv && p_gdn_rt);
+
+        // 8-node branched tree:
+        //   0 -> 1 -> 2 -> 3  (primary spine)
+        //        1 -> 4       (branch A side leaf at depth 2)
+        //   0 -> 5 -> 6 -> 7  (branch B deep path)
+        MalmMtpTreeBuilder rb;
+        malm_mtp_tree_init(&rb, 10u, 8u, 6u, NULL);
+        // Manually build exact 8-node tree through builder + finalize so gdn_save/restore are exact
+        rb.n_nodes = 8u;
+        const int32_t  r_par[8] = { -1, 0, 1, 2, 1, 0, 5, 6 };
+        const uint32_t r_dep[8] = {  0, 1, 2, 3, 2, 1, 2, 3 };
+        const uint32_t r_rnk[8] = {  0, 0, 0, 0, 1, 1, 0, 0 };
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            rb.nodes[i].tok = 10u + i;
+            rb.nodes[i].parent = r_par[i];
+            rb.nodes[i].depth = r_dep[i];
+            rb.nodes[i].branch_rank = r_rnk[i];
+        }
+        MalmMtpTreeFinal tr;
+        malm_mtp_tree_finalize(&rb, &tr);
+        assert_valid_mtp_tree(&tr, 8u, 6u);
+        assert(tr.N == 8u && tr.is_branched == 1u && tr.n_branch_pts == 2u);
+
+        const uint32_t c_ctx = 64u, c_pos0 = 12u;
+        uint32_t seed = 0x51C0FFEEu;
+
+        // Allocate synthetic tree-verify buffers (10 QSA layers, 30 GDN layers for cstate/tape, 1 GDN S layer)
+        id<MTLBuffer> b_qkvz_all = alloc_shared(e->device, 30ULL * 8ULL * 12288ULL * sizeof(float));
+        id<MTLBuffer> b_conv_all = alloc_shared(e->device, 30ULL * 8ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_ba_all   = alloc_shared(e->device, 30ULL * 8ULL * 64ULL * sizeof(float));
+        id<MTLBuffer> b_cs_all   = alloc_shared(e->device, 30ULL * 3ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_wc       = alloc_shared(e->device, 4ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_a        = alloc_shared(e->device, 32ULL * sizeof(float));
+        id<MTLBuffer> b_dt       = alloc_shared(e->device, 32ULL * sizeof(float));
+        id<MTLBuffer> b_S        = alloc_shared(e->device, 32ULL * 128ULL * 128ULL * sizeof(uint16_t));
+        id<MTLBuffer> b_o        = alloc_shared(e->device, 8ULL * 4096ULL * sizeof(float));
+        id<MTLBuffer> b_ple_R    = alloc_shared(e->device, 8ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_ple_G    = alloc_shared(e->device, 8ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_ple_Gh   = alloc_shared(e->device, 8ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_ple_h    = alloc_shared(e->device, 9ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_ple_wc   = alloc_shared(e->device, 4ULL * 8192ULL * sizeof(__fp16));
+        id<MTLBuffer> b_K_all    = alloc_shared(e->device, 10ULL * c_ctx * 512ULL);
+        id<MTLBuffer> b_V_all    = alloc_shared(e->device, 10ULL * c_ctx * 512ULL);
+        id<MTLBuffer> b_Ks_all   = alloc_shared(e->device, 10ULL * c_ctx * 16ULL * sizeof(__fp16));
+        id<MTLBuffer> b_Vs_all   = alloc_shared(e->device, 10ULL * c_ctx * 16ULL * sizeof(__fp16));
+        id<MTLBuffer> b_ik_all   = alloc_shared(e->device, 10ULL * MALM_IDX_RAW_RING * 128ULL * sizeof(float));
+        id<MTLBuffer> b_df_tap   = alloc_shared(e->device, 8ULL * 10240ULL * sizeof(float));
+        id<MTLBuffer> b_Qf       = alloc_shared(e->device, 8ULL * 8192ULL * sizeof(float));
+        id<MTLBuffer> b_Kr       = alloc_shared(e->device, 8ULL * 512ULL * sizeof(float));
+        id<MTLBuffer> b_Vr       = alloc_shared(e->device, 8ULL * 512ULL * sizeof(float));
+        id<MTLBuffer> b_Wq       = alloc_shared(e->device, 256ULL * sizeof(float));
+        id<MTLBuffer> b_Wk       = alloc_shared(e->device, 256ULL * sizeof(float));
+        id<MTLBuffer> b_Qo       = alloc_shared(e->device, 8ULL * 4096ULL * sizeof(float));
+        id<MTLBuffer> b_Go       = alloc_shared(e->device, 8ULL * 4096ULL * sizeof(float));
+        id<MTLBuffer> b_dum      = alloc_shared(e->device, 256ULL);
+        // Follow-up token buffers (1 step after rollback!)
+        id<MTLBuffer> b_next_qkvz = alloc_shared(e->device, 12288ULL * sizeof(float));
+        id<MTLBuffer> b_next_conv = alloc_shared(e->device, 8192ULL * sizeof(float));
+        id<MTLBuffer> b_next_ba   = alloc_shared(e->device, 64ULL * sizeof(float));
+        id<MTLBuffer> b_next_o    = alloc_shared(e->device, 4096ULL * sizeof(float));
+
+        for (size_t i = 0; i < 8ULL * 12288ULL; ++i) ((float *)b_qkvz_all.contents)[i] = st_randf(&seed, -0.4f, 0.4f);
+        for (size_t i = 0; i < 8ULL * 64ULL; ++i)    ((float *)b_ba_all.contents)[i]   = st_randf(&seed, -0.4f, 0.4f);
+        for (size_t i = 0; i < 4ULL * 8192ULL; ++i)  ((float *)b_wc.contents)[i]       = st_randf(&seed, -0.3f, 0.3f);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            ((float *)b_a.contents)[i]  = -expf(st_randf(&seed, -1.5f, -0.5f));
+            ((float *)b_dt.contents)[i] = st_randf(&seed, -0.2f, 0.2f);
+        }
+        for (size_t i = 0; i < 8ULL * 8192ULL; ++i) {
+            ((float *)b_ple_G.contents)[i]  = st_randf(&seed, -0.3f, 0.3f);
+            ((float *)b_ple_Gh.contents)[i] = st_randf(&seed, -0.3f, 0.3f);
+        }
+        for (size_t i = 0; i < 4ULL * 8192ULL; ++i) ((__fp16 *)b_ple_wc.contents)[i] = (__fp16)st_randf(&seed, -0.2f, 0.2f);
+        for (size_t i = 0; i < 8ULL * 8192ULL; ++i) ((float *)b_Qf.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+        for (size_t i = 0; i < 8ULL * 512ULL; ++i) {
+            ((float *)b_Kr.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+            ((float *)b_Vr.contents)[i] = st_randf(&seed, -0.5f, 0.5f);
+        }
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            ((float *)b_Wq.contents)[i] = st_randf(&seed, 0.8f, 1.2f);
+            ((float *)b_Wk.contents)[i] = st_randf(&seed, 0.8f, 1.2f);
+        }
+        for (size_t i = 0; i < 12288ULL; ++i) ((float *)b_next_qkvz.contents)[i] = st_randf(&seed, -0.4f, 0.4f);
+        for (size_t i = 0; i < 64ULL; ++i)    ((float *)b_next_ba.contents)[i]   = st_randf(&seed, -0.4f, 0.4f);
+
+        const size_t nS = 32ULL * 128ULL * 128ULL;
+        uint16_t *S_init = (uint16_t *)malloc(nS * sizeof(uint16_t));
+        float *cs_init   = (float *)malloc(3ULL * 8192ULL * sizeof(float));
+        float *ple_init  = (float *)malloc(9ULL * 8192ULL * sizeof(float));
+        assert(S_init && cs_init && ple_init);
+        for (size_t i = 0; i < nS; ++i) S_init[i] = f32_to_bf16_rne(st_randf(&seed, -0.05f, 0.05f));
+        for (size_t i = 0; i < 3ULL * 8192ULL; ++i) cs_init[i] = st_randf(&seed, -0.25f, 0.25f);
+        for (size_t i = 0; i < 9ULL * 8192ULL; ++i) ple_init[i] = st_randf(&seed, -0.25f, 0.25f);
+
+        // 5 winning paths covering EVERY topology class:
+        //   0: root only [0]
+        //   1: primary spine deep leaf [0, 1, 2, 3]
+        //   2: branch A side leaf [0, 1, 4] (need_compact=1)
+        //   3: branch B shallow [0, 5] (need_compact=1)
+        //   4: branch B deep leaf [0, 5, 6, 7] (need_compact=1, also tests df2-shed compact_tgs=40!)
+        const uint32_t paths[5][4] = {
+            { 0u, 0u, 0u, 0u },
+            { 0u, 1u, 2u, 3u },
+            { 0u, 1u, 4u, 0u },
+            { 0u, 5u, 0u, 0u },
+            { 0u, 5u, 6u, 7u }
+        };
+        const uint32_t path_lens[5] = { 1u, 4u, 3u, 2u, 4u };
+
+        MalmTreeMeta tm;
+        memset(&tm, 0, sizeof(tm));
+        tm.B = 8u; tm.pos0 = c_pos0; tm.pend_B = 0u; tm.kv_off = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            tm.parent[i]      = tr.parent[i];
+            tm.depth[i]       = tr.depth[i];
+            tm.anc_mask[i]    = tr.anc_mask[i];
+            tm.gdn_restore[i] = tr.gdn_restore[i];
+            tm.gdn_save[i]    = tr.gdn_save[i];
+        }
+
+        for (int pi = 0; pi < 5; ++pi) {
+            uint32_t n_emit = path_lens[pi];
+            // Reset initial states
+            memcpy(b_S.contents, S_init, nS * sizeof(uint16_t));
+            memset(b_cs_all.contents, 0, b_cs_all.length);
+            memcpy(b_cs_all.contents, cs_init, 3ULL * 8192ULL * sizeof(float));
+            memcpy(b_ple_h.contents, ple_init, 9ULL * 8192ULL * sizeof(float));
+            memset(b_ple_R.contents, 0, b_ple_R.length);
+            memset(b_K_all.contents, 0, b_K_all.length);
+            memset(b_V_all.contents, 0, b_V_all.length);
+            memset(b_Ks_all.contents, 0, b_Ks_all.length);
+            memset(b_Vs_all.contents, 0, b_Vs_all.length);
+            memset(b_ik_all.contents, 0, b_ik_all.length);
+            memset(b_df_tap.contents, 0, b_df_tap.length);
+            for (uint32_t node = 0u; node < 8u; ++node) {
+                ((float *)b_df_tap.contents)[node * 10240u + 7u] = (float)(100u + node);
+                ((float *)b_ik_all.contents)[((c_pos0 + node) & 2047u) * 128u + 3u] = (float)(200u + node);
+            }
+
+            // A. Run full 8-node tree verify (non-mutating on S, cstate, ple_hist!)
+            {
+                id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [enc setComputePipelineState:p_ple_tree];
+                [enc setBuffer:b_ple_R offset:0 atIndex:0]; [enc setBuffer:b_ple_G offset:0 atIndex:1];
+                [enc setBuffer:b_ple_Gh offset:0 atIndex:2]; [enc setBuffer:b_ple_h offset:0 atIndex:3];
+                [enc setBuffer:b_ple_wc offset:0 atIndex:4]; [enc setBytes:&tm length:sizeof(tm) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(8192u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                [enc setComputePipelineState:p_gdn_ct];
+                [enc setBuffer:b_qkvz_all offset:0 atIndex:0]; [enc setBuffer:b_cs_all offset:0 atIndex:1];
+                [enc setBuffer:b_wc offset:0 atIndex:2]; [enc setBuffer:b_conv_all offset:0 atIndex:3];
+                [enc setBytes:&tm length:sizeof(tm) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                enc_barrier(enc);
+
+                [enc setComputePipelineState:p_gdn_rt];
+                [enc setBuffer:b_conv_all offset:0 atIndex:0]; [enc setBuffer:b_ba_all offset:0 atIndex:1];
+                [enc setBuffer:b_a offset:0 atIndex:2]; [enc setBuffer:b_dt offset:0 atIndex:3];
+                [enc setBuffer:b_S offset:0 atIndex:4]; [enc setBuffer:b_o offset:0 atIndex:5];
+                [enc setBytes:&tm length:sizeof(tm) atIndex:6];
+                [enc setBuffer:b_dum offset:0 atIndex:7]; [enc setBuffer:b_dum offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(4u, 32u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+                [enc setComputePipelineState:e->p_qsa_qknorm_rope_tree_q8];
+                [enc setBuffer:b_Qf offset:0 atIndex:0]; [enc setBuffer:b_Kr offset:0 atIndex:1]; [enc setBuffer:b_Vr offset:0 atIndex:2];
+                [enc setBuffer:b_Wq offset:0 atIndex:3]; [enc setBuffer:b_Wk offset:0 atIndex:4];
+                [enc setBuffer:b_Qo offset:0 atIndex:5]; [enc setBuffer:b_Go offset:0 atIndex:6];
+                [enc setBuffer:b_K_all offset:0 atIndex:7]; [enc setBuffer:b_V_all offset:0 atIndex:8];
+                [enc setBuffer:b_Ks_all offset:0 atIndex:9]; [enc setBuffer:b_Vs_all offset:0 atIndex:10];
+                [enc setBytes:&tm length:sizeof(tm) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(5u, 8u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                finish(cb, enc);
+            }
+            // Verify S, cstate, ple_hist were strictly UNMUTATED during tree verify!
+            assert(memcmp(b_S.contents, S_init, nS * sizeof(uint16_t)) == 0);
+            assert(memcmp(b_cs_all.contents, cs_init, 3ULL * 8192ULL * sizeof(float)) == 0);
+            assert(memcmp(b_ple_h.contents, ple_init, 9ULL * 8192ULL * sizeof(float)) == 0);
+
+            // B. Post-verify path advance + compaction along paths[pi]
+            MalmTreePath tp;
+            memset(&tp, 0, sizeof(tp));
+            tp.n_emitted = n_emit; tp.pos0 = c_pos0; tp.max_ctx = c_ctx;
+            uint32_t need_compact = 0u;
+            for (uint32_t k = 0u; k < n_emit; ++k) {
+                tp.win_nodes[k] = paths[pi][k];
+                if (tp.win_nodes[k] != k) need_compact = 1u;
+            }
+            // On path 4 (branch B deep leaf), test compact_tgs=40 (df2 shed / b_df_tap == nil) too!
+            uint32_t compact_tgs = (pi == 4) ? 40u : 50u;
+            {
+                id<MTLCommandBuffer> pcb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [penc setComputePipelineState:p_ple_adv];
+                [penc setBuffer:b_ple_Gh offset:0 atIndex:0]; [penc setBuffer:b_ple_h offset:0 atIndex:1];
+                [penc setBytes:&tp length:sizeof(tp) atIndex:2];
+                [penc dispatchThreads:MTLSizeMake(8192u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+                [penc setComputePipelineState:p_gdn_adv];
+                [penc setBuffer:b_qkvz_all offset:0 atIndex:0]; [penc setBuffer:b_cs_all offset:0 atIndex:1];
+                [penc setBytes:&tp length:sizeof(tp) atIndex:2];
+                [penc dispatchThreadgroups:MTLSizeMake(64u, 30u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                if (need_compact) {
+                    [penc setComputePipelineState:e->p_spec_compact_tree_q8];
+                    [penc setBuffer:b_K_all offset:0 atIndex:0]; [penc setBuffer:b_V_all offset:0 atIndex:1];
+                    [penc setBuffer:b_Ks_all offset:0 atIndex:2]; [penc setBuffer:b_Vs_all offset:0 atIndex:3];
+                    [penc setBuffer:b_ik_all offset:0 atIndex:4]; [penc setBuffer:b_conv_all offset:0 atIndex:5];
+                    [penc setBuffer:b_ba_all offset:0 atIndex:6]; [penc setBuffer:(compact_tgs == 50u ? b_df_tap : b_dum) offset:0 atIndex:7];
+                    [penc setBytes:&tp length:sizeof(tp) atIndex:8];
+                    [penc dispatchThreadgroups:MTLSizeMake(compact_tgs, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                }
+                finish(pcb, penc);
+            }
+
+            // C. Run 1 follow-up token folding lazy GDN tape (pend_B = n_emit) into b_S!
+            {
+                MalmTreeMeta tm_next;
+                memset(&tm_next, 0, sizeof(tm_next));
+                tm_next.B = 1u; tm_next.pos0 = c_pos0 + n_emit; tm_next.pend_B = n_emit;
+                tm_next.parent[0] = -1; tm_next.depth[0] = 0u; tm_next.anc_mask[0] = 1u;
+                tm_next.gdn_restore[0] = 0xFFu; tm_next.gdn_save[0] = 0xFFu;
+
+                id<MTLCommandBuffer> fcb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> fenc = [fcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [fenc setComputePipelineState:p_gdn_ct];
+                [fenc setBuffer:b_next_qkvz offset:0 atIndex:0]; [fenc setBuffer:b_cs_all offset:0 atIndex:1];
+                [fenc setBuffer:b_wc offset:0 atIndex:2]; [fenc setBuffer:b_next_conv offset:0 atIndex:3];
+                [fenc setBytes:&tm_next length:sizeof(tm_next) atIndex:4];
+                [fenc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                enc_barrier(fenc);
+
+                [fenc setComputePipelineState:p_gdn_rt];
+                [fenc setBuffer:b_next_conv offset:0 atIndex:0]; [fenc setBuffer:b_next_ba offset:0 atIndex:1];
+                [fenc setBuffer:b_a offset:0 atIndex:2]; [fenc setBuffer:b_dt offset:0 atIndex:3];
+                [fenc setBuffer:b_S offset:0 atIndex:4]; [fenc setBuffer:b_next_o offset:0 atIndex:5];
+                [fenc setBytes:&tm_next length:sizeof(tm_next) atIndex:6];
+                [fenc setBuffer:b_conv_all offset:0 atIndex:7]; [fenc setBuffer:b_ba_all offset:0 atIndex:8];
+                [fenc dispatchThreadgroups:MTLSizeMake(4u, 32u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                finish(fcb, fenc);
+            }
+
+            // D. Build exact sequential ground truth for winning path paths[pi] + follow-up token!
+            id<MTLBuffer> ref_S    = alloc_shared(e->device, nS * sizeof(uint16_t));
+            id<MTLBuffer> ref_cs   = alloc_shared(e->device, 3ULL * 8192ULL * sizeof(float));
+            id<MTLBuffer> ref_conv = alloc_shared(e->device, 8192ULL * sizeof(float));
+            id<MTLBuffer> ref_o    = alloc_shared(e->device, 4096ULL * sizeof(float));
+            id<MTLBuffer> ref_K    = alloc_shared(e->device, c_ctx * 512ULL);
+            id<MTLBuffer> ref_V    = alloc_shared(e->device, c_ctx * 512ULL);
+            id<MTLBuffer> ref_Ks   = alloc_shared(e->device, c_ctx * 16ULL * sizeof(__fp16));
+            id<MTLBuffer> ref_Vs   = alloc_shared(e->device, c_ctx * 16ULL * sizeof(__fp16));
+            memcpy(ref_S.contents, S_init, nS * sizeof(uint16_t));
+            memcpy(ref_cs.contents, cs_init, 3ULL * 8192ULL * sizeof(float));
+            memset(ref_K.contents, 0, ref_K.length); memset(ref_V.contents, 0, ref_V.length);
+            memset(ref_Ks.contents, 0, ref_Ks.length); memset(ref_Vs.contents, 0, ref_Vs.length);
+
+            float ref_ple_h[9 * 8192];
+            memcpy(ref_ple_h, ple_init, sizeof(ref_ple_h));
+            for (uint32_t k = 0u; k < n_emit; ++k) {
+                uint32_t node = paths[pi][k];
+                memmove(ref_ple_h, ref_ple_h + 8192, 8ULL * 8192ULL * sizeof(float));
+                memcpy(ref_ple_h + 8 * 8192, (const float *)b_ple_Gh.contents + node * 8192u, 8192ULL * sizeof(float));
+
+                uint32_t step_pos = c_pos0 + k;
+                id<MTLCommandBuffer> scb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> senc = [scb computeCommandEncoder];
+                [senc setComputePipelineState:e->p_gdn_conv1d];
+                [senc setBuffer:b_qkvz_all offset:(uint64_t)node * 12288ULL * 4ULL atIndex:0];
+                [senc setBuffer:ref_cs offset:0 atIndex:1];
+                [senc setBuffer:b_wc offset:0 atIndex:2];
+                [senc setBuffer:ref_conv offset:0 atIndex:3];
+                [senc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+                [senc setComputePipelineState:e->p_gdn_recur_bf16];
+                [senc setBuffer:ref_conv offset:0 atIndex:0];
+                [senc setBuffer:b_ba_all offset:(uint64_t)node * 64ULL * 4ULL atIndex:1];
+                [senc setBuffer:b_a offset:0 atIndex:2]; [senc setBuffer:b_dt offset:0 atIndex:3];
+                [senc setBuffer:ref_S offset:0 atIndex:4]; [senc setBuffer:ref_o offset:0 atIndex:5];
+                [senc dispatchThreadgroups:MTLSizeMake(32u, 32u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+
+                [senc setComputePipelineState:e->p_qsa_qknorm_rope_q8];
+                [senc setBuffer:b_Qf offset:(uint64_t)node * 8192ULL * 4ULL atIndex:0];
+                [senc setBuffer:b_Kr offset:(uint64_t)node * 512ULL * 4ULL atIndex:1];
+                [senc setBuffer:b_Vr offset:(uint64_t)node * 512ULL * 4ULL atIndex:2];
+                [senc setBuffer:b_Wq offset:0 atIndex:3]; [senc setBuffer:b_Wk offset:0 atIndex:4];
+                [senc setBuffer:b_Qo offset:0 atIndex:5]; [senc setBuffer:b_Go offset:0 atIndex:6];
+                [senc setBuffer:ref_K offset:0 atIndex:7]; [senc setBuffer:ref_V offset:0 atIndex:8];
+                [senc setBuffer:ref_Ks offset:0 atIndex:9]; [senc setBuffer:ref_Vs offset:0 atIndex:10];
+                [senc setBytes:&step_pos length:sizeof(step_pos) atIndex:11];
+                [senc dispatchThreadgroups:MTLSizeMake(5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+                finish(scb, senc);
+            }
+            // Verify rolled-back cstate BEFORE follow-up token mutates ref_cs!
+            assert_close("tree_rb_gdn_cs", (const float *)ref_cs.contents, (const float *)b_cs_all.contents, 3u * 8192u, 0.0f);
+
+            // Sequential follow-up token
+            {
+                id<MTLCommandBuffer> scb = [e->queue commandBuffer];
+                id<MTLComputeCommandEncoder> senc = [scb computeCommandEncoder];
+                [senc setComputePipelineState:e->p_gdn_conv1d];
+                [senc setBuffer:b_next_qkvz offset:0 atIndex:0]; [senc setBuffer:ref_cs offset:0 atIndex:1];
+                [senc setBuffer:b_wc offset:0 atIndex:2]; [senc setBuffer:ref_conv offset:0 atIndex:3];
+                [senc dispatchThreadgroups:MTLSizeMake(64u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                [senc setComputePipelineState:e->p_gdn_recur_bf16];
+                [senc setBuffer:ref_conv offset:0 atIndex:0]; [senc setBuffer:b_next_ba offset:0 atIndex:1];
+                [senc setBuffer:b_a offset:0 atIndex:2]; [senc setBuffer:b_dt offset:0 atIndex:3];
+                [senc setBuffer:ref_S offset:0 atIndex:4]; [senc setBuffer:ref_o offset:0 atIndex:5];
+                [senc dispatchThreadgroups:MTLSizeMake(32u, 32u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                finish(scb, senc);
+            }
+
+            // Compare EVERY rolled-back / compacted state!
+            assert_close("tree_rb_ple_hist", ref_ple_h, (const float *)b_ple_h.contents, 9u * 8192u, 0.0f);
+            assert_close("tree_rb_gdn_next", (const float *)ref_o.contents, (const float *)b_next_o.contents, 4096u, 2e-2f);
+            for (uint32_t k = 0u; k < n_emit; ++k) {
+                uint32_t p = c_pos0 + k;
+                // Bit-exact Q8_0 KV & scales match across winning path!
+                assert(memcmp((const int8_t *)b_K_all.contents + p * 512u, (const int8_t *)ref_K.contents + p * 512u, 512u) == 0);
+                assert(memcmp((const int8_t *)b_V_all.contents + p * 512u, (const int8_t *)ref_V.contents + p * 512u, 512u) == 0);
+                assert(memcmp((const __fp16 *)b_Ks_all.contents + p * 16u, (const __fp16 *)ref_Ks.contents + p * 16u, 16u * sizeof(__fp16)) == 0);
+                assert(memcmp((const __fp16 *)b_Vs_all.contents + p * 16u, (const __fp16 *)ref_Vs.contents + p * 16u, 16u * sizeof(__fp16)) == 0);
+                if (compact_tgs == 50u && need_compact) {
+                    assert(((const float *)b_df_tap.contents)[k * 10240u + 7u] == (float)(100u + paths[pi][k]));
+                }
+            }
+        }
+        free(S_init); free(cs_init); free(ple_init);
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Lossless Greedy & Stochastic (temp > 0) Tree Rejection Sampling Equivalence!
+    // ------------------------------------------------------------------------
+    {
+        uint64_t rng = 0xDEADBEEF12345678ULL;
+
+        // 4a. 1,000 random trees greedy equivalence vs autoregressive step-by-step reference
+        for (uint32_t trial = 0u; trial < 1000u; ++trial) {
+            MalmMtpTreeFinal tr;
+            memset(&tr, 0, sizeof(tr));
+            uint32_t N = 2u + (uint32_t)(malm_mtp_xorshift64(&rng) % 7u); // 2..8
+            tr.N = N;
+            tr.parent[0] = -1; tr.depth[0] = 0u; tr.anc_mask[0] = 1u;
+            tr.tokens[0] = 1000u + (uint32_t)(malm_mtp_xorshift64(&rng) % 10u);
+            for (uint32_t i = 1u; i < N; ++i) {
+                uint32_t p = (uint32_t)(malm_mtp_xorshift64(&rng) % i);
+                while (tr.depth[p] >= 6u) p = (uint32_t)tr.parent[p];
+                tr.parent[i]   = (int32_t)p;
+                tr.depth[i]    = tr.depth[p] + 1u;
+                tr.anc_mask[i] = tr.anc_mask[p] | (1u << i);
+                uint32_t tok;
+                for (;;) {
+                    tok = (malm_mtp_xorshift64(&rng) % 25u == 0u)
+                        ? MALM_MTP_TREE_TOK_EOS
+                        : (1000u + (uint32_t)(malm_mtp_xorshift64(&rng) % 10u));
+                    int dup = 0;
+                    for (uint32_t j = 1u; j < i; ++j) {
+                        if (tr.parent[j] == (int32_t)p && tr.tokens[j] == tok) { dup = 1; break; }
+                    }
+                    if (!dup) break;
+                }
+                tr.tokens[i] = tok;
+            }
+            uint32_t preds[8];
+            for (uint32_t i = 0u; i < N; ++i) {
+                preds[i] = (malm_mtp_xorshift64(&rng) % 20u == 0u)
+                    ? MALM_MTP_TREE_TOK_EOS
+                    : (1000u + (uint32_t)(malm_mtp_xorshift64(&rng) % 10u));
+            }
+            MalmMtpTreeVerifyOut vout;
+            malm_mtp_tree_verify_greedy(&tr, preds, &vout);
+            assert(vout.n_emitted >= 1u && vout.n_emitted <= N);
+            assert(vout.win_nodes[0] == 0u && vout.win_in_toks[0] == tr.tokens[0]);
+            for (uint32_t k = 0u; k < vout.n_emitted; ++k) {
+                assert(vout.out_tokens[k] == preds[vout.win_nodes[k]]);
+                if (k > 0u) {
+                    assert(vout.win_nodes[k] > vout.win_nodes[k - 1u]);
+                    assert(tr.parent[vout.win_nodes[k]] == (int32_t)vout.win_nodes[k - 1u]);
+                    assert(tr.tokens[vout.win_nodes[k]] == vout.out_tokens[k - 1u]);
+                }
+            }
+        }
+
+        // 4b. Single-step branched stochastic rejection sampling exact distribution equivalence (400K trials x 4 regimes)
+        const uint32_t N_TRIALS = 400000u;
+        const struct {
+            const char *name;
+            uint32_t n_kids;
+            uint32_t V;
+            float p[6];
+            float q[6]; // q[v] = 0 tests disjoint support (e.g. 82K shortlist missing rare target token!)
+        } regimes[4] = {
+            { "matched_2way",    2u, 5u, { 0.42f, 0.30f, 0.15f, 0.08f, 0.05f, 0.0f }, { 0.40f, 0.32f, 0.16f, 0.07f, 0.05f, 0.0f } },
+            { "inverted_2way",   2u, 5u, { 0.08f, 0.52f, 0.25f, 0.10f, 0.05f, 0.0f }, { 0.60f, 0.15f, 0.15f, 0.08f, 0.02f, 0.0f } },
+            { "disjoint_3way",   3u, 6u, { 0.25f, 0.20f, 0.18f, 0.10f, 0.05f, 0.22f }, { 0.34f, 0.30f, 0.22f, 0.10f, 0.04f, 0.00f } },
+            { "adaptive_branch", 2u, 5u, { 0.30f, 0.28f, 0.22f, 0.12f, 0.08f, 0.0f }, { 0.35f, 0.30f, 0.20f, 0.10f, 0.05f, 0.0f } }
+        };
+
+        for (int ri = 0; ri < 4; ++ri) {
+            MalmMtpStochDist target_p[MALM_MTP_TREE_MAX_NODES];
+            MalmMtpStochDist draft_q[MALM_MTP_TREE_MAX_NODES];
+            memset(target_p, 0, sizeof(target_p));
+            memset(draft_q, 0, sizeof(draft_q));
+
+            target_p[0].keep = regimes[ri].V;
+            for (uint32_t v = 0u; v < regimes[ri].V; ++v) {
+                target_p[0].ids[v]   = 100u + v;
+                target_p[0].probs[v] = regimes[ri].p[v];
+            }
+            for (uint32_t v = 0u; v < regimes[ri].V; ++v) {
+                if (regimes[ri].q[v] > 0.0f) {
+                    uint32_t idx = draft_q[0].keep++;
+                    draft_q[0].ids[idx]   = 100u + v;
+                    draft_q[0].probs[idx] = regimes[ri].q[v];
+                }
+            }
+            // Leaf target distributions (for bonus token if a depth-1 child is accepted)
+            for (uint32_t k = 1u; k <= 3u; ++k) target_p[k] = target_p[0];
+
+            uint64_t counts[6] = { 0 };
+            for (uint32_t t = 0u; t < N_TRIALS; ++t) {
+                MalmMtpNodeCands sc;
+                malm_mtp_tree_sample_stoch_cands(&draft_q[0], &rng, &sc);
+                uint32_t nk = regimes[ri].n_kids;
+                if (ri == 3 && (t & 1u)) nk = 1u; // Adaptive mix of 1-child and 2-child trees!
+                if (nk > sc.n_cands) nk = sc.n_cands;
+
+                MalmMtpTreeFinal tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.N = 1u + nk;
+                tr.is_branched = (nk >= 2u) ? 1u : 0u;
+                tr.tokens[0] = 50u; tr.parent[0] = -1; tr.depth[0] = 0u; tr.anc_mask[0] = 1u;
+                for (uint32_t k = 0u; k < nk; ++k) {
+                    tr.tokens[1u + k]   = sc.tok[k];
+                    tr.parent[1u + k]   = 0;
+                    tr.depth[1u + k]    = 1u;
+                    tr.anc_mask[1u + k] = 1u | (1u << (1u + k));
+                }
+                MalmMtpTreeVerifyOut vout;
+                malm_mtp_tree_verify_stochastic(&tr, target_p, draft_q, &rng, &vout);
+                uint32_t y0 = vout.out_tokens[0];
+                assert(y0 >= 100u && y0 < 100u + regimes[ri].V);
+                counts[y0 - 100u]++;
+            }
+
+            double chi2 = 0.0;
+            double max_err = 0.0;
+            for (uint32_t v = 0u; v < regimes[ri].V; ++v) {
+                double obs = (double)counts[v];
+                double exp_c = (double)N_TRIALS * (double)regimes[ri].p[v];
+                double err = fabs(obs / (double)N_TRIALS - (double)regimes[ri].p[v]);
+                if (err > max_err) max_err = err;
+                chi2 += (obs - exp_c) * (obs - exp_c) / exp_c;
+            }
+            if (max_err > 0.0025 || chi2 > 35.0) {
+                fprintf(stderr, "Stochastic tree regime %s FAILED: max_err=%.6f chi2=%.2f\n",
+                        regimes[ri].name, max_err, chi2);
+                exit(1);
+            }
+        }
+
+        // 4c. Multi-step depth-2 branched tree joint distribution test (4x4 = 16 joint cells, 400K rounds!)
+        {
+            const float p0[4] = { 0.40f, 0.30f, 0.20f, 0.10f };
+            const float p1[4][4] = {
+                { 0.10f, 0.50f, 0.25f, 0.15f },
+                { 0.35f, 0.15f, 0.40f, 0.10f },
+                { 0.20f, 0.30f, 0.10f, 0.40f },
+                { 0.45f, 0.25f, 0.20f, 0.10f }
+            };
+            // Deliberately noisy draft distribution q != p!
+            const float q0[4] = { 0.50f, 0.22f, 0.20f, 0.08f };
+            const float q1[4][4] = {
+                { 0.25f, 0.35f, 0.30f, 0.10f },
+                { 0.20f, 0.30f, 0.35f, 0.15f },
+                { 0.30f, 0.25f, 0.25f, 0.20f },
+                { 0.30f, 0.30f, 0.25f, 0.15f }
+            };
+
+            MalmMtpStochDist d_p0, d_q0, d_p1[4], d_q1[4];
+            memset(&d_p0, 0, sizeof(d_p0)); memset(&d_q0, 0, sizeof(d_q0));
+            d_p0.keep = 4u; d_q0.keep = 4u;
+            for (uint32_t v = 0u; v < 4u; ++v) {
+                d_p0.ids[v] = v; d_p0.probs[v] = p0[v];
+                d_q0.ids[v] = v; d_q0.probs[v] = q0[v];
+                memset(&d_p1[v], 0, sizeof(d_p1[v])); memset(&d_q1[v], 0, sizeof(d_q1[v]));
+                d_p1[v].keep = 4u; d_q1[v].keep = 4u;
+                for (uint32_t w = 0u; w < 4u; ++w) {
+                    d_p1[v].ids[w] = w; d_p1[v].probs[w] = p1[v][w];
+                    d_q1[v].ids[w] = w; d_q1[v].probs[w] = q1[v][w];
+                }
+            }
+
+            uint64_t joint_cnt[4][4];
+            memset(joint_cnt, 0, sizeof(joint_cnt));
+            for (uint32_t t = 0u; t < N_TRIALS; ++t) {
+                // Build a 7-node depth-2 branched tree in DFS order:
+                //   0 (root) -> 1 (c0) -> 2 (c00), 3 (c01)
+                //            -> 4 (c1) -> 5 (c10), 6 (c11)
+                MalmMtpNodeCands sc0, sc1a, sc1b;
+                malm_mtp_tree_sample_stoch_cands(&d_q0, &rng, &sc0);
+                uint32_t c0 = sc0.tok[0], c1 = sc0.tok[1];
+                malm_mtp_tree_sample_stoch_cands(&d_q1[c0], &rng, &sc1a);
+                malm_mtp_tree_sample_stoch_cands(&d_q1[c1], &rng, &sc1b);
+
+                MalmMtpTreeFinal tr;
+                memset(&tr, 0, sizeof(tr));
+                tr.N = 7u; tr.is_branched = 1u;
+                const uint32_t toks[7] = { 99u, c0, sc1a.tok[0], sc1a.tok[1], c1, sc1b.tok[0], sc1b.tok[1] };
+                const int32_t  pars[7] = { -1, 0, 1, 1, 0, 4, 4 };
+                const uint32_t deps[7] = {  0, 1, 2, 2, 1, 2, 2 };
+                for (uint32_t i = 0u; i < 7u; ++i) {
+                    tr.tokens[i] = toks[i]; tr.parent[i] = pars[i]; tr.depth[i] = deps[i];
+                    tr.anc_mask[i] = (pars[i] < 0) ? 1u : (tr.anc_mask[pars[i]] | (1u << i));
+                }
+
+                MalmMtpStochDist tp[MALM_MTP_TREE_MAX_NODES], dq[MALM_MTP_TREE_MAX_NODES];
+                memset(tp, 0, sizeof(tp)); memset(dq, 0, sizeof(dq));
+                tp[0] = d_p0;      dq[0] = d_q0;
+                tp[1] = d_p1[c0];  dq[1] = d_q1[c0];
+                tp[4] = d_p1[c1];  dq[4] = d_q1[c1];
+                // Depth-2 leaves emit bonus tokens from p0 (not scored in (Y1, Y2), only Y1 and Y2!)
+                tp[2] = d_p0; tp[3] = d_p0; tp[5] = d_p0; tp[6] = d_p0;
+
+                MalmMtpTreeVerifyOut vout;
+                malm_mtp_tree_verify_stochastic(&tr, tp, dq, &rng, &vout);
+                uint32_t y1 = vout.out_tokens[0];
+                uint32_t y2 = (vout.n_emitted >= 2u)
+                    ? vout.out_tokens[1]
+                    : malm_mtp_dist_draw(&rng, d_p1[y1].ids, d_p1[y1].probs, d_p1[y1].keep, NULL);
+                assert(y1 < 4u && y2 < 4u);
+                joint_cnt[y1][y2]++;
+            }
+
+            double chi2 = 0.0, max_err = 0.0;
+            for (uint32_t a = 0u; a < 4u; ++a) {
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    double exact_p = (double)p0[a] * (double)p1[a][b];
+                    double obs = (double)joint_cnt[a][b];
+                    double exp_c = (double)N_TRIALS * exact_p;
+                    double err = fabs(obs / (double)N_TRIALS - exact_p);
+                    if (err > max_err) max_err = err;
+                    chi2 += (obs - exp_c) * (obs - exp_c) / exp_c;
+                }
+            }
+            if (max_err > 0.0025 || chi2 > 50.0) {
+                fprintf(stderr, "Stochastic multi-step joint tree FAILED: max_err=%.6f chi2=%.2f\n", max_err, chi2);
+                exit(1);
+            }
+        }
+
+        // 4d. Stochastic EOS handling: accepting EOS emits it and stops immediately without ingesting EOS!
+        {
+            MalmMtpTreeFinal tr;
+            memset(&tr, 0, sizeof(tr));
+            tr.N = 3u; tr.is_branched = 0u;
+            tr.tokens[0] = 42u; tr.parent[0] = -1; tr.depth[0] = 0u; tr.anc_mask[0] = 1u;
+            tr.tokens[1] = MALM_MTP_TREE_TOK_EOS; tr.parent[1] = 0; tr.depth[1] = 1u; tr.anc_mask[1] = 3u;
+            tr.tokens[2] = 99u; tr.parent[2] = 1; tr.depth[2] = 2u; tr.anc_mask[2] = 7u;
+            MalmMtpStochDist tp[MALM_MTP_TREE_MAX_NODES], dq[MALM_MTP_TREE_MAX_NODES];
+            memset(tp, 0, sizeof(tp)); memset(dq, 0, sizeof(dq));
+            tp[0].keep = 1u; tp[0].ids[0] = MALM_MTP_TREE_TOK_EOS; tp[0].probs[0] = 1.0f;
+            dq[0].keep = 1u; dq[0].ids[0] = MALM_MTP_TREE_TOK_EOS; dq[0].probs[0] = 1.0f;
+            tp[1].keep = 1u; tp[1].ids[0] = 99u; tp[1].probs[0] = 1.0f;
+            dq[1].keep = 1u; dq[1].ids[0] = 99u; dq[1].probs[0] = 1.0f;
+            tp[2] = tp[1];
+            MalmMtpTreeVerifyOut vout;
+            malm_mtp_tree_verify_stochastic(&tr, tp, dq, &rng, &vout);
+            assert(vout.n_emitted == 1u && vout.accepted == 0u);
+            assert(vout.out_tokens[0] == MALM_MTP_TREE_TOK_EOS && vout.win_nodes[0] == 0u);
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -3785,14 +5763,18 @@ int main(void) {
 
         test_sprint_t_dense_decode(e);
         test_sprint_t_moe_prefill(e);
+        test_sprint_u_moe_dedup_b8(e);
         test_sprint_t_gdn_hc_prefill(e);
         test_sprint_t_spec_and_hybrid(e);
         test_telemetry_and_prefix_cache_clear(e->device);
         test_scratch_heap_aliasing(e->device, e->queue, e->lib);
         test_lazy_kv_growth(e->device, e->queue);
         test_residency_toggle(e->device, e->queue, e->lib);
+        test_sprint_u_prefill_outlier_parity(e);
+        test_sprint_u_agx_micro_opts(e);
+        test_sprint_u_mtp_tree(e, k_q8, v_q8, k_sc, v_sc);
 
-        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
+        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
     }
     return 0;
 }

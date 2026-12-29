@@ -205,8 +205,14 @@ static id<MTLComputePipelineState> vis_make_pso(id<MTLDevice> dev, id<MTLLibrary
         fprintf(stderr, "malm_vision: missing Metal kernel %s\n", name.UTF8String);
         return nil;
     }
+    MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = fn;
+    desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
     NSError *err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                                         options:MTLPipelineOptionNone
+                                                                      reflection:nil
+                                                                           error:&err];
     if (!pso) {
         fprintf(stderr, "malm_vision: PSO build failed (%s): %s\n", name.UTF8String, err.localizedDescription.UTF8String);
     }

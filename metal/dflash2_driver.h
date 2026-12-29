@@ -25,6 +25,7 @@ static void dflash2_reset_live(MalmQwen4Engine *e) {
 
 static int dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows) {
     if (!e || !e->device) return 0;
+    flush_pending_post_cb(e);
     if (target_rows == 0u) {
         if (e->b_df_tap) {
             if (@available(macOS 15.0, *)) {
@@ -78,6 +79,7 @@ static int dflash2_ensure_tap_cap(MalmQwen4Engine *e, uint32_t need_rows) {
 
 static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
     if (!e || !e->device) return;
+    flush_pending_post_cb(e);
     dflash2_reset_live(e);
     if (shed) {
         if (@available(macOS 15.0, *)) {
@@ -191,6 +193,7 @@ static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint3
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    flush_pending_post_cb(e);
     if (!cb.error) {
         e->df_ring_len = pos0 + n_rows;
         e->df_pend_count = 0u;
@@ -262,7 +265,7 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     e->p_df_gqa_attn        = make_pso(e->device, lib, @"df2_gqa_attn_b8");
     e->p_df_gqa_attn_v2_sk  = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk");
     e->p_df_gqa_attn_v2_red = make_pso(e->device, lib, @"df2_gqa_attn_b8_v2_sk_red");
-    e->p_df_lm_narrow_fast  = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
+    if (!e->p_df_lm_narrow_fast) e->p_df_lm_narrow_fast = make_pso(e->device, lib, @"df2_lm_head_narrow_q4_0_b8_fast");
     e->p_df_topk1           = make_pso(e->device, lib, @"df2_topk16_stage1");
     e->p_df_sel_tree        = make_pso(e->device, lib, @"df2_selector_tree_extract");
 
@@ -621,6 +624,7 @@ static int encode_dflash2_draft_round(
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    flush_pending_post_cb(e);
     if (cb.error) {
         fprintf(stderr, "malm_dflash2: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
         return 0;
