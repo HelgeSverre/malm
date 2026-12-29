@@ -4,6 +4,11 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-29
+
+### Fixed
+- **Zero-Cache `malm fetch` Default & Disk Preflight (`metal/dflash2_convert.m`, `README.md`):** Switched `malm fetch` to default to macOS's built-in `curl` (atomic `.part` resume, half the CPU, zero duplicate disk cache) instead of `hf`/`huggingface-cli`, eliminating the hidden `~12 GiB` `~/.cache/huggingface/xet` chunk-cache spike that could exhaust tight SSDs. Kept `hf`/`huggingface-cli` opt-in via `MALM_FETCH_BACKEND=hf` with `HF_HUB_DISABLE_XET=1` and `HF_XET_CHUNK_CACHE_SIZE_BYTES=0` injected automatically, and added a `statvfs` free-space warning before downloading.
+
 ## [0.5.4] - 2026-12-29
 
 ### Added
@@ -91,6 +96,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
   - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
 
+[0.5.5]: https://github.com/HelgeSverre/malm/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/HelgeSverre/malm/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/HelgeSverre/malm/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/HelgeSverre/malm/compare/v0.5.1...v0.5.2

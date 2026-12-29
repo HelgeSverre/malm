@@ -40,7 +40,7 @@ Or run headless from the terminal and verify readiness:
 ```sh
 malm serve --port 7420
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.4","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.5","gpu":"Apple M2 Max"}
 ```
 
 `malm fetch` streams directly into `~/Library/Application Support/Malm/models/` using macOS's built-in `curl` with resumable atomic downloads and zero duplicate disk cache (set `MALM_FETCH_BACKEND=hf` to use `hf` instead), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 decode from **177** to **204 tok/s** mean / **326 tok/s** peak), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
@@ -136,7 +136,7 @@ Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.4","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.5","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
