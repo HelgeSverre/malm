@@ -14,13 +14,37 @@ pub struct SpecialToken {
 pub struct Tokenizer {
     pub vocab: Vec<str>
     pub token_to_id: Map<str, u32>
-    pub merges: Map<str, u32>
+    pub merges_u64: Map<u64, u64>
     pub specials: Vec<SpecialToken>
+    pub specials_all_lt: bool
     pub eos_id: u32
     pub pad_id: u32
     pub ple_eos_id: u32
     pub byte_to_gpt2: Vec<str>
+    pub byte_to_id: Vec<u32>
     pub gpt2_cp_to_byte: Vec<i32>
+}
+
+pub fn build_byte_to_id(token_to_id: Map<str, u32>, byte_to_gpt2: Vec<str>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(256)
+    for b in 0..256 {
+        if token_to_id.get_cloned(byte_to_gpt2[b]) is .Some(id) {
+            out.push(id)
+        } else {
+            out.push(0xFFFFFFFFu32)
+        }
+    }
+    out
+}
+
+pub fn specials_all_start_lt(specials: Vec<SpecialToken>) -> bool {
+    for sp in specials {
+        if sp.text.is_empty() || sp.text.byte(0) != 0x3Cu8 {
+            break false
+        }
+    } else {
+        true
+    }
 }
 
 priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
@@ -151,9 +175,10 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
         }
     }
 
-    let merges: Map<str, u32> = Map.new()
+    let merges_u64: Map<u64, u64> = Map.new()
     if gguf.get_array_info(buf, "tokenizer.ggml.merges") is .Some(m_arr) {
         let m_off = m_arr.data_offset
+        let merge_buf = std.bytes.Bytes.with_capacity(64)
         for i in 0..m_arr.count {
             if m_off + 8 > buf.len() {
                 break
@@ -163,10 +188,35 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
             if m_off + slen > buf.len() {
                 break
             }
-            let pair = std.text.from_utf8_slice(buf[m_off..(m_off + slen)]) catch { std.Malformed => fail TokenizerError.MalformedVocab }
+            let entry_start = m_off
             m_off += slen
-            if !pair.is_empty() {
-                merges.insert(pair, i.to_u32())
+            let sp: u64 = 0u64
+            let found_sp = for k in 0..slen {
+                if buf[entry_start + k] == 32u8 {
+                    sp = k
+                    break true
+                }
+            } else {
+                false
+            }
+            if found_sp && sp > 0u64 && sp + 1u64 < slen {
+                let left_bs = buf[entry_start..(entry_start + sp)]
+                let right_bs = buf[(entry_start + sp + 1u64)..(entry_start + slen)]
+                let left_s = std.text.from_utf8_slice(left_bs) catch { std.Malformed => fail TokenizerError.MalformedVocab }
+                let right_s = std.text.from_utf8_slice(right_bs) catch { std.Malformed => fail TokenizerError.MalformedVocab }
+                if token_to_id.get_cloned(left_s) is .Some(left_id) {
+                    if token_to_id.get_cloned(right_s) is .Some(right_id) {
+                        merge_buf.clear()
+                        merge_buf.push_bytes(left_bs)
+                        merge_buf.push_bytes(right_bs)
+                        let merged_s = merge_buf.to_str() catch { std.Malformed => fail TokenizerError.MalformedVocab }
+                        if token_to_id.get_cloned(merged_s) is .Some(merged_id) {
+                            let key = (left_id.to_u64() << 32u64) | right_id.to_u64()
+                            let val = (i << 32u64) | merged_id.to_u64()
+                            merges_u64.insert(key, val)
+                        }
+                    }
+                }
             }
         }
     }
@@ -175,48 +225,27 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
     let pad_id = gguf.get_u32(buf, "tokenizer.ggml.padding_token_id") ?? 248044u32
     let ple_eos_id = gguf.get_u32(buf, "qwen4exp.ple.eos_token_id") ?? 248044u32
     let (byte_to_gpt2, gpt2_cp_to_byte) = build_gpt2_tables()
+    let byte_to_id = build_byte_to_id(token_to_id, byte_to_gpt2)
+    let all_lt = specials_all_start_lt(specials)
 
     Tokenizer {
         vocab,
         token_to_id,
-        merges,
+        merges_u64,
         specials,
+        specials_all_lt: all_lt,
         eos_id,
         pad_id,
         ple_eos_id,
         byte_to_gpt2,
+        byte_to_id,
         gpt2_cp_to_byte,
     }
 }
 
 pub fn load_tokenizer_from_gguf_file(path: str) -> Tokenizer needs { IoSys } fails { GgufLoadError, TokenizerError } {
-    let f = mfile_open(path, false)?
-    defer mfile_close(move f)
-
-    let max_prefix: u64 = 64u64 * 1024u64 * 1024u64
-    let prefix_len: u64 = 16u64 * 1024u64 * 1024u64
-    if prefix_len > f.size {
-        prefix_len = f.size
-    }
-    loop (attempt: u64 = 0) {
-        if attempt >= 4 {
-            fail GgufLoadError.HeaderTooLarge
-        }
-        let buf = zero_bytes(prefix_len)
-        let got = mfile_pread(f, 0, mut buf)?
-        buf.truncate(got)
-        let info = gguf.inspect(buf, f.size)
-        if info.is_ok() {
-            return load_tokenizer_from_gguf_bytes(buf)?
-        }
-        if info.status != gguf.Status.NeedMoreBytes || prefix_len >= f.size || prefix_len >= max_prefix {
-            fail GgufLoadError.InvalidGguf
-        }
-        let next_len = prefix_len * 2
-        prefix_len = if next_len > f.size { f.size } else if next_len > max_prefix { max_prefix } else { next_len }
-        continue(attempt + 1)
-    }
-    fail GgufLoadError.HeaderTooLarge
+    let buf = read_gguf_header_path(path, 12u64 * 1024u64 * 1024u64)?
+    load_tokenizer_from_gguf_bytes(buf)?
 }
 
 priv fn is_unicode_space(cp: u32) -> bool {
@@ -375,57 +404,112 @@ pub fn next_pretoken_end(cps: [u32], i: u64) -> u64 {
     j
 }
 
+priv fn is_ascii_letter_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_space_byte(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn match_contraction_ascii(bs: [u8], i: u64) -> u64 {
+    let n = bs.len()
+    if i + 1 >= n || bs[i] != 39u8 {
+        return 0
+    }
+    let c1 = ascii_lower_byte(bs[i + 1])
+    if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 {
+        return 2
+    }
+    if i + 2 < n {
+        let c2 = ascii_lower_byte(bs[i + 2])
+        if (c1 == 114u8 && c2 == 101u8) ||
+           (c1 == 118u8 && c2 == 101u8) ||
+           (c1 == 108u8 && c2 == 108u8) {
+            return 3
+        }
+    }
+    0
+}
+
+// Byte-direct pure-ASCII pre-tokenizer: mathematically identical to next_pretoken_end on 0x00..0x7F,
+// eliminating the 12x transient (Vec<u32>, Vec<u64>) allocation for ASCII code/JSON/prompts.
+pub fn next_pretoken_end_ascii(bs: [u8], i: u64) -> u64 {
+    let n = bs.len()
+    let c = bs[i]
+    let clen = match_contraction_ascii(bs, i)
+    if clen > 0 {
+        return i + clen
+    }
+    if is_ascii_letter_byte(c) {
+        let j = i + 1
+        while j < n && is_ascii_letter_byte(bs[j]) {
+            j += 1
+        }
+        return j
+    }
+    if c != 13u8 && c != 10u8 && !is_ascii_digit_byte(c) && i + 1 < n && is_ascii_letter_byte(bs[i + 1]) {
+        let j = i + 2
+        while j < n && is_ascii_letter_byte(bs[j]) {
+            j += 1
+        }
+        return j
+    }
+    if is_ascii_digit_byte(c) {
+        return i + 1
+    }
+    let is_punct = !is_ascii_space_byte(c) && !is_ascii_letter_byte(c) && !is_ascii_digit_byte(c)
+    let is_space_punct = c == 32u8 && i + 1 < n &&
+        !is_ascii_space_byte(bs[i + 1]) && !is_ascii_letter_byte(bs[i + 1]) && !is_ascii_digit_byte(bs[i + 1])
+    if is_punct || is_space_punct {
+        let j = if is_space_punct { i + 2 } else { i + 1 }
+        while j < n && !is_ascii_space_byte(bs[j]) && !is_ascii_letter_byte(bs[j]) && !is_ascii_digit_byte(bs[j]) {
+            j += 1
+        }
+        while j < n && (bs[j] == 13u8 || bs[j] == 10u8) {
+            j += 1
+        }
+        return j
+    }
+    let j = i
+    let last_nl: u64 = 0
+    let has_nl = false
+    while j < n && is_ascii_space_byte(bs[j]) {
+        if bs[j] == 13u8 || bs[j] == 10u8 {
+            last_nl = j
+            has_nl = true
+        }
+        j += 1
+    }
+    if has_nl {
+        return last_nl + 1
+    }
+    if j < n && j > i + 1 {
+        return j - 1
+    }
+    j
+}
+
 priv fn is_ascii_direct_byte(b: u8) -> bool {
     b >= 33u8 && b <= 126u8
 }
 
-priv fn bytes_to_gpt2_str_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes) -> str {
+priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes, mut syms: Vec<u32>, mut out_ids: Vec<u32>) {
     let bs: [u8] = chunk
     let n = bs.len()
     if n == 0 {
-        return ""
+        return
     }
-    // Fast path 1: pure printable ASCII (33..126) is identity in GPT-2 byte-level BPE!
-    let all_direct = for i in 0..n {
-        if !is_ascii_direct_byte(bs[i]) {
-            break false
-        }
-    } else {
-        true
-    }
-    if all_direct {
-        return chunk.clone()
-    }
-    // Fast path 2: leading space (0x20 -> 0xC4 0xA0 "Ġ") + printable ASCII tail (most common word form)
-    if bs[0] == 32u8 {
-        let tail_direct = for i in 1..n {
-            if !is_ascii_direct_byte(bs[i]) {
-                break false
-            }
-        } else {
-            true
-        }
-        if tail_direct {
-            scratch.clear()
-            scratch.push_byte(0xC4u8)
-            scratch.push_byte(0xA0u8)
-            if n > 1 {
-                scratch.push_bytes(bs[1..n])
-            }
-            return scratch.to_str() catch { std.Malformed => chunk.clone() }
-        }
-    }
-    scratch.clear()
-    for i in 0..n {
-        scratch.push_str(tok.byte_to_gpt2[bs[i].to_u64()])
-    }
-    scratch.to_str() catch { std.Malformed => chunk.clone() }
-}
-
-priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes, mut key_buf: std.bytes.Bytes, mut out_ids: Vec<u32>) {
-    // Fast direct lookup when chunk is pure printable ASCII (zero Bytes / zero copy)
-    let bs: [u8] = chunk
-    let n = bs.len()
+    // CRITICAL Qwen4 rule (ignore_merges = true): direct whole-chunk lookup FIRST!
+    // Fast path 1: pure printable ASCII (33..126) -> direct slice lookup with zero copy.
     let all_direct = for i in 0..n {
         if !is_ascii_direct_byte(bs[i]) {
             break false
@@ -438,50 +522,76 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
             out_ids.push(direct_id)
             return
         }
-    }
-
-    let piece = if all_direct {
-        chunk.clone()
     } else {
-        bytes_to_gpt2_str_fast(tok, chunk, mut scratch)
-    }
-
-    // CRITICAL Qwen4 rule (ignore_merges = true): direct whole-chunk lookup FIRST!
-    if !all_direct {
+        // Fast path 2: leading space (0x20 -> "Ġ") + printable ASCII tail (most common word form)
+        let built_piece = false
+        if bs[0] == 32u8 {
+            let tail_direct = for i in 1..n {
+                if !is_ascii_direct_byte(bs[i]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if tail_direct {
+                scratch.clear()
+                scratch.push_byte(0xC4u8)
+                scratch.push_byte(0xA0u8)
+                if n > 1 {
+                    scratch.push_bytes(bs[1..n])
+                }
+                built_piece = true
+            }
+        }
+        if !built_piece {
+            scratch.clear()
+            for i in 0..n {
+                scratch.push_str(tok.byte_to_gpt2[bs[i].to_u64()])
+            }
+        }
+        let piece = scratch.to_str() catch { std.Malformed => chunk.clone() }
         if tok.token_to_id.get_cloned(piece) is .Some(direct_id) {
             out_ids.push(direct_id)
             return
         }
     }
 
-    // Split into individual GPT-2 Unicode symbols
-    let syms = Vec.with_capacity<str>(piece.len())
-    let pbs: [u8] = piece
-    let pos: u64 = 0
-    while pos < piece.len() {
-        let clen = if pbs[pos] < 0x80u8 { 1u64 } else { std.text.decode_char(piece, pos).len }
-        syms.push(piece[pos..(pos + clen)].clone())
-        pos += clen
+    // Zero-allocation in-place u32 BPE merge loop using packed u64->u64 merge table!
+    syms.clear()
+    let has_b2i = tok.byte_to_id.len() == 256u64
+    for i in 0..n {
+        let b = bs[i].to_u64()
+        let bid = if has_b2i {
+            tok.byte_to_id[b]
+        } else {
+            tok.token_to_id.get_cloned(tok.byte_to_gpt2[b]) ?? 0xFFFFFFFFu32
+        }
+        if bid != 0xFFFFFFFFu32 {
+            syms.push(bid)
+        }
     }
 
-    // Greedily merge lowest-rank pair
     loop (steps: u64 = 0) {
-        if syms.len() < 2 || steps > 65536 {
+        let m = syms.len()
+        if m < 2 || steps > 65536 {
             break
         }
         let best_rank: u32 = 0xFFFFFFFFu32
-        let best_idx: u64 = 0
+        let best_left: u32 = 0u32
+        let best_right: u32 = 0u32
+        let best_merged: u32 = 0u32
         let found = false
-        for i in 0..(syms.len() - 1) {
-            key_buf.clear()
-            key_buf.push_str(syms[i])
-            key_buf.push_byte(32u8)
-            key_buf.push_str(syms[i + 1])
-            let key = key_buf.to_str() catch { std.Malformed => "${syms[i]} ${syms[i + 1]}" }
-            if tok.merges.get_cloned(key) is .Some(rank) {
+        for i in 0..(m - 1) {
+            let l = syms[i]
+            let r = syms[i + 1]
+            let key = (l.to_u64() << 32u64) | r.to_u64()
+            if tok.merges_u64.get_cloned(key) is .Some(packed) {
+                let rank = (packed >> 32u64).to_u32()
                 if !found || rank < best_rank {
                     best_rank = rank
-                    best_idx = i
+                    best_left = l
+                    best_right = r
+                    best_merged = (packed & 0xFFFFFFFFu64).to_u32()
                     found = true
                 }
             }
@@ -489,36 +599,48 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
         if !found {
             break
         }
-        let left = syms[best_idx].clone()
-        let right = syms[best_idx + 1].clone()
-        key_buf.clear()
-        key_buf.push_str(left)
-        key_buf.push_str(right)
-        let merged = key_buf.to_str() catch { std.Malformed => "$left$right" }
-        let next_syms = Vec.with_capacity<str>(syms.len())
+        let w: u64 = 0
         let k: u64 = 0
-        while k < syms.len() {
-            if k + 1 < syms.len() && syms[k] == left && syms[k + 1] == right {
-                next_syms.push(merged.clone())
+        while k < m {
+            if k + 1 < m && syms[k] == best_left && syms[k + 1] == best_right {
+                syms[w] = best_merged
+                w += 1
                 k += 2
             } else {
-                next_syms.push(syms[k].clone())
+                syms[w] = syms[k]
+                w += 1
                 k += 1
             }
         }
-        syms = next_syms
+        syms.truncate(w)
         continue(steps + 1)
     }
 
-    for s in syms {
-        if tok.token_to_id.get_cloned(s) is .Some(id) {
-            out_ids.push(id)
-        }
+    for i in 0..syms.len() {
+        out_ids.push(syms[i])
     }
 }
 
-priv fn encode_pretokenized_segment(tok: Tokenizer, text: str, mut scratch: std.bytes.Bytes, mut key_buf: std.bytes.Bytes, mut out: Vec<u32>) {
+priv fn encode_pretokenized_segment(tok: Tokenizer, text: str, mut scratch: std.bytes.Bytes, mut syms: Vec<u32>, mut out: Vec<u32>) {
     if text.is_empty() {
+        return
+    }
+    let bs: [u8] = text
+    let nbytes = bs.len()
+    let all_ascii = for k in 0..nbytes {
+        if bs[k] >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_ascii {
+        let i: u64 = 0
+        while i < nbytes {
+            let end_idx = next_pretoken_end_ascii(bs, i)
+            bpe_encode_chunk_fast(tok, text[i..end_idx], mut scratch, mut syms, mut out)
+            i = end_idx
+        }
         return
     }
     let (cps, offsets) = decode_codepoints_and_offsets(text)
@@ -528,7 +650,7 @@ priv fn encode_pretokenized_segment(tok: Tokenizer, text: str, mut scratch: std.
         let end_idx = next_pretoken_end(cps, i)
         let b0 = offsets[i]
         let b1 = offsets[end_idx]
-        bpe_encode_chunk_fast(tok, text[b0..b1], mut scratch, mut key_buf, mut out)
+        bpe_encode_chunk_fast(tok, text[b0..b1], mut scratch, mut syms, mut out)
         i = end_idx
     }
 }
@@ -548,21 +670,13 @@ pub fn tokenizer_encode_into(tok: Tokenizer, text: str, allow_special: bool, mut
         return
     }
     let scratch = std.bytes.Bytes.with_capacity(128)
-    let key_buf = std.bytes.Bytes.with_capacity(128)
+    let syms = Vec.with_capacity<u32>(64)
     if !allow_special || tok.specials.is_empty() {
-        encode_pretokenized_segment(tok, text, mut scratch, mut key_buf, mut out)
+        encode_pretokenized_segment(tok, text, mut scratch, mut syms, mut out)
         return
     }
 
-    // Fast first-byte filter: all Qwen4 special tokens begin with '<' (0x3C).
-    let all_start_lt = for sp in tok.specials {
-        if sp.text.is_empty() || sp.text.byte(0) != 0x3Cu8 {
-            break false
-        }
-    } else {
-        true
-    }
-
+    let all_start_lt = tok.specials_all_lt
     let bs: [u8] = text
     let pos: u64 = 0
     let seg_start: u64 = 0
@@ -571,7 +685,7 @@ pub fn tokenizer_encode_into(tok: Tokenizer, text: str, allow_special: bool, mut
         let b = bs[pos]
         if (!all_start_lt || b == 0x3Cu8) && match_special_at(tok, text, pos) is .Some((sp_id, sp_len)) {
             if pos > seg_start {
-                encode_pretokenized_segment(tok, text[seg_start..pos], mut scratch, mut key_buf, mut out)
+                encode_pretokenized_segment(tok, text[seg_start..pos], mut scratch, mut syms, mut out)
             }
             out.push(sp_id)
             pos += sp_len
@@ -584,7 +698,7 @@ pub fn tokenizer_encode_into(tok: Tokenizer, text: str, allow_special: bool, mut
         }
     }
     if seg_start < nbytes {
-        encode_pretokenized_segment(tok, text[seg_start..nbytes], mut scratch, mut key_buf, mut out)
+        encode_pretokenized_segment(tok, text[seg_start..nbytes], mut scratch, mut syms, mut out)
     }
 }
 
@@ -621,6 +735,37 @@ pub fn tokenizer_decode_token_bytes(tok: Tokenizer, id_u32: u32, mut out: Vec<u8
     let sbs: [u8] = s
     let slen = sbs.len()
     if id >= 248044u64 {
+        for j in 0..slen {
+            out.push(sbs[j])
+        }
+        return
+    }
+    // Fast path 1: leading "Ġ" (0xC4 0xA0 -> space 0x20) + printable ASCII tail (most tokens!)
+    if slen >= 2 && sbs[0] == 0xC4u8 && sbs[1] == 0xA0u8 {
+        let tail_direct = for j in 2..slen {
+            if !is_ascii_direct_byte(sbs[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if tail_direct {
+            out.push(32u8)
+            for j in 2..slen {
+                out.push(sbs[j])
+            }
+            return
+        }
+    }
+    // Fast path 2: pure printable ASCII (33..126) is identity in GPT-2 byte-level BPE!
+    let all_direct = for j in 0..slen {
+        if !is_ascii_direct_byte(sbs[j]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_direct {
         for j in 0..slen {
             out.push(sbs[j])
         }

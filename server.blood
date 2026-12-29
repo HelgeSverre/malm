@@ -142,6 +142,10 @@ pub struct ServerState {
     pub stats: EngineStats
     pub active_started_ns: u64 = 0u64
     pub active_in_prefill_call: bool = false
+    pub stats_rev: u64 = 1u64
+    pub cached_recent_json: str = "[]"
+    pub cached_stats_rev: u64 = 0u64
+    pub cached_stats_json: str = ""
 }
 
 pub fn make_idle_active_request() -> ActiveRequestStat {
@@ -283,7 +287,7 @@ pub fn compute_tokens_per_step(emitted_decode_tokens: u64, verify_rounds: u64) -
     emitted_decode_tokens.to_f64() / verify_rounds.to_f64()
 }
 
-pub fn parse_clear_cache_disk_flag(query: str, body: str) -> bool {
+pub fn parse_clear_cache_disk_flag_bytes(query: str, body_bs: [u8]) -> bool {
     if !query.is_empty() {
         let parts = query.split("&")
         for p in parts {
@@ -293,10 +297,8 @@ pub fn parse_clear_cache_disk_flag(query: str, body: str) -> bool {
             }
         }
     }
-    let trimmed = body.trim()
-    if !trimmed.is_empty() {
-        let bs: [u8] = trimmed
-        let c = std.json.Cursor.new(bs)
+    if body_bs.len() > 0u64 {
+        let c = std.json.Cursor.new(body_bs)
         let ok = try {
             c.bool_or("disk", false)?
         } catch { std.json.Bad => false }
@@ -360,6 +362,8 @@ priv fn push_recent_request(mut state: ServerState, move rec: RequestStat) {
         }
         state.stats.recent_requests = kept
     }
+    state.cached_recent_json = std.json.encode<Vec<RequestStat>>(state.stats.recent_requests)
+    state.stats_rev += 1u64
 }
 
 pub fn normalize_reasoning_effort(raw: str) -> str {
@@ -591,8 +595,7 @@ priv fn parse_chat_message_single_pass(msg_c: std.json.Cursor) -> (ChatMessage, 
     )
 }
 
-pub fn parse_chat_completion_request(body: str) -> ChatCompletionRequest fails { std.json.Bad } {
-    let bs: [u8] = body
+pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fails { std.json.Bad } {
     let c = std.json.Cursor.new(bs)
     match c.kind()? {
         .Object => {}
@@ -1141,7 +1144,7 @@ pub struct CachedTokenEntry {
     pub ids: Vec<u32>
 }
 
-pub struct PromptTokenCache {
+pub struct PromptScaffold {
     pub effort_off: Vec<u32>
     pub effort_low: Vec<u32>
     pub effort_high: Vec<u32>
@@ -1162,17 +1165,10 @@ pub struct PromptTokenCache {
     pub nl_im_end_nl: Vec<u32>
     pub vision_toks: Vec<u32>
     pub im_start_raw: Vec<u32>
-    pub msg_cache: Map<u64, CachedTokenEntry>
-    pub msg_keys: Vec<u64>
-    pub tools_hash: u64
-    pub tools_key: Vec<str>
-    pub cached_tools_prompt_ids: Vec<u32>
-    pub cached_tool_hints: Vec<u32>
-    pub has_tools_cache: bool
 }
 
-pub fn make_prompt_token_cache(tok: Tokenizer) -> PromptTokenCache {
-    PromptTokenCache {
+pub fn make_prompt_scaffold(tok: Tokenizer) -> PromptScaffold {
+    PromptScaffold {
         effort_off: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to off.", true),
         effort_low: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to low.", true),
         effort_high: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to high.", true),
@@ -1193,6 +1189,21 @@ pub fn make_prompt_token_cache(tok: Tokenizer) -> PromptTokenCache {
         nl_im_end_nl: tokenizer_encode(tok, "\n<|im_end|>\n", true),
         vision_toks: tokenizer_encode(tok, "<|vision_start|><|image_pad|><|vision_end|>", true),
         im_start_raw: tokenizer_encode(tok, "<|im_start|>", true),
+    }
+}
+
+pub struct PromptTokenCache {
+    pub msg_cache: Map<u64, CachedTokenEntry>
+    pub msg_keys: Vec<u64>
+    pub tools_hash: u64
+    pub tools_key: Vec<str>
+    pub cached_tools_prompt_ids: Vec<u32>
+    pub cached_tool_hints: Vec<u32>
+    pub has_tools_cache: bool
+}
+
+pub fn make_prompt_token_cache() -> PromptTokenCache {
+    PromptTokenCache {
         msg_cache: Map.new(),
         msg_keys: [],
         tools_hash: 0u64,
@@ -1203,61 +1214,19 @@ pub fn make_prompt_token_cache(tok: Tokenizer) -> PromptTokenCache {
     }
 }
 
-priv fn append_payload_cached(
-    tok: Tokenizer,
-    cache_mu: view std.sync.Mutex<PromptTokenCache>,
-    text: str,
-    mut out: Vec<u32>
-) {
-    if text.is_empty() {
-        return
-    }
-    if text.len() < 64u64 {
-        tokenizer_encode_into(tok, text, false, mut out)
-        return
-    }
-    let bs: [u8] = text
-    let h = fnv1a_64_bytes(bs)
-    let hit_opt: Option<Vec<u32>> = cache_mu.with({ mut pc =>
-        if pc.msg_cache.get_view(h) is .Some(entry) {
-            if entry.text == text {
-                .Some(entry.ids.clone())
-            } else {
-                .None
-            }
-        } else {
-            .None
-        }
-    })
-    if hit_opt is .Some(cached) {
-        append_u32_vec(cached, mut out)
-        return
-    }
-    let encoded = tokenizer_encode(tok, text, false)
-    append_u32_vec(encoded, mut out)
-    cache_mu.with({ mut pc =>
-        if pc.msg_cache.len() >= 256u64 {
-            // Evict oldest 64 entries cleanly without dropping the entire hot working set.
-            let drop_n: u64 = if pc.msg_keys.len() > 64u64 { 64u64 } else { pc.msg_keys.len() }
-            for i in 0..drop_n {
-                let _ = pc.msg_cache.remove(pc.msg_keys[i])
-            }
-            let kept = Vec.with_capacity<u64>(pc.msg_keys.len())
-            for i in drop_n..pc.msg_keys.len() {
-                kept.push(pc.msg_keys[i])
-            }
-            pc.msg_keys = kept
-        }
-        let existed = pc.msg_cache.contains(h)
-        pc.msg_cache.insert(h, CachedTokenEntry { text: text.clone(), ids: encoded })
-        if !existed {
-            pc.msg_keys.push(h)
-        }
-    })
+priv struct PayloadLookup {
+    text: str
+    hash: u64
 }
 
+// Single-lock batched PromptTokenCache encoder:
+// - 0 mutex locks and 0 Vec clones for the 20 immutable PromptScaffold token slices
+// - Pre-hashes all >=64 B message/reasoning/tool-call payloads lock-free
+// - Acquires cache_mu ONCE for all lookups (tools + every message in a multi-turn conversation)
+// - Runs BPE encoding lock-free on misses only, then inserts all misses in ONE batch lock
 pub fn encode_qwen4_chat_prompt_cached(
     tok: Tokenizer,
+    scaffold: PromptScaffold,
     cache_mu: view std.sync.Mutex<PromptTokenCache>,
     messages: Vec<ChatMessage>,
     tools: Vec<str>,
@@ -1267,192 +1236,332 @@ pub fn encode_qwen4_chat_prompt_cached(
     let (has_user, last_user_idx) = find_last_user_index(messages)
 
     let approx_bytes: u64 = 256u64
+    let payloads = Vec.with_capacity<PayloadLookup>(messages.len() + 4)
+    let msg_content_slot = Vec.with_capacity<i64>(messages.len())
+    let msg_reason_slot = Vec.with_capacity<i64>(messages.len())
+    let tc_xml_texts: Vec<str> = []
+    let tc_xml_slot: Vec<i64> = []
+
     for i in 0..messages.len() {
-        approx_bytes += messages[i].content.len() + 32u64
+        let m = messages[i]
+        approx_bytes += m.content.len() + 32u64
+        if m.content.len() >= 64u64 {
+            let bs: [u8] = m.content
+            msg_content_slot.push(payloads.len().to_i64())
+            payloads.push(PayloadLookup { text: m.content.clone(), hash: fnv1a_64_bytes(bs) })
+        } else {
+            msg_content_slot.push(-1i64)
+        }
+        if m.role == "assistant" {
+            let keep_r = !has_user || i > last_user_idx
+            if keep_r && m.reasoning_content.len() >= 64u64 {
+                let rbs: [u8] = m.reasoning_content
+                msg_reason_slot.push(payloads.len().to_i64())
+                payloads.push(PayloadLookup { text: m.reasoning_content.clone(), hash: fnv1a_64_bytes(rbs) })
+            } else {
+                msg_reason_slot.push(-1i64)
+            }
+            for tc in m.tool_calls {
+                let xml = render_tool_call_body_xml(tc)
+                if xml.len() >= 64u64 {
+                    let xbs: [u8] = xml
+                    tc_xml_slot.push(payloads.len().to_i64())
+                    payloads.push(PayloadLookup { text: xml.clone(), hash: fnv1a_64_bytes(xbs) })
+                } else {
+                    tc_xml_slot.push(-1i64)
+                }
+                tc_xml_texts.push(xml)
+            }
+        } else {
+            msg_reason_slot.push(-1i64)
+        }
     }
     for i in 0..tools.len() {
         approx_bytes += tools[i].len() + 16u64
     }
-    let out = Vec.with_capacity<u32>((approx_bytes / 3u64) + 64u64)
 
-    // Copy small pre-encoded scaffolding slices once under lock
-    let (
-        eff_ids,
-        im_start_sys,
-        im_start_user,
-        im_start_asst_think,
-        im_start_asst_empty,
-        think_end,
-        im_start_tool,
-        im_end_nl,
-        nl_im_end_nl,
-        vision_toks,
-        tool_call_start,
-        tool_call_end,
-        im_start_raw,
-        nl_tok
-    ) = cache_mu.with({ mut pc =>
-        let ef = if effort == "low" {
-            pc.effort_low.clone()
-        } else if effort == "high" {
-            pc.effort_high.clone()
-        } else if effort == "xhigh" {
-            pc.effort_xhigh.clone()
+    let has_tools = tools.len() > 0u64
+    let th = if has_tools { hash_tools_vec(tools) } else { 0u64 }
+
+    // ONE mutex acquisition for tools + ALL cacheable message payloads!
+    let (cached_tools_opt, resolved_hits, any_payload_miss) = cache_mu.with({ mut pc =>
+        let t_opt: Option<(Vec<u32>, Vec<u32>)> = if has_tools && pc.has_tools_cache && pc.tools_hash == th && tools_vec_eq(pc.tools_key, tools) {
+            .Some((pc.cached_tools_prompt_ids.clone(), pc.cached_tool_hints.clone()))
         } else {
-            pc.effort_off.clone()
+            .None
         }
-        (
-            ef,
-            pc.im_start_sys.clone(),
-            pc.im_start_user.clone(),
-            pc.im_start_asst_think.clone(),
-            pc.im_start_asst_empty.clone(),
-            pc.think_end.clone(),
-            pc.im_start_tool.clone(),
-            pc.im_end_nl.clone(),
-            pc.nl_im_end_nl.clone(),
-            pc.vision_toks.clone(),
-            pc.tool_call_start.clone(),
-            pc.tool_call_end.clone(),
-            pc.im_start_raw.clone(),
-            pc.nl_tok.clone(),
-        )
+        let hits = Vec.with_capacity<Option<Vec<u32>>>(payloads.len())
+        let miss = false
+        for i in 0..payloads.len() {
+            let p = payloads[i]
+            if pc.msg_cache.get_view(p.hash) is .Some(entry) {
+                if entry.text == p.text {
+                    hits.push(.Some(entry.ids.clone()))
+                } else {
+                    hits.push(.None)
+                    miss = true
+                }
+            } else {
+                hits.push(.None)
+                miss = true
+            }
+        }
+        (t_opt, hits, miss)
     })
 
-    append_u32_vec(eff_ids, mut out)
-
+    // Lock-free BPE encoding for misses ONLY
+    let tools_miss = has_tools && cached_tools_opt.is_none()
+    let tools_prompt_ids: Vec<u32> = []
     let tool_hints: Vec<u32> = []
-    if tools.len() > 0 {
-        let th = hash_tools_vec(tools)
-        let cached_tools_opt: Option<(Vec<u32>, Vec<u32>)> = cache_mu.with({ mut pc =>
-            if pc.has_tools_cache && pc.tools_hash == th && tools_vec_eq(pc.tools_key, tools) {
-                .Some((pc.cached_tools_prompt_ids.clone(), pc.cached_tool_hints.clone()))
-            } else {
-                .None
+    if cached_tools_opt is .Some((t_ids, t_hints)) {
+        tools_prompt_ids = t_ids
+        tool_hints = t_hints
+    } else if has_tools {
+        append_u32_vec(scaffold.tools_hdr, mut tools_prompt_ids)
+        for t in tools {
+            tokenizer_encode_into(tok, t, false, mut tools_prompt_ids)
+            append_u32_vec(scaffold.nl_tok, mut tools_prompt_ids)
+        }
+        append_u32_vec(scaffold.tools_ftr_pre, mut tools_prompt_ids)
+        append_u32_vec(scaffold.tool_call_start, mut tools_prompt_ids)
+        append_u32_vec(scaffold.tools_ftr_mid, mut tools_prompt_ids)
+        append_u32_vec(scaffold.tool_call_end, mut tools_prompt_ids)
+        tool_hints = build_qwen4_tool_jump_hints(tok, tools)
+    }
+
+    let resolved_ids = Vec.with_capacity<Vec<u32>>(payloads.len())
+    let missed_indices = Vec.with_capacity<u64>(if any_payload_miss { payloads.len() } else { 0 })
+    for i in 0..payloads.len() {
+        match resolved_hits[i] {
+            .Some(ids) => resolved_ids.push(ids.clone())
+            .None => {
+                let enc = tokenizer_encode(tok, payloads[i].text, false)
+                resolved_ids.push(enc)
+                missed_indices.push(i)
             }
-        })
-        if cached_tools_opt is .Some((t_ids, t_hints)) {
-            append_u32_vec(t_ids, mut out)
-            tool_hints = t_hints
-        } else {
-            let (t_hdr, t_ftr_pre, t_ftr_mid) = cache_mu.with({ mut pc =>
-                (pc.tools_hdr.clone(), pc.tools_ftr_pre.clone(), pc.tools_ftr_mid.clone())
-            })
-            let t_ids: Vec<u32> = []
-            append_u32_vec(t_hdr, mut t_ids)
-            for t in tools {
-                tokenizer_encode_into(tok, t, false, mut t_ids)
-                append_u32_vec(nl_tok, mut t_ids)
-            }
-            append_u32_vec(t_ftr_pre, mut t_ids)
-            append_u32_vec(tool_call_start, mut t_ids)
-            append_u32_vec(t_ftr_mid, mut t_ids)
-            append_u32_vec(tool_call_end, mut t_ids)
-            let t_hints = build_qwen4_tool_jump_hints(tok, tools)
-            append_u32_vec(t_ids, mut out)
-            tool_hints = t_hints.clone()
-            let t_key_copy = Vec.with_capacity<str>(tools.len())
-            for t in tools {
-                t_key_copy.push(t.clone())
-            }
-            cache_mu.with({ mut pc =>
-                pc.tools_hash = th
-                pc.tools_key = t_key_copy
-                pc.cached_tools_prompt_ids = t_ids
-                pc.cached_tool_hints = t_hints
-                pc.has_tools_cache = true
-            })
         }
     }
 
-    append_u32_vec(im_end_nl, mut out)
+    // Batch-insert any misses in ONE mutex acquisition (skipped completely on warm cache hits!)
+    if tools_miss || !missed_indices.is_empty() {
+        let t_key_copy = Vec.with_capacity<str>(if tools_miss { tools.len() } else { 0 })
+        if tools_miss {
+            for t in tools {
+                t_key_copy.push(t.clone())
+            }
+        }
+        cache_mu.with({ mut pc =>
+            if tools_miss {
+                pc.tools_hash = th
+                pc.tools_key = t_key_copy
+                pc.cached_tools_prompt_ids = tools_prompt_ids.clone()
+                pc.cached_tool_hints = tool_hints.clone()
+                pc.has_tools_cache = true
+            }
+            for mi in missed_indices {
+                let h = payloads[mi].hash
+                if pc.msg_cache.len() >= 256u64 {
+                    let drop_n: u64 = if pc.msg_keys.len() > 64u64 { 64u64 } else { pc.msg_keys.len() }
+                    for j in 0..drop_n {
+                        let _ = pc.msg_cache.remove(pc.msg_keys[j])
+                    }
+                    let kept = Vec.with_capacity<u64>(pc.msg_keys.len())
+                    for j in drop_n..pc.msg_keys.len() {
+                        kept.push(pc.msg_keys[j])
+                    }
+                    pc.msg_keys = kept
+                }
+                let existed = pc.msg_cache.contains(h)
+                pc.msg_cache.insert(h, CachedTokenEntry { text: payloads[mi].text.clone(), ids: resolved_ids[mi].clone() })
+                if !existed {
+                    pc.msg_keys.push(h)
+                }
+            }
+        })
+    }
+
+    // Assemble final prompt token sequence lock-free directly from immutable PromptScaffold
+    let out = Vec.with_capacity<u32>((approx_bytes / 3u64) + 64u64)
+    if effort == "low" {
+        append_u32_vec(scaffold.effort_low, mut out)
+    } else if effort == "high" {
+        append_u32_vec(scaffold.effort_high, mut out)
+    } else if effort == "xhigh" {
+        append_u32_vec(scaffold.effort_xhigh, mut out)
+    } else {
+        append_u32_vec(scaffold.effort_off, mut out)
+    }
+    if has_tools {
+        append_u32_vec(tools_prompt_ids, mut out)
+    }
+    append_u32_vec(scaffold.im_end_nl, mut out)
     let sys_prefix_len: u32 = out.len().to_u32()
     let in_leading_sys = true
+    let tc_cursor: u64 = 0u64
 
     for i in 0..messages.len() {
         let m = messages[i]
+        let cslot = msg_content_slot[i]
         if m.role == "system" || m.role == "developer" {
-            append_u32_vec(im_start_sys, mut out)
-            append_payload_cached(tok, cache_mu, m.content, mut out)
-            append_u32_vec(im_end_nl, mut out)
+            append_u32_vec(scaffold.im_start_sys, mut out)
+            if cslot >= 0i64 {
+                append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
+            } else {
+                append_encoded(tok, m.content, false, mut out)
+            }
+            append_u32_vec(scaffold.im_end_nl, mut out)
             if in_leading_sys {
                 sys_prefix_len = out.len().to_u32()
             }
         } else if m.role == "user" {
             in_leading_sys = false
-            append_u32_vec(im_start_user, mut out)
+            append_u32_vec(scaffold.im_start_user, mut out)
             for _ in 0..m.image_urls.len() {
-                append_u32_vec(vision_toks, mut out)
+                append_u32_vec(scaffold.vision_toks, mut out)
             }
-            append_payload_cached(tok, cache_mu, m.content, mut out)
-            append_u32_vec(im_end_nl, mut out)
+            if cslot >= 0i64 {
+                append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
+            } else {
+                append_encoded(tok, m.content, false, mut out)
+            }
+            append_u32_vec(scaffold.im_end_nl, mut out)
         } else if m.role == "assistant" {
             in_leading_sys = false
             let keep_r = !has_user || i > last_user_idx
-            append_u32_vec(im_start_asst_think, mut out)
+            append_u32_vec(scaffold.im_start_asst_think, mut out)
             if keep_r && !m.reasoning_content.is_empty() {
-                append_payload_cached(tok, cache_mu, m.reasoning_content, mut out)
+                let rslot = msg_reason_slot[i]
+                if rslot >= 0i64 {
+                    append_u32_vec(resolved_ids[rslot.to_u64()], mut out)
+                } else {
+                    append_encoded(tok, m.reasoning_content, false, mut out)
+                }
             }
-            append_u32_vec(think_end, mut out)
-            append_payload_cached(tok, cache_mu, m.content, mut out)
-            for tc in m.tool_calls {
-                append_u32_vec(tool_call_start, mut out)
-                append_payload_cached(tok, cache_mu, render_tool_call_body_xml(tc), mut out)
-                append_u32_vec(tool_call_end, mut out)
+            append_u32_vec(scaffold.think_end, mut out)
+            if cslot >= 0i64 {
+                append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
+            } else {
+                append_encoded(tok, m.content, false, mut out)
             }
-            append_u32_vec(im_end_nl, mut out)
+            for _ in 0..m.tool_calls.len() {
+                append_u32_vec(scaffold.tool_call_start, mut out)
+                let xslot = tc_xml_slot[tc_cursor]
+                if xslot >= 0i64 {
+                    append_u32_vec(resolved_ids[xslot.to_u64()], mut out)
+                } else {
+                    append_encoded(tok, tc_xml_texts[tc_cursor], false, mut out)
+                }
+                tc_cursor += 1u64
+                append_u32_vec(scaffold.tool_call_end, mut out)
+            }
+            append_u32_vec(scaffold.im_end_nl, mut out)
         } else if m.role == "tool" {
             in_leading_sys = false
-            append_u32_vec(im_start_tool, mut out)
-            append_payload_cached(tok, cache_mu, m.content, mut out)
-            append_u32_vec(nl_im_end_nl, mut out)
+            append_u32_vec(scaffold.im_start_tool, mut out)
+            if cslot >= 0i64 {
+                append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
+            } else {
+                append_encoded(tok, m.content, false, mut out)
+            }
+            append_u32_vec(scaffold.nl_im_end_nl, mut out)
         } else {
             in_leading_sys = false
-            append_u32_vec(im_start_raw, mut out)
+            append_u32_vec(scaffold.im_start_raw, mut out)
             tokenizer_encode_into(tok, m.role, false, mut out)
-            append_u32_vec(nl_tok, mut out)
-            append_payload_cached(tok, cache_mu, m.content, mut out)
-            append_u32_vec(im_end_nl, mut out)
+            append_u32_vec(scaffold.nl_tok, mut out)
+            if cslot >= 0i64 {
+                append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
+            } else {
+                append_encoded(tok, m.content, false, mut out)
+            }
+            append_u32_vec(scaffold.im_end_nl, mut out)
         }
     }
 
     if effort != "off" {
-        append_u32_vec(im_start_asst_think, mut out)
+        append_u32_vec(scaffold.im_start_asst_think, mut out)
     } else {
-        append_u32_vec(im_start_asst_empty, mut out)
+        append_u32_vec(scaffold.im_start_asst_empty, mut out)
     }
     (out, sys_prefix_len, tool_hints)
 }
 
-pub fn parse_http_keep_alive(head: str) -> bool {
-    let line_end = head.find("\r\n") catch { NotFound => head.len() }
-    let req_line = head[0..line_end]
-    let is_http10 = req_line.ends_with("HTTP/1.0")
-    let lines = head.split("\r\n")
-    for line in lines {
-        let lower = ascii_lower(line)
-        if lower.starts_with("connection:") {
-            let val = lower[11..lower.len()]
-            if val.contains("close") {
-                return false
-            }
-            if val.contains("keep-alive") {
-                return true
-            }
-        }
-    }
-    !is_http10
+priv fn ascii_lower_b(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
 }
 
-pub fn is_chunked_transfer_encoding(head: str) -> bool {
-    let lines = head.split("\r\n")
-    for line in lines {
-        let lower = ascii_lower(line)
-        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+priv fn ascii_ieq_prefix(bs: [u8], start: u64, end: u64, lower_prefix: str) -> bool {
+    let pbs: [u8] = lower_prefix
+    let plen = pbs.len()
+    if end - start < plen {
+        return false
+    }
+    for i in 0..plen {
+        if ascii_lower_b(bs[start + i]) != pbs[i] {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn ascii_icontains(bs: [u8], start: u64, end: u64, lower_needle: str) -> bool {
+    let nbs: [u8] = lower_needle
+    let nlen = nbs.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if end - start < nlen {
+        return false
+    }
+    let last = end - nlen + 1u64
+    for pos in start..last {
+        let matched = for j in 0..nlen {
+            if ascii_lower_b(bs[pos + j]) != nbs[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
             break true
         }
     } else {
         false
+    }
+}
+
+priv fn parse_u64_digits_slice(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (bs[i] == 32u8 || bs[i] == 9u8) {
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while i < end {
+        let b = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn ends_with_http10(bs: [u8], start: u64, end: u64) -> bool {
+    let suf: [u8] = "HTTP/1.0"
+    let slen = suf.len()
+    if end - start < slen {
+        return false
+    }
+    let off = end - slen
+    for i in 0..slen {
+        if bs[off + i] != suf[i] {
+            break false
+        }
+    } else {
+        true
     }
 }
 
@@ -1505,10 +1614,10 @@ priv fn find_crlf_from(bs: [u8], start: u64) -> Option<u64> {
 pub enum ChunkedStatus {
     Incomplete
     Malformed
-    Complete { body: str, consumed: u64 }
+    Complete { body: Vec<u8>, consumed: u64 }
 }
 
-pub fn decode_chunked_body_bytes(bs: [u8]) -> ChunkedStatus {
+pub fn decode_chunked_body_to_vec(bs: [u8]) -> ChunkedStatus {
     let out = std.bytes.Bytes.with_capacity(bs.len())
     let pos: u64 = 0u64
     let n = bs.len()
@@ -1521,15 +1630,13 @@ pub fn decode_chunked_body_bytes(bs: [u8]) -> ChunkedStatus {
         }
         let data_start = line_end + 2u64
         if chunk_len == 0u64 {
-            // Final 0-length chunk: consume optional trailers up to empty CRLF line
             let tpos = data_start
             loop {
                 if tpos + 2u64 > n {
                     return ChunkedStatus.Incomplete
                 }
                 if bs[tpos] == 13u8 && bs[tpos + 1u64] == 10u8 {
-                    let s = out.to_str() catch { std.Malformed => return ChunkedStatus.Malformed }
-                    return ChunkedStatus.Complete { body: s, consumed: tpos + 2u64 }
+                    return ChunkedStatus.Complete { body: std.bytes.Bytes.into_vec(move out), consumed: tpos + 2u64 }
                 }
                 let .Some(tend) = find_crlf_from(bs, tpos) else {
                     return ChunkedStatus.Incomplete
@@ -1613,29 +1720,38 @@ pub fn json_escape(s: str) -> str {
     out.to_str() catch { std.Malformed => s.clone() }
 }
 
-pub fn http_json_response_ka(status: str, body: str, keep_alive: bool) -> str {
-    let n = body.len()
+pub fn write_http_json_response_ka(mut out: std.bytes.Bytes, status: str, body: str, keep_alive: bool) {
+    out.clear()
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nAccess-Control-Allow-Origin: *\r\n")
     if keep_alive {
-        "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $n\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n$body"
+        out.push_str("Connection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n")
     } else {
-        "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: $n\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n$body"
+        out.push_str("Connection: close\r\n\r\n")
     }
+    out.push_str(body)
+}
+
+pub fn http_json_response_ka(status: str, body: str, keep_alive: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 192u64)
+    write_http_json_response_ka(mut out, status, body, keep_alive)
+    out.to_str() catch { std.Malformed => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }
 }
 
 pub fn http_json_response(status: str, body: str) -> str {
     http_json_response_ka(status, body, false)
 }
 
-pub fn http_cors_preflight_ka(keep_alive: bool) -> str {
+pub fn write_http_cors_preflight_ka(mut out: std.bytes.Bytes, keep_alive: bool) {
+    out.clear()
     if keep_alive {
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n"
+        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n")
     } else {
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
-}
-
-pub fn http_cors_preflight() -> str {
-    http_cors_preflight_ka(false)
 }
 
 pub fn models_json() -> str {
@@ -1650,6 +1766,76 @@ pub fn health_json(state: ServerState) -> str {
 
 pub fn stats_json(state: ServerState) -> str {
     std.json.encode<EngineStats>(state.stats)
+}
+
+pub fn stats_json_fast(mut state: ServerState) -> str {
+    let is_idle = !state.stats.active_request.active && state.stats.queued_requests == 0u64
+    if is_idle && state.cached_stats_rev == state.stats_rev && !state.cached_stats_json.is_empty() {
+        return state.cached_stats_json.clone()
+    }
+    let full = if state.stats.recent_requests.is_empty() {
+        stats_json(state)
+    } else {
+        // Splice pre-encoded recent_requests JSON (up to 44 KB) onto the tiny ~950 B header without cloning recent_requests!
+        let s = state.stats
+        let hdr_stats = EngineStats {
+            status: s.status.clone(),
+            engine: s.engine.clone(),
+            version: s.version.clone(),
+            backend: s.backend.clone(),
+            model: s.model.clone(),
+            gpu_name: s.gpu_name.clone(),
+            working_set_mib: s.working_set_mib,
+            max_buffer_mib: s.max_buffer_mib,
+            allocated_mib: s.allocated_mib,
+            resident: s.resident,
+            engram_cache_mib: s.engram_cache_mib,
+            max_ctx: s.max_ctx,
+            decode_tok_s: s.decode_tok_s,
+            prefill_tok_s: s.prefill_tok_s,
+            ttft_ms: s.ttft_ms,
+            engram_hit_rate: s.engram_hit_rate,
+            mtp_accept_rate: s.mtp_accept_rate,
+            total_requests: s.total_requests,
+            total_tokens: s.total_tokens,
+            vision_ready: s.vision_ready,
+            drafter: s.drafter.clone(),
+            kv_quant: s.kv_quant.clone(),
+            reasoning_effort_default: s.reasoning_effort_default.clone(),
+            prefix_ram_mib: s.prefix_ram_mib,
+            prefix_ram_max_mib: s.prefix_ram_max_mib,
+            prefix_ram_slots: s.prefix_ram_slots,
+            prefix_ram_max_slots: s.prefix_ram_max_slots,
+            prefix_disk_mib: s.prefix_disk_mib,
+            prefix_disk_max_mib: s.prefix_disk_max_mib,
+            prefix_disk_entries: s.prefix_disk_entries,
+            prefix_disk_hits: s.prefix_disk_hits,
+            prefix_tokens_saved: s.prefix_tokens_saved,
+            tokens_per_step: s.tokens_per_step,
+            tool_jump_accepted: s.tool_jump_accepted,
+            sam_hits: s.sam_hits,
+            queued_requests: s.queued_requests,
+            active_request: s.active_request.clone(),
+            recent_requests: [],
+        }
+        let hdr = std.json.encode<EngineStats>(hdr_stats)
+        if hdr.ends_with("[]}") {
+            let cut = hdr.len() - 3u64
+            let out = std.bytes.Bytes.with_capacity(cut + state.cached_recent_json.len() + 2u64)
+            let hbs: [u8] = hdr
+            out.push_bytes(hbs[0..cut])
+            out.push_str(state.cached_recent_json)
+            out.push_byte(125u8)
+            out.to_str() catch { std.Malformed => stats_json(state) }
+        } else {
+            stats_json(state)
+        }
+    }
+    if is_idle {
+        state.cached_stats_json = full.clone()
+        state.cached_stats_rev = state.stats_rev
+    }
+    full
 }
 
 priv fn extract_last_user_prompt(req: ChatCompletionRequest) -> str {
@@ -1710,6 +1896,12 @@ priv fn build_stub_tokens(prompt: str, total_images: u64, state: ServerState) ->
     out.push("Received: ")
     out.push("\"$preview\"")
     out
+}
+
+priv fn append_sse_prefixed_chunk(mut out: std.bytes.Bytes, prefix: str, delta: str) {
+    out.push_str(prefix)
+    push_json_escaped(mut out, delta)
+    out.push_str("\"},\"finish_reason\":null}]}\n\n")
 }
 
 pub fn append_sse_content_chunk(mut out: std.bytes.Bytes, req_id: u64, escaped_model: str, delta_content: str) {
@@ -1900,45 +2092,108 @@ priv fn save_leftover_bytes(src: [u8], consumed: u64, mut rem: std.bytes.Bytes) 
     }
 }
 
-pub fn parse_http_head(head: str) -> Option<(str, str, str, bool, bool, u64, bool)> {
-    let line_end = head.find("\r\n") catch { NotFound => head.len() }
-    let req_line = head[0..line_end].clone()
-    let parts = req_line.split(" ")
-    if parts.len() < 2 {
+// Single-pass zero-allocation ASCII byte-slice HTTP header parser.
+pub fn parse_http_head_bytes(bs: [u8]) -> Option<(str, str, str, bool, bool, u64, bool)> {
+    let n = bs.len()
+    if n == 0u64 {
         return .None
     }
-    let method = parts[0].clone()
-    let raw_path = parts[1].clone()
-    let qpos = raw_path.find("?") catch { NotFound => raw_path.len() }
-    let path = raw_path[0..qpos].clone()
-    let query = if qpos + 1 < raw_path.len() {
-        raw_path[(qpos + 1)..raw_path.len()].clone()
+    let line_end = find_crlf_from(bs, 0u64) ?? n
+    // Parse request line: METHOD SP TARGET [SP HTTP/1.x]
+    let sp1: u64 = line_end
+    for i in 0..line_end {
+        if bs[i] == 32u8 {
+            sp1 = i
+            break
+        }
+    }
+    if sp1 == 0u64 || sp1 >= line_end {
+        return .None
+    }
+    let t_start = sp1 + 1u64
+    let sp2: u64 = line_end
+    for i in t_start..line_end {
+        if bs[i] == 32u8 {
+            sp2 = i
+            break
+        }
+    }
+    let method = std.text.from_utf8_slice(bs[0..sp1]) catch { std.Malformed => return .None }
+    let qpos: u64 = sp2
+    for i in t_start..sp2 {
+        if bs[i] == 63u8 {
+            qpos = i
+            break
+        }
+    }
+    let path = std.text.from_utf8_slice(bs[t_start..qpos]) catch { std.Malformed => return .None }
+    let query = if qpos + 1u64 < sp2 {
+        std.text.from_utf8_slice(bs[(qpos + 1u64)..sp2]) catch { std.Malformed => return .None }
     } else {
         ""
     }
-    let ka = parse_http_keep_alive(head)
-    let chunked = is_chunked_transfer_encoding(head)
+
+    let is_http10 = ends_with_http10(bs, 0u64, line_end)
+    let ka_decided = false
+    let ka = !is_http10
+    let chunked = false
     let cl: u64 = 0u64
     let expect_continue = false
-    let lines = head.split("\r\n")
-    for line in lines {
-        let lower = ascii_lower(line)
-        if lower.starts_with("content-length:") {
-            cl = parse_u64_digits(line[15..line.len()].trim())
-        } else if lower.starts_with("expect:") && lower.contains("100-continue") {
-            expect_continue = true
+
+    let pos = if line_end + 2u64 <= n { line_end + 2u64 } else { n }
+    while pos < n {
+        let hend = find_crlf_from(bs, pos) ?? n
+        let hlen = hend - pos
+        if hlen >= 11u64 && !ka_decided && ascii_ieq_prefix(bs, pos, hend, "connection:") {
+            let vstart = pos + 11u64
+            if ascii_icontains(bs, vstart, hend, "close") {
+                ka = false
+                ka_decided = true
+            } else if ascii_icontains(bs, vstart, hend, "keep-alive") {
+                ka = true
+                ka_decided = true
+            }
+        } else if hlen >= 15u64 && ascii_ieq_prefix(bs, pos, hend, "content-length:") {
+            cl = parse_u64_digits_slice(bs, pos + 15u64, hend)
+        } else if hlen >= 18u64 && ascii_ieq_prefix(bs, pos, hend, "transfer-encoding:") {
+            if ascii_icontains(bs, pos + 18u64, hend, "chunked") {
+                chunked = true
+            }
+        } else if hlen >= 7u64 && ascii_ieq_prefix(bs, pos, hend, "expect:") {
+            if ascii_icontains(bs, pos + 7u64, hend, "100-continue") {
+                expect_continue = true
+            }
         }
+        pos = if hend + 2u64 <= n { hend + 2u64 } else { n }
     }
     .Some((method, path, query, ka, chunked, cl, expect_continue))
 }
 
-priv fn read_http_request_buffered(
+priv struct ParsedHttpFrame {
+    method: str
+    path: str
+    query: str
+    keep_alive: bool
+    body_start: u64
+    body_end: u64
+    is_chunked: bool
+    chunked_body: Vec<u8>
+}
+
+priv fn read_http_request_into(
     conn: std.os.Fd,
     raw_fd: i32,
+    mut cur_timeout_ms: u32,
+    mut buf: std.bytes.Bytes,
     mut rem: std.bytes.Bytes
-) -> Option<HttpRequest> needs { std.sys.Net, NetAuxSys } fails { std.sys.IoError, std.Malformed } {
+) -> Option<ParsedHttpFrame> needs { std.sys.Net, NetAuxSys } fails { std.sys.IoError } {
     let max_req_bytes: u64 = 32u64 * 1024u64 * 1024u64
-    let buf = std.bytes.Bytes.with_capacity(if rem.len() > 8192u64 { rem.len() } else { 8192u64 })
+    // Keep reusable buffer bounded across Keep-Alive turns so an old large POST never lingers on an idle socket
+    if buf.len() > 65536u64 {
+        buf = std.bytes.Bytes.with_capacity(8192u64)
+    } else {
+        buf.clear()
+    }
     if !rem.is_empty() {
         buf.push_bytes(rem.view_of())
         rem.clear()
@@ -1960,8 +2215,7 @@ priv fn read_http_request_buffered(
             if find_crlfcrlf_from(buf.view_of(), scan_from) is .Some(hend) {
                 headers_parsed = true
                 body_start = hend + 4u64
-                let head_s = std.text.from_utf8_slice(buf.view_of()[0..hend])?
-                let .Some((m, p, q, ka, ch, cl, exp_cont)) = parse_http_head(head_s) else {
+                let .Some((m, p, q, ka, ch, cl, exp_cont)) = parse_http_head_bytes(buf.view_of()[0..hend]) else {
                     return .None
                 }
                 method = m
@@ -1973,15 +2227,14 @@ priv fn read_http_request_buffered(
                 if expected_total > max_req_bytes {
                     return .None
                 }
-                // Upgrade timeout for body transfer once headers arrive
-                if cl > 0u64 || is_chunked {
+                if (cl > 0u64 || is_chunked) && cur_timeout_ms != 30000u32 {
+                    cur_timeout_ms = 30000u32
                     let _ = NetAuxSys.configure_client(raw_fd, 30000u32)
                 }
                 if exp_cont && !sent_continue && (is_chunked || buf.len() < expected_total) {
                     sent_continue = true
                     let _ = try_send_str(conn, "HTTP/1.1 100 Continue\r\n\r\n")
                 }
-                // Pre-size exact Content-Length buffer once to avoid repeated realloc doublings on large bodies
                 if !is_chunked && expected_total > 8192u64 && expected_total > buf.len() {
                     let grown = std.bytes.Bytes.with_capacity(expected_total)
                     grown.push_bytes(buf.view_of())
@@ -1996,10 +2249,19 @@ priv fn read_http_request_buffered(
             if is_chunked {
                 let bv = buf.view_of()
                 let tail = bv[body_start..bv.len()]
-                match decode_chunked_body_bytes(tail) {
+                match decode_chunked_body_to_vec(tail) {
                     .Complete { body, consumed } => {
                         save_leftover_bytes(bv, body_start + consumed, mut rem)
-                        return .Some(HttpRequest { method, path, body, query, keep_alive })
+                        return .Some(ParsedHttpFrame {
+                            method,
+                            path,
+                            query,
+                            keep_alive,
+                            body_start: 0u64,
+                            body_end: body.len(),
+                            is_chunked: true,
+                            chunked_body: body,
+                        })
                     }
                     .Malformed => {
                         return .None
@@ -2008,20 +2270,30 @@ priv fn read_http_request_buffered(
                 }
             } else if buf.len() >= expected_total {
                 let bv = buf.view_of()
-                let body = if expected_total > body_start {
-                    std.text.from_utf8_slice(bv[body_start..expected_total])?
-                } else {
-                    ""
-                }
                 save_leftover_bytes(bv, expected_total, mut rem)
-                return .Some(HttpRequest { method, path, body, query, keep_alive })
+                return .Some(ParsedHttpFrame {
+                    method,
+                    path,
+                    query,
+                    keep_alive,
+                    body_start,
+                    body_end: expected_total,
+                    is_chunked: false,
+                    chunked_body: [],
+                })
             }
         }
 
         if iters > 4096u64 || buf.len() >= max_req_bytes {
             return .None
         }
-        let n = std.sys.Net.recv_upto(conn, mut buf, 65536u64)?
+        let read_chunk: u64 = if headers_parsed && !is_chunked && expected_total > buf.len() {
+            let need = expected_total - buf.len()
+            if need > 524288u64 { 524288u64 } else { need }
+        } else {
+            65536u64
+        }
+        let n = std.sys.Net.recv_upto(conn, mut buf, read_chunk)?
         if n == 0u64 {
             return .None
         }
@@ -2091,6 +2363,7 @@ priv fn reset_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
         st.stats.active_request = make_idle_active_request()
         st.active_started_ns = 0u64
         st.active_in_prefill_call = false
+        st.stats_rev += 1u64
     })
 }
 
@@ -2105,17 +2378,43 @@ priv fn build_live_stats_json(
     let prog = qwen4_engine_prefill_progress_raw(eng_raw)
     let is_res = if has_live { qwen4_engine_is_resident_raw(eng_raw) } else { true }
     let alloc_b = if has_live { qwen4_engine_metal_allocated_bytes_raw(eng_raw) } else { 0u64 }
+    let alloc_mib_new = alloc_b / 1048576u64
     let now_ns = std.perf.now_ns()
     state_mu.with({ mut st =>
+        let changed = st.stats.queued_requests != q
+        if has_live {
+            if st.stats.resident != is_res ||
+               (alloc_b > 0u64 && st.stats.allocated_mib != alloc_mib_new) ||
+               st.stats.prefix_ram_slots != snap.prefix_ram_slots ||
+               st.stats.prefix_disk_entries != snap.prefix_disk_entries ||
+               st.stats.prefix_disk_hits != snap.prefix_disk_hits ||
+               st.stats.prefix_tokens_saved != snap.prefix_tokens_saved ||
+               st.stats.tool_jump_accepted != snap.tool_jump_accepted ||
+               st.stats.sam_hits != snap.sam_hits {
+                changed = true
+            }
+        }
         apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, has_live)
         if has_live {
             st.stats.resident = is_res
             if alloc_b > 0u64 {
-                st.stats.allocated_mib = alloc_b / 1048576u64
+                st.stats.allocated_mib = alloc_mib_new
             }
         }
-        stats_json(st)
+        if changed {
+            st.stats_rev += 1u64
+        }
+        stats_json_fast(mut st)
     })
+}
+
+priv fn try_send_bytes(conn: std.os.Fd, bs: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(conn, bs)?
+        true
+    } catch {
+        std.sys.IoError => false
+    }
 }
 
 priv fn handle_http_connection(
@@ -2125,20 +2424,27 @@ priv fn handle_http_connection(
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>,
     tok: Tokenizer,
+    scaffold: PromptScaffold,
     tok_cache_mu: view std.sync.Mutex<PromptTokenCache>,
     max_ctx: u64,
     eng_raw: u64
 ) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
-    let rem = std.bytes.Bytes.with_capacity(256)
+    let req_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let rem = std.bytes.Bytes.with_capacity(256u64)
     let holding_ka = false
+    let cur_timeout_ms: u32 = 0u32
 
     loop (req_idx: u64 = 0u64) {
         let timeout_ms: u32 = if req_idx == 0u64 { 30000u32 } else { 5000u32 }
-        let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
+        if cur_timeout_ms != timeout_ms {
+            cur_timeout_ms = timeout_ms
+            let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
+        }
 
-        let req_opt = read_http_request_buffered(conn, raw_fd, mut rem) catch {
-            std.sys.IoError | std.Malformed => {
+        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem) catch {
+            std.sys.IoError => {
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -2146,7 +2452,7 @@ priv fn handle_http_connection(
                 return
             }
         }
-        let .Some(req) = req_opt else {
+        let .Some(frame) = frame_opt else {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
@@ -2155,14 +2461,19 @@ priv fn handle_http_connection(
         }
 
         // Only grant Keep-Alive on lightweight HTTP-worker routes while below the half-pool guard
-        let is_gpu_route = (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/cache/clear"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 holding_ka = false
             }
-            if req.path == "/v1/cache/clear" {
-                let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            if frame.path == "/v1/cache/clear" {
+                let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
                 let job = GpuJob {
                     kind: JOB_KIND_CLEAR_CACHE,
                     conn: .Some(move conn),
@@ -2192,8 +2503,8 @@ priv fn handle_http_connection(
                 return
             }
 
-            // POST /v1/chat/completions: parse JSON, pre-tokenize, build tool hints, and validate ctx on HTTP worker!
-            let parsed = parse_chat_completion_request(req.body) catch {
+            // POST /v1/chat/completions: zero-copy [u8] JSON parse, batched PromptTokenCache, and ctx check on HTTP worker!
+            let parsed = parse_chat_completion_request_bytes(body_bs) catch {
                 std.json.Bad => {
                     let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
                     let _ = try_send_str(conn, err_resp)
@@ -2204,6 +2515,7 @@ priv fn handle_http_connection(
             let effort = normalize_reasoning_effort(parsed.reasoning_effort)
             let (prompt_ids, sys_prefix_len, tool_hints) = encode_qwen4_chat_prompt_cached(
                 tok,
+                scaffold,
                 tok_cache_mu,
                 parsed.messages,
                 parsed.tools,
@@ -2249,7 +2561,7 @@ priv fn handle_http_connection(
         }
 
         let grant_ka = false
-        if req.keep_alive && req_idx + 1u64 < MAX_KEEPALIVE_REQS_PER_CONN {
+        if frame.keep_alive && req_idx + 1u64 < MAX_KEEPALIVE_REQS_PER_CONN {
             if holding_ka {
                 grant_ka = true
             } else {
@@ -2263,21 +2575,21 @@ priv fn handle_http_connection(
             }
         }
 
-        let resp = if req.method == "OPTIONS" {
-            http_cors_preflight_ka(grant_ka)
-        } else if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
+        if frame.method == "OPTIONS" {
+            write_http_cors_preflight_ka(mut resp_buf, grant_ka)
+        } else if frame.method == "GET" && (frame.path == "/health" || frame.path == "/v1/health") {
             let body = state_mu.with({ mut st => health_json(st) })
-            http_json_response_ka("200 OK", body, grant_ka)
-        } else if req.method == "GET" && req.path == "/v1/models" {
-            http_json_response_ka("200 OK", models_json(), grant_ka)
-        } else if req.method == "GET" && req.path == "/v1/stats" {
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/models" {
+            write_http_json_response_ka(mut resp_buf, "200 OK", models_json(), grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/stats" {
             let body = build_live_stats_json(state_mu, queued, eng_raw)
-            http_json_response_ka("200 OK", body, grant_ka)
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
         } else {
-            http_json_response_ka("404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
+            write_http_json_response_ka(mut resp_buf, "404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
         }
 
-        let sent_ok = try_send_str(conn, resp)
+        let sent_ok = try_send_bytes(conn, resp_buf.view_of())
         if !sent_ok || !grant_ka {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -2297,15 +2609,21 @@ priv fn handle_http_connection_stub(
     ka_active: std.sync.Atomic<u64>
 ) needs { std.sys.Net, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
-    let rem = std.bytes.Bytes.with_capacity(256)
+    let req_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let rem = std.bytes.Bytes.with_capacity(256u64)
     let holding_ka = false
+    let cur_timeout_ms: u32 = 0u32
 
     loop (req_idx: u64 = 0u64) {
         let timeout_ms: u32 = if req_idx == 0u64 { 30000u32 } else { 5000u32 }
-        let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
+        if cur_timeout_ms != timeout_ms {
+            cur_timeout_ms = timeout_ms
+            let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
+        }
 
-        let req_opt = read_http_request_buffered(conn, raw_fd, mut rem) catch {
-            std.sys.IoError | std.Malformed => {
+        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem) catch {
+            std.sys.IoError => {
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -2313,7 +2631,7 @@ priv fn handle_http_connection_stub(
                 return
             }
         }
-        let .Some(req) = req_opt else {
+        let .Some(frame) = frame_opt else {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
@@ -2321,14 +2639,19 @@ priv fn handle_http_connection_stub(
             return
         }
 
-        let is_gpu_route = (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/cache/clear"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 holding_ka = false
             }
-            if req.path == "/v1/cache/clear" {
-                let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            if frame.path == "/v1/cache/clear" {
+                let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
                 let job = GpuJob {
                     kind: JOB_KIND_CLEAR_CACHE,
                     conn: .Some(move conn),
@@ -2358,7 +2681,7 @@ priv fn handle_http_connection_stub(
                 return
             }
 
-            let parsed = parse_chat_completion_request(req.body) catch {
+            let parsed = parse_chat_completion_request_bytes(body_bs) catch {
                 std.json.Bad => {
                     let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#)
                     let _ = try_send_str(conn, err_resp)
@@ -2398,7 +2721,7 @@ priv fn handle_http_connection_stub(
         }
 
         let grant_ka = false
-        if req.keep_alive && req_idx + 1u64 < MAX_KEEPALIVE_REQS_PER_CONN {
+        if frame.keep_alive && req_idx + 1u64 < MAX_KEEPALIVE_REQS_PER_CONN {
             if holding_ka {
                 grant_ka = true
             } else {
@@ -2412,14 +2735,14 @@ priv fn handle_http_connection_stub(
             }
         }
 
-        let resp = if req.method == "OPTIONS" {
-            http_cors_preflight_ka(grant_ka)
-        } else if req.method == "GET" && (req.path == "/health" || req.path == "/v1/health") {
+        if frame.method == "OPTIONS" {
+            write_http_cors_preflight_ka(mut resp_buf, grant_ka)
+        } else if frame.method == "GET" && (frame.path == "/health" || frame.path == "/v1/health") {
             let body = state_mu.with({ mut st => health_json(st) })
-            http_json_response_ka("200 OK", body, grant_ka)
-        } else if req.method == "GET" && req.path == "/v1/models" {
-            http_json_response_ka("200 OK", models_json(), grant_ka)
-        } else if req.method == "GET" && req.path == "/v1/stats" {
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/models" {
+            write_http_json_response_ka(mut resp_buf, "200 OK", models_json(), grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/stats" {
             let q = queued.load(std.sync.Ordering.Acquire)
             let now_ns = std.perf.now_ns()
             let empty_snap = TelemetrySnapshotC {
@@ -2431,15 +2754,18 @@ priv fn handle_http_connection_stub(
             }
             let empty_prog = PrefillProgressC { stage: 0u32, cache_source: 0u32, prompt_tokens: 0u32, cached_tokens: 0u32, vision_ms: 0.0 }
             let body = state_mu.with({ mut st =>
+                if st.stats.queued_requests != q {
+                    st.stats_rev += 1u64
+                }
                 apply_engine_telemetry_to_state(mut st, empty_snap, empty_prog, q, now_ns, false)
-                stats_json(st)
+                stats_json_fast(mut st)
             })
-            http_json_response_ka("200 OK", body, grant_ka)
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
         } else {
-            http_json_response_ka("404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
+            write_http_json_response_ka(mut resp_buf, "404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
         }
 
-        let sent_ok = try_send_str(conn, resp)
+        let sent_ok = try_send_bytes(conn, resp_buf.view_of())
         if !sent_ok || !grant_ka {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -2638,6 +2964,8 @@ priv fn serve_qwen4_chat_concurrent(
 
     if parsed.stream {
         let escaped_model = json_escape(parsed.model)
+        let sse_content_pre = "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\""
+        let sse_reason_pre = "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\""
         let sse_buf = std.bytes.Bytes.with_capacity(2048)
         sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
         let vision_note_sent = false
@@ -2661,13 +2989,13 @@ priv fn serve_qwen4_chat_concurrent(
                     if t_out == QWEN4_THINK_END_ID {
                         let tail_r = stream_utf8_flush(mut reason_dec)
                         if !tail_r.is_empty() {
-                            append_sse_reasoning_chunk(mut sse_buf, req_id, escaped_model, tail_r)
+                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, tail_r)
                         }
                         in_think = false
                     } else if t_out != QWEN4_THINK_START_ID {
                         let piece = stream_utf8_push_token(tok, mut reason_dec, t_out)
                         if !piece.is_empty() {
-                            append_sse_reasoning_chunk(mut sse_buf, req_id, escaped_model, piece)
+                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, piece)
                         }
                         sent += 1
                         thinking_tokens += 1
@@ -2690,7 +3018,7 @@ priv fn serve_qwen4_chat_concurrent(
                 } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
                     let tail_c = stream_utf8_flush(mut content_dec)
                     if !tail_c.is_empty() {
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, tail_c)
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, tail_c)
                     }
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
@@ -2699,11 +3027,11 @@ priv fn serve_qwen4_chat_concurrent(
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
                         vision_note_sent = true
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, vision_unavailable_note(parsed.total_images))
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
                     }
                     let piece = stream_utf8_push_token(tok, mut content_dec, t_out)
                     if !piece.is_empty() {
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, piece)
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, piece)
                     }
                     sent += 1
                     reply_tokens += 1
@@ -2754,13 +3082,13 @@ priv fn serve_qwen4_chat_concurrent(
                     if t_out == QWEN4_THINK_END_ID {
                         let tail_r = stream_utf8_flush(mut reason_dec)
                         if !tail_r.is_empty() {
-                            append_sse_reasoning_chunk(mut sse_buf, req_id, escaped_model, tail_r)
+                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, tail_r)
                         }
                         in_think = false
                     } else if t_out != QWEN4_THINK_START_ID {
                         let piece = stream_utf8_push_token(tok, mut reason_dec, t_out)
                         if !piece.is_empty() {
-                            append_sse_reasoning_chunk(mut sse_buf, req_id, escaped_model, piece)
+                            append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, piece)
                         }
                         sent += 1
                         thinking_tokens += 1
@@ -2785,7 +3113,7 @@ priv fn serve_qwen4_chat_concurrent(
                 } else if t_out == QWEN4_TOOL_CALL_START_ID && parsed.tools.len() > 0 {
                     let tail_c = stream_utf8_flush(mut content_dec)
                     if !tail_c.is_empty() {
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, tail_c)
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, tail_c)
                     }
                     in_tool_call = true
                     tool_call_dec = stream_utf8_new()
@@ -2795,11 +3123,11 @@ priv fn serve_qwen4_chat_concurrent(
                 } else if t_out != QWEN4_THINK_END_ID {
                     if needs_vision_note && !vision_note_sent {
                         vision_note_sent = true
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, vision_unavailable_note(parsed.total_images))
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
                     }
                     let piece = stream_utf8_push_token(tok, mut content_dec, t_out)
                     if !piece.is_empty() {
-                        append_sse_content_chunk(mut sse_buf, req_id, escaped_model, piece)
+                        append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, piece)
                     }
                     sent += 1
                     reply_tokens += 1
@@ -2846,11 +3174,11 @@ priv fn serve_qwen4_chat_concurrent(
             // If loop exited before flushing headers (e.g. immediate EOS), sse_buf still holds headers!
             let end_r = stream_utf8_flush(mut reason_dec)
             if !end_r.is_empty() {
-                append_sse_reasoning_chunk(mut sse_buf, req_id, escaped_model, end_r)
+                append_sse_prefixed_chunk(mut sse_buf, sse_reason_pre, end_r)
             }
             let end_c = stream_utf8_flush(mut content_dec)
             if !end_c.is_empty() {
-                append_sse_content_chunk(mut sse_buf, req_id, escaped_model, end_c)
+                append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, end_c)
             }
             if in_tool_call && tool_call_dec.pending.len() > 0 {
                 let xml_s = stream_utf8_flush(mut tool_call_dec)
@@ -2861,7 +3189,7 @@ priv fn serve_qwen4_chat_concurrent(
                 }
             }
             if needs_vision_note && !vision_note_sent {
-                append_sse_content_chunk(mut sse_buf, req_id, escaped_model, vision_unavailable_note(parsed.total_images))
+                append_sse_prefixed_chunk(mut sse_buf, sse_content_pre, vision_unavailable_note(parsed.total_images))
             }
             let finish_reason = resolve_finish_reason(tool_call_count, !done_gen && sent >= max_new)
             append_sse_stop_chunk(mut sse_buf, req_id, escaped_model, finish_reason, prompt_tok_count, sent)
@@ -3358,6 +3686,7 @@ pub fn serve_concurrent_stub_on_listener(
                             st.stats.prefix_disk_entries = 0u64
                             st.stats.prefix_disk_mib = 0.0
                         }
+                        st.stats_rev += 1u64
                         std.json.encode<CacheClearResponse>(resp)
                     })
                     match move conn {
@@ -3470,7 +3799,8 @@ pub fn run_server_live(
     std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
 
     let state_mu = std.sync.Mutex.new<ServerState>(move state)
-    let tok_cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache(tok))
+    let scaffold = make_prompt_scaffold(tok)
+    let tok_cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
     let queued = std.sync.Atomic.new<u64>(0u64)
     let ka_active = std.sync.Atomic.new<u64>(0u64)
     let last_gpu_ns = std.sync.Atomic.new<u64>(std.perf.now_ns())
@@ -3503,6 +3833,7 @@ pub fn run_server_live(
                                     st.stats.allocated_mib = alloc_idle / 1048576u64
                                 }
                                 apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                                st.stats_rev += 1u64
                             })
                         }
                     }
@@ -3522,6 +3853,7 @@ pub fn run_server_live(
                             st.stats.allocated_mib = alloc_b / 1048576u64
                         }
                         apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                        st.stats_rev += 1u64
                     })
                     let body = std.json.encode<CacheClearResponse>(CacheClearResponse {
                         cleared: res.cleared != 0u32,
@@ -3553,12 +3885,14 @@ pub fn run_server_live(
                                     if alloc_b > 0u64 {
                                         st.stats.allocated_mib = alloc_b / 1048576u64
                                     }
+                                    st.stats_rev += 1u64
                                 })
                                 serve_qwen4_chat_concurrent(c, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued)
                                 let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                                 if alloc_after > 0u64 {
                                     state_mu.with({ mut st =>
                                         st.stats.allocated_mib = alloc_after / 1048576u64
+                                        st.stats_rev += 1u64
                                     })
                                 }
                             }
@@ -3622,7 +3956,7 @@ pub fn run_server_live(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, tok, tok_cache_mu, max_ctx, eng_raw)
+                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, tok, scaffold, tok_cache_mu, max_ctx, eng_raw)
                 }
             }
             http_tasks.push(move t)

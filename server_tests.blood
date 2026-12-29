@@ -2,7 +2,7 @@ namespace malm
 
 test "parse http headers, keep-alive, content-length, and chunked encoding" {
     let head = "POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 12"
-    let .Some((method, path, query, ka, chunked, cl, exp_cont)) = parse_http_head(head) else {
+    let .Some((method, path, query, ka, chunked, cl, exp_cont)) = parse_http_head_bytes(head) else {
         assert false
         return
     }
@@ -15,14 +15,17 @@ test "parse http headers, keep-alive, content-length, and chunked encoding" {
     assert !exp_cont
 
     let head_close = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nConnection: close"
-    assert !parse_http_keep_alive(head_close)
+    let .Some((_, _, _, ka_close, _, _, _)) = parse_http_head_bytes(head_close) else { assert false; return }
+    assert !ka_close
     let head_10 = "GET /health HTTP/1.0\r\nHost: 127.0.0.1:7420"
-    assert !parse_http_keep_alive(head_10)
+    let .Some((_, _, _, ka_10, _, _, _)) = parse_http_head_bytes(head_10) else { assert false; return }
+    assert !ka_10
     let head_10_ka = "GET /health HTTP/1.0\r\nConnection: Keep-Alive"
-    assert parse_http_keep_alive(head_10_ka)
+    let .Some((_, _, _, ka_10_ka, _, _, _)) = parse_http_head_bytes(head_10_ka) else { assert false; return }
+    assert ka_10_ka
 
     let head_ch = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue"
-    let .Some((_, _, _, ka2, ch2, cl2, exp2)) = parse_http_head(head_ch) else {
+    let .Some((_, _, _, ka2, ch2, cl2, exp2)) = parse_http_head_bytes(head_ch) else {
         assert false
         return
     }
@@ -30,9 +33,10 @@ test "parse http headers, keep-alive, content-length, and chunked encoding" {
 
     // Multi-chunk body with chunk extension + trailing header + leftover pipelined bytes
     let chunked_raw: [u8] = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\nNEXT"
-    match decode_chunked_body_bytes(chunked_raw) {
+    match decode_chunked_body_to_vec(chunked_raw) {
         .Complete { body, consumed } => {
-            assert body == "hello world"
+            let s = std.text.from_utf8(body) catch { std.Malformed => "<bad>" }
+            assert s == "hello world"
             assert consumed + 4u64 == chunked_raw.len()
         }
         .Incomplete | .Malformed => {
@@ -40,14 +44,14 @@ test "parse http headers, keep-alive, content-length, and chunked encoding" {
         }
     }
     let bad_chunk: [u8] = "ZZ\r\nabc\r\n0\r\n\r\n"
-    match decode_chunked_body_bytes(bad_chunk) {
+    match decode_chunked_body_to_vec(bad_chunk) {
         .Malformed => {}
         .Incomplete | .Complete { body: _, consumed: _ } => {
             assert false
         }
     }
     let partial_chunk: [u8] = "a\r\n12345"
-    match decode_chunked_body_bytes(partial_chunk) {
+    match decode_chunked_body_to_vec(partial_chunk) {
         .Incomplete => {}
         .Malformed | .Complete { body: _, consumed: _ } => {
             assert false
@@ -81,6 +85,50 @@ test "openai endpoints return expected json and stats schema" {
     assert r_stats.contains("\"engram_cache_mib\":0")
     assert r_stats.contains("\"max_ctx\":65536")
     assert r_stats.contains("\"recent_requests\":[]")
+
+    // Verify stats_json_fast is byte-for-byte identical to stats_json across empty, populated, active, and invalidated states!
+    let s_empty_fast = stats_json_fast(mut state)
+    assert s_empty_fast == stats_json(state)
+    let s_empty_cached = stats_json_fast(mut state)
+    assert s_empty_cached == s_empty_fast
+    for i in 1u64..6u64 {
+        let rec = RequestStat {
+            id: i,
+            prompt_tokens: 100u64 * i,
+            output_tokens: 20u64 * i,
+            ttft_ms: 12.5,
+            prefill_tok_s: 1200.0,
+            decode_tok_s: 200.0,
+            mtp_accept_rate: 0.85,
+            engram_hit_rate: 0.9,
+            drafting_enabled: true,
+            cached_tokens: 50u64,
+            cache_source: "ram",
+            cold_prefill_tok_s: 1100.0,
+            tokens_per_step: 5.5,
+            drafter_used: "dflash2",
+            finish_reason: "stop",
+            requested_max_tokens: 2048u64,
+            thinking_tokens: 0u64,
+            reply_tokens: 20u64 * i,
+            tool_call_count: 0u64,
+            image_count: 0u64,
+            vision_ms: 0.0,
+        }
+        state.stats.recent_requests.push(rec)
+    }
+    state.cached_recent_json = std.json.encode<Vec<RequestStat>>(state.stats.recent_requests)
+    state.stats_rev += 1u64
+    let s_pop_fast = stats_json_fast(mut state)
+    assert s_pop_fast == stats_json(state)
+    state.stats.active_request.active = true
+    state.stats.active_request.stage = "decoding"
+    state.stats.active_request.output_tokens = 42u64
+    let s_active_fast = stats_json_fast(mut state)
+    assert s_active_fast == stats_json(state)
+    state.stats.active_request.active = false
+    state.stats_rev += 1u64
+    assert stats_json_fast(mut state) == stats_json(state)
 }
 
 test "qwen4 chat template supports all four reasoning efforts and strips prior assistant reasoning" {
@@ -138,23 +186,28 @@ priv fn make_test_qwen4_tokenizer() -> Tokenizer {
         SpecialToken { text: "</think>", id: QWEN4_THINK_END_ID },
         SpecialToken { text: "<think>", id: QWEN4_THINK_START_ID },
     ]
-    let merges: Map<str, u32> = Map.new()
+    let merges_u64: Map<u64, u64> = Map.new()
+    let byte_to_id = build_byte_to_id(token_to_id, byte_to_gpt2)
+    let all_lt = specials_all_start_lt(specials)
     Tokenizer {
         vocab,
         token_to_id,
-        merges,
+        merges_u64,
         specials,
+        specials_all_lt: all_lt,
         eos_id: QWEN4_IM_END_ID,
         pad_id: QWEN4_PAD_ID,
         ple_eos_id: QWEN4_PAD_ID,
         byte_to_gpt2,
+        byte_to_id,
         gpt2_cp_to_byte,
     }
 }
 
 test "qwen4 anti-injection prevents special tokens inside user text and prompt token cache matches exactly" {
     let tok = make_test_qwen4_tokenizer()
-    let cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache(tok))
+    let scaffold = make_prompt_scaffold(tok)
+    let cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
 
     let long_sys = "You are a helpful coding assistant working inside a large repository with strict memory budgets and Metal compute kernels."
     let msgs: Vec<ChatMessage> = [
@@ -164,8 +217,8 @@ test "qwen4 anti-injection prevents special tokens inside user text and prompt t
     let tools: Vec<str> = [
         r#"{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}}"#,
     ]
-    let (ids1, sys_len1, hints1) = encode_qwen4_chat_prompt_cached(tok, cache_mu, msgs, tools, "high")
-    let (ids2, sys_len2, hints2) = encode_qwen4_chat_prompt_cached(tok, cache_mu, msgs, tools, "high")
+    let (ids1, sys_len1, hints1) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high")
+    let (ids2, sys_len2, hints2) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache_mu, msgs, tools, "high")
     assert sys_len1 > 0u32 && sys_len1.to_u64() < ids1.len()
     assert sys_len1 == sys_len2
     assert ids1.len() == ids2.len()
@@ -202,7 +255,7 @@ test "qwen4 anti-injection prevents special tokens inside user text and prompt t
 test "single-pass JSON parser handles field order, null optionals, and rejects non-objects" {
     // messages FIRST, max_tokens before max_completion_tokens, enable_thinking before reasoning_effort, plus nulls
     let body_a = r#"{"messages":[{"content":"hello","role":"user"}],"max_tokens":100,"max_completion_tokens":777,"enable_thinking":true,"reasoning_effort":"low","temperature":null,"top_p":0.85,"stream":true,"model":"qwen4-35b-a3b"}"#
-    let ra = parse_chat_completion_request(body_a) catch {
+    let ra = parse_chat_completion_request_bytes(body_a) catch {
         std.json.Bad => {
             assert false
             return
@@ -216,7 +269,7 @@ test "single-pass JSON parser handles field order, null optionals, and rejects n
     assert ra.stream
 
     let bad_ok = try {
-        let _ = parse_chat_completion_request("[1,2,3]")?
+        let _ = parse_chat_completion_request_bytes("[1,2,3]")?
         true
     } catch { std.json.Bad => false }
     assert !bad_ok
@@ -224,7 +277,7 @@ test "single-pass JSON parser handles field order, null optionals, and rejects n
 
 test "multimodal array content and reasoning effort parse cleanly" {
     let body = r#"{"model":"qwen4-35b-a3b","reasoning_effort":"high","stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"Describe this image"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}"#
-    let req = parse_chat_completion_request(body) catch {
+    let req = parse_chat_completion_request_bytes(body) catch {
         std.json.Bad => {
             assert false
             return
@@ -255,7 +308,7 @@ test "sse formatting produces valid openai content and reasoning chunks" {
 
 test "sampling parameters parse cleanly with greedy defaults" {
     let body_def = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}]}"#
-    let r_def = parse_chat_completion_request(body_def) catch {
+    let r_def = parse_chat_completion_request_bytes(body_def) catch {
         std.json.Bad => {
             assert false
             return
@@ -266,7 +319,7 @@ test "sampling parameters parse cleanly with greedy defaults" {
     assert r_def.top_k == 40u64
 
     let body_samp = r#"{"model":"qwen4-35b-a3b","temperature":0.7,"top_p":0.9,"top_k":20,"seed":42,"messages":[{"role":"user","content":"hi"}]}"#
-    let r_samp = parse_chat_completion_request(body_samp) catch {
+    let r_samp = parse_chat_completion_request_bytes(body_samp) catch {
         std.json.Bad => {
             assert false
             return
@@ -280,7 +333,7 @@ test "sampling parameters parse cleanly with greedy defaults" {
 
 test "qwen4 tool calling parses schemas, formats history, and decodes XML tool calls" {
     let req_body = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"execute","description":"Run shell command","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"}}}}}],"messages":[{"role":"user","content":"list files"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"execute","arguments":"{\"cmd\":\"ls\",\"timeout\":30}"}}]},{"role":"tool","tool_call_id":"call_1","content":"README.md"}]}"#
-    let req = parse_chat_completion_request(req_body) catch {
+    let req = parse_chat_completion_request_bytes(req_body) catch {
         std.json.Bad => {
             assert false
             return
@@ -320,7 +373,7 @@ test "qwen4 tool jump hint packer encodes required-first schemas and handles emp
     assert build_qwen4_tool_jump_hints(tok, []).len() == 0
 
     let req_body = r#"{"model":"qwen4-35b-a3b","tools":[{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"timeout":{"type":"integer"},"cmd":{"type":"string"}},"required":["cmd"]}}},{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{}}}}],"messages":[{"role":"user","content":"hi"}]}"#
-    let req = parse_chat_completion_request(req_body) catch {
+    let req = parse_chat_completion_request_bytes(req_body) catch {
         std.json.Bad => {
             assert false
             return
@@ -399,7 +452,7 @@ priv fn add_test_tensor(
 
 test "multimodal request extracts image URLs across OpenAI, Responses, and Anthropic formats" {
     let body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA="}},{"type":"input_image","image_url":"file:///tmp/b.png"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BBB="}},{"type":"text","text":"Compare these three"}]}]}"#
-    let req = parse_chat_completion_request(body) catch {
+    let req = parse_chat_completion_request_bytes(body) catch {
         std.json.Bad => {
             assert false
             return
@@ -525,14 +578,14 @@ test "telemetry helpers, stats json schema, and cache clear parsing" {
     let tps_step = compute_tokens_per_step(23u64, 5u64)
     assert tps_step > 4.59 && tps_step < 4.61
 
-    assert !parse_clear_cache_disk_flag("", "")
-    assert !parse_clear_cache_disk_flag("foo=1", r#"{"disk":false}"#)
-    assert parse_clear_cache_disk_flag("disk=true", "")
-    assert parse_clear_cache_disk_flag("foo=1&disk=1", "")
-    assert parse_clear_cache_disk_flag("", r#"{"disk":true}"#)
+    assert !parse_clear_cache_disk_flag_bytes("", "")
+    assert !parse_clear_cache_disk_flag_bytes("foo=1", r#"{"disk":false}"#)
+    assert parse_clear_cache_disk_flag_bytes("disk=true", "")
+    assert parse_clear_cache_disk_flag_bytes("foo=1&disk=1", "")
+    assert parse_clear_cache_disk_flag_bytes("", r#"{"disk":true}"#)
 
     let head_clear = "POST /v1/cache/clear?disk=true HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 0"
-    let .Some((_, cpath, cquery, _, _, _, _)) = parse_http_head(head_clear) else {
+    let .Some((_, cpath, cquery, _, _, _, _)) = parse_http_head_bytes(head_clear) else {
         assert false
         return
     }

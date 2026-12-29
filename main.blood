@@ -192,12 +192,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             }
             let (s1, s2) = resolve_model_shards(args)
             provide { IoSys, Qwen4Sys, NetAuxSys, std.tasks.PoolTasks } {
-                let tok = load_tokenizer_from_gguf_file(s1) catch {
+                let s1_hdr = read_gguf_header_path(s1, 12u64 * 1024u64 * 1024u64) catch {
                     GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
-                        run_server_stub(port, name, ws_mb, max_buf_mb)?
-                        return
-                    }
-                    TokenizerError.MissingVocab | TokenizerError.MalformedVocab => {
                         run_server_stub(port, name, ws_mb, max_buf_mb)?
                         return
                     }
@@ -209,39 +205,67 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                     }
                 }
                 std.sys.Stdio.write_out("malm: loading Qwen4-35B-A3B into 5 Metal slabs + MTLResidencySet...\n")?
-                let weights = load_weights_to_metal(dev, s1) catch {
-                    GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                // Overlap CPU-bound 248K tokenizer construction with Metal slab mmap, PSO load, DFlash2, and Vision attach.
+                scope {
+                    let tok_task = fork {
+                        let res: Option<Tokenizer> = try {
+                            .Some(load_tokenizer_from_gguf_bytes(s1_hdr)?)
+                        } catch {
+                            TokenizerError.MissingVocab | TokenizerError.MalformedVocab => .None
+                        }
+                        res
+                    }
+                    let weights = load_weights_to_metal_from_header(dev, s1, s1_hdr) catch {
+                        GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
+                            let _ = std.tasks.Task.join_ok(move tok_task)
+                            run_server_stub(port, name, ws_mb, max_buf_mb)?
+                            return
+                        }
+                        MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                            let _ = std.tasks.Task.join_ok(move tok_task)
+                            run_server_stub(port, name, ws_mb, max_buf_mb)?
+                            return
+                        }
+                    }
+                    let cache_bytes: u64 = 128u64 * 1024u64 * 1024u64
+                    let eng = qwen4_engine_create(dev, weights, s2, s2_info.data_offset, ctx_len, cache_bytes) catch {
+                        EngineError.MissingTensor | EngineError.EngineInitFailed => {
+                            loaded_weights_free(dev, move weights)
+                            let _ = std.tasks.Task.join_ok(move tok_task)
+                            run_server_stub(port, name, ws_mb, max_buf_mb)?
+                            return
+                        }
+                    }
+                    defer loaded_weights_free(dev, move weights)
+                    let (dflash_weights, dflash_msg) = try_attach_dflash2(dev, eng, args)
+                    defer free_opt_weights(dev, move dflash_weights)
+                    defer qwen4_engine_destroy(move eng)
+                    let vis_msg = if resolve_mmproj_path(args) is .Some(mp) {
+                        if qwen4_engine_attach_vision(eng, mp) {
+                            "malm: attached Qwen4 Vision Encoder (mmproj-F16, 3D IMROPE) from $mp\n"
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    }
+                    let tok_opt = std.tasks.Task.join_ok(move tok_task)
+                    if !dflash_msg.is_empty() {
+                        std.sys.Stdio.write_out(dflash_msg)?
+                    }
+                    if !vis_msg.is_empty() {
+                        std.sys.Stdio.write_out(vis_msg)?
+                    }
+                    let .Some(tok) = tok_opt else {
                         run_server_stub(port, name, ws_mb, max_buf_mb)?
                         return
                     }
-                    MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                        run_server_stub(port, name, ws_mb, max_buf_mb)?
-                        return
-                    }
+                    // Free the 12 MiB GGUF header copy before entering the long-lived HTTP server loop.
+                    s1_hdr = []
+                    let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
+                    let cache_mib = cache_bytes / (1024u64 * 1024u64)
+                    run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), tok, eng)?
                 }
-                let cache_bytes: u64 = 128u64 * 1024u64 * 1024u64
-                let eng = qwen4_engine_create(dev, weights, s2, s2_info.data_offset, ctx_len, cache_bytes) catch {
-                    EngineError.MissingTensor | EngineError.EngineInitFailed => {
-                        loaded_weights_free(dev, move weights)
-                        run_server_stub(port, name, ws_mb, max_buf_mb)?
-                        return
-                    }
-                }
-                defer loaded_weights_free(dev, move weights)
-                let (dflash_weights, dflash_msg) = try_attach_dflash2(dev, eng, args)
-                defer free_opt_weights(dev, move dflash_weights)
-                defer qwen4_engine_destroy(move eng)
-                if !dflash_msg.is_empty() {
-                    std.sys.Stdio.write_out(dflash_msg)?
-                }
-                if resolve_mmproj_path(args) is .Some(mp) {
-                    if qwen4_engine_attach_vision(eng, mp) {
-                        std.sys.Stdio.write_out("malm: attached Qwen4 Vision Encoder (mmproj-F16, 3D IMROPE) from $mp\n")?
-                    }
-                }
-                let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
-                let cache_mib = cache_bytes / (1024u64 * 1024u64)
-                run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), tok, eng)?
             }
             return
         }

@@ -55,11 +55,7 @@ pub linear struct MetalResidencySet {
 }
 
 pub fn zero_bytes(n: u64) -> Vec<u8> {
-    let v = Vec.with_capacity<u8>(n)
-    for _ in 0..n {
-        v.push(0u8)
-    }
-    v
+    Vec.filled<u8>(n, 0u8)
 }
 
 pub fn metal_init() -> MetalDevice needs { MetalSys } fails { MetalError } {

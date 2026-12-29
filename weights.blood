@@ -193,42 +193,10 @@ priv fn free_buffer_vec(move bufs: Vec<MetalBuffer>) needs { MetalSys } {
     }
 }
 
-pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs { IoSys, MetalSys } fails { GgufLoadError, MetalError } {
+pub fn load_weights_to_metal_from_header(dev: MetalDevice, path: str, header_buf: [u8]) -> LoadedWeights needs { IoSys, MetalSys } fails { GgufLoadError, MetalError } {
     // Open with page-cache enabled for zero-copy mmap + newBufferWithBytesNoCopy (clean file-backed pages, zero swap!).
     let f = mfile_open(path, false)?
     defer mfile_close(move f)
-
-    let max_prefix: u64 = 64u64 * 1024u64 * 1024u64
-    let prefix_len: u64 = 16u64 * 1024u64 * 1024u64
-    if prefix_len > f.size {
-        prefix_len = f.size
-    }
-
-    let header_buf: Vec<u8> = []
-    let got_header = false
-    loop (attempt: u64 = 0) {
-        if attempt >= 4 {
-            fail GgufLoadError.HeaderTooLarge
-        }
-        let buf = zero_bytes(prefix_len)
-        let got = mfile_pread(f, 0, mut buf)?
-        buf.truncate(got)
-        let info = gguf.inspect(buf, f.size)
-        if info.is_ok() {
-            header_buf = buf
-            got_header = true
-            break
-        }
-        if info.status != gguf.Status.NeedMoreBytes || prefix_len >= f.size || prefix_len >= max_prefix {
-            fail GgufLoadError.InvalidGguf
-        }
-        let next_len = prefix_len * 2
-        prefix_len = if next_len > f.size { f.size } else if next_len > max_prefix { max_prefix } else { next_len }
-        continue(attempt + 1)
-    }
-    if !got_header {
-        fail GgufLoadError.HeaderTooLarge
-    }
 
     let plan = build_mmap_weight_plan(header_buf, f.size, WEIGHT_SLAB_MAX_BYTES)?
     let slabs = Vec.new_linear<MetalBuffer>()
@@ -305,6 +273,11 @@ pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs
         index: plan.index,
         total_bytes: plan.total_bytes,
     }
+}
+
+pub fn load_weights_to_metal(dev: MetalDevice, path: str) -> LoadedWeights needs { IoSys, MetalSys } fails { GgufLoadError, MetalError } {
+    let header_buf = read_gguf_header_path(path, 65536u64)?
+    load_weights_to_metal_from_header(dev, path, header_buf)?
 }
 
 pub fn loaded_weights_free(dev: MetalDevice, move w: LoadedWeights) needs { MetalSys } {

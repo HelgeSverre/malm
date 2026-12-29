@@ -234,18 +234,18 @@ pub fn inspect_gguf_header_bytes(path: str, buf: [u8], file_size: u64) -> GgufSu
     }
 }
 
-pub fn inspect_gguf_file(path: str) -> GgufSummary needs { IoSys } fails { GgufLoadError } {
-    let f = mfile_open(path, false)?
-    defer mfile_close(move f)
-
+pub fn read_gguf_header_file(f: MFile, initial_prefix: u64) -> Vec<u8> needs { IoSys } fails { GgufLoadError } {
     let max_prefix: u64 = 64u64 * 1024u64 * 1024u64
-    let prefix_len: u64 = 4u64 * 1024u64 * 1024u64
+    let prefix_len: u64 = if initial_prefix == 0u64 { 65536u64 } else { initial_prefix }
     if prefix_len > f.size {
         prefix_len = f.size
     }
+    if prefix_len > max_prefix {
+        prefix_len = max_prefix
+    }
 
     loop (attempt: u64 = 0) {
-        if attempt >= 6 {
+        if attempt >= 8 {
             fail GgufLoadError.HeaderTooLarge
         }
         let buf = zero_bytes(prefix_len)
@@ -253,16 +253,33 @@ pub fn inspect_gguf_file(path: str) -> GgufSummary needs { IoSys } fails { GgufL
         buf.truncate(got)
         let info = gguf.inspect(buf, f.size)
         if info.is_ok() {
-            return inspect_gguf_header_bytes(path, buf, f.size)?
+            return buf
         }
         if info.status != gguf.Status.NeedMoreBytes || prefix_len >= f.size || prefix_len >= max_prefix {
             fail GgufLoadError.InvalidGguf
         }
-        let next_len = prefix_len * 2
+        let next_len = if prefix_len < 12u64 * 1024u64 * 1024u64 {
+            12u64 * 1024u64 * 1024u64
+        } else {
+            prefix_len * 2
+        }
         prefix_len = if next_len > f.size { f.size } else if next_len > max_prefix { max_prefix } else { next_len }
         continue(attempt + 1)
     }
     fail GgufLoadError.HeaderTooLarge
+}
+
+pub fn read_gguf_header_path(path: str, initial_prefix: u64) -> Vec<u8> needs { IoSys } fails { GgufLoadError } {
+    let f = mfile_open(path, false)?
+    defer mfile_close(move f)
+    read_gguf_header_file(f, initial_prefix)?
+}
+
+pub fn inspect_gguf_file(path: str) -> GgufSummary needs { IoSys } fails { GgufLoadError } {
+    let f = mfile_open(path, false)?
+    defer mfile_close(move f)
+    let buf = read_gguf_header_file(f, 65536u64)?
+    inspect_gguf_header_bytes(path, buf, f.size)?
 }
 
 pub fn format_gguf_summary(s: GgufSummary) -> str {

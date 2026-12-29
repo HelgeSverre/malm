@@ -34,3 +34,86 @@ test "pretokenize qwen4 handles contractions, digits, utf8, and whitespace" {
     assert c3[1] == "   "
     assert c3[2] == " b"
 }
+
+test "ascii byte pretokenizer matches unicode pretokenizer identically" {
+    let samples: Vec<str> = [
+        "I'm 42, you're 99! We've DON'T they'll she'd",
+        "fn foo_bar(x: u64) -> Option<str> {\r\n    let y = x + 12345;\n    return \"hello   world\";\n}\n",
+        "   leading   tabs\t\t\nand\r\n\r\ncrlf   ",
+        "https://api.example.com/v2/items?a=1&b=2#frag --flag=true",
+    ]
+    for s in samples {
+        let ref_chunks = collect_pretokens(s)
+        let bs: [u8] = s
+        let asc_chunks: Vec<str> = []
+        let i: u64 = 0
+        while i < bs.len() {
+            let e = next_pretoken_end_ascii(bs, i)
+            asc_chunks.push(s[i..e].clone())
+            i = e
+        }
+        assert asc_chunks.len() == ref_chunks.len()
+        for k in 0..ref_chunks.len() {
+            assert asc_chunks[k] == ref_chunks[k]
+        }
+    }
+}
+
+test "u64 packed BPE merge loop handles multi-step greedy rank ordering and decode roundtrip" {
+    let (byte_to_gpt2, gpt2_cp_to_byte) = build_gpt2_tables()
+    let vocab = Vec.with_capacity<str>(264)
+    let token_to_id: Map<str, u32> = Map.new()
+    for i in 0..256 {
+        let s = byte_to_gpt2[i].clone()
+        token_to_id.insert(s.clone(), i.to_u32())
+        vocab.push(s)
+    }
+    // Add merged tokens: 256="ab", 257="cd", 258="abcd", 259="Ġab"
+    let extra: Vec<str> = ["ab", "cd", "abcd", "Ġab"]
+    for i in 0..extra.len() {
+        let id = (256 + i).to_u32()
+        token_to_id.insert(extra[i].clone(), id)
+        vocab.push(extra[i].clone())
+    }
+    let id_a = token_to_id.get_cloned("a") ?? 0u32
+    let id_b = token_to_id.get_cloned("b") ?? 0u32
+    let id_c = token_to_id.get_cloned("c") ?? 0u32
+    let id_d = token_to_id.get_cloned("d") ?? 0u32
+    let id_sp = token_to_id.get_cloned("Ġ") ?? 0u32
+
+    let merges_u64: Map<u64, u64> = Map.new()
+    // Rank 0: a + b -> 256 ("ab")
+    merges_u64.insert((id_a.to_u64() << 32u64) | id_b.to_u64(), (0u64 << 32u64) | 256u64)
+    // Rank 1: c + d -> 257 ("cd")
+    merges_u64.insert((id_c.to_u64() << 32u64) | id_d.to_u64(), (1u64 << 32u64) | 257u64)
+    // Rank 2: ab + cd -> 258 ("abcd")
+    merges_u64.insert((256u64 << 32u64) | 257u64, (2u64 << 32u64) | 258u64)
+    // Rank 3: Ġ + ab -> 259 ("Ġab")
+    merges_u64.insert((id_sp.to_u64() << 32u64) | 256u64, (3u64 << 32u64) | 259u64)
+
+    let tok = Tokenizer {
+        vocab,
+        token_to_id,
+        merges_u64,
+        specials: [],
+        specials_all_lt: true,
+        eos_id: 0u32,
+        pad_id: 0u32,
+        ple_eos_id: 0u32,
+        byte_to_gpt2,
+        byte_to_id: build_byte_to_id(token_to_id, byte_to_gpt2),
+        gpt2_cp_to_byte,
+    }
+    // " abcdz": rank 0 a+b->256, rank 1 c+d->257, rank 2 256+257->258 (beats rank 3 Ġ+256->259) -> [Ġ, 258, z]
+    // " abx": rank 0 a+b->256, rank 3 Ġ+256->259 -> [259, x]
+    let ids = tokenizer_encode(tok, "abcdx abcdz abx", false)
+    assert ids.len() == 7
+    assert ids[0] == 258u32
+    assert ids[1] == (tok.token_to_id.get_cloned("x") ?? 0u32)
+    assert ids[2] == id_sp
+    assert ids[3] == 258u32
+    assert ids[4] == (tok.token_to_id.get_cloned("z") ?? 0u32)
+    assert ids[5] == 259u32
+    assert ids[6] == (tok.token_to_id.get_cloned("x") ?? 0u32)
+    assert tokenizer_decode(tok, ids) == "abcdx abcdz abx"
+}
