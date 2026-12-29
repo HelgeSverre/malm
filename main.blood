@@ -255,8 +255,59 @@ priv fn resolve_dflash2_path(args: Vec<str>) -> (Option<str>, bool) needs { IoSy
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm serve [--port 7420] [--ctx 65536]    Start local OpenAI-compatible HTTP/SSE server\n             [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
+        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B, vision mmproj, and natively convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local OpenAI-compatible HTTP/SSE server\n             [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
     )?
+}
+
+pub fn build_fetch_flags(args: Vec<str>) -> u32 {
+    let flags: u32 = 0u32
+    if has_flag(args, "--no-vision") {
+        flags = flags | 1u32
+    }
+    if has_flag(args, "--no-dflash") {
+        flags = flags | 2u32
+    }
+    if has_flag(args, "--keep-safetensors") {
+        flags = flags | 4u32
+    }
+    if has_flag(args, "--dry-run") {
+        flags = flags | 8u32
+    }
+    flags
+}
+
+pub fn parse_convert_dflash2_args(args: Vec<str>) -> (Option<str>, str, u32) {
+    let in_dir: Option<str> = .None
+    let out_path = ""
+    let flags: u32 = 0u32
+    if has_flag(args, "--no-verify") {
+        flags = flags | 1u32
+    }
+    if parse_str_arg(args, "-o") is .Some(p) {
+        out_path = p
+    }
+    if parse_str_arg(args, "--output") is .Some(p) {
+        out_path = p
+    }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-o" || a == "--output" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--") {
+            i += 1u64
+            continue
+        }
+        if in_dir is .None {
+            in_dir = .Some(a.clone())
+        } else if out_path.is_empty() {
+            out_path = a.clone()
+        }
+        i += 1u64
+    }
+    (in_dir, out_path, flags)
 }
 
 priv fn try_attach_dflash2(
@@ -298,6 +349,45 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
     }
     if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
         std.sys.Stdio.write_out("malm $MALM_VERSION\n")?
+        return
+    }
+    if args.len() > 0 && args[0] == "fetch" {
+        if has_flag(args, "--help") || has_flag(args, "-h") {
+            print_usage()?
+            return
+        }
+        let dest_dir = match parse_str_arg(args, "--dir") {
+            .Some(d) => d
+            .None => ""
+        }
+        let quant = match parse_str_arg(args, "--quant") {
+            .Some(q) => q
+            .None => "UD-IQ4_XS"
+        }
+        let flags = build_fetch_flags(args)
+        provide { IoSys, std.os.Libc } {
+            let rc = io_fetch_models(dest_dir, quant, flags)
+            if rc != 0 {
+                std.os.exit(1u8)
+            }
+        }
+        return
+    }
+    if args.len() > 0 && args[0] == "convert-dflash2" {
+        let (in_dir_opt, out_path, flags) = parse_convert_dflash2_args(args)
+        let .Some(in_dir) = in_dir_opt else {
+            std.sys.Stdio.write_out("Usage: malm convert-dflash2 <input_dir> [output.gguf] [--no-verify]\n")?
+            provide { std.os.Libc } {
+                std.os.exit(2u8)
+            }
+            return
+        }
+        provide { IoSys, std.os.Libc } {
+            let rc = io_convert_dflash2(in_dir, out_path, flags)
+            if rc != 0 {
+                std.os.exit(1u8)
+            }
+        }
         return
     }
 

@@ -852,3 +852,24 @@ test "model path discovery candidates cover repo, macOS App Support, and explici
     assert df[1] == "/data/Qwen4-35B-A3B/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf"
     assert df[2] == "/data/Qwen4-35B-A3B/../Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf"
 }
+
+test "fetch and convert-dflash2 CLI flag parsing" {
+    assert build_fetch_flags(["fetch"]) == 0u32
+    assert build_fetch_flags(["fetch", "--no-vision", "--dry-run"]) == 9u32
+    assert build_fetch_flags(["fetch", "--no-dflash", "--keep-safetensors"]) == 6u32
+
+    let (d1, o1, f1) = parse_convert_dflash2_args(["convert-dflash2", "/tmp/df2"])
+    assert d1 is .Some(_)
+    assert o1 == ""
+    assert f1 == 0u32
+
+    let (d2, o2, f2) = parse_convert_dflash2_args(["convert-dflash2", "/tmp/df2", "-o", "/tmp/out.gguf", "--no-verify"])
+    assert d2 is .Some(_)
+    assert o2 == "/tmp/out.gguf"
+    assert f2 == 1u32
+
+    let (d3, o3, f3) = parse_convert_dflash2_args(["convert-dflash2", "/tmp/df2", "/tmp/pos.gguf"])
+    assert d3 is .Some(_)
+    assert o3 == "/tmp/pos.gguf"
+    assert f3 == 0u32
+}

@@ -13,6 +13,8 @@ priv extern service IoSys {
     fn file_size(fd: i32) -> i64 = "malm_io_file_size"
     fn pread(fd: i32, offset: u64, mut dst: [u8]) -> i64 = "malm_io_pread"
     fn close(fd: i32) = "malm_io_close"
+    fn convert_dflash2(in_dir: [u8], out_path: [u8], flags: u32) -> i32 = "malm_io_convert_dflash2"
+    fn fetch_models(dest_dir: [u8], quant: [u8], flags: u32) -> i32 = "malm_io_fetch_models"
 }
 
 pub linear struct MFile {
@@ -50,6 +52,18 @@ pub fn mfile_close(move f: MFile) needs { IoSys } {
 
 pub fn mfile_fd(f: MFile) -> i32 {
     f.fd
+}
+
+pub fn io_convert_dflash2(in_dir: str, out_path: str, flags: u32) -> i32 needs { IoSys } {
+    let ib: [u8] = in_dir
+    let ob: [u8] = out_path
+    IoSys.convert_dflash2(ib, ob, flags)
+}
+
+pub fn io_fetch_models(dest_dir: str, quant: str, flags: u32) -> i32 needs { IoSys } {
+    let db: [u8] = dest_dir
+    let qb: [u8] = quant
+    IoSys.fetch_models(db, qb, flags)
 }
 
 pub fn ggml_type_name(ty: u32) -> str {

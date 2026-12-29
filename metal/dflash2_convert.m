@@ -1,0 +1,1093 @@
+#import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
+#include "bridge.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// ============================================================================
+// Native DFlash2 Safetensors -> Malm GGUF v3 Converter (Zero Python/NumPy)
+// Exact mirror of tools/convert_dflash2.py, parallelized via libdispatch.
+// ============================================================================
+
+#define DF2_GGUF_MAGIC   0x46554747u
+#define DF2_GGUF_VERSION 3u
+#define DF2_GGUF_ALIGN   32u
+
+#define DF2_KV_UINT32  4u
+#define DF2_KV_INT32   5u
+#define DF2_KV_FLOAT32 6u
+#define DF2_KV_BOOL    7u
+#define DF2_KV_STRING  8u
+#define DF2_KV_ARRAY   9u
+
+#define DF2_GGML_F32  0u
+#define DF2_GGML_Q8_0 8u
+#define DF2_GGML_Q4_K 12u
+#define DF2_GGML_I32  26u
+
+#define DF2_NARROW_BASE_VOCAB 95744u
+#define DF2_NARROW_SPEC_START 248000u
+#define DF2_NARROW_SPEC_COUNT 320u
+
+static inline uint64_t df2_align_up(uint64_t v, uint64_t align) {
+    return ((v + align - 1u) / align) * align;
+}
+
+static inline uint16_t df2_f32_to_f16_bits(float x) {
+    __fp16 h = (__fp16)x;
+    uint16_t bits = 0;
+    memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+static inline float df2_f16_bits_to_f32(uint16_t bits) {
+    __fp16 h = 0;
+    memcpy(&h, &bits, sizeof(h));
+    return (float)h;
+}
+
+static inline float df2_bf16_bits_to_f32(uint16_t bits) {
+    uint32_t u = ((uint32_t)bits) << 16u;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline float df2_clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void df2_buf_append(NSMutableData *buf, const void *src, size_t len) {
+    [buf appendBytes:src length:len];
+}
+
+static void df2_buf_u8(NSMutableData *buf, uint8_t v)   { df2_buf_append(buf, &v, sizeof(v)); }
+static void df2_buf_u32(NSMutableData *buf, uint32_t v) { df2_buf_append(buf, &v, sizeof(v)); }
+static void df2_buf_u64(NSMutableData *buf, uint64_t v) { df2_buf_append(buf, &v, sizeof(v)); }
+static void df2_buf_f32(NSMutableData *buf, float v)    { df2_buf_append(buf, &v, sizeof(v)); }
+
+static void df2_buf_str(NSMutableData *buf, const char *s) {
+    uint64_t n = (uint64_t)strlen(s);
+    df2_buf_u64(buf, n);
+    df2_buf_append(buf, s, (size_t)n);
+}
+
+static void df2_kv_str(NSMutableData *buf, const char *k, const char *v) {
+    df2_buf_str(buf, k);
+    df2_buf_u32(buf, DF2_KV_STRING);
+    df2_buf_str(buf, v);
+}
+
+static void df2_kv_u32(NSMutableData *buf, const char *k, uint32_t v) {
+    df2_buf_str(buf, k);
+    df2_buf_u32(buf, DF2_KV_UINT32);
+    df2_buf_u32(buf, v);
+}
+
+static void df2_kv_f32(NSMutableData *buf, const char *k, float v) {
+    df2_buf_str(buf, k);
+    df2_buf_u32(buf, DF2_KV_FLOAT32);
+    df2_buf_f32(buf, v);
+}
+
+static void df2_kv_bool(NSMutableData *buf, const char *k, BOOL v) {
+    df2_buf_str(buf, k);
+    df2_buf_u32(buf, DF2_KV_BOOL);
+    df2_buf_u8(buf, v ? 1u : 0u);
+}
+
+static void df2_kv_u32_array(NSMutableData *buf, const char *k, const uint32_t *vals, uint64_t count) {
+    df2_buf_str(buf, k);
+    df2_buf_u32(buf, DF2_KV_ARRAY);
+    df2_buf_u32(buf, DF2_KV_UINT32);
+    df2_buf_u64(buf, count);
+    for (uint64_t i = 0; i < count; i++) {
+        df2_buf_u32(buf, vals[i]);
+    }
+}
+
+static BOOL df2_ends_with_any(NSString *name, const char *const *suffixes, size_t n) {
+    const char *s = name.UTF8String;
+    size_t slen = strlen(s);
+    for (size_t i = 0; i < n; i++) {
+        size_t flen = strlen(suffixes[i]);
+        if (slen >= flen && memcmp(s + slen - flen, suffixes[i], flen) == 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL df2_is_codebook(NSString *name) {
+    return [name isEqualToString:@"candidate_selector.predecessor_codebook"] ||
+           [name isEqualToString:@"candidate_selector.successor_codebook"];
+}
+
+static uint32_t df2_choose_ggml_type(NSString *name, NSString *srcDtype, const uint64_t *shape, uint32_t ndim) {
+    if ([srcDtype isEqualToString:@"I64"] || [srcDtype isEqualToString:@"I32"]) {
+        return DF2_GGML_I32;
+    }
+    static const char *const kF32Suffixes[] = {
+        "base_kernel",
+        "hidden_norm.weight",
+        "norm.weight",
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "q_norm.weight",
+        "k_norm.weight",
+    };
+    if (ndim == 1u || df2_ends_with_any(name, kF32Suffixes, sizeof(kF32Suffixes) / sizeof(kF32Suffixes[0]))) {
+        return DF2_GGML_F32;
+    }
+    uint64_t ne0 = shape[ndim - 1u];
+    static const char *const kQ8Suffixes[] = {
+        "kernel_projection.weight",
+        "hidden_projection.weight",
+        "predecessor_codebook",
+        "successor_codebook",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+    };
+    if (df2_ends_with_any(name, kQ8Suffixes, sizeof(kQ8Suffixes) / sizeof(kQ8Suffixes[0]))) {
+        if ((ne0 % 32u) == 0u) return DF2_GGML_Q8_0;
+    }
+    if ((ne0 % 256u) == 0u) return DF2_GGML_Q4_K;
+    if ((ne0 % 32u) == 0u)  return DF2_GGML_Q8_0;
+    return DF2_GGML_F32;
+}
+
+static uint64_t df2_payload_size(uint64_t n_elems, uint32_t ggml_type) {
+    if (ggml_type == DF2_GGML_F32 || ggml_type == DF2_GGML_I32) return n_elems * 4u;
+    if (ggml_type == DF2_GGML_Q8_0) return (n_elems / 32u) * 34u;
+    if (ggml_type == DF2_GGML_Q4_K) return (n_elems / 256u) * 144u;
+    return 0u;
+}
+
+// Encode one 32-float block to 34-byte Q8_0 (exact match to metal/kernels.metal)
+static inline void df2_encode_q8_0_block(const float *x, uint8_t *dst) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float a = fabsf(x[i]);
+        if (a > amax) amax = a;
+    }
+    uint16_t d_bits = df2_f32_to_f16_bits(amax / 127.0f);
+    float d = df2_f16_bits_to_f32(d_bits);
+    float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    memcpy(dst, &d_bits, 2);
+    int8_t *qs = (int8_t *)(dst + 2);
+    for (int i = 0; i < 32; i++) {
+        qs[i] = (int8_t)df2_clampf(rintf(x[i] * inv_d), -127.0f, 127.0f);
+    }
+}
+
+// Encode one 256-float superblock to 144-byte Q4_K (exact match to tools/convert_dflash2.py)
+static inline void df2_encode_q4_k_superblock(const float *x256, uint8_t *dst) {
+    float scales[8];
+    float mins[8];
+    float max_sc = 0.0f;
+    float max_mn = 0.0f;
+
+    for (int j = 0; j < 8; j++) {
+        const float *xb = x256 + j * 32;
+        float w[32];
+        float w_sum = 0.0f;
+        float xmin = 0.0f;
+        float xmax = xb[0];
+        for (int i = 0; i < 32; i++) {
+            float v = xb[i];
+            float wi = v * v;
+            w[i] = wi;
+            w_sum += wi;
+            if (v < xmin) xmin = v;
+            if (v > xmax) xmax = v;
+        }
+        if (w_sum <= 1e-30f) {
+            for (int i = 0; i < 32; i++) w[i] = 1.0f;
+            w_sum = 32.0f;
+        }
+        float span = xmax - xmin;
+        float scale = (span > 1e-30f) ? (span / 15.0f) : 0.0f;
+        float m = -xmin;
+
+        float sum_wx = 0.0f;
+        for (int i = 0; i < 32; i++) sum_wx += w[i] * xb[i];
+
+        for (int it = 0; it < 2; it++) {
+            float inv_s = (scale > 1e-30f) ? (1.0f / scale) : 0.0f;
+            float sum_wq = 0.0f, sum_wqq = 0.0f, sum_wqx = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float q = df2_clampf(rintf((xb[i] + m) * inv_s), 0.0f, 15.0f);
+                float wq = w[i] * q;
+                sum_wq += wq;
+                sum_wqq += wq * q;
+                sum_wqx += wq * xb[i];
+            }
+            float det = w_sum * sum_wqq - sum_wq * sum_wq;
+            if (det > 1e-20f) {
+                float new_scale = (w_sum * sum_wqx - sum_wq * sum_wx) / det;
+                float new_xmin  = (sum_wqq * sum_wx - sum_wq * sum_wqx) / det;
+                if (new_xmin > 0.0f) {
+                    new_xmin = 0.0f;
+                    if (sum_wqq > 1e-20f) new_scale = sum_wqx / sum_wqq;
+                }
+                if (new_scale < 0.0f) new_scale = 0.0f;
+                scale = new_scale;
+                m = -new_xmin;
+            }
+        }
+        scales[j] = scale;
+        mins[j] = m;
+        if (scale > max_sc) max_sc = scale;
+        if (m > max_mn) max_mn = m;
+    }
+
+    uint16_t d_bits    = df2_f32_to_f16_bits(max_sc / 63.0f);
+    uint16_t dmin_bits = df2_f32_to_f16_bits(max_mn / 63.0f);
+    float d    = df2_f16_bits_to_f32(d_bits);
+    float dmin = df2_f16_bits_to_f32(dmin_bits);
+    float inv_d    = (d > 0.0f)    ? (1.0f / d)    : 0.0f;
+    float inv_dmin = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+
+    uint8_t sc_q[8];
+    uint8_t mn_q[8];
+    uint8_t q8[8][32];
+    for (int j = 0; j < 8; j++) {
+        sc_q[j] = (uint8_t)df2_clampf(rintf(scales[j] * inv_d), 0.0f, 63.0f);
+        mn_q[j] = (uint8_t)df2_clampf(rintf(mins[j] * inv_dmin), 0.0f, 63.0f);
+        float d_eff = d * (float)sc_q[j];
+        float m_eff = dmin * (float)mn_q[j];
+        float inv_deff = (d_eff > 1e-30f) ? (1.0f / d_eff) : 0.0f;
+        const float *xb = x256 + j * 32;
+        for (int i = 0; i < 32; i++) {
+            q8[j][i] = (uint8_t)df2_clampf(rintf((xb[i] + m_eff) * inv_deff), 0.0f, 15.0f);
+        }
+    }
+
+    memcpy(dst + 0, &d_bits, 2);
+    memcpy(dst + 2, &dmin_bits, 2);
+    uint8_t *sc_b = dst + 4;
+    for (int j = 0; j < 4; j++) {
+        sc_b[j]     = (uint8_t)((sc_q[j] & 63u) | ((sc_q[j + 4] >> 4u) << 6u));
+        sc_b[j + 4] = (uint8_t)((mn_q[j] & 63u) | ((mn_q[j + 4] >> 4u) << 6u));
+        sc_b[j + 8] = (uint8_t)((sc_q[j + 4] & 0x0Fu) | ((mn_q[j + 4] & 0x0Fu) << 4u));
+    }
+    uint8_t *qs = dst + 16;
+    for (int p = 0; p < 4; p++) {
+        uint8_t *qp = qs + p * 32;
+        for (int i = 0; i < 32; i++) {
+            qp[i] = (uint8_t)(q8[2 * p][i] | (q8[2 * p + 1][i] << 4u));
+        }
+    }
+}
+
+static double df2_verify_q8_0(const float *ref, const uint8_t *raw, uint64_t n_elems) {
+    uint64_t nb = n_elems / 32u;
+    double dot = 0.0, nr = 0.0, na = 0.0;
+    for (uint64_t b = 0; b < nb; b++) {
+        const uint8_t *blk = raw + b * 34u;
+        uint16_t d_bits = 0;
+        memcpy(&d_bits, blk, 2);
+        float d = df2_f16_bits_to_f32(d_bits);
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        const float *r = ref + b * 32u;
+        for (int i = 0; i < 32; i++) {
+            double rv = (double)r[i];
+            double av = (double)(d * (float)qs[i]);
+            dot += rv * av;
+            nr += rv * rv;
+            na += av * av;
+        }
+    }
+    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na)) : 1.0;
+}
+
+static double df2_verify_q4_k(const float *ref, const uint8_t *raw, uint64_t n_elems) {
+    uint64_t nsb = n_elems / 256u;
+    double dot = 0.0, nr = 0.0, na = 0.0;
+    for (uint64_t b = 0; b < nsb; b++) {
+        const uint8_t *blk = raw + b * 144u;
+        uint16_t d_bits = 0, dmin_bits = 0;
+        memcpy(&d_bits, blk + 0, 2);
+        memcpy(&dmin_bits, blk + 2, 2);
+        float d = df2_f16_bits_to_f32(d_bits);
+        float dmin = df2_f16_bits_to_f32(dmin_bits);
+        const uint8_t *sc_b = blk + 4;
+        float sc[8], mn[8];
+        for (int j = 0; j < 4; j++) {
+            sc[j]     = (float)(sc_b[j] & 63u);
+            mn[j]     = (float)(sc_b[j + 4] & 63u);
+            sc[j + 4] = (float)((sc_b[j + 8] & 0x0Fu) | ((sc_b[j] >> 6u) << 4u));
+            mn[j + 4] = (float)((sc_b[j + 8] >> 4u) | ((sc_b[j + 4] >> 6u) << 4u));
+        }
+        const uint8_t *qs = blk + 16;
+        const float *r256 = ref + b * 256u;
+        for (int p = 0; p < 4; p++) {
+            const uint8_t *qp = qs + p * 32;
+            const float *r0 = r256 + (2 * p) * 32;
+            const float *r1 = r256 + (2 * p + 1) * 32;
+            float s0 = d * sc[2 * p],     m0 = dmin * mn[2 * p];
+            float s1 = d * sc[2 * p + 1], m1 = dmin * mn[2 * p + 1];
+            for (int i = 0; i < 32; i++) {
+                double rv0 = (double)r0[i];
+                double av0 = (double)(s0 * (float)(qp[i] & 0x0Fu) - m0);
+                double rv1 = (double)r1[i];
+                double av1 = (double)(s1 * (float)(qp[i] >> 4u) - m1);
+                dot += rv0 * av0 + rv1 * av1;
+                nr  += rv0 * rv0 + rv1 * rv1;
+                na  += av0 * av0 + av1 * av1;
+            }
+        }
+    }
+    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na)) : 1.0;
+}
+
+static BOOL df2_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return YES;
+}
+
+static uint32_t df2_cfg_u32(NSDictionary *d, NSString *key, uint32_t fallback) {
+    id v = d[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v unsignedIntValue] : fallback;
+}
+
+static float df2_cfg_f32(NSDictionary *d, NSString *key, float fallback) {
+    id v = d[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v floatValue] : fallback;
+}
+
+static BOOL df2_cfg_bool(NSDictionary *d, NSString *key, BOOL fallback) {
+    id v = d[key];
+    return [v isKindOfClass:[NSNumber class]] ? [v boolValue] : fallback;
+}
+
+typedef struct {
+    NSString *__unsafe_unretained name;
+    NSString *__unsafe_unretained srcDtype;
+    uint64_t srcShape[4];
+    uint64_t shape[4];
+    uint32_t ndim;
+    uint64_t nElems;
+    uint32_t ggmlType;
+    uint64_t dstOffset;
+    uint64_t byteLen;
+    uint64_t srcOff0;
+    uint64_t srcOff1;
+    BOOL isCodebook;
+} Df2PlanItem;
+
+// flags:
+//   bit 0 (1): skip accuracy verification
+int32_t malm_io_convert_dflash2(
+    const uint8_t *in_dir_bytes, uint64_t in_dir_len,
+    const uint8_t *out_path_bytes, uint64_t out_path_len,
+    uint32_t flags
+) {
+    @autoreleasepool {
+        if (!in_dir_bytes || in_dir_len == 0) {
+            fprintf(stderr, "malm convert-dflash2: missing input directory\n");
+            return -1;
+        }
+        BOOL doVerify = ((flags & 1u) == 0u);
+
+        NSString *inDir = [[NSString alloc] initWithBytes:in_dir_bytes
+                                                   length:(NSUInteger)in_dir_len
+                                                 encoding:NSUTF8StringEncoding];
+        NSString *outPath = nil;
+        if (out_path_bytes && out_path_len > 0) {
+            outPath = [[NSString alloc] initWithBytes:out_path_bytes
+                                               length:(NSUInteger)out_path_len
+                                             encoding:NSUTF8StringEncoding];
+        } else {
+            outPath = [inDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
+        }
+
+        NSString *cfgPath = [inDir stringByAppendingPathComponent:@"config.json"];
+        NSString *stPath  = [inDir stringByAppendingPathComponent:@"model.safetensors"];
+
+        NSError *err = nil;
+        NSData *cfgData = [NSData dataWithContentsOfFile:cfgPath options:0 error:&err];
+        if (!cfgData) {
+            fprintf(stderr, "malm convert-dflash2: missing %s (%s)\n",
+                    cfgPath.UTF8String, err.localizedDescription.UTF8String);
+            return -2;
+        }
+        NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:&err];
+        if (![cfg isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "malm convert-dflash2: invalid config.json\n");
+            return -3;
+        }
+
+        int stFd = open(stPath.UTF8String, O_RDONLY);
+        if (stFd < 0) {
+            fprintf(stderr, "malm convert-dflash2: cannot open %s: %s\n",
+                    stPath.UTF8String, strerror(errno));
+            return -4;
+        }
+        struct stat stStat;
+        if (fstat(stFd, &stStat) != 0 || stStat.st_size < 16) {
+            close(stFd);
+            fprintf(stderr, "malm convert-dflash2: invalid safetensors size\n");
+            return -5;
+        }
+        size_t stSize = (size_t)stStat.st_size;
+        const uint8_t *stMap = (const uint8_t *)mmap(NULL, stSize, PROT_READ, MAP_SHARED, stFd, 0);
+        close(stFd);
+        if (stMap == MAP_FAILED) {
+            fprintf(stderr, "malm convert-dflash2: mmap failed: %s\n", strerror(errno));
+            return -6;
+        }
+
+        uint64_t hdrLen = 0;
+        memcpy(&hdrLen, stMap, sizeof(hdrLen));
+        if (hdrLen == 0 || 8u + hdrLen > (uint64_t)stSize) {
+            munmap((void *)stMap, stSize);
+            fprintf(stderr, "malm convert-dflash2: corrupt safetensors header\n");
+            return -7;
+        }
+        uint64_t dataBase = 8u + hdrLen;
+        NSData *hdrJson = [NSData dataWithBytesNoCopy:(void *)(stMap + 8u)
+                                               length:(NSUInteger)hdrLen
+                                         freeWhenDone:NO];
+        NSDictionary *stHeader = [NSJSONSerialization JSONObjectWithData:hdrJson options:0 error:&err];
+        if (![stHeader isKindOfClass:[NSDictionary class]]) {
+            munmap((void *)stMap, stSize);
+            fprintf(stderr, "malm convert-dflash2: invalid safetensors JSON header\n");
+            return -8;
+        }
+
+        NSMutableArray<NSString *> *names = [NSMutableArray arrayWithCapacity:stHeader.count];
+        for (NSString *k in stHeader) {
+            if (![k isEqualToString:@"__metadata__"]) [names addObject:k];
+        }
+        [names sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            int c = strcmp(a.UTF8String, b.UTF8String);
+            return (c < 0) ? NSOrderedAscending : ((c > 0) ? NSOrderedDescending : NSOrderedSame);
+        }];
+
+        NSUInteger nTensors = names.count;
+        Df2PlanItem *plan = (Df2PlanItem *)calloc(nTensors, sizeof(Df2PlanItem));
+        if (!plan) {
+            munmap((void *)stMap, stSize);
+            return -9;
+        }
+
+        uint64_t curOff = 0u;
+        for (NSUInteger i = 0; i < nTensors; i++) {
+            NSString *name = names[i];
+            NSDictionary *entry = stHeader[name];
+            NSString *dtype = entry[@"dtype"];
+            NSArray<NSNumber *> *shapeArr = entry[@"shape"];
+            NSArray<NSNumber *> *offArr   = entry[@"data_offsets"];
+            if (![dtype isKindOfClass:[NSString class]] ||
+                ![shapeArr isKindOfClass:[NSArray class]] ||
+                ![offArr isKindOfClass:[NSArray class]] ||
+                shapeArr.count == 0 || shapeArr.count > 4 || offArr.count != 2) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: malformed tensor metadata for %s\n", name.UTF8String);
+                return -10;
+            }
+            Df2PlanItem *it = &plan[i];
+            it->name = name;
+            it->srcDtype = dtype;
+            it->ndim = (uint32_t)shapeArr.count;
+            for (uint32_t d = 0; d < it->ndim; d++) {
+                it->srcShape[d] = [shapeArr[d] unsignedLongLongValue];
+                it->shape[d] = it->srcShape[d];
+            }
+            it->isCodebook = df2_is_codebook(name);
+            if (it->isCodebook) {
+                if (it->ndim != 2u ||
+                    DF2_NARROW_SPEC_START + DF2_NARROW_SPEC_COUNT > it->srcShape[0]) {
+                    free(plan);
+                    munmap((void *)stMap, stSize);
+                    fprintf(stderr, "malm convert-dflash2: unexpected codebook shape for %s\n", name.UTF8String);
+                    return -11;
+                }
+                it->shape[0] = (uint64_t)(DF2_NARROW_BASE_VOCAB + DF2_NARROW_SPEC_COUNT);
+            }
+            uint64_t ne = 1u;
+            for (uint32_t d = 0; d < it->ndim; d++) ne *= it->shape[d];
+            it->nElems = ne;
+            it->ggmlType = df2_choose_ggml_type(name, dtype, it->shape, it->ndim);
+            it->byteLen = df2_payload_size(ne, it->ggmlType);
+            curOff = df2_align_up(curOff, DF2_GGUF_ALIGN);
+            it->dstOffset = curOff;
+            curOff += it->byteLen;
+            it->srcOff0 = [offArr[0] unsignedLongLongValue];
+            it->srcOff1 = [offArr[1] unsignedLongLongValue];
+            if (dataBase + it->srcOff1 > (uint64_t)stSize || it->srcOff1 < it->srcOff0) {
+                free(plan);
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: out-of-range tensor offset for %s\n", name.UTF8String);
+                return -12;
+            }
+        }
+
+        // Build GGUF v3 header (exact 31 KVs matching tools/convert_dflash2.py)
+        NSDictionary *dfl = [cfg[@"dflash_config"] isKindOfClass:[NSDictionary class]]
+            ? cfg[@"dflash_config"] : @{};
+        uint32_t fullVocab = df2_cfg_u32(cfg, @"vocab_size", 248320u);
+        uint32_t cbVocab   = DF2_NARROW_BASE_VOCAB + DF2_NARROW_SPEC_COUNT;
+        uint32_t headDim   = df2_cfg_u32(cfg, @"head_dim", 128u);
+
+        uint32_t defaultTargetIds[5] = {19u, 23u, 27u, 31u, 35u};
+        uint32_t targetIds[16];
+        uint64_t nTargetIds = 5u;
+        memcpy(targetIds, defaultTargetIds, sizeof(defaultTargetIds));
+        if ([dfl[@"target_layer_ids"] isKindOfClass:[NSArray class]]) {
+            NSArray *arr = dfl[@"target_layer_ids"];
+            if (arr.count > 0 && arr.count <= 16) {
+                nTargetIds = (uint64_t)arr.count;
+                for (NSUInteger k = 0; k < arr.count; k++) {
+                    targetIds[k] = [arr[k] unsignedIntValue];
+                }
+            }
+        }
+
+        NSMutableData *hdr = [NSMutableData dataWithCapacity:16384];
+        df2_buf_u32(hdr, DF2_GGUF_MAGIC);
+        df2_buf_u32(hdr, DF2_GGUF_VERSION);
+        df2_buf_u64(hdr, (uint64_t)nTensors);
+        df2_buf_u64(hdr, 31u);
+
+        df2_kv_str(hdr,  "general.architecture", "qwen4_dflash2");
+        df2_kv_str(hdr,  "general.name", "Qwen4-35B-A3B-DFlash2");
+        df2_kv_u32(hdr,  "general.file_type", 15u);
+        df2_kv_u32(hdr,  "general.quantization_version", 2u);
+        df2_kv_u32(hdr,  "general.alignment", DF2_GGUF_ALIGN);
+        df2_kv_u32(hdr,  "qwen4_dflash2.block_count", df2_cfg_u32(cfg, @"num_hidden_layers", 5u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.embedding_length", df2_cfg_u32(cfg, @"hidden_size", 2048u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.feed_forward_length", df2_cfg_u32(cfg, @"intermediate_size", 6144u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.context_length", df2_cfg_u32(cfg, @"max_position_embeddings", 1048576u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.vocab_size", fullVocab);
+        df2_kv_u32(hdr,  "qwen4_dflash2.attention.head_count", df2_cfg_u32(cfg, @"num_attention_heads", 16u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.attention.head_count_kv", df2_cfg_u32(cfg, @"num_key_value_heads", 2u));
+        df2_kv_u32(hdr,  "qwen4_dflash2.attention.key_length", headDim);
+        df2_kv_u32(hdr,  "qwen4_dflash2.attention.sliding_window", df2_cfg_u32(cfg, @"sliding_window", 2048u));
+        df2_kv_bool(hdr, "qwen4_dflash2.attention.is_causal", df2_cfg_bool(cfg, @"is_causal", YES));
+        df2_kv_f32(hdr,  "qwen4_dflash2.attention.layer_norm_rms_epsilon", df2_cfg_f32(cfg, @"rms_norm_eps", 1e-6f));
+        df2_kv_u32(hdr,  "qwen4_dflash2.rope.dimension_count", headDim);
+        df2_kv_f32(hdr,  "qwen4_dflash2.rope.freq_base", df2_cfg_f32(cfg, @"rope_theta", 1e7f));
+        df2_kv_bool(hdr, "qwen4_dflash2.rope.is_neox_style", df2_cfg_bool(cfg, @"rope_is_neox_style", YES));
+        df2_kv_u32(hdr,  "dflash2.block_size", df2_cfg_u32(dfl, @"block_size", 8u));
+        df2_kv_u32(hdr,  "dflash2.mask_token_id", df2_cfg_u32(dfl, @"mask_token_id", 248077u));
+        df2_kv_u32_array(hdr, "dflash2.target_layer_ids", targetIds, nTargetIds);
+        df2_kv_u32(hdr,  "dflash2.conv_kernel_size", df2_cfg_u32(dfl, @"conv_kernel_size", 2u));
+        df2_kv_u32(hdr,  "dflash2.conv_group_size", df2_cfg_u32(dfl, @"conv_group_size", 16u));
+        df2_kv_u32(hdr,  "dflash2.selector_rank", df2_cfg_u32(dfl, @"selector_rank", 256u));
+        df2_kv_u32(hdr,  "dflash2.selector_top_k", df2_cfg_u32(dfl, @"selector_top_k", 16u));
+        df2_kv_f32(hdr,  "dflash2.output_multiplier", df2_cfg_f32(dfl, @"output_multiplier", 1.0f));
+        df2_kv_u32(hdr,  "dflash2.codebook_vocab_size", cbVocab);
+        df2_kv_u32(hdr,  "dflash2.narrow_base_vocab", DF2_NARROW_BASE_VOCAB);
+        df2_kv_u32(hdr,  "dflash2.narrow_spec_start", DF2_NARROW_SPEC_START);
+        df2_kv_u32(hdr,  "dflash2.narrow_spec_count", DF2_NARROW_SPEC_COUNT);
+
+        for (NSUInteger i = 0; i < nTensors; i++) {
+            const Df2PlanItem *it = &plan[i];
+            df2_buf_str(hdr, it->name.UTF8String);
+            df2_buf_u32(hdr, it->ndim);
+            for (int d = (int)it->ndim - 1; d >= 0; d--) {
+                df2_buf_u64(hdr, it->shape[d]);
+            }
+            df2_buf_u32(hdr, it->ggmlType);
+            df2_buf_u64(hdr, it->dstOffset);
+        }
+
+        uint64_t dataOffset = df2_align_up((uint64_t)hdr.length, DF2_GGUF_ALIGN);
+        if (dataOffset > (uint64_t)hdr.length) {
+            uint8_t zeros[DF2_GGUF_ALIGN] = {0};
+            df2_buf_append(hdr, zeros, (size_t)(dataOffset - (uint64_t)hdr.length));
+        }
+
+        NSString *parentDir = [outPath stringByDeletingLastPathComponent];
+        if (parentDir.length > 0) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:parentDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+        }
+        NSString *tmpPath = [outPath stringByAppendingString:@".tmp"];
+        int outFd = open(tmpPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (outFd < 0) {
+            free(plan);
+            munmap((void *)stMap, stSize);
+            fprintf(stderr, "malm convert-dflash2: cannot create %s: %s\n",
+                    tmpPath.UTF8String, strerror(errno));
+            return -13;
+        }
+
+        NSDate *t0 = [NSDate date];
+        BOOL ok = df2_write_all(outFd, hdr.bytes, hdr.length);
+        uint64_t writtenRel = 0u;
+        uint8_t padZeros[DF2_GGUF_ALIGN] = {0};
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+
+        double minCosQ4 = 1.0, minCosQ8 = 1.0;
+
+        for (NSUInteger i = 0; ok && i < nTensors; i++) {
+            const Df2PlanItem *it = &plan[i];
+            if (it->dstOffset > writtenRel) {
+                uint64_t pad = it->dstOffset - writtenRel;
+                ok = df2_write_all(outFd, padZeros, (size_t)pad);
+                writtenRel = it->dstOffset;
+                if (!ok) break;
+            }
+
+            const uint8_t *srcRaw = stMap + dataBase + it->srcOff0;
+            uint64_t nElems = it->nElems;
+
+            if (it->ggmlType == DF2_GGML_I32) {
+                int32_t *outI32 = (int32_t *)malloc((size_t)(nElems * 4u));
+                if (!outI32) { ok = NO; break; }
+                if ([it->srcDtype isEqualToString:@"I64"]) {
+                    const int64_t *s64 = (const int64_t *)srcRaw;
+                    for (uint64_t k = 0; k < nElems; k++) outI32[k] = (int32_t)s64[k];
+                } else {
+                    memcpy(outI32, srcRaw, (size_t)(nElems * 4u));
+                }
+                ok = df2_write_all(outFd, outI32, (size_t)(nElems * 4u));
+                free(outI32);
+                writtenRel += it->byteLen;
+                continue;
+            }
+
+            // Decode source tensor (applying narrow codebook slice if needed) into float32
+            float *fbuf = (float *)malloc((size_t)(nElems * sizeof(float)));
+            if (!fbuf) { ok = NO; break; }
+
+            BOOL isBF16 = [it->srcDtype isEqualToString:@"BF16"];
+            BOOL isF16  = [it->srcDtype isEqualToString:@"F16"];
+            BOOL isF32  = [it->srcDtype isEqualToString:@"F32"];
+            if (!isBF16 && !isF16 && !isF32) {
+                free(fbuf);
+                fprintf(stderr, "malm convert-dflash2: unsupported dtype %s on %s\n",
+                        it->srcDtype.UTF8String, it->name.UTF8String);
+                ok = NO;
+                break;
+            }
+
+            if (it->isCodebook) {
+                uint64_t cols = it->shape[1];
+                uint64_t baseRows = DF2_NARROW_BASE_VOCAB;
+                uint64_t specStart = DF2_NARROW_SPEC_START;
+                uint64_t specRows = DF2_NARROW_SPEC_COUNT;
+                if (isBF16) {
+                    const uint16_t *s16 = (const uint16_t *)srcRaw;
+                    for (uint64_t k = 0; k < baseRows * cols; k++) {
+                        fbuf[k] = df2_bf16_bits_to_f32(s16[k]);
+                    }
+                    const uint16_t *s16_spec = s16 + specStart * cols;
+                    float *dstSpec = fbuf + baseRows * cols;
+                    for (uint64_t k = 0; k < specRows * cols; k++) {
+                        dstSpec[k] = df2_bf16_bits_to_f32(s16_spec[k]);
+                    }
+                } else if (isF16) {
+                    const uint16_t *s16 = (const uint16_t *)srcRaw;
+                    for (uint64_t k = 0; k < baseRows * cols; k++) {
+                        fbuf[k] = df2_f16_bits_to_f32(s16[k]);
+                    }
+                    const uint16_t *s16_spec = s16 + specStart * cols;
+                    float *dstSpec = fbuf + baseRows * cols;
+                    for (uint64_t k = 0; k < specRows * cols; k++) {
+                        dstSpec[k] = df2_f16_bits_to_f32(s16_spec[k]);
+                    }
+                } else {
+                    const float *sf = (const float *)srcRaw;
+                    memcpy(fbuf, sf, (size_t)(baseRows * cols * sizeof(float)));
+                    memcpy(fbuf + baseRows * cols, sf + specStart * cols,
+                           (size_t)(specRows * cols * sizeof(float)));
+                }
+            } else {
+                if (isBF16) {
+                    const uint16_t *s16 = (const uint16_t *)srcRaw;
+                    for (uint64_t k = 0; k < nElems; k++) fbuf[k] = df2_bf16_bits_to_f32(s16[k]);
+                } else if (isF16) {
+                    const uint16_t *s16 = (const uint16_t *)srcRaw;
+                    for (uint64_t k = 0; k < nElems; k++) fbuf[k] = df2_f16_bits_to_f32(s16[k]);
+                } else {
+                    memcpy(fbuf, srcRaw, (size_t)(nElems * sizeof(float)));
+                }
+            }
+
+            if (it->ggmlType == DF2_GGML_F32) {
+                ok = df2_write_all(outFd, fbuf, (size_t)it->byteLen);
+                free(fbuf);
+                writtenRel += it->byteLen;
+                continue;
+            }
+
+            uint8_t *payload = (uint8_t *)malloc((size_t)it->byteLen);
+            if (!payload) { free(fbuf); ok = NO; break; }
+
+            if (it->ggmlType == DF2_GGML_Q8_0) {
+                uint64_t nb = nElems / 32u;
+                size_t chunk = 2048u;
+                size_t nChunks = (size_t)((nb + chunk - 1u) / chunk);
+                dispatch_apply(nChunks, q, ^(size_t c) {
+                    uint64_t b0 = (uint64_t)c * chunk;
+                    uint64_t b1 = b0 + chunk;
+                    if (b1 > nb) b1 = nb;
+                    for (uint64_t b = b0; b < b1; b++) {
+                        df2_encode_q8_0_block(fbuf + b * 32u, payload + b * 34u);
+                    }
+                });
+                if (doVerify) {
+                    double cos = df2_verify_q8_0(fbuf, payload, nElems);
+                    if (cos < minCosQ8) minCosQ8 = cos;
+                    if (cos <= 0.9999) {
+                        fprintf(stderr, "malm convert-dflash2: Q8_0 verification failed on %s (cos=%.6f)\n",
+                                it->name.UTF8String, cos);
+                        ok = NO;
+                    }
+                }
+            } else if (it->ggmlType == DF2_GGML_Q4_K) {
+                uint64_t nsb = nElems / 256u;
+                size_t chunk = 256u;
+                size_t nChunks = (size_t)((nsb + chunk - 1u) / chunk);
+                dispatch_apply(nChunks, q, ^(size_t c) {
+                    uint64_t b0 = (uint64_t)c * chunk;
+                    uint64_t b1 = b0 + chunk;
+                    if (b1 > nsb) b1 = nsb;
+                    for (uint64_t b = b0; b < b1; b++) {
+                        df2_encode_q4_k_superblock(fbuf + b * 256u, payload + b * 144u);
+                    }
+                });
+                if (doVerify) {
+                    double cos = df2_verify_q4_k(fbuf, payload, nElems);
+                    if (cos < minCosQ4) minCosQ4 = cos;
+                    if (cos <= 0.995) {
+                        fprintf(stderr, "malm convert-dflash2: Q4_K verification failed on %s (cos=%.6f)\n",
+                                it->name.UTF8String, cos);
+                        ok = NO;
+                    }
+                }
+            }
+
+            if (ok) {
+                ok = df2_write_all(outFd, payload, (size_t)it->byteLen);
+                writtenRel += it->byteLen;
+            }
+            free(payload);
+            free(fbuf);
+        }
+
+        close(outFd);
+        free(plan);
+        munmap((void *)stMap, stSize);
+
+        if (!ok) {
+            unlink(tmpPath.UTF8String);
+            return -14;
+        }
+        if (rename(tmpPath.UTF8String, outPath.UTF8String) != 0) {
+            fprintf(stderr, "malm convert-dflash2: rename failed: %s\n", strerror(errno));
+            unlink(tmpPath.UTF8String);
+            return -15;
+        }
+
+        double elapsed = -[t0 timeIntervalSinceNow];
+        uint64_t totalBytes = dataOffset + writtenRel;
+        if (doVerify) {
+            printf("malm: converted DFlash2 -> %s (%.2f MiB, %lu tensors, Q4_K min cos=%.6f, Q8_0 min cos=%.6f) in %.2fs\n",
+                   outPath.UTF8String, (double)totalBytes / 1048576.0,
+                   (unsigned long)nTensors, minCosQ4, minCosQ8, elapsed);
+        } else {
+            printf("malm: converted DFlash2 -> %s (%.2f MiB, %lu tensors) in %.2fs\n",
+                   outPath.UTF8String, (double)totalBytes / 1048576.0,
+                   (unsigned long)nTensors, elapsed);
+        }
+        fflush(stdout);
+        return 0;
+    }
+}
+
+// ============================================================================
+// Native Model Fetcher (`malm fetch`):
+//   Uses `hf` if present (Xet multi-stream), else `huggingface-cli`,
+//   else built-in macOS `/usr/bin/curl -fL -C -` with atomic `.part` rename.
+//   Auto-converts DFlash2 natively via malm_io_convert_dflash2 (zero Python).
+// ============================================================================
+
+static NSString *df2_find_executable(NSString *name) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *pathEnv = NSProcessInfo.processInfo.environment[@"PATH"];
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    if (pathEnv.length > 0) {
+        [dirs addObjectsFromArray:[pathEnv componentsSeparatedByString:@":"]];
+    }
+    [dirs addObject:@"/opt/homebrew/bin"];
+    [dirs addObject:@"/usr/local/bin"];
+    [dirs addObject:@"/usr/bin"];
+    for (NSString *d in dirs) {
+        if (d.length == 0) continue;
+        NSString *cand = [d stringByAppendingPathComponent:name];
+        if ([fm isExecutableFileAtPath:cand]) return cand;
+    }
+    return nil;
+}
+
+static int df2_run_tool(NSString *exe, NSArray<NSString *> *args) {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:exe];
+    task.arguments = args;
+    task.standardInput  = [NSFileHandle fileHandleWithStandardInput];
+    task.standardOutput = [NSFileHandle fileHandleWithStandardOutput];
+    task.standardError  = [NSFileHandle fileHandleWithStandardError];
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        fprintf(stderr, "malm fetch: failed to launch %s: %s\n",
+                exe.UTF8String, err.localizedDescription.UTF8String);
+        return -1;
+    }
+    [task waitUntilExit];
+    return task.terminationStatus;
+}
+
+static BOOL df2_nonempty_file(NSString *path) {
+    struct stat st;
+    return (stat(path.UTF8String, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+}
+
+static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
+    NSString *destPath = [destDir stringByAppendingPathComponent:relPath];
+    if (df2_nonempty_file(destPath)) {
+        printf("malm fetch: already present %s\n", destPath.UTF8String);
+        fflush(stdout);
+        return 0;
+    }
+    NSString *parent = [destPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    NSString *partPath = [destPath stringByAppendingString:@".part"];
+    NSString *url = [NSString stringWithFormat:@"https://huggingface.co/%@/resolve/main/%@", repo, relPath];
+    printf("malm fetch: downloading %s -> %s\n", relPath.UTF8String, destPath.UTF8String);
+    fflush(stdout);
+
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+        @"-fL", @"-C", @"-", @"--retry", @"3", @"--retry-delay", @"2", @"--progress-bar"
+    ]];
+    NSString *hfToken = NSProcessInfo.processInfo.environment[@"HF_TOKEN"];
+    if (hfToken.length > 0) {
+        [args addObject:@"-H"];
+        [args addObject:[NSString stringWithFormat:@"Authorization: Bearer %@", hfToken]];
+    }
+    [args addObjectsFromArray:@[@"-o", partPath, url]];
+
+    int rc = df2_run_tool(@"/usr/bin/curl", args);
+    if (rc != 0) {
+        fprintf(stderr, "malm fetch: curl failed (%d) for %s\n", rc, url.UTF8String);
+        return rc;
+    }
+    if (rename(partPath.UTF8String, destPath.UTF8String) != 0) {
+        fprintf(stderr, "malm fetch: rename failed for %s: %s\n", destPath.UTF8String, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static NSArray<NSString *> *df2_discover_quant_files_api(NSString *quant) {
+    NSString *apiUrl = [NSString stringWithFormat:
+        @"https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/main/%@", quant];
+    NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:apiUrl]];
+    if (!data) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    for (id item in (NSArray *)parsed) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *p = item[@"path"];
+        if ([p isKindOfClass:[NSString class]] && [p hasSuffix:@".gguf"]) {
+            [files addObject:p];
+        }
+    }
+    [files sortUsingSelector:@selector(compare:)];
+    return files.count > 0 ? files : nil;
+}
+
+// flags:
+//   bit 0 (1): skip Vision (mmproj-F16.gguf)
+//   bit 1 (2): skip DFlash2
+//   bit 2 (4): keep model.safetensors after converting dflash2-q4_k.gguf
+//   bit 3 (8): dry-run (print plan without downloading or converting)
+int32_t malm_io_fetch_models(
+    const uint8_t *dest_dir_bytes, uint64_t dest_dir_len,
+    const uint8_t *quant_bytes, uint64_t quant_len,
+    uint32_t flags
+) {
+    @autoreleasepool {
+        BOOL noVision        = ((flags & 1u) != 0u);
+        BOOL noDflash        = ((flags & 2u) != 0u);
+        BOOL keepSafetensors = ((flags & 4u) != 0u);
+        BOOL dryRun          = ((flags & 8u) != 0u);
+
+        NSString *destRoot = nil;
+        if (dest_dir_bytes && dest_dir_len > 0) {
+            destRoot = [[NSString alloc] initWithBytes:dest_dir_bytes
+                                                length:(NSUInteger)dest_dir_len
+                                              encoding:NSUTF8StringEncoding];
+        } else {
+            destRoot = [NSHomeDirectory() stringByAppendingPathComponent:
+                        @"Library/Application Support/Malm/models"];
+        }
+        NSString *quant = (quant_bytes && quant_len > 0)
+            ? [[NSString alloc] initWithBytes:quant_bytes length:(NSUInteger)quant_len encoding:NSUTF8StringEncoding]
+            : @"UD-IQ4_XS";
+
+        NSString *modelDir  = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B"];
+        NSString *dflashDir = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B-DFlash2"];
+        NSString *dflashOut = [dflashDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
+
+        NSString *forceCurl = NSProcessInfo.processInfo.environment[@"MALM_FETCH_CURL"];
+        BOOL useCurlOnly = ([forceCurl isEqualToString:@"1"] || [forceCurl isEqualToString:@"true"]);
+        NSString *hfExe = useCurlOnly ? nil : df2_find_executable(@"hf");
+        NSString *hfCliExe = (useCurlOnly || hfExe) ? nil : df2_find_executable(@"huggingface-cli");
+        const char *backend = hfExe ? "hf" : (hfCliExe ? "huggingface-cli" : "curl");
+
+        printf("malm fetch: destination = %s\n", destRoot.UTF8String);
+        printf("malm fetch: downloader  = %s | quant = %s | vision = %s | dflash2 = %s\n",
+               backend, quant.UTF8String, noVision ? "off" : "on", noDflash ? "off" : "on");
+        fflush(stdout);
+
+        if (dryRun) {
+            printf("  [1] unsloth/Qwen4-35B-A3B-GGUF (%s/*.gguf%s) -> %s\n",
+                   quant.UTF8String, noVision ? "" : ", mmproj-F16.gguf", modelDir.UTF8String);
+            if (!noDflash) {
+                if (df2_nonempty_file(dflashOut)) {
+                    printf("  [2] DFlash2 already present at %s (would skip)\n", dflashOut.UTF8String);
+                } else {
+                    printf("  [2] incoai/Qwen4-35B-A3B-DFlash2 -> native Q4_K/Q8_0 GGUF at %s%s\n",
+                           dflashOut.UTF8String,
+                           keepSafetensors ? "" : " (cleans up model.safetensors after convert)");
+                }
+            }
+            fflush(stdout);
+            return 0;
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:modelDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        // 1. Download main Qwen4-35B-A3B shards (+ optional mmproj-F16.gguf)
+        if (hfExe) {
+            NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+                @"download", @"unsloth/Qwen4-35B-A3B-GGUF",
+                @"--include", [NSString stringWithFormat:@"%@/*.gguf", quant]
+            ]];
+            if (!noVision) {
+                [args addObjectsFromArray:@[@"--include", @"mmproj-F16.gguf"]];
+            }
+            [args addObjectsFromArray:@[@"--local-dir", modelDir]];
+            int rc = df2_run_tool(hfExe, args);
+            if (rc != 0) return rc;
+        } else if (hfCliExe) {
+            NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
+                @"download", @"unsloth/Qwen4-35B-A3B-GGUF",
+                @"--include", [NSString stringWithFormat:@"%@/*.gguf", quant]
+            ]];
+            if (!noVision) [args addObject:@"mmproj-F16.gguf"];
+            [args addObjectsFromArray:@[@"--local-dir", modelDir]];
+            int rc = df2_run_tool(hfCliExe, args);
+            if (rc != 0) return rc;
+        } else {
+            NSArray<NSString *> *shardRelPaths = nil;
+            if ([quant isEqualToString:@"UD-IQ4_XS"]) {
+                shardRelPaths = @[
+                    @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                    @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+                ];
+            } else {
+                shardRelPaths = df2_discover_quant_files_api(quant);
+                if (!shardRelPaths) {
+                    fprintf(stderr, "malm fetch: could not list files for quant '%s'; install `hf` (`brew install hf`) or use default UD-IQ4_XS\n",
+                            quant.UTF8String);
+                    return -20;
+                }
+            }
+            for (NSString *rel in shardRelPaths) {
+                int rc = df2_curl_file(@"unsloth/Qwen4-35B-A3B-GGUF", rel, modelDir);
+                if (rc != 0) return rc;
+            }
+            if (!noVision) {
+                int rc = df2_curl_file(@"unsloth/Qwen4-35B-A3B-GGUF", @"mmproj-F16.gguf", modelDir);
+                if (rc != 0) return rc;
+            }
+        }
+
+        // 2. Download & natively convert DFlash2 (unless --no-dflash or already converted)
+        if (!noDflash) {
+            if (df2_nonempty_file(dflashOut)) {
+                printf("malm fetch: DFlash2 already present (%s)\n", dflashOut.UTF8String);
+                fflush(stdout);
+            } else {
+                [fm createDirectoryAtPath:dflashDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *cfgPath = [dflashDir stringByAppendingPathComponent:@"config.json"];
+                NSString *stPath  = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
+                if (!df2_nonempty_file(cfgPath) || !df2_nonempty_file(stPath)) {
+                    if (hfExe) {
+                        int rc = df2_run_tool(hfExe, @[
+                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
+                            @"--include", @"config.json",
+                            @"--include", @"model.safetensors",
+                            @"--local-dir", dflashDir
+                        ]);
+                        if (rc != 0) return rc;
+                    } else if (hfCliExe) {
+                        int rc = df2_run_tool(hfCliExe, @[
+                            @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
+                            @"--include", @"config.json", @"model.safetensors",
+                            @"--local-dir", dflashDir
+                        ]);
+                        if (rc != 0) return rc;
+                    } else {
+                        int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"config.json", dflashDir);
+                        if (rc != 0) return rc;
+                        rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"model.safetensors", dflashDir);
+                        if (rc != 0) return rc;
+                    }
+                }
+                const char *dStr = dflashDir.UTF8String;
+                const char *oStr = dflashOut.UTF8String;
+                int32_t cv = malm_io_convert_dflash2(
+                    (const uint8_t *)dStr, (uint64_t)strlen(dStr),
+                    (const uint8_t *)oStr, (uint64_t)strlen(oStr),
+                    0u
+                );
+                if (cv != 0) return cv;
+                if (!keepSafetensors) {
+                    unlink(stPath.UTF8String);
+                    printf("malm fetch: removed temporary %s (pass --keep-safetensors to retain)\n",
+                           stPath.UTF8String);
+                    fflush(stdout);
+                }
+            }
+        }
+
+        printf("malm fetch: ready! Launch Malm.app (`open -a Malm`) or run `malm serve --port 7420`.\n");
+        fflush(stdout);
+        return 0;
+    }
+}

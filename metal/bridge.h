@@ -57,6 +57,17 @@ int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms);
 int32_t malm_io_net_peer_closed(int32_t fd);
 void    malm_io_sleep_ms(uint32_t ms);
 
+int32_t malm_io_convert_dflash2(
+    const uint8_t *in_dir, uint64_t in_dir_len,
+    const uint8_t *out_path, uint64_t out_path_len,
+    uint32_t flags
+);
+int32_t malm_io_fetch_models(
+    const uint8_t *dest_dir, uint64_t dest_dir_len,
+    const uint8_t *quant, uint64_t quant_len,
+    uint32_t flags
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -28,17 +28,14 @@ Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3
 # 1. Install signed, notarized Malm.app (/Applications) and the `malm` CLI
 brew install --cask helgesverre/tap/malm
 
-# 2. Download Qwen4-35B-A3B (UD-IQ4_XS 2-shard GGUF + vision projector, ~33 GB)
-brew install hf
-hf download unsloth/Qwen4-35B-A3B-GGUF \
-  --include "UD-IQ4_XS/*.gguf" --include "mmproj-F16.gguf" \
-  --local-dir "$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B"
+# 2. Download Qwen4-35B-A3B (UD-IQ4_XS), vision projector, and convert DFlash2 natively (~33 GB)
+malm fetch
 
 # 3. Launch Malm.app (menubar monitor, chat UI, and local API on 127.0.0.1:7420)
 open -a Malm
 ```
 
-Or run headless from the terminal and check readiness:
+Or run headless from the terminal and verify readiness:
 
 ```sh
 malm serve --port 7420
@@ -46,7 +43,29 @@ curl -s http://127.0.0.1:7420/health
 # {"status":"ready","engine":"malm","version":"0.5.3","gpu":"Apple M2 Max"}
 ```
 
-- **Out-of-the-box speed:** The 2-shard GGUF already embeds Qwen4's `blk.40` MTP head (**177 tok/s** mean) and `mmproj-F16.gguf` enables Vision with zero conversion steps. To add the optional `201 MiB` `DFlash2` block drafter (**204 tok/s** mean, **326 tok/s** peak), see [Optional `DFlash2` Drafter](#optional-dflash2-drafter).
+`malm fetch` downloads into `~/Library/Application Support/Malm/models/` (using `hf` if installed for faster Xet transfers, or falling back to macOS's built-in `curl` with resumable downloads), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 decode from **177** to **204 tok/s** mean / **326 tok/s** peak), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
+
+<details>
+<summary>Manual download with <code>hf</code> (exact files &amp; paths)</summary>
+
+```sh
+brew install hf
+
+# 2-shard Qwen4-35B-A3B (UD-IQ4_XS, includes built-in blk.40 MTP) + Vision projector
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-IQ4_XS/*.gguf" --include "mmproj-F16.gguf" \
+  --local-dir "$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B"
+
+# Optional DFlash2 drafter (+15% short-context decode to 204 tok/s mean / 326 tok/s peak)
+DFLASH_DIR="$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B-DFlash2"
+hf download incoai/Qwen4-35B-A3B-DFlash2 \
+  --include "config.json" --include "model.safetensors" \
+  --local-dir "$DFLASH_DIR"
+malm convert-dflash2 "$DFLASH_DIR"
+```
+
+</details>
+
 - **Existing weights:** Already have the shards in another folder? Set `MALM_MODEL_DIR=/path/to/models` or pass `--model-dir`.
 - **Building from source?** See [Development](#development) below.
 
@@ -217,6 +236,8 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 ```sh
 malm                                           # Metal device info + compute self-check
 malm --help                                    # usage & model search paths
+malm fetch [--dir <dir>] [--quant UD-IQ4_XS]   # download model shards, vision mmproj, & natively convert DFlash2 (--no-dflash/--no-vision/--keep-safetensors/--dry-run)
+malm convert-dflash2 <in_dir> [out.gguf]       # convert DFlash2 safetensors -> GGUF v3 natively (zero Python; --no-verify)
 malm serve --port 7420                         # OpenAI HTTP/SSE server (--ctx 65536, auto-DFlash2, auto-Vision)
 malm serve --model-dir /path/to/models         # explicit model directory (--shard1/--shard2/--mmproj/--no-vision/--dflash/--no-dflash/--stub)
 malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [path]] [--no-dflash]
@@ -311,28 +332,14 @@ Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/
 
 ### Building from Source
 
-Requires macOS 15+, Xcode Command Line Tools (`metal` 3.1 + Swift), [Blood](https://github.com/anomalyco/blood) `0.0.26`, [`just`](https://github.com/casey/just), and [`uv`](https://docs.astral.sh/uv/) (for `DFlash2` conversion).
+Requires macOS 15+, Xcode Command Line Tools (`metal` 3.1 + Swift), [Blood](https://github.com/anomalyco/blood) `0.0.26`, and [`just`](https://github.com/casey/just).
 
 ```sh
 git clone https://github.com/HelgeSverre/malm.git && cd malm
-just fetch-model              # download Qwen4-35B-A3B, mmproj-F16.gguf, and convert dflash2-q4_k.gguf into ./models
+just fetch-model              # build engine, download Qwen4-35B-A3B + vision mmproj, and natively convert DFlash2 into ./models
 just install                  # compile Metal 3.1 shaders + opt-3 Blood binary + Malm.app -> ~/Applications/Malm.app
 open ~/Applications/Malm.app  # or run headless via `just serve`
 ```
-
-### Optional `DFlash2` Drafter
-
-`just fetch-model` downloads and converts `DFlash2` automatically. If you installed via Homebrew and want to add `DFlash2` (`+15%` short-context decode to **204 tok/s** mean / **326 tok/s** peak) into the macOS model folder, run from a checkout of this repo:
-
-```sh
-DFLASH_DIR="$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B-DFlash2"
-hf download incoai/Qwen4-35B-A3B-DFlash2 \
-  --include "config.json" --include "model.safetensors" \
-  --local-dir "$DFLASH_DIR"
-uv run --with numpy tools/convert_dflash2.py "$DFLASH_DIR"
-```
-
-`Malm.app` and `malm serve` auto-detect `dflash2-q4_k.gguf` on next startup.
 
 ### `just` Recipes
 
@@ -340,7 +347,7 @@ uv run --with numpy tools/convert_dflash2.py "$DFLASH_DIR"
 
 | Command | Description |
 | --- | --- |
-| `just fetch-model [quant] [dir]` | Download 2-shard GGUF, `mmproj-F16.gguf`, and `DFlash2` (auto-converts `dflash2-q4_k.gguf`; defaults: `UD-IQ4_XS`, `models`) |
+| `just fetch-model [quant] [dir]` | Build release binary and run `malm fetch` (downloads 2-shard GGUF, `mmproj-F16.gguf`, and natively converts `dflash2-q4_k.gguf`; defaults: `UD-IQ4_XS`, `models`) |
 | `just install` / `just reinstall` | Build and install release `Malm.app` to `~/Applications` |
 | `just uninstall` | Remove `~/Applications/Malm.app` |
 | `just serve [port]` | Run optimized `./target/malm serve` in the foreground (default port `7420`) |
@@ -358,7 +365,7 @@ uv run --with numpy tools/convert_dflash2.py "$DFLASH_DIR"
 | Command | Description |
 | --- | --- |
 | `just check` / `just lint` | Run `blood check` and `blood lint` |
-| `just test` | Run the Blood unit test suite (`26` tests: `VERSION` sync, model path discovery, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
+| `just test` | Run the Blood unit test suite (`27` tests: `VERSION` sync, model path discovery, `fetch`/`convert-dflash2` CLI flags, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
 | `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
 | `just bench` | Run Blood microbenchmarks (`BLOOD_CPU=native blood bench`) |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
@@ -383,7 +390,7 @@ uv run --with numpy tools/convert_dflash2.py "$DFLASH_DIR"
   - `spec_verify.metal` — tree-aware PLE/GDN/QSA verify, state compaction, & multi-row shared-KV MMA verify (12 kernels)
   - `dflash2_kernels.metal` — `DFlash2` parallel block drafter, Split-K MMA attention, & tree candidate extractor (11 kernels)
   - `vision_kernels.metal` — Qwen3-VL ViT + 3D IMROPE `Q8_0_v2` KV store & indexer pooling (11 kernels)
-  - Host C/ObjC engine: `qwen4_engine.{h,m}`, `dflash2_driver.h`, `mtp_tree.h`, `hybrid_spec.h`, `prefix_disk_cache.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.{h,m}`, `bridge.{h,m}`, `engram.{h,c}`
+  - Host C/ObjC engine: `qwen4_engine.{h,m}`, `dflash2_driver.h`, `dflash2_convert.m`, `mtp_tree.h`, `hybrid_spec.h`, `prefix_disk_cache.h`, `sam_draft.h`, `qsa_splitk.h`, `vision.{h,m}`, `bridge.{h,m}`, `engram.{h,c}`
 - `app/` — Native Swift macOS menubar monitor & multimodal chat app (`no.helgesverre.malm`)
 - `packaging/` — Homebrew cask template (`packaging/malm.rb`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and benchmarks (`docs/benchmarks/`)

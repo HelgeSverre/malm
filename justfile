@@ -10,32 +10,10 @@ default:
 
 # ── models ────────────────────────────────────────────────────────────
 
-# Download Qwen4-35B-A3B (2-shard GGUF with built-in blk.40 MTP), vision projector, and DFlash2 drafter.
+# Download Qwen4-35B-A3B (2-shard GGUF with built-in blk.40 MTP), vision projector, and convert DFlash2 natively.
 [group('models')]
-fetch-model quant="UD-IQ4_XS" dir="models":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    hf_dl() {
-      local repo="$1" dest="$2"; shift 2
-      if command -v hf >/dev/null 2>&1; then
-        local args=()
-        for pat in "$@"; do args+=(--include "$pat"); done
-        hf download "$repo" "${args[@]}" --local-dir "$dest"
-      elif command -v huggingface-cli >/dev/null 2>&1; then
-        huggingface-cli download "$repo" --include "$@" --local-dir "$dest"
-      else
-        local args=()
-        for pat in "$@"; do args+=(--include "$pat"); done
-        uvx --from huggingface_hub hf download "$repo" "${args[@]}" --local-dir "$dest"
-      fi
-    }
-    mkdir -p "{{dir}}/Qwen4-35B-A3B" "{{dir}}/Qwen4-35B-A3B-DFlash2"
-    hf_dl unsloth/Qwen4-35B-A3B-GGUF "{{dir}}/Qwen4-35B-A3B" "{{quant}}/*.gguf" "mmproj-F16.gguf"
-    hf_dl incoai/Qwen4-35B-A3B-DFlash2 "{{dir}}/Qwen4-35B-A3B-DFlash2" "config.json" "model.safetensors"
-    if [ ! -f "{{dir}}/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf" ]; then
-      uv run --with numpy tools/convert_dflash2.py --self-test
-      uv run --with numpy tools/convert_dflash2.py "{{dir}}/Qwen4-35B-A3B-DFlash2"
-    fi
+fetch-model quant="UD-IQ4_XS" dir="models": release-build
+    ./target/malm fetch --quant "{{quant}}" --dir "{{dir}}"
 
 # ── install ───────────────────────────────────────────────────────────
 
