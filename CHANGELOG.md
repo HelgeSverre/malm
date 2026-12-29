@@ -4,6 +4,14 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-29
+
+### Added
+- **Native `malm fetch` & C `DFlash2` GGUF Converter (`metal/dflash2_convert.m`, `main.blood`, `gguf_loader.blood`):** Added zero-dependency native `malm convert-dflash2 <in_dir> [out.gguf]` (`libdispatch` + ARM64 `__fp16`/`rintf`, converts `754 MB` safetensors → `201.72 MiB` `dflash2-q4_k.gguf` in `~1.9 s` with cosine verification and exact greedy inference parity) and `malm fetch` (downloads 2-shard `Qwen4-35B-A3B`, `mmproj-F16.gguf`, and `DFlash2` into `~/Library/Application Support/Malm/models/` via `hf` → `huggingface-cli` → built-in macOS `curl -fL -C -`, converts `DFlash2` natively, and cleans up temporary `model.safetensors`). Added CLI flag parsing unit tests (`27` Blood tests total).
+
+### Changed
+- **3-Line Homebrew Quickstart & Recipes (`README.md`, `packaging/malm.rb`, `justfile`):** Simplified Quickstart and Homebrew `caveats` to `brew install --cask helgesverre/tap/malm` → `malm fetch` → `open -a Malm` (preserving the manual `hf download` + `malm convert-dflash2` steps as a collapsible reference), and switched `just fetch-model` to invoke `./target/malm fetch` natively (dropping the `uv` / Python prerequisite).
+
 ## [0.5.3] - 2026-12-29
 
 ### Added
@@ -83,6 +91,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
   - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
 
+[0.5.4]: https://github.com/HelgeSverre/malm/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/HelgeSverre/malm/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/HelgeSverre/malm/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/HelgeSverre/malm/compare/v0.5.0...v0.5.1

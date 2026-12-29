@@ -2,7 +2,7 @@
   "meta": {
     "brand": "malm",
     "version": "v0.5.0",
-    "host_version": "v0.5.3",
+    "host_version": "v0.5.4",
     "model": "Qwen4-35B-A3B",
     "quant": "UD-IQ4_XS",
     "hardware": "Apple M2 Max · 38c GPU · 32 GB",
