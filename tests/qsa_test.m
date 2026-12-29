@@ -3533,24 +3533,27 @@ static void test_lazy_kv_growth(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
     ke->b_mtp_V_scales     = alloc_shared(dev, sc_1l);
     ke->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl_1l);
 
+    BOOL isParavirt = [dev.name localizedCaseInsensitiveContainsString:@"Paravirtual"];
     if (@available(macOS 15.0, *)) {
         MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
         rd.initialCapacity = 32;
         NSError *err = nil;
         id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&err];
-        assert(rset != nil);
-        id<MTLBuffer> init_b[] = {
-            ke->b_K_cache, ke->b_V_cache, ke->b_K_scales, ke->b_V_scales,
-            ke->b_mtp_K_cache, ke->b_mtp_V_cache, ke->b_mtp_K_scales, ke->b_mtp_V_scales,
-            ke->b_idx_k_pool_cache,
-            ke->b_df_tap, ke->b_df_K_ring, ke->b_df_V_ring, ke->b_df_logits,
-            ke->b_draft_lm_qs, ke->b_draft_lm_sc, ke->b_lm_sketch_err
-        };
-        for (size_t i = 0; i < sizeof(init_b) / sizeof(init_b[0]); ++i) [rset addAllocation:init_b[i]];
-        [rset commit];
-        [rset requestResidency];
-        [queue addResidencySet:rset];
-        ke->engine_rset = rset;
+        if (!isParavirt) assert(rset != nil);
+        if (rset) {
+            id<MTLBuffer> init_b[] = {
+                ke->b_K_cache, ke->b_V_cache, ke->b_K_scales, ke->b_V_scales,
+                ke->b_mtp_K_cache, ke->b_mtp_V_cache, ke->b_mtp_K_scales, ke->b_mtp_V_scales,
+                ke->b_idx_k_pool_cache,
+                ke->b_df_tap, ke->b_df_K_ring, ke->b_df_V_ring, ke->b_df_logits,
+                ke->b_draft_lm_qs, ke->b_draft_lm_sc, ke->b_lm_sketch_err
+            };
+            for (size_t i = 0; i < sizeof(init_b) / sizeof(init_b[0]); ++i) [rset addAllocation:init_b[i]];
+            [rset commit];
+            [rset requestResidency];
+            [queue addResidencySet:rset];
+            ke->engine_rset = rset;
+        }
     }
 
     // Verify lazy b_df_tap 256 -> 1024 -> 256 resize
@@ -3783,6 +3786,7 @@ static void test_residency_toggle(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     re->metal_ctx_raw = &mock;
     re->set_slab_residency_fn = mock_slab_residency_cb;
 
+    BOOL isParavirt = [dev.name localizedCaseInsensitiveContainsString:@"Paravirtual"];
     id<MTLBuffer> ba = alloc_shared(dev, 4096 * sizeof(float));
     id<MTLBuffer> bb = alloc_shared(dev, 4096 * sizeof(float));
     id<MTLBuffer> bc = alloc_shared(dev, 4096 * sizeof(float));
@@ -3791,14 +3795,16 @@ static void test_residency_toggle(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
         rd.initialCapacity = 4;
         NSError *err = nil;
         id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&err];
-        assert(rset != nil);
-        [rset addAllocation:ba];
-        [rset addAllocation:bb];
-        [rset addAllocation:bc];
-        [rset commit];
-        [rset requestResidency];
-        [queue addResidencySet:rset];
-        re->engine_rset = rset;
+        if (!isParavirt) assert(rset != nil);
+        if (rset) {
+            [rset addAllocation:ba];
+            [rset addAllocation:bb];
+            [rset addAllocation:bc];
+            [rset commit];
+            [rset requestResidency];
+            [queue addResidencySet:rset];
+            re->engine_rset = rset;
+        }
     }
 
     uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)re;
@@ -3876,14 +3882,18 @@ static void test_residency_toggle(id<MTLDevice> dev, id<MTLCommandQueue> queue, 
     assert(re->kv_alloc_cap == 4096u);
     assert(re->live_len == 0u);
     assert(re->prefix_slots[0].len == 5000u);
-    assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
-    assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    if (!isParavirt) {
+        assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+        assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    }
 
     // Wake back up and verify scratch_heap + b_R restore to NonVolatile and run a real Metal kernel!
     malm_qwen4_set_resident(h, 1u);
     assert(malm_qwen4_is_resident(h) == 1u);
-    assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
-    assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    if (!isParavirt) {
+        assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+        assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    }
     {
         float *gp = (float *)re->b_shexp_g.contents;
         float *up = (float *)re->b_shexp_u.contents;
