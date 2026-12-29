@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - Block Model
 
-enum MarkdownAlertKind: String {
+enum MarkdownAlertKind: String, Equatable, Sendable {
     case note, tip, important, warning, caution
 
     var title: String { rawValue.capitalized }
@@ -28,29 +28,51 @@ enum MarkdownAlertKind: String {
     }
 }
 
-struct MarkdownListItem {
+enum MarkdownColumnAlignment: Equatable, Sendable {
+    case leading
+    case center
+    case trailing
+
+    var horizontalAlignment: HorizontalAlignment {
+        switch self {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
+    }
+
+    var frameAlignment: Alignment {
+        switch self {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
+    }
+}
+
+struct MarkdownListItem: Equatable, Sendable {
     var checked: Bool?
     var text: String
 }
 
-struct ToolCallParam {
+struct ToolCallParam: Equatable, Sendable {
     let name: String
     let value: String
 }
 
-struct ParsedToolCall {
+struct ParsedToolCall: Equatable, Sendable {
     let functionName: String
     let parameters: [ToolCallParam]
     let rawBody: String
 }
 
-enum MarkdownBlock {
+enum MarkdownBlock: Equatable, Sendable {
     case heading(level: Int, text: String)
     case paragraph(String)
     case code(language: String, text: String)
     case list(ordered: Bool, start: Int, items: [MarkdownListItem])
     case quote(alert: MarkdownAlertKind?, text: String)
-    case table(header: [String], alignments: [HorizontalAlignment], rows: [[String]])
+    case table(header: [String], alignments: [MarkdownColumnAlignment], rows: [[String]])
     case rule
     case toolCall(ParsedToolCall)
 }
@@ -58,16 +80,17 @@ enum MarkdownBlock {
 // MARK: - Parser
 
 enum MarkdownParser {
-    static func parse(_ source: String) -> [MarkdownBlock] {
+    static func parse(_ source: String, streaming: Bool = false) -> [MarkdownBlock] {
         // First split out any <tool_call>...</tool_call> blocks (supports streaming unclosed block).
         let segments = splitToolCalls(source)
         var out: [MarkdownBlock] = []
-        for seg in segments {
+        for (segIdx, seg) in segments.enumerated() {
+            let isTrailingSegment = streaming && segIdx == segments.count - 1
             switch seg {
             case .toolCall(let raw):
                 out.append(.toolCall(parseToolCall(raw)))
             case .markdown(let md):
-                out.append(contentsOf: parseMarkdownBlocks(md))
+                out.append(contentsOf: parseMarkdownBlocks(md, streaming: isTrailingSegment))
             }
         }
         return out
@@ -172,8 +195,19 @@ enum MarkdownParser {
         return ParsedToolCall(functionName: "tool_call", parameters: [], rawBody: trimmed)
     }
 
-    private static func parseMarkdownBlocks(_ text: String) -> [MarkdownBlock] {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    private static func parseMarkdownBlocks(_ text: String, streaming: Bool = false) -> [MarkdownBlock] {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        // While streaming, hide transient 1–2 char partial fence openers (`` ` `` / `` `` `` / `~~`)
+        // or empty heading markers (`#`, `## `) on the very last line so they don't flash as raw
+        // paragraph text and jump height/font size one token later.
+        if streaming, let last = lines.last {
+            let trimmedLast = last.trimmingCharacters(in: .whitespaces)
+            let isPartialFence = trimmedLast == "`" || trimmedLast == "``" || trimmedLast == "~" || trimmedLast == "~~"
+            let isBareHeading = !trimmedLast.isEmpty && trimmedLast.count <= 6 && trimmedLast.allSatisfy { $0 == "#" }
+            if (isPartialFence || isBareHeading) && !isInsideOpenFence(lines.dropLast()) {
+                lines.removeLast()
+            }
+        }
         var blocks: [MarkdownBlock] = []
         var i = 0
         var paraBuf: [String] = []
@@ -232,7 +266,9 @@ enum MarkdownParser {
             // Heading (# .. ######)
             if let (level, headingText) = parseHeading(trimmed) {
                 flushPara()
-                blocks.append(.heading(level: level, text: headingText))
+                if !(streaming && headingText.isEmpty && i == lines.count - 1) {
+                    blocks.append(.heading(level: level, text: headingText))
+                }
                 i += 1
                 continue
             }
@@ -380,12 +416,31 @@ enum MarkdownParser {
             .map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
-    private static func parseTableSeparator(_ line: String) -> [HorizontalAlignment]? {
+    private static func isInsideOpenFence<S: Sequence>(_ priorLines: S) -> Bool where S.Element == String {
+        var openFence: String? = nil
+        for line in priorLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let fence = openFence {
+                if trimmed.hasPrefix(fence),
+                   trimmed.dropFirst(fence.count).trimmingCharacters(in: .whitespaces).isEmpty
+                {
+                    openFence = nil
+                }
+            } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                let ch = trimmed.first!
+                let count = trimmed.prefix(while: { $0 == ch }).count
+                openFence = String(repeating: ch, count: max(count, 3))
+            }
+        }
+        return openFence != nil
+    }
+
+    private static func parseTableSeparator(_ line: String) -> [MarkdownColumnAlignment]? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard trimmed.contains("|"), trimmed.contains("-") else { return nil }
         let cells = splitTableRow(trimmed)
         guard !cells.isEmpty else { return nil }
-        var alignments: [HorizontalAlignment] = []
+        var alignments: [MarkdownColumnAlignment] = []
         for cell in cells {
             let c = cell.trimmingCharacters(in: .whitespaces)
             guard !c.isEmpty else { return nil }
@@ -404,26 +459,154 @@ enum MarkdownParser {
         return alignments
     }
 
+    /// Stabilizes dangling inline formatting markers (`**`, `` ` ``, `~~`) on the active
+    /// streaming tail line so partial markdown renders in its target style immediately
+    /// instead of flashing raw delimiters and reflowing when the closing marker arrives.
+    static func stabilizeStreamingInline(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        let lastLineStart = raw.lastIndex(of: "\n").map { raw.index(after: $0) } ?? raw.startIndex
+        let tail = raw[lastLineStart...]
+
+        // 1. Check unclosed inline code backtick on the trailing line
+        var backtickCount = 0
+        var prevBackslash = false
+        for ch in tail {
+            if ch == "\\" && !prevBackslash {
+                prevBackslash = true
+                continue
+            }
+            if ch == "`" && !prevBackslash {
+                backtickCount += 1
+            }
+            prevBackslash = false
+        }
+        if backtickCount % 2 == 1 {
+            // Only auto-close if there is content after the opening backtick
+            if !raw.hasSuffix("`") {
+                return raw + "`"
+            }
+            return raw
+        }
+
+        // 2. Check unclosed **bold** / ~~strike~~ on the trailing line (outside code spans).
+        // Insert synthetic closing delimiters BEFORE trailing whitespace to satisfy CommonMark
+        // right-flanking rules, and complete partial 1-char closers (`*` / `~`) with only 1 char.
+        var result = raw
+        let starOpener = unclosedDoubleDelimiterOffset(tail, char: "*")
+        let tildeOpener = unclosedDoubleDelimiterOffset(tail, char: "~")
+        // Close innermost (later-opened) delimiter first so nested `**a ~~b ` -> `**a ~~b~~** `
+        let orderedClosers: [Character] = switch (starOpener, tildeOpener) {
+        case let (s?, t?): s > t ? ["*", "~"] : ["~", "*"]
+        case (_?, nil): ["*"]
+        case (nil, _?): ["~"]
+        case (nil, nil): []
+        }
+        for delim in orderedClosers {
+            result = insertClosingDoubleDelimiter(result, char: delim)
+        }
+        return result
+    }
+
+    /// Returns the character offset of the unclosed double delimiter (`**` or `~~`) on the tail
+    /// line if there is at least one non-whitespace, non-delimiter character after it; else `nil`.
+    private static func unclosedDoubleDelimiterOffset(_ text: Substring, char: Character) -> Int? {
+        let chars = Array(text)
+        var i = 0
+        var inCode = false
+        var openCount = 0
+        var lastOpenEnd = -1
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" {
+                i += 2
+                continue
+            }
+            if ch == "`" {
+                inCode.toggle()
+                i += 1
+                continue
+            }
+            if !inCode && ch == char && i + 1 < chars.count && chars[i + 1] == char {
+                openCount += 1
+                lastOpenEnd = i + 2
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        guard openCount % 2 == 1, lastOpenEnd < chars.count else { return nil }
+        guard chars[lastOpenEnd...].contains(where: { !$0.isWhitespace && $0 != char }) else {
+            return nil
+        }
+        return lastOpenEnd
+    }
+
+    private static func insertClosingDoubleDelimiter(_ raw: String, char: Character) -> String {
+        // Split off any trailing horizontal whitespace on the active line so the closing
+        // delimiter stays right-flanking per CommonMark (`"**bold "` -> `"**bold** "`).
+        var splitIdx = raw.endIndex
+        while splitIdx > raw.startIndex {
+            let prev = raw.index(before: splitIdx)
+            let ch = raw[prev]
+            if ch == " " || ch == "\t" {
+                splitIdx = prev
+            } else {
+                break
+            }
+        }
+        let body = raw[..<splitIdx]
+        let trailingWS = raw[splitIdx...]
+        guard !body.isEmpty, body.last != "\\" else { return raw }
+
+        // If the model already emitted the first char of a 2-char closing delimiter
+        // (e.g. `"**bold*"` or `"~~strike~"`), append only 1 char instead of 2.
+        let closing = (body.last == char) ? String(char) : String(repeating: char, count: 2)
+        return String(body) + closing + String(trailingWS)
+    }
+
+    private struct InlineCacheKey: Hashable {
+        let raw: String
+        let sizeTenths: Int
+        let isSemibold: Bool
+    }
+
+    @MainActor
+    private static var inlineCache: [InlineCacheKey: AttributedString] = [:]
+
     /// Renders inline Markdown (**bold**, *italic*, `code`, ~~strike~~, [links](url)).
-    static func inlineAttributed(_ raw: String, size: CGFloat = 13) -> AttributedString {
+    @MainActor
+    static func inlineAttributed(
+        _ raw: String,
+        size: CGFloat = 13,
+        weight: Font.Weight = .regular,
+        streaming: Bool = false
+    ) -> AttributedString {
+        let effectiveRaw = streaming ? stabilizeStreamingInline(raw) : raw
+        let isSemibold = (weight == .semibold || weight == .bold)
+        let key = InlineCacheKey(raw: effectiveRaw, sizeTenths: Int((size * 10).rounded()), isSemibold: isSemibold)
+        if !streaming, let cached = inlineCache[key] {
+            return cached
+        }
+
         let opts = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: true,
             interpretedSyntax: .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
-        guard var attr = try? AttributedString(markdown: raw, options: opts) else {
-            var plain = AttributedString(raw)
-            plain.font = MalmTheme.sans(size)
+        guard var attr = try? AttributedString(markdown: effectiveRaw, options: opts) else {
+            var plain = AttributedString(effectiveRaw)
+            plain.font = MalmTheme.sans(size, weight)
             return plain
         }
         for run in attr.runs {
             if let intent = run.inlinePresentationIntent {
                 if intent.contains(.code) {
-                    attr[run.range].font = MalmTheme.mono(max(11.5, size - 1.5))
+                    attr[run.range].font = MalmTheme.mono(max(10.0, size - 1.5))
                     attr[run.range].foregroundColor = MalmTheme.codeText
                     attr[run.range].backgroundColor = MalmTheme.codeBg
                 } else {
-                    var font = MalmTheme.sans(size, intent.contains(.stronglyEmphasized) ? .semibold : .regular)
+                    let runWeight: Font.Weight = (intent.contains(.stronglyEmphasized) || isSemibold) ? .semibold : weight
+                    var font = MalmTheme.sans(size, runWeight)
                     if intent.contains(.emphasized) {
                         font = font.italic()
                     }
@@ -437,12 +620,18 @@ enum MarkdownParser {
                     }
                 }
             } else {
-                attr[run.range].font = MalmTheme.sans(size)
+                attr[run.range].font = MalmTheme.sans(size, weight)
             }
             if run.link != nil {
                 attr[run.range].foregroundColor = MalmTheme.accentText
                 attr[run.range].underlineStyle = .single
             }
+        }
+        if !streaming {
+            if inlineCache.count >= 300 {
+                inlineCache.removeAll(keepingCapacity: true)
+            }
+            inlineCache[key] = attr
         }
         return attr
     }
@@ -457,44 +646,65 @@ struct MarkdownMessageView: View {
     var muted = false
 
     private var blocks: [MarkdownBlock] {
-        MarkdownParser.parse(text)
+        MarkdownParser.parse(text, streaming: streaming)
     }
+
+    var body: some View {
+        let parsed = blocks
+        let lastIndex = parsed.count - 1
+        VStack(alignment: .leading, spacing: muted ? 7 : 9) {
+            ForEach(Array(parsed.enumerated()), id: \.offset) { idx, block in
+                MarkdownBlockRow(
+                    block: block,
+                    showCaret: streaming && idx == lastIndex,
+                    baseFontSize: baseFontSize,
+                    muted: muted
+                )
+                .equatable()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    }
+}
+
+private struct MarkdownBlockRow: View, Equatable {
+    let block: MarkdownBlock
+    let showCaret: Bool
+    let baseFontSize: CGFloat
+    let muted: Bool
 
     private var primaryInk: Color {
         muted ? MalmTheme.textThinking : MalmTheme.textBody
     }
 
-    private static var streamingCaret: AttributedString {
+    /// Caret explicitly sized below `baseFontSize` so its glyph box stays strictly inside
+    /// the surrounding sans line height — eliminating vertical line-wrap & end-of-stream jitter.
+    private func streamingCaret(for size: CGFloat) -> AttributedString {
         var a = AttributedString(" ▍")
+        a.font = MalmTheme.mono(max(9.5, size - 2.0))
         a.foregroundColor = MalmTheme.accent
         return a
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: muted ? 7 : 9) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
-                blockView(block, showCaret: streaming && idx == blocks.count - 1)
-            }
-        }
-        .textSelection(.enabled)
-    }
-
-    @ViewBuilder
-    private func blockView(_ block: MarkdownBlock, showCaret: Bool) -> some View {
         switch block {
         case .heading(let level, let text):
             let size: CGFloat = level == 1 ? (baseFontSize + 4) : (level == 2 ? (baseFontSize + 2) : (baseFontSize + 1))
-            Text(MarkdownParser.inlineAttributed(text, size: size))
-                .font(MalmTheme.sans(size, .semibold))
+            let attr = MarkdownParser.inlineAttributed(text, size: size, weight: .semibold, streaming: showCaret)
+            Text(showCaret ? attr + streamingCaret(for: size) : attr)
                 .foregroundStyle(muted ? MalmTheme.textBody : (level >= 3 ? MalmTheme.textBody : MalmTheme.text))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 2)
 
         case .paragraph(let text):
-            let attr = MarkdownParser.inlineAttributed(text, size: baseFontSize)
-            Text(showCaret ? attr + Self.streamingCaret : attr)
+            let attr = MarkdownParser.inlineAttributed(text, size: baseFontSize, streaming: showCaret)
+            Text(showCaret ? attr + streamingCaret(for: baseFontSize) : attr)
                 .foregroundStyle(primaryInk)
                 .lineSpacing(muted ? 3.5 : 5)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
         case .code(let language, let code):
             CodeBlockCard(language: language, code: code)
@@ -502,6 +712,8 @@ struct MarkdownMessageView: View {
         case .list(let ordered, let start, let items):
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                    let itemCaret = showCaret && i == items.count - 1
+                    let attr = MarkdownParser.inlineAttributed(item.text, size: baseFontSize, streaming: itemCaret)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if let checked = item.checked {
                             Image(systemName: checked ? "checkmark.square.fill" : "square")
@@ -510,28 +722,33 @@ struct MarkdownMessageView: View {
                         } else {
                             Text(ordered ? "\(start + i)." : "•")
                                 .font(MalmTheme.mono(max(10.5, baseFontSize - 2)))
+                                .monospacedDigit()
                                 .foregroundStyle(MalmTheme.textMuted)
                                 .frame(minWidth: ordered ? 18 : 8, alignment: .trailing)
                         }
-                        Text(MarkdownParser.inlineAttributed(item.text, size: baseFontSize))
+                        Text(itemCaret ? attr + streamingCaret(for: baseFontSize) : attr)
                             .foregroundStyle(primaryInk)
                             .lineSpacing(muted ? 3.5 : 4.5)
                             .opacity(item.checked == true ? 0.65 : 1)
                             .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
         case .quote(let alert, let text):
+            let attr = MarkdownParser.inlineAttributed(text, size: baseFontSize, streaming: showCaret)
             if let alert {
                 VStack(alignment: .leading, spacing: 5) {
                     Label(alert.title, systemImage: alert.symbol)
                         .font(MalmTheme.sans(12, .semibold))
                         .foregroundStyle(alert.tint)
-                    Text(MarkdownParser.inlineAttributed(text, size: baseFontSize))
+                    Text(showCaret ? attr + streamingCaret(for: baseFontSize) : attr)
                         .foregroundStyle(primaryInk)
                         .lineSpacing(4)
                         .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -539,10 +756,11 @@ struct MarkdownMessageView: View {
                 .background(RoundedRectangle(cornerRadius: MalmTheme.radiusRow).fill(alert.tint.opacity(0.08)))
                 .overlay(RoundedRectangle(cornerRadius: MalmTheme.radiusRow).strokeBorder(alert.tint.opacity(0.35), lineWidth: 1))
             } else {
-                Text(MarkdownParser.inlineAttributed(text, size: baseFontSize))
+                Text(showCaret ? attr + streamingCaret(for: baseFontSize) : attr)
                     .foregroundStyle(primaryInk)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -557,6 +775,7 @@ struct MarkdownMessageView: View {
             Rectangle()
                 .fill(MalmTheme.borderStrong)
                 .frame(height: 1)
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 3)
 
         case .toolCall(let call):
@@ -608,15 +827,18 @@ struct CodeBlockCard: View {
                 if language == "diff" || language == "patch" {
                     diffBody
                 } else {
-                    Text(SyntaxHighlighter.highlight(code, language: language))
+                    Text(SyntaxHighlighter.highlight(code.isEmpty ? " " : code, language: language))
                         .lineSpacing(3)
                         .fixedSize(horizontal: true, vertical: true)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(MalmTheme.ground)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .clipShape(RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: MalmTheme.radiusRow, style: .continuous)
@@ -649,19 +871,15 @@ struct CodeBlockCard: View {
 
 private struct MarkdownTableCard: View {
     let header: [String]
-    let alignments: [HorizontalAlignment]
+    let alignments: [MarkdownColumnAlignment]
     let rows: [[String]]
 
     private func colAlign(_ i: Int) -> HorizontalAlignment {
-        alignments.indices.contains(i) ? alignments[i] : .leading
+        alignments.indices.contains(i) ? alignments[i].horizontalAlignment : .leading
     }
 
     private func frameAlign(_ i: Int) -> Alignment {
-        switch colAlign(i) {
-        case .center: return .center
-        case .trailing: return .trailing
-        default: return .leading
-        }
+        alignments.indices.contains(i) ? alignments[i].frameAlignment : .leading
     }
 
     var body: some View {
@@ -669,12 +887,12 @@ private struct MarkdownTableCard: View {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(Array(header.enumerated()), id: \.offset) { i, h in
-                        Text(MarkdownParser.inlineAttributed(h, size: 12))
-                            .font(MalmTheme.sans(12, .semibold))
+                        Text(MarkdownParser.inlineAttributed(h, size: 12, weight: .semibold))
                             .foregroundStyle(MalmTheme.text2)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .frame(minWidth: 60, maxWidth: 260, alignment: frameAlign(i))
+                            .frame(minWidth: 72, maxWidth: 260, alignment: frameAlign(i))
                             .gridColumnAlignment(colAlign(i))
                     }
                 }
@@ -687,9 +905,10 @@ private struct MarkdownTableCard: View {
                             let val = row.indices.contains(i) ? row[i] : ""
                             Text(MarkdownParser.inlineAttributed(val, size: 12))
                                 .foregroundStyle(MalmTheme.text)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .frame(minWidth: 60, maxWidth: 260, alignment: frameAlign(i))
+                                .frame(minWidth: 72, maxWidth: 260, alignment: frameAlign(i))
                                 .gridColumnAlignment(colAlign(i))
                         }
                     }
@@ -698,6 +917,7 @@ private struct MarkdownTableCard: View {
             .clipShape(RoundedRectangle(cornerRadius: MalmTheme.radiusChip))
             .overlay(RoundedRectangle(cornerRadius: MalmTheme.radiusChip).strokeBorder(MalmTheme.borderStrong, lineWidth: 1))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

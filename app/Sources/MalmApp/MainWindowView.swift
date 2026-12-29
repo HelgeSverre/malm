@@ -31,10 +31,10 @@ struct MainWindowView: View {
                 }
                 .background(MalmTheme.background)
 
-                // Floating toast above footer
-                if let toast = store.toastMessage {
-                    VStack {
-                        Spacer()
+                // Floating toast above footer (animation scoped strictly to toast overlay)
+                VStack {
+                    Spacer()
+                    if let toast = store.toastMessage {
                         Text(toast)
                             .font(MalmTheme.sans(12))
                             .foregroundStyle(MalmTheme.textToast)
@@ -50,14 +50,14 @@ struct MainWindowView: View {
                             )
                             .shadow(color: .black.opacity(0.55), radius: 14, y: 6)
                             .padding(.bottom, MalmTheme.footerHeight + 12)
+                            .transition(.opacity)
                     }
-                    .frame(maxWidth: .infinity)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                    .zIndex(30)
                 }
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+                .animation(MalmTheme.animFast, value: store.toastMessage)
+                .zIndex(30)
             }
-            .animation(MalmTheme.animFast, value: store.toastMessage)
         }
         .background(WindowTrafficLightAligner(headerHeight: MalmTheme.headerHeight))
         .ignoresSafeArea(.container, edges: .top)
@@ -345,6 +345,14 @@ private struct EngineMenuPopup: View {
                 Text("\(store.gpuName) · Metal")
                     .font(MalmTheme.sans(11))
                     .foregroundStyle(MalmTheme.textFaint)
+
+                if store.engineMode.isUp {
+                    Text("\(store.drafterLabel) · \(MalmTheme.formatInt(store.contextLimit)) ctx · \(store.kvQuantLabel)")
+                        .font(MalmTheme.mono(10))
+                        .monospacedDigit()
+                        .foregroundStyle(MalmTheme.textMuted)
+                        .padding(.top, 2)
+                }
 
                 if let err = store.failedErrorMessage {
                     Text(err)

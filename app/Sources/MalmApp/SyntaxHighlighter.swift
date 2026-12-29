@@ -163,7 +163,21 @@ enum SyntaxHighlighter {
         }
     }
 
+    private struct CacheKey: Hashable {
+        let code: String
+        let language: String
+        let sizeTenths: Int
+    }
+
+    @MainActor
+    private static var highlightCache: [CacheKey: AttributedString] = [:]
+
+    @MainActor
     static func highlight(_ code: String, language: String, size: CGFloat = 12) -> AttributedString {
+        let key = CacheKey(code: code, language: language, sizeTenths: Int((size * 10).rounded()))
+        if let cached = highlightCache[key] {
+            return cached
+        }
         var out = AttributedString()
         for (text, token) in tokens(code, language: language) {
             var a = AttributedString(text)
@@ -172,6 +186,10 @@ enum SyntaxHighlighter {
             if token == .comment { a.font = MalmTheme.mono(size).italic() }
             out += a
         }
+        if highlightCache.count >= 128 {
+            highlightCache.removeAll(keepingCapacity: true)
+        }
+        highlightCache[key] = out
         return out
     }
 

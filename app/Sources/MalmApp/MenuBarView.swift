@@ -141,28 +141,34 @@ struct MenuBarView: View {
 
     private var runningBody: some View {
         let lastDecode: Double? = {
-            if let r = latestRequest, r.decodeTokS > 0 { return r.decodeTokS }
+            if let r = latestRequest {
+                return r.decodeTokS > 0 ? r.decodeTokS : nil
+            }
             if let s = store.stats, s.decodeTokS > 0 { return s.decodeTokS }
             return nil
         }()
         let lastTTFT: Double? = {
-            if let r = latestRequest, r.ttftSeconds > 0 { return r.ttftSeconds }
+            if let r = latestRequest {
+                return r.ttftSeconds > 0 ? r.ttftSeconds : nil
+            }
             if let s = store.stats, s.ttftMs > 0 { return s.ttftMs / 1000.0 }
             return nil
         }()
         let lastPrefill: Double? = {
-            if let r = latestRequest, r.prefillTokS > 0 { return r.prefillTokS }
+            if let r = latestRequest {
+                return r.prefillTokS > 0 ? r.prefillTokS : nil
+            }
             if let s = store.stats, s.prefillTokS > 0 { return s.prefillTokS }
             return nil
         }()
         let acceptStr: String = {
             if let r = latestRequest {
-                return r.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "Off"
+                return r.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "—"
             }
             if let s = store.stats, s.totalRequests > 0 {
                 return String(format: "%.0f%%", s.mtpAcceptRate * 100.0)
             }
-            return "–"
+            return "—"
         }()
 
         let speeds = store.recentDecodeSpeeds
@@ -184,7 +190,7 @@ struct MenuBarView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(lastDecode.map { String(format: "%.1f", $0) } ?? "–")
+                    Text(lastDecode.map { String(format: "%.1f", $0) } ?? "—")
                         .font(.system(size: 29, weight: .semibold))
                         .tracking(-1.2)
                         .monospacedDigit()
@@ -213,6 +219,7 @@ struct MenuBarView: View {
                 Text("Last 24 requests")
                 Spacer()
                 Text("0–\(Int(scaleMax)) tok/s")
+                    .monospacedDigit()
             }
             .font(MalmTheme.mono(10))
             .foregroundStyle(MalmTheme.textAxis)
@@ -220,13 +227,14 @@ struct MenuBarView: View {
             VStack(spacing: 9) {
                 PopoverPairRow(
                     label: "First token",
-                    value: lastTTFT.map { String(format: "%.2f s", $0) } ?? "–"
+                    value: lastTTFT.map { String(format: "%.2f s", $0) } ?? "—"
                 )
                 PopoverPairRow(
                     label: "Prefill",
-                    value: lastPrefill.map { String(format: "%.1f tok/s", $0) } ?? "–"
+                    value: lastPrefill.map { String(format: "%.1f tok/s", $0) } ?? "—"
                 )
                 PopoverPairRow(label: "Drafts accepted", value: acceptStr)
+                PopoverPairRow(label: "Drafter", value: store.drafterLabel)
                 PopoverPairRow(label: "Metal memory", value: memText)
             }
             .padding(.top, 14)

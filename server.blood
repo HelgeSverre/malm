@@ -71,6 +71,8 @@ pub struct EngineStats {
     pub total_requests: u64
     pub total_tokens: u64
     pub vision_ready: bool
+    pub drafter: str
+    pub kv_quant: str
     pub reasoning_effort_default: str
     pub recent_requests: Vec<RequestStat>
 }
@@ -107,6 +109,8 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             total_requests: 0,
             total_tokens: 0,
             vision_ready: false,
+            drafter: "none",
+            kv_quant: "none",
             reasoning_effort_default: "off",
             recent_requests: [],
         },
@@ -1856,6 +1860,8 @@ pub fn run_server_live(
     state.stats.engram_cache_mib = engram_cache_mib
     state.stats.max_ctx = max_ctx
     state.stats.vision_ready = qwen4_engine_has_vision(eng)
+    state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
+    state.stats.kv_quant = "Q8_0"
     let vis_label = if state.stats.vision_ready { "enabled" } else { "disabled" }
     std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
 

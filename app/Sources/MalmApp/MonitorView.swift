@@ -56,16 +56,16 @@ enum MonitorMetric: Int, CaseIterable, Identifiable {
 
     func value(for req: RequestRecord) -> Double? {
         switch self {
-        case .decode: req.decodeTokS
-        case .prefill: req.prefillTokS
-        case .firstToken: req.ttftSeconds
+        case .decode: req.decodeTokS > 0 ? req.decodeTokS : nil
+        case .prefill: req.prefillTokS > 0 ? req.prefillTokS : nil
+        case .firstToken: req.ttftSeconds > 0 ? req.ttftSeconds : nil
         case .draftsAccepted: req.acceptPercent
         case .cacheHits: req.cacheHitPercent
         }
     }
 
     func formatValue(_ val: Double?) -> String {
-        guard let val else { return "–" }
+        guard let val else { return "—" }
         return String(format: "%.\(decimals)f", val)
     }
 
@@ -195,7 +195,7 @@ struct MonitorView: View {
                     if metric == .cacheHits, let s = store.stats, store.engineMode.isUp, s.totalRequests > 0 {
                         return metric.formatValue(s.engramHitRate * 100.0)
                     }
-                    return "–"
+                    return "—"
                 }()
 
                 // Eliminate 4× repetitive "Last request": only show informative sub-labels
@@ -238,12 +238,17 @@ struct MonitorView: View {
         let startSlot = max(0, rangeLimit - displayCount)
 
         let entries: [MainDotBarChart.Entry] = visible.map { req in
-            let v = selectedMetric.value(for: req) ?? 0
-            let formattedVal = selectedMetric.formatValue(selectedMetric.value(for: req))
+            let v = selectedMetric.value(for: req)
+            let tooltip: String
+            if let v {
+                tooltip = "#\(req.id)  ·  \(selectedMetric.formatValue(v)) \(selectedMetric.unit)"
+            } else {
+                tooltip = "#\(req.id)  ·  —"
+            }
             return MainDotBarChart.Entry(
                 id: req.id,
                 value: v,
-                formattedTooltip: "#\(req.id)  ·  \(formattedVal) \(selectedMetric.unit)"
+                formattedTooltip: tooltip
             )
         }
 
@@ -270,6 +275,7 @@ struct MonitorView: View {
                         .frame(width: 15, height: 1)
                     Text(chartAverage.map { "avg \(selectedMetric.formatValue($0)) \(selectedMetric.unit)" } ?? "no data")
                         .font(MalmTheme.mono(10.5))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textMuted)
                 }
 
@@ -382,6 +388,7 @@ struct MonitorView: View {
                         .foregroundStyle(MalmTheme.text)
                     Text("\(store.requests.count)")
                         .font(MalmTheme.mono(10.5))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textFaint)
                 }
 
@@ -586,7 +593,9 @@ private struct RequestTableRow: View {
         let baseColor = isSelected ? MalmTheme.selectedRowText : MalmTheme.textTable
         let idColor = isSelected ? MalmTheme.accent : MalmTheme.textKicker
         let decodeColor = isSelected ? MalmTheme.selectedRowDecode : baseColor
-        let acceptStr = request.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "Off"
+        let prefillStr = request.prefillTokS > 0 ? String(format: "%.1f", request.prefillTokS) : "—"
+        let decodeStr = request.decodeTokS > 0 ? String(format: "%.1f", request.decodeTokS) : "—"
+        let acceptStr = request.acceptPercent.map { String(format: "%.0f%%", $0) } ?? "—"
 
         Button(action: action) {
             HStack(spacing: 0) {
@@ -610,16 +619,16 @@ private struct RequestTableRow: View {
                     .foregroundStyle(baseColor)
                     .frame(maxWidth: .infinity, alignment: .trailing)
 
-                Text(String(format: "%.1f", request.prefillTokS))
+                Text(prefillStr)
                     .foregroundStyle(baseColor)
                     .frame(maxWidth: .infinity, alignment: .trailing)
 
-                Text(String(format: "%.1f", request.decodeTokS))
-                    .foregroundStyle(decodeColor)
+                Text(decodeStr)
+                    .foregroundStyle(request.decodeTokS > 0 ? decodeColor : MalmTheme.textFaint)
                     .frame(maxWidth: .infinity, alignment: .trailing)
 
                 Text(acceptStr)
-                    .foregroundStyle(baseColor)
+                    .foregroundStyle(request.acceptPercent != nil ? baseColor : MalmTheme.textFaint)
                     .frame(width: isNarrow ? 58 : 72, alignment: .trailing)
             }
             .font(MalmTheme.mono(11))
@@ -717,8 +726,9 @@ private struct MonitorRightColumn: View {
                             .foregroundStyle(MalmTheme.textPairLabel)
                     }
                     Spacer()
-                    Text(req.map { String(format: "%.2f s", $0.ttftSeconds) } ?? "–")
+                    Text(req.map { String(format: "%.2f s", $0.ttftSeconds) } ?? "—")
                         .font(MalmTheme.mono(11))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textPairValue)
                 }
 
@@ -732,8 +742,9 @@ private struct MonitorRightColumn: View {
                             .foregroundStyle(MalmTheme.textPairLabel)
                     }
                     Spacer()
-                    Text(req.map { String(format: "%.2f s", $0.writeSeconds) } ?? "–")
+                    Text(req.map { $0.decodeTokS > 0 ? String(format: "%.2f s", $0.writeSeconds) : "—" } ?? "—")
                         .font(MalmTheme.mono(11))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textPairValue)
                 }
             }
@@ -799,13 +810,18 @@ private struct MonitorRightColumn: View {
 
             Text(memNote)
                 .font(MalmTheme.sans(10.5))
+                .monospacedDigit()
                 .foregroundStyle(MalmTheme.textFaint)
         }
         .padding(.vertical, 16)
     }
 
     private var engineBlock: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let isUp = store.engineMode.isUp
+        let visionText: String = isUp ? (store.isVisionReady ? "Ready" : "Unavailable") : "—"
+        let visionColor: Color = isUp ? (store.isVisionReady ? MalmTheme.ready : MalmTheme.textFaint) : MalmTheme.textFaint
+
+        return VStack(alignment: .leading, spacing: 9) {
             Text("ENGINE")
                 .font(MalmTheme.sans(10, .semibold))
                 .tracking(1)
@@ -815,14 +831,12 @@ private struct MonitorRightColumn: View {
             RightPairRow(label: "Model", value: store.modelName)
             RightPairRow(label: "Backend", value: store.stats?.backend ?? "qwen4-metal3")
             RightPairRow(label: "GPU", value: store.gpuName)
+            RightPairRow(label: "Drafter", value: store.drafterLabel)
+            RightPairRow(label: "KV cache", value: store.kvQuantLabel)
             if let cacheMib = store.engramCacheMib {
                 RightPairRow(label: "Engram cache", value: "\(cacheMib) MiB")
             }
-            RightPairRow(
-                label: "Vision",
-                value: store.stats?.visionReady == true ? "Ready" : "Unavailable",
-                valueColor: store.stats?.visionReady == true ? MalmTheme.ready : MalmTheme.textFaint
-            )
+            RightPairRow(label: "Vision", value: visionText, valueColor: visionColor)
             RightPairRow(label: "Version", value: store.engineVersion)
         }
         .padding(.vertical, 16)

@@ -13,6 +13,10 @@ struct ChatView: View {
     @State private var isDragOver: Bool = false
     @State private var isComposerFocused: Bool = false
     @State private var composerHeight: CGFloat = 46
+    @State private var isPinnedToBottom: Bool = true
+    @State private var showJumpPill: Bool = false
+    @State private var isUserScrolling: Bool = false
+    @State private var suppressAutoUnpinUntil: ContinuousClock.Instant? = nil
 
     private var draftTotalEstimate: Int {
         store.conversationBaseTokens + store.estimateDraftTokens(draft: draft, files: attachedFiles)
@@ -104,6 +108,8 @@ struct ChatView: View {
 
             NewChatButton {
                 showHistoryMenu = false
+                isPinnedToBottom = true
+                showJumpPill = false
                 store.startNewChat()
                 draft = ""
                 attachedFiles = []
@@ -117,7 +123,15 @@ struct ChatView: View {
         }
     }
 
-    // MARK: - Scrollable Message Log
+    // MARK: - Scrollable Message Log (macOS 15 native sticky auto-scroll)
+
+    private func scrollToBottomUnanimated(_ proxy: ScrollViewProxy) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo("chat-bottom", anchor: .bottom)
+        }
+    }
 
     private func messageLog(sidePad: CGFloat) -> some View {
         ScrollViewReader { proxy in
@@ -130,15 +144,17 @@ struct ChatView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         ForEach(store.turns) { turn in
+                            let isLive = store.isGenerating && store.activeTurnID == turn.id
                             ChatTurnView(
                                 turn: turn,
-                                isLive: store.isGenerating && store.activeTurnID == turn.id,
-                                streamingPhase: store.streamingPhase,
-                                liveElapsedSeconds: store.liveElapsedSeconds,
+                                isLive: isLive,
+                                streamingPhase: isLive ? store.streamingPhase : nil,
+                                liveElapsedSeconds: (isLive && turn.totalOutputTokens == 0) ? store.liveElapsedSeconds : 0,
                                 onCopy: {
                                     store.copyText(turn.content, toast: "Reply copied")
                                 }
                             )
+                            .equatable()
                             .id(turn.id)
                         }
                     }
@@ -150,14 +166,80 @@ struct ChatView: View {
                 .padding(.bottom, 8)
                 .frame(maxWidth: .infinity)
             }
-            .onChange(of: store.turns.last?.content) { _, _ in
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            .onScrollPhaseChange { _, newPhase in
+                isUserScrolling = (newPhase == .interacting || newPhase == .tracking)
             }
-            .onChange(of: store.turns.last?.reasoning) { _, _ in
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            .onScrollGeometryChange(for: ChatScrollMetrics.self) { geo in
+                ChatScrollMetrics(
+                    offsetY: geo.contentOffset.y,
+                    contentHeight: geo.contentSize.height,
+                    containerHeight: geo.containerSize.height,
+                    topInset: geo.contentInsets.top,
+                    bottomInset: geo.contentInsets.bottom
+                )
+            } action: { old, new in
+                let suppressed = suppressAutoUnpinUntil.map { ContinuousClock.now < $0 } ?? false
+                if suppressed {
+                    if new.distanceFromBottom <= 12 {
+                        suppressAutoUnpinUntil = nil
+                    }
+                    if showJumpPill {
+                        showJumpPill = false
+                    }
+                    return
+                }
+
+                let contentGrew = new.contentHeight > old.contentHeight + 0.5
+                let contentShrank = new.contentHeight < old.contentHeight - 0.5
+                let containerResized = abs(new.containerHeight - old.containerHeight) > 0.5
+                let movedUp = new.offsetY < old.offsetY - 0.5
+
+                if isPinnedToBottom {
+                    // Immediately disengage sticky auto-scroll as soon as the user scrolls upward
+                    let userScrolledUp = movedUp && !contentShrank && !containerResized && new.distanceFromBottom > 12
+                    let driftedFarWithoutGrowth = !contentGrew && !contentShrank && !containerResized && new.distanceFromBottom > 28
+                    if userScrolledUp || driftedFarWithoutGrowth {
+                        isPinnedToBottom = false
+                    } else if contentGrew && !isUserScrolling && new.distanceFromBottom > 1 {
+                        // Content grew while pinned to bottom: snap cleanly without animated rubber-band fighting
+                        scrollToBottomUnanimated(proxy)
+                    }
+                } else if new.distanceFromBottom <= 12 {
+                    // Re-engage sticky auto-scroll when the user returns to the bottom edge
+                    isPinnedToBottom = true
+                }
+
+                // Only mutate @State when pill visibility actually changes to avoid per-frame body invalidations
+                let nextShow = !isPinnedToBottom && new.isScrollable && new.distanceFromBottom > 24
+                if showJumpPill != nextShow {
+                    showJumpPill = nextShow
+                }
             }
-            .onChange(of: store.turns.count) { _, _ in
-                proxy.scrollTo("chat-bottom", anchor: .bottom)
+            .onChange(of: store.turns.count) { oldCount, newCount in
+                if newCount > oldCount && isPinnedToBottom {
+                    scrollToBottomUnanimated(proxy)
+                }
+            }
+            .onChange(of: store.activeChatID) { _, _ in
+                isPinnedToBottom = true
+                showJumpPill = false
+                suppressAutoUnpinUntil = ContinuousClock.now + .milliseconds(180)
+                scrollToBottomUnanimated(proxy)
+            }
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 0) {
+                    if showJumpPill {
+                        ScrollToBottomPill(isStreaming: store.isGenerating) {
+                            isPinnedToBottom = true
+                            showJumpPill = false
+                            suppressAutoUnpinUntil = ContinuousClock.now + .milliseconds(160)
+                            scrollToBottomUnanimated(proxy)
+                        }
+                        .padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                }
+                .animation(MalmTheme.animFast, value: showJumpPill)
             }
         }
     }
@@ -245,9 +327,8 @@ struct ChatView: View {
         .overlay(
             RoundedRectangle(cornerRadius: MalmTheme.radiusComposer, style: .continuous)
                 .strokeBorder(borderColor, lineWidth: 1)
+                .animation(MalmTheme.animFast, value: borderColor)
         )
-        .animation(MalmTheme.animFast, value: isComposerFocused)
-        .animation(MalmTheme.animFast, value: isDragOver)
         .onDrop(of: [.fileURL, .image], isTargeted: $isDragOver) { providers in
             handleDrop(providers: providers)
         }
@@ -307,6 +388,9 @@ struct ChatView: View {
         attachedFiles = []
         attachmentWarning = ""
         composerHeight = 46
+        isPinnedToBottom = true
+        showJumpPill = false
+        suppressAutoUnpinUntil = ContinuousClock.now + .milliseconds(180)
         store.send(prompt: q, files: files)
     }
 
@@ -353,7 +437,7 @@ struct ChatView: View {
     }
 
     private func ingestImageData(_ data: Data, filename: String, ext: String) {
-        let visionReady = store.stats?.visionReady == true
+        let visionReady = store.isVisionReady
         switch TextFileLoader.loadImageData(data, filename: filename, fileExtension: ext, visionReady: visionReady) {
         case .accepted(let file):
             attachedFiles.append(file)
@@ -365,7 +449,7 @@ struct ChatView: View {
 
     private func ingestFileURLs(_ urls: [URL]) {
         var warnings: [String] = []
-        let visionReady = store.stats?.visionReady == true
+        let visionReady = store.isVisionReady
         for url in urls {
             switch TextFileLoader.load(url: url, visionReady: visionReady) {
             case .accepted(let file):
@@ -378,14 +462,83 @@ struct ChatView: View {
     }
 }
 
+// MARK: - Sticky Auto-Scroll Geometry & Floating Pill
+
+private struct ChatScrollMetrics: Equatable {
+    let offsetY: CGFloat
+    let contentHeight: CGFloat
+    let containerHeight: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+
+    var maxOffsetY: CGFloat {
+        max(-topInset, contentHeight + bottomInset - containerHeight)
+    }
+
+    var distanceFromBottom: CGFloat {
+        max(0, maxOffsetY - offsetY)
+    }
+
+    var isScrollable: Bool {
+        contentHeight + topInset + bottomInset > containerHeight + 1
+    }
+}
+
+private struct ScrollToBottomPill: View {
+    let isStreaming: Bool
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if isStreaming {
+                    StatusDot(kind: .busy, size: 5)
+                }
+                Text(isStreaming ? "Jump to latest" : "Scroll to bottom")
+                    .font(MalmTheme.sans(11, .medium))
+                MalmIcon(kind: .down, size: 10)
+            }
+            .foregroundStyle(hovering ? Color.white : (isStreaming ? MalmTheme.tooltipText : MalmTheme.textControl))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(hovering ? MalmTheme.toastBg : MalmTheme.menu.opacity(0.95))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isStreaming ? MalmTheme.tooltipBorder : MalmTheme.composerBorder,
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { hovering = $0 }
+        .help("Scroll to bottom and re-enable auto-scroll")
+    }
+}
+
 // MARK: - Chat Turn Row
 
-private struct ChatTurnView: View {
+private struct ChatTurnView: View, Equatable {
     let turn: ChatTurn
     let isLive: Bool
     let streamingPhase: StreamingPhase?
     let liveElapsedSeconds: Double
     let onCopy: () -> Void
+
+    nonisolated static func == (lhs: ChatTurnView, rhs: ChatTurnView) -> Bool {
+        lhs.turn == rhs.turn
+            && lhs.isLive == rhs.isLive
+            && lhs.streamingPhase == rhs.streamingPhase
+            && lhs.liveElapsedSeconds == rhs.liveElapsedSeconds
+    }
 
     // Thinking messages are shown by default and parsed as full Markdown
     @State private var thoughtExpanded = true
@@ -527,6 +680,7 @@ private struct ChatTurnView: View {
                             .padding(.vertical, 10)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(MalmTheme.thinkingCardBg)
@@ -543,7 +697,7 @@ private struct ChatTurnView: View {
                     MarkdownMessageView(text: turn.content, streaming: isLive && streamingPhase == .writingReply)
                 }
 
-                // Footer stats line (10.5 pt mono)
+                // Footer stats line (10.5 pt mono, fixed minimum height prevents end-of-stream pop when Copy appears)
                 HStack(spacing: 12) {
                     if isLive {
                         if hasAnyTokens {
@@ -551,7 +705,7 @@ private struct ChatTurnView: View {
                                 Text(String(format: "%.1f tok/s", tps))
                                     .foregroundStyle(MalmTheme.accentSoft)
                             }
-                            Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) tokens so far")
+                            Text("\(MalmTheme.formatInt(turn.totalOutputTokens)) \(turn.totalOutputTokens == 1 ? "token" : "tokens") so far")
                                 .foregroundStyle(MalmTheme.textFaint)
                         } else {
                             Text(String(format: "Reading %@ tokens · %.1f s", MalmTheme.formatInt(turn.promptTokens), liveElapsedSeconds))
@@ -593,8 +747,10 @@ private struct ChatTurnView: View {
                 }
                 .font(MalmTheme.mono(10.5))
                 .monospacedDigit()
+                .frame(minHeight: 18, alignment: .leading)
                 .padding(.top, 10)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 22)
         }
     }
@@ -663,7 +819,7 @@ private struct ChatRightColumn: View {
             if let tps = t?.decodeTokS, tps > 0, (!isLive || hasTokens) {
                 return String(format: "%.1f", tps)
             }
-            return "–"
+            return "—"
         }()
 
         let firstTokStr: String = {
@@ -673,33 +829,32 @@ private struct ChatRightColumn: View {
             if let ttft = t?.ttftSeconds {
                 return String(format: "%.2f s", ttft)
             }
-            return "–"
+            return "—"
         }()
 
         let thinkTokStr: String = {
-            guard let t, (!isLive || hasTokens) else { return "–" }
-            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "–" }
+            guard let t, (!isLive || hasTokens) else { return "—" }
+            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "—" }
             return MalmTheme.formatInt(t.thinkingTokens)
         }()
 
         let replyTokStr: String = {
-            guard let t, (!isLive || hasTokens) else { return "–" }
-            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "–" }
+            guard let t, (!isLive || hasTokens) else { return "—" }
+            if t.totalOutputTokens == 0 && t.decodeTokS == nil { return "—" }
             return MalmTheme.formatInt(t.replyTokens)
         }()
 
         let draftsStr: String = {
-            guard let t else { return "–" }
+            guard let t else { return "—" }
             if isLive {
-                if !hasTokens { return "–" }
-                return t.draftingOff ? "Off" : "Pending"
+                if !hasTokens { return "—" }
+                return "Pending"
             }
-            if t.wasStopped || t.errorMessage != nil { return "–" }
-            if t.draftingOff { return "Off" }
+            if t.wasStopped || t.errorMessage != nil { return "—" }
             if let rate = t.mtpAcceptRate {
                 return String(format: "%.0f%%", rate * 100.0)
             }
-            return "–"
+            return "—"
         }()
 
         let sparkValues = store.recentDecodeSpeeds
@@ -758,6 +913,7 @@ private struct ChatRightColumn: View {
                 Spacer()
                 Text(String(format: "%.1f%%", pct))
                     .font(MalmTheme.mono(10))
+                    .monospacedDigit()
                     .foregroundStyle(MalmTheme.textKicker)
             }
             .padding(.bottom, 12)
@@ -772,6 +928,7 @@ private struct ChatRightColumn: View {
 
             Text("\(MalmTheme.formatInt(remaining)) remaining")
                 .font(MalmTheme.sans(10.5))
+                .monospacedDigit()
                 .foregroundStyle(MalmTheme.textFaint)
         }
         .padding(.vertical, 16)
@@ -802,6 +959,7 @@ private struct ChatRightColumn: View {
                             .init(value: 1024, label: "1,024 tokens"),
                             .init(value: 2048, label: "2,048 tokens"),
                             .init(value: 4096, label: "4,096 tokens"),
+                            .init(value: 8192, label: "8,192 tokens"),
                         ],
                         width: dropWidth
                     )
@@ -839,6 +997,8 @@ private struct ChatRightColumn: View {
                         width: dropWidth
                     )
                 }
+                .opacity(store.temperature == 0.0 ? 0.55 : 1.0)
+                .help(store.temperature == 0.0 ? "Greedy decoding (Temperature 0.0) ignores Top P" : "Nucleus sampling cutoff")
             }
 
             if showRaise {
@@ -1040,10 +1200,12 @@ private struct AttachmentChip: View {
                 if file.isImage, let w = file.imageWidth, let h = file.imageHeight {
                     Text("\(w)×\(h) · ~\(MalmTheme.formatInt(file.estimatedTokens)) tok")
                         .font(MalmTheme.mono(10))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textMuted)
                 } else {
                     Text("~\(MalmTheme.formatInt(file.estimatedTokens)) tokens")
                         .font(MalmTheme.mono(10))
+                        .monospacedDigit()
                         .foregroundStyle(MalmTheme.textMuted)
                 }
             }

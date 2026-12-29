@@ -34,6 +34,8 @@ test "openai endpoints return expected json and update stats" {
     assert r_stats.contains("\"gpu_name\":\"Apple M2 Max\"")
     assert r_stats.contains("\"total_requests\":1")
     assert r_stats.contains("\"vision_ready\":false")
+    assert r_stats.contains("\"drafter\":\"none\"")
+    assert r_stats.contains("\"kv_quant\":\"none\"")
     assert r_stats.contains("\"reasoning_effort_default\":\"off\"")
     assert r_stats.contains("\"allocated_mib\":0")
     assert r_stats.contains("\"engram_cache_mib\":0")

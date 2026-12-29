@@ -6,7 +6,7 @@ import SwiftUI
 struct MainDotBarChart: View {
     struct Entry: Identifiable {
         let id: UInt64
-        let value: Double
+        let value: Double?
         let formattedTooltip: String
     }
 
@@ -88,8 +88,9 @@ struct MainDotBarChart: View {
 
                         for i in 0..<displayCount {
                             let entry = entries[i]
+                            guard let rawVal = entry.value, rawVal > 0 else { continue }
                             let slot = startSlot + i
-                            let clamped = min(max(entry.value / maxValue, 0), 1)
+                            let clamped = min(max(rawVal / maxValue, 0), 1)
                             let barH = CGFloat(clamped) * viewBoxH
                             guard barH > 0.5 else { continue }
                             let bx = CGFloat(slot) * slotW + alignedOff

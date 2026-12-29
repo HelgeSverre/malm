@@ -11,9 +11,7 @@ struct SettingsView: View {
             SettingsGroup(title: "Local Server") {
                 SettingsRowView(
                     title: "Engine",
-                    help: store.isConnected
-                        ? (store.isManagingDaemon ? "Managed by malm." : "Connected to an external engine process.")
-                        : "Not running on 127.0.0.1:7420."
+                    help: engineHelpText
                 ) {
                     HStack(spacing: 10) {
                         StatusDot(kind: store.footerDotKind, size: 6)
@@ -25,6 +23,7 @@ struct SettingsView: View {
                             store.toggleEngine()
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .font(MalmTheme.sans(11, .medium))
                         .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.accentInk)
                         .padding(.horizontal, 10)
@@ -63,6 +62,7 @@ struct SettingsView: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                         .font(MalmTheme.sans(11, .medium))
                         .foregroundStyle(copiedEndpoint ? MalmTheme.ready : MalmTheme.textControl)
                         .padding(.horizontal, 9)
@@ -82,6 +82,7 @@ struct SettingsView: View {
                         store.clearAllSavedChats()
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .font(MalmTheme.sans(11, .medium))
                     .foregroundStyle(store.savedChats.isEmpty ? MalmTheme.textFaint : MalmTheme.failedText)
                     .padding(.horizontal, 10)
@@ -99,6 +100,14 @@ struct SettingsView: View {
         .background(MalmTheme.background)
         .frame(width: 480, height: 300)
         .preferredColorScheme(.dark)
+    }
+
+    private var engineHelpText: String {
+        guard store.isConnected else {
+            return "Not running on 127.0.0.1:7420."
+        }
+        let origin = store.isManagingDaemon ? "Managed" : "External"
+        return "\(origin) · \(store.drafterLabel) · \(MalmTheme.formatInt(store.contextLimit)) ctx · \(store.kvQuantLabel) KV"
     }
 
     private var engineButtonTitle: String {

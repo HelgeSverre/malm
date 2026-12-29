@@ -357,6 +357,8 @@ struct EngineStats: Codable, Sendable {
     var totalRequests: UInt64
     var totalTokens: UInt64
     var visionReady: Bool
+    var drafter: String?
+    var kvQuant: String?
     var reasoningEffortDefault: String
     var recentRequests: [EngineRequestStat]?
 
@@ -376,6 +378,8 @@ struct EngineStats: Codable, Sendable {
         case totalRequests = "total_requests"
         case totalTokens = "total_tokens"
         case visionReady = "vision_ready"
+        case drafter
+        case kvQuant = "kv_quant"
         case reasoningEffortDefault = "reasoning_effort_default"
         case recentRequests = "recent_requests"
     }
@@ -401,6 +405,8 @@ struct EngineStats: Codable, Sendable {
         totalRequests = try c.decode(UInt64.self, forKey: .totalRequests)
         totalTokens = try c.decode(UInt64.self, forKey: .totalTokens)
         visionReady = try c.decodeIfPresent(Bool.self, forKey: .visionReady) ?? false
+        drafter = try c.decodeIfPresent(String.self, forKey: .drafter)
+        kvQuant = try c.decodeIfPresent(String.self, forKey: .kvQuant)
         reasoningEffortDefault = try c.decodeIfPresent(String.self, forKey: .reasoningEffortDefault) ?? "off"
         recentRequests = try c.decodeIfPresent([EngineRequestStat].self, forKey: .recentRequests)
     }
@@ -530,8 +536,24 @@ private struct StreamChunk: Decodable {
             }
         }
         let delta: Delta
+        let finishReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case delta
+            case finishReason = "finish_reason"
+        }
+    }
+    struct Usage: Decodable {
+        let promptTokens: Int?
+        let completionTokens: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case promptTokens = "prompt_tokens"
+            case completionTokens = "completion_tokens"
+        }
     }
     let choices: [Choice]
+    let usage: Usage?
 }
 
 private struct InlineThinkParser {
@@ -703,8 +725,31 @@ final class MalmStore {
     }
 
     var engramCacheMib: UInt64? {
-        guard let cache = stats?.engramCacheMib, cache > 0 else { return nil }
+        guard engineMode.isUp, let cache = stats?.engramCacheMib, cache > 0 else { return nil }
         return cache
+    }
+
+    var isVisionReady: Bool {
+        engineMode.isUp && stats?.visionReady == true
+    }
+
+    var drafterLabel: String {
+        guard engineMode.isUp else { return "—" }
+        switch stats?.drafter {
+        case "dflash2+hybrid": return "DFlash2 + Hybrid"
+        case "mtp": return "blk.40 MTP"
+        case "none": return "Off"
+        case let other? where !other.isEmpty: return other
+        default: return "—"
+        }
+    }
+
+    var kvQuantLabel: String {
+        guard engineMode.isUp else { return "—" }
+        switch stats?.kvQuant {
+        case let q? where !q.isEmpty && q != "none": return q
+        default: return "—"
+        }
     }
 
     var loadingElapsedSeconds: Double {
@@ -824,11 +869,12 @@ final class MalmStore {
         return nil
     }
 
-    /// Last 24 decode speeds for sparklines (Chat right column & Menu bar popover).
+    /// Last 24 non-zero decode speeds for sparklines (Chat right column & Menu bar popover).
+    /// Excludes 1-token prefill-only requests (`decode_tok_s == 0.0`).
     var recentDecodeSpeeds: [Double] {
-        let fromReqs = requests.suffix(24).map(\.decodeTokS)
+        let fromReqs = requests.filter { $0.decodeTokS > 0 }.suffix(24).map(\.decodeTokS)
         if !fromReqs.isEmpty { return fromReqs }
-        let fromTurns = turns.compactMap(\.decodeTokS).suffix(24)
+        let fromTurns = turns.compactMap(\.decodeTokS).filter { $0 > 0 }.suffix(24)
         return Array(fromTurns)
     }
 
@@ -849,7 +895,7 @@ final class MalmStore {
     init() {
         let ud = UserDefaults.standard
         let savedLimit = ud.integer(forKey: "malm.replyLimit")
-        self.replyLimit = [256, 512, 1024, 2048, 4096].contains(savedLimit) ? savedLimit : 512
+        self.replyLimit = [256, 512, 1024, 2048, 4096, 8192].contains(savedLimit) ? savedLimit : 2048
 
         if ud.object(forKey: "malm.temperature") != nil {
             self.temperature = ud.double(forKey: "malm.temperature")
@@ -938,10 +984,16 @@ final class MalmStore {
         tickTask?.cancel()
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !Task.isCancelled else { break }
-                if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.engineStartedAt != nil {
-                    self.nowTick = Date()
+                guard let self else { break }
+                let visible = self.isMainWindowVisible || self.isPopoverVisible
+                let needsFastTick = visible && (self.engineMode == .loading || self.engineMode == .answering || self.isGenerating)
+                let sleepDuration: Duration = needsFastTick ? .milliseconds(250) : .seconds(1)
+                try? await Task.sleep(for: sleepDuration)
+                guard !Task.isCancelled else { break }
+                if self.isMainWindowVisible || self.isPopoverVisible {
+                    if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.engineStartedAt != nil {
+                        self.nowTick = Date()
+                    }
                 }
             }
         }
@@ -1333,6 +1385,7 @@ final class MalmStore {
         let reqTemp = temperature
         let reqTopP = topP
         let reqEffort = reasoningEffort
+        let preRequestID = requests.last?.id ?? 0
 
         let turnID = UUID()
         let newTurn = ChatTurn(
@@ -1418,10 +1471,63 @@ final class MalmStore {
             var thinkingCount = 0
             var replyCount = 0
             var inlineParser = InlineThinkParser()
+            var streamFinishReason: String?
+            var streamUsagePromptTokens: Int?
+            var streamUsageCompletionTokens: Int?
+
+            // Coalesce rapid SSE token bursts (~30 Hz / 33 ms) so SwiftUI doesn't run
+            // 200 full body passes/sec at 195+ tok/s while keeping perceived latency instant.
+            var pendingReasoning = ""
+            var pendingContent = ""
+            var pendingPhase: StreamingPhase? = streamingPhase
+            var pendingTTFT: Double?
+            var pendingThinkSec: Double?
+            var pendingDecodeTokS: Double?
+            var lastFlush = ContinuousClock.now
+            let flushInterval: Duration = .milliseconds(33)
 
             func secs(since origin: ContinuousClock.Instant) -> Double {
                 let d = origin.duration(to: .now)
                 return max(Double(d.components.seconds) + Double(d.components.attoseconds) * 1e-18, 0.0)
+            }
+
+            @MainActor
+            func flushPending(force: Bool = false) {
+                let hasDelta = !pendingReasoning.isEmpty || !pendingContent.isEmpty
+                    || pendingPhase != streamingPhase
+                    || pendingTTFT != nil
+                guard hasDelta || force else { return }
+                if !force && lastFlush.duration(to: .now) < flushInterval && pendingPhase == streamingPhase && pendingTTFT == nil {
+                    return
+                }
+                if let idx = turns.firstIndex(where: { $0.id == turnID }) {
+                    var updated = turns[idx]
+                    if !pendingReasoning.isEmpty {
+                        updated.reasoning += pendingReasoning
+                        pendingReasoning = ""
+                    }
+                    if !pendingContent.isEmpty {
+                        updated.content += pendingContent
+                        pendingContent = ""
+                    }
+                    updated.thinkingTokens = thinkingCount
+                    updated.replyTokens = replyCount
+                    if let ttft = pendingTTFT {
+                        updated.ttftSeconds = ttft
+                        pendingTTFT = nil
+                    }
+                    if let ts = pendingThinkSec {
+                        updated.thinkingSeconds = ts
+                    }
+                    if let tps = pendingDecodeTokS {
+                        updated.decodeTokS = tps
+                    }
+                    turns[idx] = updated
+                }
+                if streamingPhase != pendingPhase {
+                    streamingPhase = pendingPhase
+                }
+                lastFlush = ContinuousClock.now
             }
 
             // Live timer while reading prompt / streaming
@@ -1460,94 +1566,114 @@ final class MalmStore {
                     let jsonStr = String(line.dropFirst(6))
                     if jsonStr == "[DONE]" { break }
                     guard let data = jsonStr.data(using: .utf8),
-                          let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data),
-                          let delta = chunk.choices.first?.delta
+                          let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data)
                     else { continue }
+
+                    if let usage = chunk.usage {
+                        if let pt = usage.promptTokens, pt > 0 { streamUsagePromptTokens = pt }
+                        if let ct = usage.completionTokens, ct > 0 { streamUsageCompletionTokens = ct }
+                    }
+                    guard let choice = chunk.choices.first else { continue }
+                    if let fr = choice.finishReason, !fr.isEmpty {
+                        streamFinishReason = fr
+                    }
+                    let delta = choice.delta
+                    var immediateFlush = false
 
                     if let rPiece = delta.reasoningContent, !rPiece.isEmpty {
                         if firstTokenInstant == nil {
                             firstTokenInstant = ContinuousClock.now
-                            if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                                turns[idx].ttftSeconds = secs(since: start)
-                            }
+                            pendingTTFT = secs(since: start)
+                            immediateFlush = true
                         }
                         if thinkingStartInstant == nil {
                             thinkingStartInstant = ContinuousClock.now
                         }
                         thinkingCount += 1
-                        streamingPhase = .thinking
-                        if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                            turns[idx].reasoning += rPiece
-                            turns[idx].thinkingTokens = thinkingCount
-                            if let ts = thinkingStartInstant {
-                                turns[idx].thinkingSeconds = secs(since: ts)
-                            }
-                            if let ft = firstTokenInstant {
-                                let decSec = max(secs(since: ft), 0.05)
-                                turns[idx].decodeTokS = Double(thinkingCount + replyCount) / decSec
-                            }
+                        if pendingPhase != .thinking {
+                            pendingPhase = .thinking
+                            immediateFlush = true
+                        }
+                        pendingReasoning += rPiece
+                        if let ts = thinkingStartInstant {
+                            pendingThinkSec = secs(since: ts)
+                        }
+                        if let ft = firstTokenInstant {
+                            let decSec = max(secs(since: ft), 0.05)
+                            pendingDecodeTokS = Double(thinkingCount + replyCount) / decSec
                         }
                     }
 
                     if let cPiece = delta.content, !cPiece.isEmpty {
                         if firstTokenInstant == nil {
                             firstTokenInstant = ContinuousClock.now
-                            if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                                turns[idx].ttftSeconds = secs(since: start)
-                            }
+                            pendingTTFT = secs(since: start)
+                            immediateFlush = true
                         }
                         let parsed = inlineParser.consume(cPiece)
-                        if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                            if !parsed.reasoning.isEmpty {
-                                if thinkingStartInstant == nil {
-                                    thinkingStartInstant = ContinuousClock.now
-                                }
-                                thinkingCount += 1
-                                streamingPhase = .thinking
-                                turns[idx].reasoning += parsed.reasoning
-                                turns[idx].thinkingTokens = thinkingCount
-                                if let ts = thinkingStartInstant {
-                                    turns[idx].thinkingSeconds = secs(since: ts)
-                                }
+                        if !parsed.reasoning.isEmpty {
+                            if thinkingStartInstant == nil {
+                                thinkingStartInstant = ContinuousClock.now
                             }
-                            if !parsed.content.isEmpty {
-                                if streamingPhase == .thinking, let ts = thinkingStartInstant {
-                                    turns[idx].thinkingSeconds = secs(since: ts)
-                                }
-                                replyCount += 1
-                                streamingPhase = .writingReply
-                                turns[idx].content += parsed.content
-                                turns[idx].replyTokens = replyCount
+                            thinkingCount += 1
+                            if pendingPhase != .thinking {
+                                pendingPhase = .thinking
+                                immediateFlush = true
                             }
-                            if let ft = firstTokenInstant {
-                                let decSec = max(secs(since: ft), 0.05)
-                                turns[idx].decodeTokS = Double(thinkingCount + replyCount) / decSec
+                            pendingReasoning += parsed.reasoning
+                            if let ts = thinkingStartInstant {
+                                pendingThinkSec = secs(since: ts)
                             }
                         }
+                        if !parsed.content.isEmpty {
+                            if pendingPhase == .thinking, let ts = thinkingStartInstant {
+                                pendingThinkSec = secs(since: ts)
+                            }
+                            replyCount += 1
+                            if pendingPhase != .writingReply {
+                                pendingPhase = .writingReply
+                                immediateFlush = true
+                            }
+                            pendingContent += parsed.content
+                        }
+                        if let ft = firstTokenInstant {
+                            let decSec = max(secs(since: ft), 0.05)
+                            pendingDecodeTokS = Double(thinkingCount + replyCount) / decSec
+                        }
                     }
+
+                    flushPending(force: immediateFlush)
                 }
 
-                // Flush inline parser tail
+                // Flush inline parser tail + any remaining coalesced deltas
                 let tail = inlineParser.flush()
+                if !tail.reasoning.isEmpty { pendingReasoning += tail.reasoning }
+                if !tail.content.isEmpty { pendingContent += tail.content }
+                flushPending(force: true)
+
                 if let idx = turns.firstIndex(where: { $0.id == turnID }) {
-                    if !tail.reasoning.isEmpty { turns[idx].reasoning += tail.reasoning }
-                    if !tail.content.isEmpty { turns[idx].content += tail.content }
-                    if let ts = thinkingStartInstant, !turns[idx].reasoning.isEmpty, turns[idx].thinkingSeconds == nil {
-                        turns[idx].thinkingSeconds = secs(since: ts)
+                    var updated = turns[idx]
+                    if let pt = streamUsagePromptTokens, pt > 0 {
+                        updated.promptTokens = pt
+                    }
+                    if let ts = thinkingStartInstant, !updated.reasoning.isEmpty, updated.thinkingSeconds == nil {
+                        updated.thinkingSeconds = secs(since: ts)
                     }
                     if Task.isCancelled {
-                        turns[idx].wasStopped = true
-                        turns[idx].mtpAcceptRate = nil
+                        updated.wasStopped = true
+                        updated.mtpAcceptRate = nil
                     } else {
-                        let totalOut = thinkingCount + replyCount
-                        if totalOut == 0 && turns[idx].errorMessage == nil {
-                            turns[idx].errorMessage = "No tokens returned"
-                        } else if totalOut >= reqMaxTokens {
-                            turns[idx].hitReplyLimit = true
+                        let totalOut = streamUsageCompletionTokens ?? (thinkingCount + replyCount)
+                        if totalOut == 0 && updated.errorMessage == nil {
+                            updated.errorMessage = "No tokens returned"
+                        } else if streamFinishReason == "length" || (streamFinishReason == nil && totalOut >= reqMaxTokens) {
+                            updated.hitReplyLimit = true
                         }
                     }
+                    turns[idx] = updated
                 }
             } catch {
+                flushPending(force: true)
                 if !Task.isCancelled {
                     if let idx = turns.firstIndex(where: { $0.id == turnID }) {
                         turns[idx].errorMessage = error.localizedDescription
@@ -1565,27 +1691,34 @@ final class MalmStore {
             // Adopt authoritative engine stats after reply finishes (trap fix from docs/design/README.md)
             if !wasCancelled, let s = stats, let idx = turns.firstIndex(where: { $0.id == turnID }) {
                 if turns[idx].errorMessage == nil {
-                    if s.decodeTokS > 0 {
-                        turns[idx].decodeTokS = s.decodeTokS
-                    }
-                    if s.ttftMs > 0 {
-                        turns[idx].ttftSeconds = s.ttftMs / 1000.0
-                    }
-                    if let lastReq = requests.last {
+                    var updated = turns[idx]
+                    if let lastReq = requests.last, lastReq.id > preRequestID {
+                        // Authoritative per-request stats: preserve nil decodeTokS on 1-token prefill-only replies
+                        updated.decodeTokS = lastReq.decodeTokS > 0 ? lastReq.decodeTokS : nil
+                        if lastReq.ttftSeconds > 0 {
+                            updated.ttftSeconds = lastReq.ttftSeconds
+                        }
                         if lastReq.promptTokens > 0 {
-                            turns[idx].promptTokens = lastReq.promptTokens
+                            updated.promptTokens = lastReq.promptTokens
                         }
                         if let pct = lastReq.acceptPercent {
-                            turns[idx].draftingOff = false
-                            turns[idx].mtpAcceptRate = pct / 100.0
+                            updated.draftingOff = false
+                            updated.mtpAcceptRate = pct / 100.0
                         } else {
-                            turns[idx].draftingOff = true
-                            turns[idx].mtpAcceptRate = nil
+                            updated.draftingOff = false
+                            updated.mtpAcceptRate = nil
                         }
                     } else {
-                        turns[idx].draftingOff = false
-                        turns[idx].mtpAcceptRate = s.mtpAcceptRate
+                        if s.decodeTokS > 0 {
+                            updated.decodeTokS = s.decodeTokS
+                        }
+                        if s.ttftMs > 0 {
+                            updated.ttftSeconds = s.ttftMs / 1000.0
+                        }
+                        updated.draftingOff = false
+                        updated.mtpAcceptRate = s.mtpAcceptRate
                     }
+                    turns[idx] = updated
                 }
             }
 

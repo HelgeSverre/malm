@@ -63,6 +63,20 @@ struct MalmApp: App {
 
                 Divider()
 
+                Button("New Chat") {
+                    store.selectedTab = .chat
+                    store.startNewChat()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("Stop Generating") {
+                    store.cancelGeneration()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!store.isGenerating)
+
+                Divider()
+
                 Button("Copy API URL") {
                     store.copyAPIURL()
                 }
