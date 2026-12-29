@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -848,10 +849,18 @@ static NSString *df2_find_executable(NSString *name) {
     return nil;
 }
 
-static int df2_run_tool(NSString *exe, NSArray<NSString *> *args) {
+static int df2_run_tool_env(NSString *exe, NSArray<NSString *> *args, NSDictionary<NSString *, NSString *> *extraEnv) {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:exe];
     task.arguments = args;
+    if (extraEnv.count > 0) {
+        NSMutableDictionary<NSString *, NSString *> *env =
+            [NSProcessInfo.processInfo.environment mutableCopy];
+        for (NSString *k in extraEnv) {
+            if (!env[k]) env[k] = extraEnv[k];
+        }
+        task.environment = env;
+    }
     task.standardInput  = [NSFileHandle fileHandleWithStandardInput];
     task.standardOutput = [NSFileHandle fileHandleWithStandardOutput];
     task.standardError  = [NSFileHandle fileHandleWithStandardError];
@@ -863,6 +872,23 @@ static int df2_run_tool(NSString *exe, NSArray<NSString *> *args) {
     }
     [task waitUntilExit];
     return task.terminationStatus;
+}
+
+static int df2_run_tool(NSString *exe, NSArray<NSString *> *args) {
+    return df2_run_tool_env(exe, args, nil);
+}
+
+static uint64_t df2_available_bytes(NSString *path) {
+    NSString *probe = path;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    while (probe.length > 1 && ![fm fileExistsAtPath:probe]) {
+        NSString *parent = [probe stringByDeletingLastPathComponent];
+        if ([parent isEqualToString:probe]) break;
+        probe = parent;
+    }
+    struct statvfs st;
+    if (statvfs(probe.UTF8String, &st) != 0) return 0u;
+    return (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
 }
 
 static BOOL df2_nonempty_file(NSString *path) {
@@ -961,16 +987,45 @@ int32_t malm_io_fetch_models(
         NSString *dflashDir = [destRoot stringByAppendingPathComponent:@"Qwen4-35B-A3B-DFlash2"];
         NSString *dflashOut = [dflashDir stringByAppendingPathComponent:@"dflash2-q4_k.gguf"];
 
-        NSString *forceCurl = NSProcessInfo.processInfo.environment[@"MALM_FETCH_CURL"];
-        BOOL useCurlOnly = ([forceCurl isEqualToString:@"1"] || [forceCurl isEqualToString:@"true"]);
-        NSString *hfExe = useCurlOnly ? nil : df2_find_executable(@"hf");
-        NSString *hfCliExe = (useCurlOnly || hfExe) ? nil : df2_find_executable(@"huggingface-cli");
+        // Default to built-in macOS curl (zero duplicate ~/.cache/huggingface/xet bloat,
+        // half the CPU, atomic .part resume). Opt into `hf` via MALM_FETCH_BACKEND=hf
+        // (with Xet chunk caching disabled by default to prevent +12 GiB disk spikes).
+        NSString *reqBackend = NSProcessInfo.processInfo.environment[@"MALM_FETCH_BACKEND"];
+        BOOL wantHf = ([reqBackend isEqualToString:@"hf"] || [reqBackend isEqualToString:@"huggingface-cli"]);
+        NSString *hfExe = wantHf ? df2_find_executable(@"hf") : nil;
+        NSString *hfCliExe = (wantHf && !hfExe) ? df2_find_executable(@"huggingface-cli") : nil;
         const char *backend = hfExe ? "hf" : (hfCliExe ? "huggingface-cli" : "curl");
+        NSDictionary<NSString *, NSString *> *hfNoXetEnv = @{
+            @"HF_HUB_DISABLE_XET": @"1",
+            @"HF_XET_CHUNK_CACHE_SIZE_BYTES": @"0",
+        };
 
         printf("malm fetch: destination = %s\n", destRoot.UTF8String);
         printf("malm fetch: downloader  = %s | quant = %s | vision = %s | dflash2 = %s\n",
                backend, quant.UTF8String, noVision ? "off" : "on", noDflash ? "off" : "on");
         fflush(stdout);
+
+        // Estimate remaining bytes to download & warn early if free disk space is tight.
+        uint64_t needBytes = 0u;
+        if ([quant isEqualToString:@"UD-IQ4_XS"]) {
+            NSString *s1 = [modelDir stringByAppendingPathComponent:
+                            @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"];
+            NSString *s2 = [modelDir stringByAppendingPathComponent:
+                            @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"];
+            if (!df2_nonempty_file(s1)) needBytes += 20500000000ull;
+            if (!df2_nonempty_file(s2)) needBytes += 11500000000ull;
+        }
+        if (!noVision && !df2_nonempty_file([modelDir stringByAppendingPathComponent:@"mmproj-F16.gguf"])) {
+            needBytes += 900000000ull;
+        }
+        if (!noDflash && !df2_nonempty_file(dflashOut)) {
+            needBytes += 1050000000ull; // 790 MB safetensors + 202 MB GGUF peak during conversion
+        }
+        uint64_t availBytes = df2_available_bytes(destRoot);
+        if (needBytes > 0u && availBytes > 0u && availBytes < needBytes + (1024ull * 1024ull * 1024ull)) {
+            fprintf(stderr, "malm fetch: warning: %.1f GiB free, ~%.1f GiB needed for remaining files\n",
+                    (double)availBytes / 1073741824.0, (double)needBytes / 1073741824.0);
+        }
 
         if (dryRun) {
             printf("  [1] unsloth/Qwen4-35B-A3B-GGUF (%s/*.gguf%s) -> %s\n",
@@ -1001,7 +1056,7 @@ int32_t malm_io_fetch_models(
                 [args addObjectsFromArray:@[@"--include", @"mmproj-F16.gguf"]];
             }
             [args addObjectsFromArray:@[@"--local-dir", modelDir]];
-            int rc = df2_run_tool(hfExe, args);
+            int rc = df2_run_tool_env(hfExe, args, hfNoXetEnv);
             if (rc != 0) return rc;
         } else if (hfCliExe) {
             NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
@@ -1010,7 +1065,7 @@ int32_t malm_io_fetch_models(
             ]];
             if (!noVision) [args addObject:@"mmproj-F16.gguf"];
             [args addObjectsFromArray:@[@"--local-dir", modelDir]];
-            int rc = df2_run_tool(hfCliExe, args);
+            int rc = df2_run_tool_env(hfCliExe, args, hfNoXetEnv);
             if (rc != 0) return rc;
         } else {
             NSArray<NSString *> *shardRelPaths = nil;
@@ -1048,19 +1103,19 @@ int32_t malm_io_fetch_models(
                 NSString *stPath  = [dflashDir stringByAppendingPathComponent:@"model.safetensors"];
                 if (!df2_nonempty_file(cfgPath) || !df2_nonempty_file(stPath)) {
                     if (hfExe) {
-                        int rc = df2_run_tool(hfExe, @[
+                        int rc = df2_run_tool_env(hfExe, @[
                             @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
                             @"--include", @"config.json",
                             @"--include", @"model.safetensors",
                             @"--local-dir", dflashDir
-                        ]);
+                        ], hfNoXetEnv);
                         if (rc != 0) return rc;
                     } else if (hfCliExe) {
-                        int rc = df2_run_tool(hfCliExe, @[
+                        int rc = df2_run_tool_env(hfCliExe, @[
                             @"download", @"incoai/Qwen4-35B-A3B-DFlash2",
                             @"--include", @"config.json", @"model.safetensors",
                             @"--local-dir", dflashDir
-                        ]);
+                        ], hfNoXetEnv);
                         if (rc != 0) return rc;
                     } else {
                         int rc = df2_curl_file(@"incoai/Qwen4-35B-A3B-DFlash2", @"config.json", dflashDir);
