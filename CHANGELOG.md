@@ -4,6 +4,12 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-29
+
+### Changed
+- **Blood `0.0.26` Toolchain Migration:** Upgraded Blood toolchain, `gguf` lockfile pin, GitHub CI/Release workflows, and README badge from `0.0.25` to `0.0.26` (`1.13×–1.16×` faster tokenizer GGUF load and encode on identical source, SHA-256 bit-exact).
+- **In-Place `Bytes.with_vec` Buffer Reservation (`server.blood`):** Replaced the `0.0.25` alloc-copy-swap growth workaround in `read_http_request_into` and pre-reserved response buffers in `write_http_json_response_ka` using Blood `0.0.26`'s `std.bytes.Bytes.with_vec` + `Vec.reserve` (`-3.8%` on 155 KB JSON POSTs at `0.354 ms`, `-2.7%` on 5 MB base64 image POSTs at `1.766 ms`).
+
 ## [0.5.1] - 2026-12-29
 
 ### Added
@@ -65,6 +71,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
   - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
 
+[0.5.2]: https://github.com/HelgeSverre/malm/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/HelgeSverre/malm/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/HelgeSverre/malm/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/HelgeSverre/malm/compare/v0.3.0...v0.4.0

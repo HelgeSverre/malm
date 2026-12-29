@@ -183,7 +183,7 @@ Verify `Malm.app` or `./target/malm serve` is running:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.1","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.2","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
