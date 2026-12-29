@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ENGRAM_THREADS 12
+#define ENGRAM_THREADS 8
 #define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
 #define ENGRAM_BLOCK_BYTES 18ULL // half d + 16 nibble bytes
 #define ENGRAM_HEADS 16
@@ -136,7 +136,7 @@ struct MalmEngramPager {
     // 2-token sequence history for n-gram window
     int32_t prev_tok[2]; // prev_tok[0] = t_{i-2}, prev_tok[1] = t_{i-1}
 
-    // Persistent 16-thread pool
+    // Persistent 8-thread pool
     pthread_t threads[ENGRAM_THREADS];
     EngramWorkerArg wargs[ENGRAM_THREADS];
     pthread_mutex_t mu;
@@ -387,7 +387,7 @@ MalmEngramPager *malm_engram_create(const char *shard2_path, uint64_t data_offse
     pthread_attr_t attr;
     pthread_attr_init(&attr);
 #ifdef __APPLE__
-    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
 #endif
     for (int i = 0; i < ENGRAM_THREADS; ++i) {
         p->wargs[i].pager = p;

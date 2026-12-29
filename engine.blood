@@ -89,6 +89,10 @@ priv shareable extern service Qwen4Sys {
     fn prefill_progress(eng: u64, mut out: PrefillProgressC) = "malm_qwen4_prefill_progress"
     fn set_cancel_fd(eng: u64, fd: i32) = "malm_qwen4_set_cancel_fd"
     fn clear_prefix_cache(eng: u64, clear_disk: u32, mut out: CacheClearResultC) = "malm_qwen4_clear_prefix_cache"
+    fn set_resident(eng: u64, resident: u32) = "malm_qwen4_set_resident"
+    fn is_resident(eng: u64) -> u32 = "malm_qwen4_is_resident"
+    fn metal_allocated_bytes(eng: u64) -> u64 = "malm_qwen4_metal_allocated_bytes"
+    fn idle_unpin_sec() -> u32 = "malm_qwen4_idle_unpin_sec"
     fn attach_dflash2(eng: u64, dflash_slab: u64, refs: [TensorRefC]) -> u32 = "malm_qwen4_attach_dflash2"
     fn has_dflash2(eng: u64) -> u32 = "malm_qwen4_has_dflash2"
     fn attach_vision(eng: u64, mmproj_path: [u8]) -> u32 = "malm_qwen4_attach_vision"
@@ -550,4 +554,27 @@ pub fn qwen4_engine_prefill_multimodal_raw(
 
 pub fn qwen4_engine_spec_step_raw(eng_h: u64, last_token: u32, pos: u32, max_draft: u32, mut out_tokens: Vec<u32>) -> u32 needs { Qwen4Sys } {
     Qwen4Sys.spec_step(eng_h, last_token, pos, max_draft, mut out_tokens)
+}
+
+pub fn qwen4_engine_set_resident_raw(eng_h: u64, resident: bool) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        let flag: u32 = if resident { 1u32 } else { 0u32 }
+        Qwen4Sys.set_resident(eng_h, flag)
+    }
+}
+
+pub fn qwen4_engine_is_resident_raw(eng_h: u64) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.is_resident(eng_h) != 0u32
+}
+
+pub fn qwen4_engine_metal_allocated_bytes_raw(eng_h: u64) -> u64 needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.metal_allocated_bytes(eng_h)
+    } else {
+        0u64
+    }
+}
+
+pub fn qwen4_engine_idle_unpin_sec() -> u64 needs { Qwen4Sys } {
+    Qwen4Sys.idle_unpin_sec().to_u64()
 }

@@ -42,7 +42,7 @@ static inline int malm_eng_peer_closed(int32_t fd) {
 static inline void malm_ensure_interactive_qos(void) {
     static _Thread_local int qos_set = 0;
     if (__builtin_expect(!qos_set, 0)) {
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
         qos_set = 1;
     }
 }
@@ -151,6 +151,12 @@ typedef MalmPrefixSnapshot MalmPrefixSlot;
 typedef struct {
     id<MTLDevice> __unsafe_unretained device;
     id<MTLCommandQueue> __unsafe_unretained queue;
+    void *rsets_opaque;
+    uint32_t is_resident;
+    void *(*set_residency_fn)(void *ctx, uint32_t resident);
+    void *rset_bufs_opaque;
+    void *rset_shed_opaque;
+    void (*set_buf_shed_fn)(void *ctx, void *buf_ptr, uint32_t shed);
 } MalmMetalCtxView;
 
 typedef struct {
@@ -316,6 +322,7 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLBuffer> b_ple_V;
     id<MTLBuffer> b_ple_G;
     id<MTLBuffer> b_ple_Ghat;
+    id<MTLBuffer> b_ple_Ghat_spec;  // Dedicated 256 KiB [8, 8192] for spec-verify rollback (survives layers 1..39!)
     id<MTLBuffer> b_ple_hist;
     id<MTLBuffer> b_ple_hist_ckpt;
 
@@ -324,6 +331,7 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLBuffer> b_beta_alpha;
     id<MTLBuffer> b_gdn_o;
     id<MTLBuffer> b_gdn_y;
+    id<MTLBuffer> b_gdn_wy_scratch; // 16.25 MiB WY-32 GDN prefill scratch inside scratch_heap
     id<MTLBuffer> b_gdn_S;          // Single 30 MiB BF16 state + lazy deferred tape folding
     id<MTLBuffer> b_gdn_cstate;
     id<MTLBuffer> b_gdn_cstate_ckpt;
@@ -351,9 +359,14 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLBuffer> b_V_scales;
     id<MTLBuffer> b_mtp_K_cache;    // 1 blk.40 QSA layer (Q8_0_v2 int8_t)
     id<MTLBuffer> b_mtp_V_cache;
-    id<MTLBuffer> b_mtp_K_scales;   // 1 blk.40 QSA layer (half[max_ctx, 2, 8])
+    id<MTLBuffer> b_mtp_K_scales;   // 1 blk.40 QSA layer (half[kv_alloc_cap, 2, 8])
     id<MTLBuffer> b_mtp_V_scales;
-    uint32_t max_ctx;
+    uint32_t max_ctx;               // Logical maximum context (e.g. 65536)
+    uint32_t kv_alloc_cap;          // Physical allocated KV/indexer-pool capacity (grows lazily 16K->32K->64K)
+    uint32_t idx_scores_in_heap;    // 1 when b_idx_scores is sub-allocated inside scratch_heap (<=64K)
+
+    // Shared 113 MiB MTLHeapTypePlacement for strictly disjoint sublayer prefill scratch
+    id<MTLHeap>   scratch_heap;
 
     // QSA Lightning Indexer buffers (11 QSA layers: 0..9 trunk, 10 blk.40)
     id<MTLBuffer> b_idx_q_raw;
@@ -403,8 +416,17 @@ static int cmp_score_desc(const void *a, const void *b) {
     id<MTLBuffer> b_cert_surv_val;  // [MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP] float
     id<MTLBuffer> b_cert_indirect;  // [8] uint32_t indirect dispatch args
     id            engine_rset;      // id<MTLResidencySet> for engine scratch/draft buffers (macOS 15+)
+    void         *metal_ctx_raw;    // Opaque MalmMetalCtx* for toggling slab residency sets
+    void       *(*set_slab_residency_fn)(void *ctx, uint32_t resident);
+    void        (*set_slab_buf_shed_fn)(void *ctx, void *buf_ptr, uint32_t shed);
+    uint32_t      is_resident;      // Atomic 1=pinned, 0=idle-unpinned
+    uint32_t      prefill_cb_layers;// Layers per pipelined prefill MTLCommandBuffer (default 4, 0=monolithic)
     uint32_t      use_draft_shortlist;
     uint32_t      use_certified_lm;
+    uint32_t      cert_lm_capable;
+    uint32_t      cert_lm_shed;
+    uint32_t      cert_lm_needs_rebuild;
+    uint32_t      prefill_min_kv_tokens;
     uint32_t      mtp_ready;
     uint32_t      last_cb_error;
     uint64_t      mtp_drafted;
@@ -475,6 +497,9 @@ static int cmp_score_desc(const void *a, const void *b) {
     uint32_t       df_ring_len;
     uint32_t       df_pend_pos0;
     uint32_t       df_pend_count;
+    uint32_t       df_tap_cap;
+    uint32_t       df2_shed;
+    uint32_t       df_skip_tap_capture;
     id<MTLBuffer>  b_df_tap;
     id<MTLBuffer>  b_df_hc0;
     id<MTLBuffer>  b_df_hc;
@@ -709,6 +734,664 @@ static id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t bytes) {
     // Metal newBufferWithLength on macOS returns kernel-zeroed (ZFOD) pages; keep Tracked so
     // inter-encoder boundaries across encodeWaitForEvent (Layer 0 -> PLE) stay hazard-safe!
     return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+}
+
+#define MALM_SCRATCH_HEAP_MIB 113ULL
+#define MALM_SCRATCH_HEAP_BYTES (MALM_SCRATCH_HEAP_MIB * 1024ULL * 1024ULL)
+
+static inline uint32_t engine_kv_cap(const MalmQwen4Engine *e) {
+    return (e && e->kv_alloc_cap > 0u) ? e->kv_alloc_cap : (e ? e->max_ctx : 0u);
+}
+
+static inline uint32_t malm_initial_kv_cap(uint32_t max_ctx) {
+    // Start lean at 4K KV (49.5 MiB) for short chats, growing granularly on demand and
+    // shrinking back to 4K on idle or when switching back to a short prompt!
+    uint32_t cap = (max_ctx > 4096u) ? 4096u : max_ctx;
+    if (cap > 2051u && (cap & 31u) != 0u) {
+        cap = (cap + 31u) & ~31u;
+        if (cap > max_ctx) cap = max_ctx;
+    }
+    return cap;
+}
+
+static inline uint32_t malm_kv_cap_for_tokens(uint32_t max_ctx, uint32_t needed_tokens) {
+    uint32_t init_cap = malm_initial_kv_cap(max_ctx);
+    if (needed_tokens <= init_cap) return init_cap;
+    if (needed_tokens >= max_ctx) return max_ctx;
+    uint32_t cap = init_cap;
+    if (needed_tokens <= 8192u && 8192u <= max_ctx) {
+        cap = 8192u;
+    } else {
+        // 8K-granular tiers above 8K: 16K, 24K, 32K, 40K, 48K, 56K, 64K...
+        // Every tier is a multiple of 8192 (so max_b = cap >> 2 is MMA-aligned!).
+        cap = ((needed_tokens + 8191u) / 8192u) * 8192u;
+        if (cap < 16384u) cap = 16384u;
+        if (cap > max_ctx) cap = max_ctx;
+    }
+    if (cap > 2051u && (cap & 31u) != 0u) {
+        cap = (cap + 31u) & ~31u;
+        if (cap > max_ctx) cap = max_ctx;
+    }
+    return cap;
+}
+
+static inline int malm_qwen4_is_tight_gpu_budget(const MalmQwen4Engine *e) {
+    if (!e || !e->device) return 1;
+    // 32 GB Apple Silicon reports recommendedMaxWorkingSetSize == 21,845 MiB (<= 24 GiB).
+    return ((uint64_t)e->device.recommendedMaxWorkingSetSize <= (24ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;
+}
+
+static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed);
+static int  dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows);
+
+static inline id<MTLBuffer> heap_buf(id<MTLHeap> heap, size_t off_bytes, size_t len_bytes) {
+    return [heap newBufferWithLength:len_bytes options:MTLResourceStorageModeShared offset:off_bytes];
+}
+
+// Allocate ONE shared 113 MiB MTLHeapTypePlacement and alias strictly disjoint phase buffers:
+//   Phase 1 (PLE, between L0->L1):        b_ple_K[0..32) b_ple_V[32..40) b_ple_G[40..72) b_ple_Ghat[72..104)
+//   Phase 2 (HC Mix):                     b_xhat[0..32) b_hc_g[32..64) b_hc_u[64..65.1) b_hc_lo[66..67)
+//   Phase 3 (GDN):                        b_qkvz[0..48) b_qkv_conv[48..80) b_gdn_o[80..96)
+//                                         b_gdn_wy_scratch[96..112.25) b_beta_alpha[112.5..112.75)
+//                                         b_gdn_y[48..64) (after b_qkv_conv dies)
+//   Phase 4 (QSA):                        b_Q_full[0..32) b_K_raw[32..34) b_V_raw[34..36)
+//                                         b_idx_q_raw[36..38) b_idx_k_raw_tmp[38..38.5)
+//                                         b_Q_rot[64..80) b_G_attn[80..96) b_idx_q_rot[96..98)
+//                                         b_idx_scores[0..64) (<=64K, after Q_full/K/V die)
+//                                         b_idx_sel_pos[96..104.04) b_idx_sel_len[104.5..104.51) (after idx_q_rot dies)
+//                                         b_attn_o[0..16) b_attn_part_o[16..20) b_attn_part_ml[20..20.04) (after idx_scores dies)
+//   Phase 5 (MoE + ShExp):                b_moe_h_down[0..64) b_moe_h[64..80) b_shexp_y[80..88)
+//                                         b_shexp_g[88..90) b_shexp_u[90..92) b_shexp_h[92..94)
+//                                         b_router_logits[94..95) b_moe_exp_pairs[95..96)
+//                                         b_top_ids[96..96.04) b_top_w[96.5..96.54)
+//                                         (b_shexp_y[80..88) is disjoint from b_xhat[0..32) in ffn_shexp_comb_norm!)
+//   Phase 6 (blk.40 MTP catchup):         b_mtp_eh_cat[0..64) (runs after trunk finishes)
+//   Phase 7 (DFlash2 ctx KV commit):      b_df_hc0[0..8) b_df_hc[8..16) b_df_kraw[16..17) b_df_vraw[17..18)
+//   Phase 8 (Spec-verify B<=8 only):      b_spec_qkvz[20.5..31.75) (all B<=8 phase bufs end <=20.06 MiB or start >=32 MiB!)
+//   Sublayer output (end of GDN/QSA/MoE): b_sub_out[105..113) (disjoint from all sublayer outputs & b_xhat/b_shexp_y!)
+static int malm_init_scratch_heap(MalmQwen4Engine *e) {
+    const size_t MB = (size_t)MALM_MAX_BATCH;
+    const size_t kMiB = 1024ULL * 1024ULL;
+    const size_t kKiB = 1024ULL;
+
+    _Static_assert(MALM_MAX_BATCH == 1024u, "Scratch heap layout assumes MALM_MAX_BATCH == 1024");
+    _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 256u * sizeof(float) <= 4ULL * 1024ULL * 1024ULL, "attn_part_o fits 4 MiB");
+    _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 2u * sizeof(float) <= 64ULL * 1024ULL, "attn_part_ml fits 64 KiB");
+    _Static_assert(MALM_MAX_BATCH * MALM_QSA_MAX_SEL * sizeof(uint32_t) <= 8500ULL * 1024ULL, "idx_sel_pos fits 8.5 MiB");
+    _Static_assert(16384ULL * MALM_MAX_BATCH * sizeof(float) == 64ULL * 1024ULL * 1024ULL, "idx_scores 64K == 64 MiB");
+    _Static_assert(30ULL * MALM_MAX_SPEC_M * 12288ULL * sizeof(float) <= 11ULL * 1024ULL * 1024ULL + 512ULL * 1024ULL, "b_spec_qkvz fits [20.5..32) MiB");
+
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypePlacement;
+    hd.storageMode = MTLStorageModeShared;
+    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    hd.size = MALM_SCRATCH_HEAP_BYTES;
+
+    id<MTLHeap> heap = [e->device newHeapWithDescriptor:hd];
+    if (!heap) {
+        fprintf(stderr, "malm_qwen4: failed to create %llu MiB placement scratch heap\n",
+                (unsigned long long)MALM_SCRATCH_HEAP_MIB);
+        return 0;
+    }
+    e->scratch_heap = heap;
+
+    // Phase 1: PLE
+    e->b_ple_K          = heap_buf(heap,  0ULL * kMiB, MB * 8192ULL * sizeof(float));
+    e->b_ple_V          = heap_buf(heap, 32ULL * kMiB, MB * 2048ULL * sizeof(float));
+    e->b_ple_G          = heap_buf(heap, 40ULL * kMiB, MB * 8192ULL * sizeof(float));
+    e->b_ple_Ghat       = heap_buf(heap, 72ULL * kMiB, MB * 8192ULL * sizeof(float));
+
+    // Phase 2: HC Mix
+    e->b_xhat           = heap_buf(heap,  0ULL * kMiB, MB * 8192ULL * sizeof(float));
+    e->b_hc_g           = heap_buf(heap, 32ULL * kMiB, MB * 8192ULL * sizeof(float));
+    e->b_hc_u           = heap_buf(heap, 64ULL * kMiB, MB * 260ULL  * sizeof(float));
+    e->b_hc_lo          = heap_buf(heap, 66ULL * kMiB, MB * 256ULL  * sizeof(float));
+
+    // Phase 3: GDN
+    // WY-32 scratch exact size at B=1024 (N_c=32): 16.25 MiB = 17,039,360 B
+    const size_t wy_bytes = 17039360ULL;
+    e->b_qkvz           = heap_buf(heap,  0ULL * kMiB, MB * 12288ULL * sizeof(float));
+    e->b_qkv_conv       = heap_buf(heap, 48ULL * kMiB, MB * 8192ULL  * sizeof(float));
+    e->b_gdn_o          = heap_buf(heap, 80ULL * kMiB, MB * 4096ULL  * sizeof(float));
+    e->b_gdn_wy_scratch = heap_buf(heap, 96ULL * kMiB, wy_bytes);
+    e->b_beta_alpha     = heap_buf(heap, 112ULL * kMiB + 512ULL * kKiB, MB * 64ULL * sizeof(float));
+    e->b_gdn_y          = heap_buf(heap, 48ULL * kMiB, MB * 4096ULL  * sizeof(float));
+
+    // Phase 4: QSA
+    e->b_Q_full         = heap_buf(heap,  0ULL * kMiB, MB * 8192ULL * sizeof(float));
+    e->b_K_raw          = heap_buf(heap, 32ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_V_raw          = heap_buf(heap, 34ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_idx_q_raw      = heap_buf(heap, 36ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_idx_k_raw_tmp  = heap_buf(heap, 38ULL * kMiB, MB * 128ULL  * sizeof(float));
+    e->b_Q_rot          = heap_buf(heap, 64ULL * kMiB, MB * 4096ULL * sizeof(float));
+    e->b_G_attn         = heap_buf(heap, 80ULL * kMiB, MB * 4096ULL * sizeof(float));
+    e->b_idx_q_rot      = heap_buf(heap, 96ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_idx_scores     = heap_buf(heap,  0ULL * kMiB, 64ULL * kMiB);
+    e->idx_scores_in_heap = 1u;
+    e->b_idx_sel_pos    = heap_buf(heap, 96ULL * kMiB, MB * MALM_QSA_MAX_SEL * sizeof(uint32_t));
+    e->b_idx_sel_len    = heap_buf(heap, 104ULL * kMiB + 512ULL * kKiB, MB * sizeof(uint32_t));
+    e->b_attn_o         = heap_buf(heap,  0ULL * kMiB, MB * 4096ULL * sizeof(float));
+    e->b_attn_part_o    = heap_buf(heap, 16ULL * kMiB, (size_t)MALM_QSA_PARTIAL_SLOTS * 16ULL * 256ULL * sizeof(float));
+    e->b_attn_part_ml   = heap_buf(heap, 20ULL * kMiB, (size_t)MALM_QSA_PARTIAL_SLOTS * 16ULL * 2ULL * sizeof(float));
+
+    // Phase 5: MoE + Shared Expert
+    e->b_moe_h_down     = heap_buf(heap,  0ULL * kMiB, MB * 8ULL * 2048ULL * sizeof(float));
+    e->b_moe_h          = heap_buf(heap, 64ULL * kMiB, MB * 8ULL * 512ULL  * sizeof(float));
+    e->b_shexp_y        = heap_buf(heap, 80ULL * kMiB, MB * 2048ULL * sizeof(float));
+    e->b_shexp_g        = heap_buf(heap, 88ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_shexp_u        = heap_buf(heap, 90ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_shexp_h        = heap_buf(heap, 92ULL * kMiB, MB * 512ULL  * sizeof(float));
+    e->b_router_logits  = heap_buf(heap, 94ULL * kMiB, MB * 256ULL  * sizeof(float));
+    e->b_moe_exp_pairs  = heap_buf(heap, 95ULL * kMiB, 256ULL * MB  * sizeof(uint32_t));
+    e->b_top_ids        = heap_buf(heap, 96ULL * kMiB, MB * 8ULL * sizeof(uint32_t));
+    e->b_top_w          = heap_buf(heap, 96ULL * kMiB + 512ULL * kKiB, MB * 8ULL * sizeof(float));
+
+    // Phase 6: blk.40 MTP eh_cat
+    e->b_mtp_eh_cat     = e->b_moe_h_down;
+
+    // Phase 8: Spec-verify replay qkvz (B <= 8 only, strictly disjoint from all B <= 8 buffers!)
+    e->b_spec_qkvz      = heap_buf(heap, 20ULL * kMiB + 512ULL * kKiB, 30ULL * MALM_MAX_SPEC_M * 12288ULL * sizeof(float));
+
+    // Shared sublayer output tail
+    e->b_sub_out        = heap_buf(heap, 105ULL * kMiB, MB * 2048ULL * sizeof(float));
+
+    if (!e->b_ple_K || !e->b_ple_V || !e->b_ple_G || !e->b_ple_Ghat ||
+        !e->b_xhat || !e->b_hc_g || !e->b_hc_u || !e->b_hc_lo ||
+        !e->b_qkvz || !e->b_qkv_conv || !e->b_gdn_o || !e->b_gdn_wy_scratch || !e->b_beta_alpha || !e->b_gdn_y ||
+        !e->b_Q_full || !e->b_K_raw || !e->b_V_raw || !e->b_idx_q_raw || !e->b_idx_k_raw_tmp ||
+        !e->b_Q_rot || !e->b_G_attn || !e->b_idx_q_rot || !e->b_idx_scores ||
+        !e->b_idx_sel_pos || !e->b_idx_sel_len || !e->b_attn_o || !e->b_attn_part_o || !e->b_attn_part_ml ||
+        !e->b_moe_h_down || !e->b_moe_h || !e->b_shexp_y || !e->b_shexp_g || !e->b_shexp_u ||
+        !e->b_shexp_h || !e->b_router_logits || !e->b_moe_exp_pairs || !e->b_top_ids || !e->b_top_w ||
+        !e->b_spec_qkvz || !e->b_sub_out) {
+        fprintf(stderr, "malm_qwen4: placement heap sub-buffer allocation failed\n");
+        return 0;
+    }
+    return 1;
+}
+
+static int malm_qwen4_ensure_vision_scratch(MalmQwen4Engine *e) {
+    if (!e) return 0;
+    if (e->b_img_embd && e->b_img_is_img && e->b_mrope_pos && e->b_mrope_blk_pos) return 1;
+    id<MTLBuffer> b_emb = e->b_img_embd      ? e->b_img_embd      : alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 2048ULL * sizeof(float));
+    id<MTLBuffer> b_flg = e->b_img_is_img    ? e->b_img_is_img    : alloc_shared(e->device, (size_t)MALM_MAX_BATCH * sizeof(uint8_t));
+    id<MTLBuffer> b_pos = e->b_mrope_pos     ? e->b_mrope_pos     : alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 4ULL * sizeof(int32_t));
+    id<MTLBuffer> b_blk = e->b_mrope_blk_pos ? e->b_mrope_blk_pos : alloc_shared(e->device, (size_t)(MALM_MAX_BATCH / 4u + 2u) * 4ULL * sizeof(int32_t));
+    if (!b_emb || !b_flg || !b_pos || !b_blk) return 0;
+    e->b_img_embd = b_emb;
+    e->b_img_is_img = b_flg;
+    e->b_mrope_pos = b_pos;
+    e->b_mrope_blk_pos = b_blk;
+    if (@available(macOS 15.0, *)) {
+        if (e->engine_rset) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+            [rset addAllocation:b_emb];
+            [rset addAllocation:b_flg];
+            [rset addAllocation:b_pos];
+            [rset addAllocation:b_blk];
+            [rset commit];
+            if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                [rset requestResidency];
+            }
+        }
+    }
+    return 1;
+}
+
+// Build (or rebuild after purge or shrinking from >24K) the 273.8 MiB Q4_0 SoA certified LM head sketch.
+static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueue> q) {
+    if (!e || !e->cert_lm_capable || !e->device || !q) return 0;
+    if (e->b_draft_lm_qs && e->b_draft_lm_sc && e->b_lm_sketch_err &&
+        e->use_certified_lm && !e->cert_lm_needs_rebuild) {
+        e->cert_lm_shed = 0u;
+        e->use_draft_shortlist = e->has_mtp ? 1u : 0u;
+        return 1;
+    }
+
+    int newly_alloc_cert_ctrl = (!e->b_cert_xnorm) ? 1 : 0;
+    if (!e->b_cert_xnorm)    e->b_cert_xnorm    = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+    if (!e->b_cert_lb_val)   e->b_cert_lb_val   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+    if (!e->b_cert_lb_idx)   e->b_cert_lb_idx   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+    if (!e->b_cert_surv_cnt) e->b_cert_surv_cnt = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+    if (!e->b_cert_surv_ids) e->b_cert_surv_ids = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
+    if (!e->b_cert_surv_val) e->b_cert_surv_val = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
+    if (!e->b_cert_indirect) e->b_cert_indirect = alloc_shared(e->device, 8ULL * sizeof(uint32_t));
+
+    int newly_alloc_sketch = (!e->b_draft_lm_qs || !e->b_draft_lm_sc || !e->b_lm_sketch_err) ? 1 : 0;
+    id<MTLBuffer> qs  = e->b_draft_lm_qs   ? e->b_draft_lm_qs   : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * 16ULL);
+    id<MTLBuffer> sc  = e->b_draft_lm_sc   ? e->b_draft_lm_sc   : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * sizeof(uint16_t));
+    id<MTLBuffer> err = e->b_lm_sketch_err ? e->b_lm_sketch_err : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * sizeof(float));
+
+    if (!qs || !sc || !err ||
+        !e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
+        !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val || !e->b_cert_indirect) {
+        fprintf(stderr, "malm_qwen4: certified 248K sketch alloc failed; falling back to full Q6_K LM head\n");
+        e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
+        e->use_certified_lm = 0u;
+        e->use_draft_shortlist = 0u;
+        return 0;
+    }
+
+    uint32_t cfg[4] = { MALM_FULL_VOCAB, 0u, 0u, 0u };
+    id<MTLCommandBuffer> rcb = [q commandBuffer];
+    id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+    [renc setComputePipelineState:e->p_repack_q4_0_full];
+    [renc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+    [renc setBuffer:qs  offset:0 atIndex:1];
+    [renc setBuffer:sc  offset:0 atIndex:2];
+    [renc setBuffer:err offset:0 atIndex:3];
+    [renc setBytes:cfg length:sizeof(cfg) atIndex:4];
+    [renc dispatchThreadgroups:MTLSizeMake(MALM_FULL_VOCAB, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [renc endEncoding];
+    [rcb commit];
+    [rcb waitUntilCompleted];
+    uint32_t nonzero_sc = 0u;
+    const uint16_t *sc_ptr = (const uint16_t *)sc.contents;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        if (sc_ptr[i] != 0u) { nonzero_sc = 1u; break; }
+    }
+    if (rcb.error || !nonzero_sc) {
+        fprintf(stderr, "malm_qwen4: certified 248K sketch repack failed (%s); falling back to full Q6_K LM head\n",
+                rcb.error ? rcb.error.localizedDescription.UTF8String : "all-zero scales");
+        e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
+        e->use_certified_lm = 0u;
+        e->use_draft_shortlist = 0u;
+        return 0;
+    }
+
+    e->b_draft_lm_qs   = qs;
+    e->b_draft_lm_sc   = sc;
+    e->b_lm_sketch_err = err;
+    e->use_certified_lm = 1u;
+    e->use_draft_shortlist = e->has_mtp ? 1u : 0u;
+    e->cert_lm_shed = 0u;
+    e->cert_lm_needs_rebuild = 0u;
+
+    if ((newly_alloc_sketch || newly_alloc_cert_ctrl) && e->engine_rset) {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+            id<MTLBuffer> add[] = {
+                newly_alloc_sketch ? qs  : nil,
+                newly_alloc_sketch ? sc  : nil,
+                newly_alloc_sketch ? err : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_xnorm    : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_lb_val   : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_lb_idx   : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_surv_cnt : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_surv_ids : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_surv_val : nil,
+                newly_alloc_cert_ctrl ? e->b_cert_indirect : nil
+            };
+            for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); ++i) {
+                if (add[i]) [rset addAllocation:add[i]];
+            }
+            [rset commit];
+            if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                [rset requestResidency];
+            }
+        }
+    }
+    return 1;
+}
+
+// Mark ~208 MiB of dead scratch MTLPurgeableStateEmpty and 274 MiB CertLM MTLPurgeableStateVolatile
+// while idle so macOS NEVER swaps dead GPU scratch to SSD (eliminates ~1.4s swap-in wake stalls!).
+static void malm_qwen4_mark_idle_purgeable(MalmQwen4Engine *e) {
+    if (!e) return;
+    if (e->scratch_heap) {
+        [e->scratch_heap setPurgeableState:MTLPurgeableStateEmpty];
+    }
+    id<MTLBuffer> dead_scratch[] = {
+        e->b_R, e->b_cur, e->b_emb_ple, e->b_emb_ple_alt, e->b_logits,
+        e->b_arg_val, e->b_arg_idx, e->b_out_tok,
+        e->b_df_tap, e->b_df_logits,
+        e->b_spec_qkv_conv, e->b_spec_qkv_conv_alt,
+        e->b_spec_beta_alpha, e->b_spec_beta_alpha_alt,
+        e->b_ple_Ghat_spec, e->b_ple_hist_ckpt, e->b_gdn_cstate_ckpt,
+        e->b_cert_surv_ids, e->b_cert_surv_val
+    };
+    for (size_t i = 0; i < sizeof(dead_scratch) / sizeof(dead_scratch[0]); ++i) {
+        if (dead_scratch[i]) [dead_scratch[i] setPurgeableState:MTLPurgeableStateEmpty];
+    }
+    // Regenerable CertLM Q4_0 sketch (273.8 MiB): Volatile avoids swap writes and stays 0ms warm
+    // when RAM is free, or gets discarded cleanly and repacked on GPU in 12 ms under pressure!
+    id<MTLBuffer> cert_bufs[] = { e->b_draft_lm_qs, e->b_draft_lm_sc, e->b_lm_sketch_err };
+    for (size_t i = 0; i < sizeof(cert_bufs) / sizeof(cert_bufs[0]); ++i) {
+        if (cert_bufs[i]) [cert_bufs[i] setPurgeableState:MTLPurgeableStateVolatile];
+    }
+    // When no live KV session is held (e.g. startup or after >4K shrink-back), discard live state too!
+    if (e->live_len == 0u) {
+        id<MTLBuffer> state_bufs[] = {
+            e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+            e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+            e->b_idx_k_raw_cache, e->b_idx_k_pool_cache,
+            e->b_gdn_S, e->b_gdn_cstate, e->b_ple_hist,
+            e->b_df_K_ring, e->b_df_V_ring
+        };
+        for (size_t i = 0; i < sizeof(state_bufs) / sizeof(state_bufs[0]); ++i) {
+            if (state_bufs[i]) [state_bufs[i] setPurgeableState:MTLPurgeableStateEmpty];
+        }
+    }
+}
+
+static void malm_qwen4_restore_nonvolatile(MalmQwen4Engine *e) {
+    if (!e) return;
+    if (e->scratch_heap) {
+        [e->scratch_heap setPurgeableState:MTLPurgeableStateNonVolatile];
+    }
+    id<MTLBuffer> restore_bufs[] = {
+        e->b_R, e->b_cur, e->b_emb_ple, e->b_emb_ple_alt, e->b_logits,
+        e->b_arg_val, e->b_arg_idx, e->b_out_tok,
+        e->b_df_tap, e->b_df_logits,
+        e->b_spec_qkv_conv, e->b_spec_qkv_conv_alt,
+        e->b_spec_beta_alpha, e->b_spec_beta_alpha_alt,
+        e->b_ple_Ghat_spec, e->b_ple_hist_ckpt, e->b_gdn_cstate_ckpt,
+        e->b_cert_surv_ids, e->b_cert_surv_val,
+        e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+        e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+        e->b_idx_k_raw_cache, e->b_idx_k_pool_cache,
+        e->b_gdn_S, e->b_gdn_cstate, e->b_ple_hist,
+        e->b_df_K_ring, e->b_df_V_ring
+    };
+    for (size_t i = 0; i < sizeof(restore_bufs) / sizeof(restore_bufs[0]); ++i) {
+        if (restore_bufs[i]) [restore_bufs[i] setPurgeableState:MTLPurgeableStateNonVolatile];
+    }
+    if (e->cert_lm_capable && !e->cert_lm_shed && e->b_draft_lm_qs && e->b_draft_lm_sc && e->b_lm_sketch_err) {
+        MTLPurgeableState s1 = [e->b_draft_lm_qs   setPurgeableState:MTLPurgeableStateNonVolatile];
+        MTLPurgeableState s2 = [e->b_draft_lm_sc   setPurgeableState:MTLPurgeableStateNonVolatile];
+        MTLPurgeableState s3 = [e->b_lm_sketch_err setPurgeableState:MTLPurgeableStateNonVolatile];
+        if (s1 == MTLPurgeableStateEmpty || s2 == MTLPurgeableStateEmpty || s3 == MTLPurgeableStateEmpty) {
+            e->cert_lm_needs_rebuild = 1u;
+            e->use_certified_lm = 0u;
+            e->use_draft_shortlist = 0u;
+        }
+    }
+}
+
+static void malm_qwen4_set_df2_shed(MalmQwen4Engine *e, uint32_t shed) {
+    if (!e || !e->has_dflash2) return;
+    uint32_t want = shed ? 1u : 0u;
+    if (e->df2_shed == want) return;
+    dflash2_set_shed_buffers(e, want);
+    if (e->set_slab_buf_shed_fn && e->dflash_slab) {
+        e->set_slab_buf_shed_fn(e->metal_ctx_raw, (__bridge void *)e->dflash_slab, want);
+    }
+    e->df2_shed = want;
+}
+
+static void malm_qwen4_set_cert_lm_shed(MalmQwen4Engine *e, uint32_t shed, uint32_t defer_rebuild) {
+    if (!e || !e->cert_lm_capable) return;
+    uint32_t want = shed ? 1u : 0u;
+    if (want) {
+        if (e->cert_lm_shed && !e->b_draft_lm_qs) return;
+        @autoreleasepool {
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    id<MTLBuffer> drop[] = { e->b_draft_lm_qs, e->b_draft_lm_sc, e->b_lm_sketch_err };
+                    for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                        if (drop[i]) [rset removeAllocation:drop[i]];
+                    }
+                    [rset commit];
+                }
+            }
+            e->b_draft_lm_qs   = nil;
+            e->b_draft_lm_sc   = nil;
+            e->b_lm_sketch_err = nil;
+        }
+        e->use_certified_lm = 0u;
+        e->use_draft_shortlist = 0u;
+        e->cert_lm_shed = 1u;
+        e->cert_lm_needs_rebuild = 0u;
+    } else {
+        if (!e->cert_lm_shed && !e->cert_lm_needs_rebuild && e->b_draft_lm_qs) return;
+        e->cert_lm_shed = 0u;
+        if (defer_rebuild || !__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE) || !e->queue) {
+            e->cert_lm_needs_rebuild = 1u;
+        } else {
+            (void)malm_qwen4_build_cert_lm_sketch(e, e->queue);
+        }
+    }
+}
+
+// Resize KV + scale + indexer pool buffers up OR down (4K <-> 8K <-> 16K <-> 24K <-> 32K <-> ... <-> 64K).
+// Sheds DFlash2 (>8K, -224 MiB) and CertLM Q4_0 sketch (>24K on <=24 GiB working-set Macs, -274 MiB)
+// BEFORE allocating larger KV, and restores them AFTER shrinking back so active wired RAM stays safely
+// below the 21,845 MiB IOGPU cap across EVERY context tier!
+static int malm_qwen4_resize_kv_cap(
+    MalmQwen4Engine *e,
+    uint32_t new_cap,
+    uint32_t preserve_len,
+    uint32_t defer_cert_rebuild
+) {
+    if (!e || new_cap == 0u || new_cap > e->max_ctx) return 0;
+    uint32_t old_cap = engine_kv_cap(e);
+    if (new_cap == old_cap) {
+        if (new_cap <= 24576u && (e->cert_lm_shed || e->cert_lm_needs_rebuild)) {
+            malm_qwen4_set_cert_lm_shed(e, 0u, defer_cert_rebuild);
+        }
+        if (new_cap <= 8192u && e->df2_shed) {
+            malm_qwen4_set_df2_shed(e, 0u);
+        }
+        return 1;
+    }
+
+    int growing = (new_cap > old_cap) ? 1 : 0;
+    uint32_t copy_len = preserve_len;
+    if (copy_len > old_cap) copy_len = old_cap;
+    if (copy_len > new_cap) copy_len = new_cap;
+
+    // 1. Shed optional drafter/sketch memory BEFORE growing KV so peak wired RAM never spikes!
+    if (growing) {
+        if (new_cap > 8192u) {
+            malm_qwen4_set_df2_shed(e, 1u);
+        }
+        if (new_cap > 24576u && malm_qwen4_is_tight_gpu_budget(e)) {
+            malm_qwen4_set_cert_lm_shed(e, 1u, 0u);
+        }
+    }
+
+    size_t old_kv_1l = (size_t)old_cap * 2ULL * 256ULL * sizeof(int8_t);
+    size_t new_kv_1l = (size_t)new_cap * 2ULL * 256ULL * sizeof(int8_t);
+    size_t old_sc_1l = (size_t)old_cap * 2ULL * 8ULL * sizeof(uint16_t);
+    size_t new_sc_1l = (size_t)new_cap * 2ULL * 8ULL * sizeof(uint16_t);
+    uint32_t old_blocks = (old_cap + 3u) >> 2;
+    uint32_t new_blocks = (new_cap + 3u) >> 2;
+    size_t old_pl_1l = (size_t)old_blocks * 128ULL * sizeof(uint16_t);
+    size_t new_pl_1l = (size_t)new_blocks * 128ULL * sizeof(uint16_t);
+
+    size_t need_scores = (size_t)MALM_MAX_BATCH * (size_t)new_blocks * sizeof(float);
+    int scores_grow = (e->b_idx_scores && need_scores > (size_t)e->b_idx_scores.length) ? 1 : 0;
+    int scores_reheap = (!e->idx_scores_in_heap && e->scratch_heap && need_scores <= 64ULL * 1024ULL * 1024ULL) ? 1 : 0;
+
+    // 2. When copy_len == 0 (cold prefill, slot restore, or idle shrink), release old KV buffers FIRST
+    //    so old + new KV NEVER overlap in wired memory!
+    if (copy_len == 0u) {
+        @autoreleasepool {
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    id<MTLBuffer> old_bufs[] = {
+                        e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                        e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+                        e->b_idx_k_pool_cache,
+                        ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
+                    };
+                    for (size_t i = 0; i < sizeof(old_bufs) / sizeof(old_bufs[0]); ++i) {
+                        if (old_bufs[i]) [rset removeAllocation:old_bufs[i]];
+                    }
+                    [rset commit];
+                }
+            }
+            e->b_K_cache = nil; e->b_V_cache = nil; e->b_K_scales = nil; e->b_V_scales = nil;
+            e->b_mtp_K_cache = nil; e->b_mtp_V_cache = nil; e->b_mtp_K_scales = nil; e->b_mtp_V_scales = nil;
+            e->b_idx_k_pool_cache = nil;
+            if ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) {
+                e->b_idx_scores = nil;
+            }
+        }
+    }
+
+    id<MTLBuffer> nK   = alloc_shared(e->device, 10ULL * new_kv_1l);
+    id<MTLBuffer> nV   = alloc_shared(e->device, 10ULL * new_kv_1l);
+    id<MTLBuffer> nKs  = alloc_shared(e->device, 10ULL * new_sc_1l);
+    id<MTLBuffer> nVs  = alloc_shared(e->device, 10ULL * new_sc_1l);
+    id<MTLBuffer> nmK  = alloc_shared(e->device, new_kv_1l);
+    id<MTLBuffer> nmV  = alloc_shared(e->device, new_kv_1l);
+    id<MTLBuffer> nmKs = alloc_shared(e->device, new_sc_1l);
+    id<MTLBuffer> nmVs = alloc_shared(e->device, new_sc_1l);
+    id<MTLBuffer> nPl  = alloc_shared(e->device, 11ULL * new_pl_1l);
+    id<MTLBuffer> nScores = scores_grow
+        ? alloc_shared(e->device, need_scores)
+        : (scores_reheap ? heap_buf(e->scratch_heap, 0ULL, 64ULL * 1024ULL * 1024ULL) : nil);
+
+    if (!nK || !nV || !nKs || !nVs || !nmK || !nmV || !nmKs || !nmVs || !nPl ||
+        ((scores_grow || scores_reheap) && !nScores)) {
+        fprintf(stderr, "malm_qwen4: KV resize %u -> %u failed (Metal alloc)\n", old_cap, new_cap);
+        return 0;
+    }
+
+    if (copy_len > 0u) {
+        size_t copy_kv = (size_t)copy_len * 2ULL * 256ULL * sizeof(int8_t);
+        size_t copy_sc = (size_t)copy_len * 2ULL * 8ULL * sizeof(uint16_t);
+        if (e->b_K_cache && e->b_V_cache) {
+            const uint8_t *srcK = (const uint8_t *)e->b_K_cache.contents;
+            const uint8_t *srcV = (const uint8_t *)e->b_V_cache.contents;
+            uint8_t *dstK = (uint8_t *)nK.contents;
+            uint8_t *dstV = (uint8_t *)nV.contents;
+            for (uint32_t l = 0u; l < 10u; ++l) {
+                memcpy(dstK + (size_t)l * new_kv_1l, srcK + (size_t)l * old_kv_1l, copy_kv);
+                memcpy(dstV + (size_t)l * new_kv_1l, srcV + (size_t)l * old_kv_1l, copy_kv);
+            }
+        }
+        if (e->b_K_scales && e->b_V_scales) {
+            const uint8_t *srcKs = (const uint8_t *)e->b_K_scales.contents;
+            const uint8_t *srcVs = (const uint8_t *)e->b_V_scales.contents;
+            uint8_t *dstKs = (uint8_t *)nKs.contents;
+            uint8_t *dstVs = (uint8_t *)nVs.contents;
+            for (uint32_t l = 0u; l < 10u; ++l) {
+                memcpy(dstKs + (size_t)l * new_sc_1l, srcKs + (size_t)l * old_sc_1l, copy_sc);
+                memcpy(dstVs + (size_t)l * new_sc_1l, srcVs + (size_t)l * old_sc_1l, copy_sc);
+            }
+        }
+        if (e->b_mtp_K_cache && e->b_mtp_V_cache) {
+            memcpy(nmK.contents, e->b_mtp_K_cache.contents, copy_kv);
+            memcpy(nmV.contents, e->b_mtp_V_cache.contents, copy_kv);
+        }
+        if (e->b_mtp_K_scales && e->b_mtp_V_scales) {
+            memcpy(nmKs.contents, e->b_mtp_K_scales.contents, copy_sc);
+            memcpy(nmVs.contents, e->b_mtp_V_scales.contents, copy_sc);
+        }
+        uint32_t copy_blocks = copy_len >> 2;
+        if (copy_blocks > old_blocks) copy_blocks = old_blocks;
+        if (copy_blocks > new_blocks) copy_blocks = new_blocks;
+        if (copy_blocks > 0u && e->b_idx_k_pool_cache) {
+            size_t copy_pl = (size_t)copy_blocks * 128ULL * sizeof(uint16_t);
+            const uint8_t *srcP = (const uint8_t *)e->b_idx_k_pool_cache.contents;
+            uint8_t *dstP = (uint8_t *)nPl.contents;
+            for (uint32_t l = 0u; l < 11u; ++l) {
+                memcpy(dstP + (size_t)l * new_pl_1l, srcP + (size_t)l * old_pl_1l, copy_pl);
+            }
+        }
+
+        // Remove and release old KV buffers BEFORE pinning the new KV buffers!
+        @autoreleasepool {
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    id<MTLBuffer> old_bufs[] = {
+                        e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
+                        e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
+                        e->b_idx_k_pool_cache,
+                        ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) ? e->b_idx_scores : nil
+                    };
+                    for (size_t i = 0; i < sizeof(old_bufs) / sizeof(old_bufs[0]); ++i) {
+                        if (old_bufs[i]) [rset removeAllocation:old_bufs[i]];
+                    }
+                    [rset commit];
+                }
+            }
+            e->b_K_cache = nil; e->b_V_cache = nil; e->b_K_scales = nil; e->b_V_scales = nil;
+            e->b_mtp_K_cache = nil; e->b_mtp_V_cache = nil; e->b_mtp_K_scales = nil; e->b_mtp_V_scales = nil;
+            e->b_idx_k_pool_cache = nil;
+            if ((scores_grow || scores_reheap) && !e->idx_scores_in_heap) {
+                e->b_idx_scores = nil;
+            }
+        }
+    }
+
+    e->b_K_cache          = nK;
+    e->b_V_cache          = nV;
+    e->b_K_scales         = nKs;
+    e->b_V_scales         = nVs;
+    e->b_mtp_K_cache      = nmK;
+    e->b_mtp_V_cache      = nmV;
+    e->b_mtp_K_scales     = nmKs;
+    e->b_mtp_V_scales     = nmVs;
+    e->b_idx_k_pool_cache = nPl;
+    if (scores_grow) {
+        e->b_idx_scores = nScores;
+        e->idx_scores_in_heap = 0u;
+    } else if (scores_reheap) {
+        e->b_idx_scores = nScores;
+        e->idx_scores_in_heap = 1u;
+    }
+
+    // 3. Register and pin new KV allocations cleanly
+    if (@available(macOS 15.0, *)) {
+        if (e->engine_rset) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+            id<MTLBuffer> new_bufs[] = {
+                nK, nV, nKs, nVs, nmK, nmV, nmKs, nmVs, nPl,
+                scores_grow ? nScores : nil
+            };
+            for (size_t i = 0; i < sizeof(new_bufs) / sizeof(new_bufs[0]); ++i) {
+                if (new_bufs[i]) [rset addAllocation:new_bufs[i]];
+            }
+            [rset commit];
+            if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                [rset requestResidency];
+            }
+        }
+    }
+
+    e->kv_alloc_cap = new_cap;
+
+    // 4. Restore optional sketch/drafter AFTER shrinking large KV so active wired RAM stays flat!
+    if (!growing) {
+        if (new_cap <= 24576u) {
+            malm_qwen4_set_cert_lm_shed(e, 0u, defer_cert_rebuild);
+        }
+        if (new_cap <= 8192u) {
+            malm_qwen4_set_df2_shed(e, 0u);
+        }
+    }
+
+    double active_mib = (double)e->device.currentAllocatedSize / (1024.0 * 1024.0);
+    if (e->df2_shed && e->dflash_slab) {
+        active_mib -= (double)e->dflash_slab.length / (1024.0 * 1024.0);
+    }
+    fprintf(stderr, "malm_qwen4: %s KV cache %u -> %u tokens (copied %u, df2_shed=%u, cert_shed=%u, active %.1f MiB)\n",
+            growing ? "grew" : "shrank", old_cap, new_cap, copy_len, e->df2_shed, e->cert_lm_shed, active_mib);
+    return 1;
+}
+
+static int malm_qwen4_ensure_kv_cap(MalmQwen4Engine *e, uint32_t needed_tokens, uint32_t preserve_len) {
+    if (!e) return 0;
+    if (needed_tokens == 0u) return 1;
+    if (needed_tokens > e->max_ctx) return 0;
+    uint32_t old_cap = engine_kv_cap(e);
+    if (needed_tokens <= old_cap) return 1;
+    uint32_t new_cap = malm_kv_cap_for_tokens(e->max_ctx, needed_tokens);
+    return malm_qwen4_resize_kv_cap(e, new_cap, preserve_len, 0u);
+}
+
+static int malm_qwen4_fit_kv_cap_reset(MalmQwen4Engine *e, uint32_t needed_tokens, uint32_t defer_cert_rebuild) {
+    if (!e) return 0;
+    if (needed_tokens > e->max_ctx) return 0;
+    uint32_t target_cap = malm_kv_cap_for_tokens(e->max_ctx, needed_tokens);
+    return malm_qwen4_resize_kv_cap(e, target_cap, 0u, defer_cert_rebuild);
 }
 
 static uint64_t malm_fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
@@ -1411,7 +2094,7 @@ static void encode_qsa_indexer_update(
         encode_gemm_batch(e, enc, L[20], e->b_cur, 0, e->b_idx_q_raw, 0, 2048u, 512u, B);
     }
     uint64_t k_raw_off  = (uint64_t)qsa_layer_slot * (uint64_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
-    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(e->max_ctx / 4u) * 128ULL * sizeof(uint16_t);
+    uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)(engine_kv_cap(e) >> 2) * 128ULL * sizeof(uint16_t);
     // Project directly into the ring unless the batch straddles its end.
     const uint32_t first = pos0 & (MALM_IDX_RAW_RING - 1u);
     const bool wraps = first + B > MALM_IDX_RAW_RING;
@@ -1662,7 +2345,7 @@ static void run_qsa_sparse_attention_sync_ex(
     (void)cb_io;
     (void)L;
     id<MTLComputeCommandEncoder> enc = *enc_io;
-    uint32_t max_b = e->max_ctx >> 2;
+    uint32_t max_b = engine_kv_cap(e) >> 2;
     uint32_t n_vis_max = (pos0 + B) >> 2;
     uint64_t k_pool_off = (uint64_t)qsa_layer_slot * (uint64_t)max_b * 128ULL * sizeof(uint16_t);
 
@@ -2123,10 +2806,15 @@ uint64_t malm_qwen4_create(
         MalmQwen4Engine *e = [MalmQwen4Engine new];
         e->device = ctx->device;
         e->queue = ctx->queue;
+        e->metal_ctx_raw = (void *)ctx;
+        e->set_slab_residency_fn = ctx->set_residency_fn;
+        e->set_slab_buf_shed_fn = ctx->set_buf_shed_fn;
+        e->is_resident = 0u;
         e->lib = lib;
         e->lib_hash = lib_hash;
         e->engram = engram;
         e->max_ctx = max_ctx > 0 ? max_ctx : 4096u;
+        e->kv_alloc_cap = malm_initial_kv_cap(e->max_ctx);
         e->n_slabs = n_slabs;
         for (uint64_t i = 0; i < n_slabs; ++i) {
             e->slabs[i] = (__bridge id<MTLBuffer>)(void *)(uintptr_t)slab_handles[i];
@@ -2354,34 +3042,34 @@ uint64_t malm_qwen4_create(
         e->env_spec_profile   = getenv("MALM_SPEC_PROFILE") ? 1u : 0u;
         e->env_gpu_time       = getenv("MALM_GPU_TIME") ? 1u : 0u;
         e->env_debug          = getenv("MALM_DEBUG") ? 1u : 0u;
+        // Split monolithic B>=64 prefill CBs into per-N-layer pipelined CBs so WindowServer
+        // can interleave 120 Hz display compositing frames every ~80 ms (default 4 layers/CB).
+        e->prefill_cb_layers  = 4u;
+        const char *env_cbl = getenv("MALM_PREFILL_CB_LAYERS");
+        if (env_cbl && env_cbl[0] != '\0') {
+            int v = atoi(env_cbl);
+            if (v <= 0) e->prefill_cb_layers = 0u;
+            else if (v >= (int)MALM_NUM_LAYERS) e->prefill_cb_layers = 0u;
+            else e->prefill_cb_layers = (uint32_t)v;
+        }
         malm_hybrid_spec_init(&e->hybrid_spec, e->has_dflash2, e->has_mtp);
 
         size_t MB = (size_t)MALM_MAX_BATCH;
+        if (!malm_init_scratch_heap(e)) {
+            return 0;
+        }
+
+        // Dedicated non-aliased trunk buffers (live across layers or async CPU/GPU overlap)
         e->b_tokens_in     = alloc_shared(e->device, MB * sizeof(uint32_t));
         e->b_R             = alloc_shared(e->device, MB * 8192 * sizeof(float));
-        e->b_xhat          = alloc_shared(e->device, MB * 8192 * sizeof(float));
-        e->b_hc_u          = alloc_shared(e->device, MB * 260 * sizeof(float));
-        e->b_hc_lo         = alloc_shared(e->device, MB * 256 * sizeof(float));
         e->b_hc_inj        = alloc_shared(e->device, MB * 4 * sizeof(float));
-        e->b_hc_g          = alloc_shared(e->device, MB * 8192 * sizeof(float));
         e->b_cur           = alloc_shared(e->device, MB * 2048 * sizeof(float));
-        e->b_sub_out       = alloc_shared(e->device, MB * 2048 * sizeof(float));
 
         e->b_emb_ple       = alloc_shared(e->device, MB * 2048 * sizeof(float));
         e->b_emb_ple_alt   = alloc_shared(e->device, MB * 2048 * sizeof(float));
-        e->b_ple_V         = alloc_shared(e->device, MB * 2048 * sizeof(float));
-        e->b_ple_G         = alloc_shared(e->device, MB * 8192 * sizeof(float));
-        e->b_ple_Ghat      = alloc_shared(e->device, MB * 8192 * sizeof(float));
+        e->b_ple_Ghat_spec = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * 8192ULL * sizeof(float));
         e->b_ple_hist      = alloc_shared(e->device, 9 * 8192 * sizeof(float));
         e->b_ple_hist_ckpt = alloc_shared(e->device, 9 * 8192 * sizeof(float));
-
-        e->b_qkvz          = alloc_shared(e->device, MB * 12288 * sizeof(float));
-        e->b_qkv_conv      = alloc_shared(e->device, MB * 8192 * sizeof(float));
-        e->b_beta_alpha    = alloc_shared(e->device, MB * 64 * sizeof(float));
-        e->b_gdn_o         = alloc_shared(e->device, MB * 4096 * sizeof(float));
-        e->b_gdn_y         = alloc_shared(e->device, MB * 4096 * sizeof(float));
-        // Alias PLE K (only Layer 1 before GDN) over b_qkvz (-16 MiB permanent wired GPU RAM!)
-        e->b_ple_K         = e->b_qkvz;
         e->gdn_tape_pending = 0u;
 
         size_t S_bytes     = 30ULL * 32ULL * 128ULL * 128ULL * sizeof(uint16_t);
@@ -2390,28 +3078,17 @@ uint64_t malm_qwen4_create(
         e->b_gdn_cstate    = alloc_shared(e->device, cs_bytes);
         e->b_gdn_cstate_ckpt = alloc_shared(e->device, cs_bytes);
 
-        e->b_spec_qkvz           = alloc_shared(e->device, 30ULL * MALM_MAX_SPEC_M * 12288ULL * sizeof(float));
         e->b_spec_qkv_conv       = alloc_shared(e->device, 30ULL * MALM_MAX_SPEC_M * 8192ULL * sizeof(float));
         e->b_spec_beta_alpha     = alloc_shared(e->device, 30ULL * MALM_MAX_SPEC_M * 64ULL * sizeof(float));
         e->b_spec_qkv_conv_alt   = alloc_shared(e->device, 30ULL * MALM_MAX_SPEC_M * 8192ULL * sizeof(float));
         e->b_spec_beta_alpha_alt = alloc_shared(e->device, 30ULL * MALM_MAX_SPEC_M * 64ULL * sizeof(float));
 
-        // Alias disjoint QSA activation buffers over GDN buffers (-32 MiB permanent wired GPU RAM!)
-        e->b_Q_full        = e->b_qkvz;
-        e->b_K_raw         = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_V_raw         = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_Q_rot         = e->b_gdn_o;
-        e->b_G_attn        = e->b_gdn_y;
-        e->b_attn_o        = alloc_shared(e->device, MB * 4096 * sizeof(float));
-        // Q/K normalization has finished reading both projections at the barrier
-        // before attention. Reuse their storage until the reduction's final barrier.
-        _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 256u <= MALM_MAX_BATCH * 8192u, "Q scratch");
-        _Static_assert(MALM_QSA_PARTIAL_SLOTS * 16u * 2u <= MALM_MAX_BATCH * 512u, "K scratch");
-        e->b_attn_part_o   = e->b_Q_full;
-        e->b_attn_part_ml  = e->b_K_raw;
+        // Lazy KV + scale + indexer pool buffers: initially allocated for kv_alloc_cap = min(max_ctx, 4096),
+        // scaling granularly on demand (4K -> 8K -> 16K -> 24K -> ... -> 64K) and shrinking back to 4K!
         {
-            size_t kv_1layer = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(int8_t);
-            size_t sc_1layer = (size_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+            uint32_t init_cap = e->kv_alloc_cap;
+            size_t kv_1layer = (size_t)init_cap * 2ULL * 256ULL * sizeof(int8_t);
+            size_t sc_1layer = (size_t)init_cap * 2ULL * 8ULL * sizeof(uint16_t);
             e->b_K_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
             e->b_V_cache      = alloc_shared(e->device, 10ULL * kv_1layer);
             e->b_K_scales     = alloc_shared(e->device, 10ULL * sc_1layer);
@@ -2422,33 +3099,18 @@ uint64_t malm_qwen4_create(
             e->b_mtp_V_scales = alloc_shared(e->device, sc_1layer);
         }
 
-        uint32_t max_blocks = (e->max_ctx + 3u) >> 2;
-        e->b_idx_q_raw        = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_idx_k_raw_tmp    = alloc_shared(e->device, MB * 128 * sizeof(float));
-        e->b_idx_q_rot        = alloc_shared(e->device, MB * 512 * sizeof(float));
+        uint32_t init_blocks = (e->kv_alloc_cap + 3u) >> 2;
         e->b_idx_k_raw_cache  = alloc_shared(e->device, 11ULL * (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float));
-        e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)max_blocks * 128ULL * sizeof(uint16_t));
-        e->b_idx_scores       = alloc_shared(e->device, MB * (size_t)max_blocks * sizeof(float));
-        e->b_idx_sel_pos      = alloc_shared(e->device, MB * MALM_QSA_MAX_SEL * sizeof(uint32_t));
-        e->b_idx_sel_len      = alloc_shared(e->device, MB * sizeof(uint32_t));
+        e->b_idx_k_pool_cache = alloc_shared(e->device, 11ULL * (size_t)init_blocks * 128ULL * sizeof(uint16_t));
 
-        e->b_router_logits  = alloc_shared(e->device, MB * 256 * sizeof(float));
-        e->b_router_scratch = alloc_shared(e->device, (MALM_MAX_SPEC_M * 256u + 16u) * sizeof(uint32_t));
-        e->b_top_ids       = alloc_shared(e->device, MB * 8 * sizeof(uint32_t));
-        e->b_top_w         = alloc_shared(e->device, MB * 8 * sizeof(float));
-        e->b_moe_exp_pairs   = alloc_shared(e->device, 256ULL * MB * sizeof(uint32_t));
+        // Tiny persistent MoE control/worklist buffers (<64 KiB total)
+        e->b_router_scratch  = alloc_shared(e->device, (MALM_MAX_SPEC_M * 256u + 16u) * sizeof(uint32_t));
         e->b_moe_exp_cnt     = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
         e->b_moe_active_exps = alloc_shared(e->device, 256ULL * sizeof(uint32_t));
         e->b_moe_active_cnt  = alloc_shared(e->device, sizeof(uint32_t));
         e->b_moe_hist_part   = alloc_shared(e->device, 64ULL * 256ULL * sizeof(uint16_t)); // 32 KiB
         e->b_moe_work_pool   = alloc_shared(e->device, 3072ULL * 8ULL);                    // 24 KiB
         e->b_moe_indirect    = alloc_shared(e->device, 8ULL * 16ULL);                      // 128 B
-        e->b_moe_h         = alloc_shared(e->device, MB * 8 * 512 * sizeof(float));
-        e->b_moe_h_down    = alloc_shared(e->device, MB * 8 * 2048 * sizeof(float));
-        e->b_shexp_g       = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_shexp_u       = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_shexp_h       = alloc_shared(e->device, MB * 512 * sizeof(float));
-        e->b_shexp_y       = alloc_shared(e->device, MB * 2048 * sizeof(float));
 
         e->b_logits        = alloc_shared(e->device, MALM_MAX_SPEC_M * 248320ULL * sizeof(float));
         e->b_arg_val       = alloc_shared(e->device, MALM_MAX_SPEC_M * 256ULL * sizeof(float));
@@ -2457,8 +3119,6 @@ uint64_t malm_qwen4_create(
 
         e->b_mtp_h_pending = alloc_shared(e->device, 8192 * sizeof(float));
         e->b_mtp_h_next    = alloc_shared(e->device, 8192 * sizeof(float));
-        // Alias blk.40 eh_cat (only after trunk finishes!) over b_moe_h_down (-32 MiB permanent wired GPU RAM!)
-        e->b_mtp_eh_cat    = e->b_moe_h_down;
         e->b_mtp_R         = alloc_shared(e->device, 8192 * sizeof(float));
 
         // Allocate live token mirror (multi-session LRU slots allocate lazily on demand in pageable CPU RAM!)
@@ -2496,9 +3156,9 @@ uint64_t malm_qwen4_create(
             (void)malm_disk_cache_init(&e->disk_cache, &dc_compat, NULL);
         }
 
-        // Build Certified Full-248K Q4_0 SoA Sketch (273.8 MiB) reused by BOTH exact greedy LM head,
-        // DFlash2 narrow LM head, AND blk.40 draft shortlist.
-        e->use_certified_lm = (
+        // Certified Full-248K Q4_0 SoA Sketch (273.8 MiB) is built lazily on first wake (~12 ms)
+        // so opening Malm.app executes ZERO GPU command buffers and leaves IOAccelerator at baseline (~880 MiB)!
+        e->cert_lm_capable = (
             e->refs[4].elem_type == 14u &&
             e->p_repack_q4_0_full != nil &&
             e->p_gemv_q4_0_soa != nil &&
@@ -2512,107 +3172,58 @@ uint64_t malm_qwen4_create(
             e->p_cert_q6k_fall != nil &&
             e->p_cert_final_arg != nil
         ) ? 1u : 0u;
+        e->cert_lm_needs_rebuild = e->cert_lm_capable;
+        e->use_certified_lm = 0u;
+        e->use_draft_shortlist = 0u;
 
-        if (e->use_certified_lm) {
-            e->b_draft_lm_qs   = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * 16ULL);
-            e->b_draft_lm_sc   = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * sizeof(uint16_t));
-            e->b_lm_sketch_err = alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * sizeof(float));
-            e->b_cert_xnorm    = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
-            e->b_cert_lb_val   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
-            e->b_cert_lb_idx   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
-            e->b_cert_surv_cnt = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
-            e->b_cert_surv_ids = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
-            e->b_cert_surv_val = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
-            e->b_cert_indirect = alloc_shared(e->device, 8ULL * sizeof(uint32_t));
-
-            if (!e->b_draft_lm_qs || !e->b_draft_lm_sc || !e->b_lm_sketch_err ||
-                !e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
-                !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val || !e->b_cert_indirect) {
-                fprintf(stderr, "malm_qwen4: certified 248K sketch alloc failed; falling back to full Q6_K LM head\n");
-                e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
-                e->b_cert_xnorm = nil; e->b_cert_lb_val = nil; e->b_cert_lb_idx = nil;
-                e->b_cert_surv_cnt = nil; e->b_cert_surv_ids = nil; e->b_cert_surv_val = nil; e->b_cert_indirect = nil;
-                e->use_certified_lm = 0u;
-            } else {
-                uint32_t cfg[4] = { MALM_FULL_VOCAB, 0u, 0u, 0u };
-                id<MTLCommandBuffer> rcb = [e->queue commandBuffer];
-                id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
-                [renc setComputePipelineState:e->p_repack_q4_0_full];
-                [renc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
-                [renc setBuffer:e->b_draft_lm_qs   offset:0 atIndex:1];
-                [renc setBuffer:e->b_draft_lm_sc   offset:0 atIndex:2];
-                [renc setBuffer:e->b_lm_sketch_err offset:0 atIndex:3];
-                [renc setBytes:cfg length:sizeof(cfg) atIndex:4];
-                [renc dispatchThreadgroups:MTLSizeMake(MALM_FULL_VOCAB, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                [renc endEncoding];
-                [rcb commit];
-                [rcb waitUntilCompleted];
-                uint32_t nonzero_sc = 0u;
-                const uint16_t *sc_ptr = (const uint16_t *)e->b_draft_lm_sc.contents;
-                for (uint32_t i = 0u; i < 256u; ++i) {
-                    if (sc_ptr[i] != 0u) { nonzero_sc = 1u; break; }
-                }
-                if (rcb.error || !nonzero_sc) {
-                    fprintf(stderr, "malm_qwen4: certified 248K sketch repack failed (%s); falling back to full Q6_K LM head\n",
-                            rcb.error ? rcb.error.localizedDescription.UTF8String : "all-zero scales");
-                    e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
-                    e->b_cert_xnorm = nil; e->b_cert_lb_val = nil; e->b_cert_lb_idx = nil;
-                    e->b_cert_surv_cnt = nil; e->b_cert_surv_ids = nil; e->b_cert_surv_val = nil; e->b_cert_indirect = nil;
-                    e->use_certified_lm = 0u;
-                }
-            }
-        }
-        e->use_draft_shortlist = (e->has_mtp && e->use_certified_lm) ? 1u : 0u;
-
-        // Allocate multimodal scratch BEFORE residency set so 100% of ALL engine buffers are resident!
+        // Multimodal pipelines (vision scratch buffers allocate lazily on first image request to save 8 MiB!)
         e->p_embed_override_hc4_b       = make_pso(e->device, lib, @"embed_override_hc4_batch");
         e->p_mtp_override_eh_cat_b      = make_pso(e->device, lib, @"mtp_override_eh_cat_batch");
         e->p_qsa_qknorm_rope_mrope_b_q8 = make_pso(e->device, lib, @"qsa_qknorm_rope_kvstore_mrope_batch_q8");
         e->p_qsa_idx_qk_mrope_b         = make_pso(e->device, lib, @"qsa_indexer_qk_pool_mrope_batch");
         e->p_qsa_idx_pool_mrope         = make_pso(e->device, lib, @"qsa_indexer_pool_blocks_mrope");
-        e->b_img_embd      = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 2048ULL * sizeof(float));
-        e->b_img_is_img    = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * sizeof(uint8_t));
-        e->b_mrope_pos     = alloc_shared(e->device, (size_t)MALM_MAX_BATCH * 4ULL * sizeof(int32_t));
-        e->b_mrope_blk_pos = alloc_shared(e->device, (size_t)(MALM_MAX_BATCH / 4u + 2u) * 4ULL * sizeof(int32_t));
 
         if (@available(macOS 15.0, *)) {
             MTLResidencySetDescriptor *rdesc = [MTLResidencySetDescriptor new];
-            rdesc.initialCapacity = 112;
+            rdesc.initialCapacity = 96;
             NSError *rerr = nil;
             id<MTLResidencySet> rset = [e->device newResidencySetWithDescriptor:rdesc error:&rerr];
             if (rset) {
+                // Add the single 113 MiB placement heap ONCE (covers all aliased sublayer scratch + b_spec_qkvz!)
+                if (e->scratch_heap) [rset addAllocation:e->scratch_heap];
                 id<MTLBuffer> all_bufs[] = {
-                    e->b_tokens_in, e->b_R, e->b_xhat, e->b_hc_u, e->b_hc_lo, e->b_hc_inj, e->b_hc_g,
-                    e->b_cur, e->b_sub_out, e->b_emb_ple, e->b_emb_ple_alt, e->b_ple_K, e->b_ple_V,
-                    e->b_ple_G, e->b_ple_Ghat, e->b_ple_hist, e->b_ple_hist_ckpt,
-                    e->b_qkvz, e->b_qkv_conv, e->b_beta_alpha, e->b_gdn_o, e->b_gdn_y,
+                    e->b_tokens_in, e->b_R, e->b_hc_inj, e->b_cur,
+                    e->b_emb_ple, e->b_emb_ple_alt, e->b_ple_Ghat_spec, e->b_ple_hist, e->b_ple_hist_ckpt,
                     e->b_gdn_S, e->b_gdn_cstate, e->b_gdn_cstate_ckpt,
-                    e->b_spec_qkvz, e->b_spec_qkv_conv, e->b_spec_beta_alpha,
+                    e->b_spec_qkv_conv, e->b_spec_beta_alpha,
                     e->b_spec_qkv_conv_alt, e->b_spec_beta_alpha_alt,
-                    e->b_Q_full, e->b_K_raw, e->b_V_raw, e->b_Q_rot, e->b_G_attn, e->b_attn_o,
                     e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
                     e->b_mtp_K_cache, e->b_mtp_V_cache, e->b_mtp_K_scales, e->b_mtp_V_scales,
-                    e->b_idx_q_raw, e->b_idx_k_raw_tmp, e->b_idx_q_rot, e->b_idx_k_raw_cache,
-                    e->b_idx_k_pool_cache, e->b_idx_scores, e->b_idx_sel_pos, e->b_idx_sel_len,
-                    e->b_router_logits, e->b_router_scratch, e->b_top_ids, e->b_top_w,
-                    e->b_moe_exp_pairs, e->b_moe_exp_cnt, e->b_moe_active_exps, e->b_moe_active_cnt,
+                    e->b_idx_k_raw_cache, e->b_idx_k_pool_cache,
+                    e->b_router_scratch, e->b_moe_exp_cnt, e->b_moe_active_exps, e->b_moe_active_cnt,
                     e->b_moe_hist_part, e->b_moe_work_pool, e->b_moe_indirect,
-                    e->b_moe_h, e->b_moe_h_down, e->b_shexp_g, e->b_shexp_u, e->b_shexp_h, e->b_shexp_y,
                     e->b_logits, e->b_arg_val, e->b_arg_idx, e->b_out_tok,
-                    e->b_mtp_h_pending, e->b_mtp_h_next, e->b_mtp_eh_cat, e->b_mtp_R,
+                    e->b_mtp_h_pending, e->b_mtp_h_next, e->b_mtp_R,
                     e->b_draft_lm_qs, e->b_draft_lm_sc, e->b_lm_sketch_err,
                     e->b_cert_xnorm, e->b_cert_lb_val, e->b_cert_lb_idx, e->b_cert_surv_ids,
-                    e->b_cert_surv_cnt, e->b_cert_indirect, e->b_cert_surv_val,
-                    e->b_img_embd, e->b_img_is_img, e->b_mrope_pos, e->b_mrope_blk_pos
+                    e->b_cert_surv_cnt, e->b_cert_indirect, e->b_cert_surv_val
                 };
                 for (size_t bi = 0; bi < sizeof(all_bufs) / sizeof(all_bufs[0]); ++bi) {
                     if (all_bufs[bi]) [rset addAllocation:all_bufs[bi]];
                 }
+                // Commit without calling requestResidency: engine starts UNPINNED so opening Malm.app
+                // leaves ~20 GiB free for macOS until the first inference request wakes it!
                 [rset commit];
-                [rset requestResidency];
-                [e->queue addResidencySet:rset];
                 e->engine_rset = rset;
             }
+        }
+
+        // Engine starts 100% UNPINNED with zero command queue and purgeable dead scratch (0 startup jetsam!).
+        e->queue = nil;
+        __atomic_store_n(&e->is_resident, 0u, __ATOMIC_RELEASE);
+        malm_qwen4_mark_idle_purgeable(e);
+        if (e->set_slab_residency_fn) {
+            e->set_slab_residency_fn(e->metal_ctx_raw, 0u);
         }
 
         e->ple_event       = [e->device newSharedEvent];
@@ -2683,10 +3294,14 @@ uint32_t malm_qwen4_attach_vision(uint64_t eng_handle, const uint8_t *mmproj_pat
             malm_vision_destroy(e->vision_handle);
             e->vision_handle = 0u;
         }
+        // Give the vision encoder its own lightweight command queue so idle unpin can drop
+        // e->queue cleanly (releasing AGX's ~660 MiB compute spill pool back to macOS).
+        id<MTLCommandQueue> vis_queue = [e->device newCommandQueue];
+        if (!vis_queue) vis_queue = e->queue;
         uint64_t vh = malm_vision_create(
             (uint64_t)(uintptr_t)(__bridge void *)e->device,
             (__bridge void *)e->lib,
-            (__bridge void *)e->queue,
+            (__bridge void *)vis_queue,
             path_buf
         );
         if (!vh) return 0u;
@@ -2765,6 +3380,8 @@ void malm_qwen4_reset(uint64_t eng_handle) {
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         reset_live_state(e);
+        uint32_t defer = __atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE) ? 0u : 1u;
+        (void)malm_qwen4_fit_kv_cap_reset(e, malm_initial_kv_cap(e->max_ctx), defer);
         for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
             free_prefix_slot(&e->prefix_slots[i]);
         }
@@ -3196,7 +3813,7 @@ static void encode_layer_body_single(
     if (attn_norm_already_done) encode_hc_mix_after_norm(e, enc, L[1], L[2], 1u);
     else encode_hc_mix_single(e, enc, e->b_R, L[0], L[1], L[2], 1u);
 
-    if (e->has_dflash2) {
+    if (e->has_dflash2 && !e->df2_shed) {
         dflash2_maybe_capture_layer_tap(e, enc, il, 1u);
     }
 
@@ -3246,8 +3863,8 @@ static void encode_layer_body_single(
             enc_barrier(enc);
         }
 
-        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * sizeof(int8_t);
-        uint64_t sc_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)engine_kv_cap(e) * 2ULL * 256ULL * sizeof(int8_t);
+        uint64_t sc_layer_off = (uint64_t)qsa_idx * (uint64_t)engine_kv_cap(e) * 2ULL * 8ULL * sizeof(uint16_t);
         encode_qsa_qknorm_rope_kvstore(
             e, enc, L, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
             kv_layer_off, sc_layer_off, pos, 1u, 0u
@@ -3377,7 +3994,7 @@ static void encode_layer_body_batch(
     if (attn_norm_already_done) encode_hc_mix_batch_after_norm(e, enc, L[1], L[2], 1u, B);
     else encode_hc_mix_batch(e, enc, L[0], L[1], L[2], 1u, B);
 
-    if (e->has_dflash2) {
+    if (e->has_dflash2 && !e->df2_shed) {
         dflash2_maybe_capture_layer_tap(e, enc, il, B);
     }
 
@@ -3453,19 +4070,20 @@ static void encode_layer_body_batch(
                    e->p_gdn_wy32_prep_hk && e->p_gdn_recur_wy_bf16) {
             uint32_t Nc = (B + 31u) / 32u;
             uint32_t wy_p[4] = { B, Nc, 0u, 0u };
+            id<MTLBuffer> wy_buf = e->b_gdn_wy_scratch ? e->b_gdn_wy_scratch : e->b_hc_g;
             [enc setComputePipelineState:e->p_gdn_wy32_prep_hk];
             [enc setBuffer:conv_buf offset:conv_off atIndex:0];
             [enc setBuffer:ba_buf   offset:ba_off   atIndex:1];
             [enc setBuffer:e->slabs[L[17].slab_idx] offset:L[17].offset atIndex:2];
             [enc setBuffer:e->slabs[L[18].slab_idx] offset:L[18].offset atIndex:3];
-            [enc setBuffer:e->b_hc_g offset:0 atIndex:4];
+            [enc setBuffer:wy_buf offset:0 atIndex:4];
             [enc setBytes:wy_p length:sizeof(wy_p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(Nc, 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             enc_barrier(enc);
 
             [enc setComputePipelineState:e->p_gdn_recur_wy_bf16];
             [enc setBuffer:conv_buf offset:conv_off atIndex:0];
-            [enc setBuffer:e->b_hc_g offset:0 atIndex:1];
+            [enc setBuffer:wy_buf offset:0 atIndex:1];
             [enc setBuffer:e->b_gdn_S offset:S_off atIndex:2];
             [enc setBuffer:e->b_gdn_o offset:0 atIndex:3];
             [enc setBytes:wy_p length:sizeof(wy_p) atIndex:4];
@@ -3510,8 +4128,8 @@ static void encode_layer_body_batch(
             enc_barrier(enc);
         }
 
-        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 256ULL * sizeof(int8_t);
-        uint64_t sc_layer_off = (uint64_t)qsa_idx * (uint64_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+        uint64_t kv_layer_off = (uint64_t)qsa_idx * (uint64_t)engine_kv_cap(e) * 2ULL * 256ULL * sizeof(int8_t);
+        uint64_t sc_layer_off = (uint64_t)qsa_idx * (uint64_t)engine_kv_cap(e) * 2ULL * 8ULL * sizeof(uint16_t);
         encode_qsa_qknorm_rope_kvstore(
             e, enc, L, e->b_K_cache, e->b_V_cache, e->b_K_scales, e->b_V_scales,
             kv_layer_off, sc_layer_off, pos0, B, 1u
@@ -3685,11 +4303,21 @@ static void encode_layer_body_batch(
             [enc dispatchThreadgroups:MTLSizeMake(n_parts, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             enc_barrier(enc);
 
+            // Direct dispatch with exact mathematical upper bounds on work_cnt (all 8 kernels
+            // immediately early-return on w_idx >= ind->work_cnt!). Avoids AGX's ~238-456 MiB
+            // hidden permanent wired memory pool triggered by dispatchThreadgroupsWithIndirectBuffer!
+            const uint32_t gu_wmax[4] = {
+                (n_pairs / 41u) < 512u ? (n_pairs / 41u) : 512u,
+                (n_pairs / 17u) < 256u ? (n_pairs / 17u) : 256u,
+                (n_pairs /  9u) < 256u ? (n_pairs /  9u) : 256u,
+                n_pairs         < 256u ? n_pairs         : 256u
+            };
             id<MTLComputePipelineState> gu_ps[4] = {
                 e->p_moe_gu_wl_64, e->p_moe_gu_wl_32, e->p_moe_gu_wl_16, e->p_moe_gu_wl_8
             };
             const uint64_t gu_wo[4] = { 0ULL, 512ULL * 8ULL, 1024ULL * 8ULL, 1280ULL * 8ULL };
             for (uint32_t k = 0u; k < 4u; ++k) {
+                if (gu_wmax[k] == 0u) continue;
                 uint32_t kc[2] = { p_stride, (k == 0u) ? 1u : 0u };
                 [enc setComputePipelineState:gu_ps[k]];
                 [enc setBuffer:e->slabs[L[7].slab_idx] offset:L[7].offset atIndex:0];
@@ -3700,17 +4328,25 @@ static void encode_layer_body_batch(
                 [enc setBuffer:e->b_moe_indirect  offset:(uint64_t)k * 16ULL atIndex:5];
                 [enc setBuffer:e->b_moe_h         offset:0 atIndex:6];
                 [enc setBytes:kc length:sizeof(kc) atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect
-                                       indirectBufferOffset:(uint64_t)k * 16ULL
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                MTLSize gsz = (k == 0u)
+                    ? MTLSizeMake(gu_wmax[k], gcfg.gu_m[k], 1)
+                    : MTLSizeMake(gcfg.gu_m[k], gu_wmax[k], 1);
+                [enc dispatchThreadgroups:gsz threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             enc_barrier(enc);
 
+            const uint32_t dn_wmax[4] = {
+                (n_pairs / 49u) < 512u ? (n_pairs / 49u) : 512u,
+                (n_pairs / 17u) < 256u ? (n_pairs / 17u) : 256u,
+                (n_pairs /  9u) < 256u ? (n_pairs /  9u) : 256u,
+                n_pairs         < 256u ? n_pairs         : 256u
+            };
             id<MTLComputePipelineState> dn_ps[4] = {
                 e->p_moe_dn_wl_64, e->p_moe_dn_wl_32, e->p_moe_dn_wl_16, e->p_moe_dn_wl_8
             };
             const uint64_t dn_wo[4] = { 1536ULL * 8ULL, 2048ULL * 8ULL, 2560ULL * 8ULL, 2816ULL * 8ULL };
             for (uint32_t k = 0u; k < 4u; ++k) {
+                if (dn_wmax[k] == 0u) continue;
                 uint32_t kc[2] = { p_stride, (k == 0u) ? 1u : 0u };
                 [enc setComputePipelineState:dn_ps[k]];
                 [enc setBuffer:e->slabs[L[9].slab_idx] offset:L[9].offset atIndex:0];
@@ -3720,9 +4356,10 @@ static void encode_layer_body_batch(
                 [enc setBuffer:e->b_moe_indirect  offset:(uint64_t)(4u + k) * 16ULL atIndex:4];
                 [enc setBuffer:e->b_moe_h_down    offset:0 atIndex:5];
                 [enc setBytes:kc length:sizeof(kc) atIndex:6];
-                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_moe_indirect
-                                       indirectBufferOffset:(uint64_t)(4u + k) * 16ULL
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                MTLSize gsz = (k == 0u)
+                    ? MTLSizeMake(dn_wmax[k], gcfg.dn_m[k], 1)
+                    : MTLSizeMake(gcfg.dn_m[k], dn_wmax[k], 1);
+                [enc dispatchThreadgroups:gsz threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
             enc_barrier(enc);
 
@@ -4065,14 +4702,9 @@ static void encode_certified_lm_head(
     [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     enc_barrier(enc);
 
-    uint32_t i_cfg[4] = { B, vocab, cap, 0u };
-    [enc setComputePipelineState:e->p_cert_prep_ind];
-    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:0];
-    [enc setBuffer:e->b_cert_indirect offset:0 atIndex:1];
-    [enc setBytes:i_cfg length:sizeof(i_cfg) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    enc_barrier(enc);
-
+    // Direct dispatch avoids AGX's ~238-456 MiB permanent wired memory pool triggered by
+    // dispatchThreadgroupsWithIndirectBuffer! cert_lm_q6k_survivors early-returns on slot0 >= cnt.
+    // The ultra-rare surv_count[bi] > cap overflow case is resolved post-CB via resolve_certified_lm_overflow().
     uint32_t s_cfg[2] = { K, cap };
     [enc setComputePipelineState:e->p_cert_q6k_surv];
     [enc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
@@ -4081,16 +4713,7 @@ static void encode_certified_lm_head(
     [enc setBuffer:e->b_cert_surv_ids offset:0 atIndex:3];
     [enc setBuffer:e->b_cert_surv_val offset:0 atIndex:4];
     [enc setBytes:s_cfg length:sizeof(s_cfg) atIndex:5];
-    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_cert_indirect indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-    uint32_t f_cfg[4] = { K, vocab, cap, 0u };
-    [enc setComputePipelineState:e->p_cert_q6k_fall];
-    [enc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
-    [enc setBuffer:x_buf              offset:x_off atIndex:1];
-    [enc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:2];
-    [enc setBuffer:e->b_logits        offset:0 atIndex:3];
-    [enc setBytes:f_cfg length:sizeof(f_cfg) atIndex:4];
-    [enc dispatchThreadgroupsWithIndirectBuffer:e->b_cert_indirect indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((cap + 7u) / 8u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     enc_barrier(enc);
 
     [enc setComputePipelineState:e->p_cert_final_arg];
@@ -4103,6 +4726,58 @@ static void encode_certified_lm_head(
     [enc setBuffer:e->b_out_tok       offset:0 atIndex:6];
     [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Exact Q6_K fallback for the ultra-rare case where any token exceeded MALM_CERT_SURV_CAP survivors.
+// Runs in 2 ns (zero GPU work) on the 99.999% fast path while preserving 100% bit-exact greedy parity!
+static void resolve_certified_lm_overflow(
+    MalmQwen4Engine *e,
+    id<MTLBuffer> x_buf,
+    uint64_t x_off,
+    uint32_t B
+) {
+    if (!e || !e->use_certified_lm || B == 0u) return;
+    const uint32_t cap = MALM_CERT_SURV_CAP;
+    const uint32_t *sc = (const uint32_t *)e->b_cert_surv_cnt.contents;
+    int any_overflow = 0;
+    for (uint32_t bi = 0u; bi < B; ++bi) {
+        if (sc[bi] > cap) { any_overflow = 1; break; }
+    }
+    if (__builtin_expect(!any_overflow, 1)) return;
+
+    const uint32_t K = 2048u;
+    const uint32_t vocab = MALM_FULL_VOCAB;
+    uint32_t f_cfg[4] = { K, vocab, cap, 0u };
+    uint32_t c_cfg[2] = { vocab, cap };
+    id<MTLCommandBuffer> fcb = [e->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> fenc = [fcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [fenc setComputePipelineState:e->p_cert_q6k_fall];
+    [fenc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
+    [fenc setBuffer:x_buf              offset:x_off atIndex:1];
+    [fenc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:2];
+    [fenc setBuffer:e->b_logits        offset:0 atIndex:3];
+    [fenc setBytes:f_cfg length:sizeof(f_cfg) atIndex:4];
+    [fenc dispatchThreadgroups:MTLSizeMake((vocab + 7u) / 8u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    enc_barrier(fenc);
+
+    [fenc setComputePipelineState:e->p_cert_final_arg];
+    [fenc setBuffer:e->b_cert_surv_cnt offset:0 atIndex:0];
+    [fenc setBuffer:e->b_cert_surv_ids offset:0 atIndex:1];
+    [fenc setBuffer:e->b_cert_surv_val offset:0 atIndex:2];
+    [fenc setBuffer:e->b_logits        offset:0 atIndex:3];
+    [fenc setBuffer:e->b_cert_lb_val   offset:0 atIndex:4];
+    [fenc setBuffer:e->b_cert_lb_idx   offset:0 atIndex:5];
+    [fenc setBuffer:e->b_out_tok       offset:0 atIndex:6];
+    [fenc setBytes:c_cfg length:sizeof(c_cfg) atIndex:7];
+    [fenc dispatchThreadgroups:MTLSizeMake(1, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [fenc endEncoding];
+    [fcb commit];
+    [fcb waitUntilCompleted];
+    if (fcb.error) {
+        e->last_cb_error = 1u;
+        fprintf(stderr, "malm_qwen4: cert_lm overflow CB error: %s\n",
+                fcb.error.localizedDescription.UTF8String);
+    }
 }
 
 // Flush any lazy deferred GDN speculative tape into BF16 b_gdn_S before non-spec step/prefill/snapshot!
@@ -4150,8 +4825,14 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
     if (!eng_handle) return 0;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
+            malm_qwen4_set_resident(eng_handle, 1u);
+        }
         flush_pending_gdn_tape(e);
         if (pos >= e->max_ctx) pos = e->max_ctx - 1u;
+        if (!malm_qwen4_ensure_kv_cap(e, pos + 1u, pos)) {
+            return 0xFFFFFFFFu;
+        }
 
         uint64_t wait_val = ++e->ple_event_val;
         e->sig_ctx.event = e->ple_event;
@@ -4252,8 +4933,12 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
             fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
             return 0xFFFFFFFFu;
         }
+        if (compute_logits && e->use_certified_lm && e->temperature <= 0.0f) {
+            resolve_certified_lm_overflow(e, e->b_cur, 0ULL, 1u);
+            if (e->last_cb_error) return 0xFFFFFFFFu;
+        }
         e->mtp_ready = 0u; // single-step does not advance blk.40 KV cache
-        if (e->has_dflash2) {
+        if (e->has_dflash2 && !e->df2_shed) {
             dflash2_commit_ctx_sync(e, 0u, 1u, pos);
         }
         if (e->live_tokens && pos == e->live_len && pos < e->max_ctx) {
@@ -4355,6 +5040,8 @@ static void run_trunk_batch_internal_ex(
     encode_gemm_batch(e, enc, e->refs[6], e->b_emb_ple, 0, e->b_ple_V, 0, 2048u, 2048u, B);
     enc_barrier(enc);
 
+    id<MTLBuffer> ple_ghat_buf = (save_spec_replay && e->b_ple_Ghat_spec) ? e->b_ple_Ghat_spec : e->b_ple_Ghat;
+
     [enc setComputePipelineState:e->p_ple_gate_norm_b];
     [enc setBuffer:e->b_R offset:0 atIndex:0];
     [enc setBuffer:e->b_ple_K offset:0 atIndex:1];
@@ -4363,7 +5050,7 @@ static void run_trunk_batch_internal_ex(
     [enc setBuffer:e->slabs[e->refs[8].slab_idx] offset:e->refs[8].offset atIndex:4];
     [enc setBuffer:e->slabs[e->refs[9].slab_idx] offset:e->refs[9].offset atIndex:5];
     [enc setBuffer:e->b_ple_G    offset:0 atIndex:6];
-    [enc setBuffer:e->b_ple_Ghat offset:0 atIndex:7];
+    [enc setBuffer:ple_ghat_buf  offset:0 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(4, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     enc_barrier(enc);
 
@@ -4371,7 +5058,7 @@ static void run_trunk_batch_internal_ex(
         [enc setComputePipelineState:e->p_ple_conv_inj_tree];
         [enc setBuffer:e->b_R        offset:0 atIndex:0];
         [enc setBuffer:e->b_ple_G    offset:0 atIndex:1];
-        [enc setBuffer:e->b_ple_Ghat offset:0 atIndex:2];
+        [enc setBuffer:ple_ghat_buf  offset:0 atIndex:2];
         [enc setBuffer:e->b_ple_hist offset:0 atIndex:3];
         [enc setBuffer:e->slabs[e->refs[10].slab_idx] offset:e->refs[10].offset atIndex:4];
         [enc setBytes:&e->spec_tree_meta length:sizeof(MalmTreeMeta) atIndex:5];
@@ -4382,13 +5069,22 @@ static void run_trunk_batch_internal_ex(
         [enc setComputePipelineState:e->p_ple_conv_inj_b];
         [enc setBuffer:e->b_R        offset:0 atIndex:0];
         [enc setBuffer:e->b_ple_G    offset:0 atIndex:1];
-        [enc setBuffer:e->b_ple_Ghat offset:0 atIndex:2];
+        [enc setBuffer:ple_ghat_buf  offset:0 atIndex:2];
         [enc setBuffer:e->b_ple_hist offset:0 atIndex:3];
         [enc setBuffer:e->slabs[e->refs[10].slab_idx] offset:e->refs[10].offset atIndex:4];
         [enc setBytes:ple_p length:sizeof(ple_p) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         enc_barrier(enc);
     }
+
+    // Pipeline prefill into per-N-layer MTLCommandBuffers (default 4 layers/CB for B>=64) so macOS
+    // AGX scheduler can interleave WindowServer 120 Hz frames between CBs without stalling CPU!
+    const uint32_t split_layers = (!save_spec_replay && B >= 64u &&
+                                   e->prefill_cb_layers > 0u && e->prefill_cb_layers < MALM_NUM_LAYERS)
+        ? e->prefill_cb_layers : 0u;
+    id<MTLCommandBuffer> cbs[42];
+    uint32_t n_cbs = 0u;
+    double t_commit = 0.0;
 
     uint32_t gdn_idx = 1u, qsa_idx = 0u;
     for (uint32_t il = 1u; il < MALM_NUM_LAYERS; ++il) {
@@ -4400,6 +5096,15 @@ static void run_trunk_batch_internal_ex(
         encode_layer_body_batch(e, &cb, &enc, il, gdn_idx, qsa_idx, pos0, B, attn_norm_done, fuse_next, next_norm, save_spec_replay);
         if (((il + 1u) % 4u) != 0u) gdn_idx++;
         else qsa_idx++;
+
+        if (split_layers && ((il + 1u) % split_layers) == 0u && (il + 1u) < MALM_NUM_LAYERS && n_cbs < 41u) {
+            [enc endEncoding];
+            if (n_cbs == 0u) t_commit = CFAbsoluteTimeGetCurrent();
+            [cb commit];
+            cbs[n_cbs++] = cb;
+            cb = [e->queue commandBufferWithUnretainedReferences];
+            enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        }
     }
 
     if (logits_mode == 1u) {
@@ -4455,9 +5160,10 @@ static void run_trunk_batch_internal_ex(
     }
 
     [enc endEncoding];
-    double t_commit = CFAbsoluteTimeGetCurrent();
+    if (n_cbs == 0u) t_commit = CFAbsoluteTimeGetCurrent();
     [cb commit];
-    // Overlap next prefill chunk's NVMe Engram reads with current chunk's ~550ms GPU execution!
+    cbs[n_cbs++] = cb;
+    // Overlap next prefill chunk's NVMe Engram reads with current chunk's GPU execution!
     malm_engram_wait(e->engram);
     if (next_tokens && next_B > 0u && e->b_emb_ple_alt) {
         uint64_t nval = ++e->ple_event_val;
@@ -4473,18 +5179,32 @@ static void run_trunk_batch_internal_ex(
         );
         if (next_wait_out) *next_wait_out = nval;
     }
-    [cb waitUntilCompleted];
+    [cbs[n_cbs - 1u] waitUntilCompleted];
     double t_done = CFAbsoluteTimeGetCurrent();
-    if (cb.error) {
-        e->last_cb_error = 1u;
-        fprintf(stderr, "malm_qwen4: batch CB error: %s\n", cb.error.localizedDescription.UTF8String);
+    for (uint32_t ci = 0u; ci < n_cbs; ++ci) {
+        if (cbs[ci].error) {
+            e->last_cb_error = 1u;
+            fprintf(stderr, "malm_qwen4: batch CB[%u/%u] error: %s\n",
+                    ci, n_cbs, cbs[ci].error.localizedDescription.UTF8String);
+        }
+    }
+    if (!e->last_cb_error && e->use_certified_lm && e->temperature <= 0.0f) {
+        if (logits_mode == 1u) {
+            uint64_t last_cur_off = (uint64_t)(B - 1u) * 2048ULL * sizeof(float);
+            resolve_certified_lm_overflow(e, e->b_cur, last_cur_off, 1u);
+        } else if (logits_mode == 2u && B <= MALM_MAX_SPEC_M) {
+            resolve_certified_lm_overflow(e, e->b_cur, 0ULL, B);
+        }
     }
     if (e->env_gpu_time) {
-        double gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
-        double kern_ms = (cb.kernelEndTime - cb.kernelStartTime) * 1e3;
+        double gpu_ms = 0.0, kern_ms = 0.0;
+        for (uint32_t ci = 0u; ci < n_cbs; ++ci) {
+            gpu_ms  += (cbs[ci].GPUEndTime - cbs[ci].GPUStartTime) * 1e3;
+            kern_ms += (cbs[ci].kernelEndTime - cbs[ci].kernelStartTime) * 1e3;
+        }
         double wall_ms = (t_done - t_commit) * 1e3;
-        fprintf(stderr, "[GPU B=%u pos0=%u mode=%u] wall=%.2fms gpu=%.2fms kern=%.2fms overhead=%.2fms\n",
-                B, pos0, logits_mode, wall_ms, gpu_ms, kern_ms, wall_ms - gpu_ms);
+        fprintf(stderr, "[GPU B=%u pos0=%u mode=%u cbs=%u] wall=%.2fms gpu=%.2fms kern=%.2fms overhead=%.2fms\n",
+                B, pos0, logits_mode, n_cbs, wall_ms, gpu_ms, kern_ms, wall_ms - gpu_ms);
     }
     if (e->env_debug) {
         const float *rf = (const float *)e->b_R.contents;
@@ -4601,11 +5321,24 @@ uint32_t malm_qwen4_prefill_batch(
     malm_ensure_interactive_qos();
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
+            malm_qwen4_set_resident(eng_handle, 1u);
+        }
         flush_pending_gdn_tape(e);
-        if (e->has_dflash2) dflash2_flush_pending(e);
+        if (e->has_dflash2 && !e->df2_shed) dflash2_flush_pending(e);
         if ((uint64_t)pos0 + n_tokens > (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
                     pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
+            e->live_len = 0u;
+            sync_draft_history_reset(e);
+            return 0xFFFFFFFFu;
+        }
+        uint32_t total_end = pos0 + (uint32_t)n_tokens;
+        uint32_t fit_tokens = (total_end > e->prefill_min_kv_tokens) ? total_end : e->prefill_min_kv_tokens;
+        int kv_ok = (pos0 == 0u)
+            ? malm_qwen4_fit_kv_cap_reset(e, fit_tokens, 0u)
+            : malm_qwen4_ensure_kv_cap(e, fit_tokens, pos0);
+        if (!kv_ok) {
             e->live_len = 0u;
             sync_draft_history_reset(e);
             return 0xFFFFFFFFu;
@@ -4615,7 +5348,6 @@ uint32_t malm_qwen4_prefill_batch(
         // but NEVER mark mtp_ready=1 on a suffix prefill (pos0 > 0) if blk.40 KV [0..pos0) was not populated!
         uint32_t need_mtp = malm_hybrid_spec_need_mtp_state(&e->hybrid_spec);
         uint32_t do_mtp = (need_mtp && !mtp_env_disable && (pos0 == 0u || e->mtp_ready)) ? 1u : 0u;
-        uint32_t total_end = pos0 + (uint32_t)n_tokens;
 
         uint32_t max_chunk = MALM_MAX_BATCH;
 
@@ -4638,6 +5370,11 @@ uint32_t malm_qwen4_prefill_batch(
             const uint32_t *next_toks = (next_chunk > 0u) ? (tokens + done + chunk) : NULL;
             uint64_t next_engram_wait = 0ULL;
 
+            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && (p0 + chunk + MALM_DF2_RING_SIZE > total_end)) ? 1u : 0u;
+            if (need_df2_tap && !dflash2_ensure_tap_cap(e, chunk)) {
+                need_df2_tap = 0u;
+            }
+            e->df_skip_tap_capture = need_df2_tap ? 0u : 1u;
             e->last_cb_error = 0u;
             run_trunk_batch_internal_ex(
                 e, tokens + done, chunk, p0, logits_mode, 0u,
@@ -4645,13 +5382,17 @@ uint32_t malm_qwen4_prefill_batch(
                 pending_engram_wait,
                 next_toks, next_chunk, &next_engram_wait
             );
+            e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
                 malm_engram_wait(e->engram);
+                if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+                    (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+                }
                 e->live_len = 0u;
                 sync_draft_history_reset(e);
                 return 0xFFFFFFFFu;
             }
-            if (e->has_dflash2 && (p0 + chunk + MALM_DF2_RING_SIZE > total_end)) {
+            if (need_df2_tap) {
                 uint32_t win_lo = (total_end > MALM_DF2_RING_SIZE) ? (total_end - MALM_DF2_RING_SIZE) : 0u;
                 uint32_t skip = (p0 < win_lo) ? (win_lo - p0) : 0u;
                 dflash2_commit_ctx_sync(e, skip, chunk - skip, p0 + skip);
@@ -4695,6 +5436,9 @@ uint32_t malm_qwen4_prefill_batch(
         }
         malm_engram_wait(e->engram);
         sync_engram_telemetry_stats(e);
+        if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+            (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+        }
 
         if (e->live_tokens && pos0 == e->live_len && pos0 + n_tokens <= (uint64_t)e->max_ctx) {
             memcpy(e->live_tokens + pos0, tokens, (size_t)n_tokens * sizeof(uint32_t));
@@ -4758,7 +5502,7 @@ static size_t prefix_slot_bytes_for_cap(MalmQwen4Engine *e, uint32_t cap) {
     uint32_t has_idx = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
     size_t idx_raw   = has_idx ? (11ULL * 3ULL * 128ULL * sizeof(float)) : 0ULL;
     size_t idx_pl_1l = has_idx ? ((size_t)(cap >> 2) * 128ULL * sizeof(uint16_t)) : 0ULL;
-    size_t df_bytes  = e->has_dflash2 ? (2ULL * dflash2_ring_bytes()) : 0ULL;
+    size_t df_bytes  = (e->has_dflash2 && !e->df2_shed) ? (2ULL * dflash2_ring_bytes()) : 0ULL;
     return tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes +
            22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l + df_bytes;
 }
@@ -4852,11 +5596,12 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     size_t mtp_bytes  = e->b_mtp_h_pending.length;
     uint32_t has_idx  = (e->has_indexer && e->max_ctx > 2051u) ? 1u : 0u;
     uint32_t raw_rem  = has_idx ? (len & 3u) : 0u;
+    uint32_t kv_cap   = engine_kv_cap(e);
     size_t kv_tok_sz  = 2ULL * 256ULL * sizeof(int8_t);   // 512 B/tok (Q8_0_v2)
     size_t sc_tok_sz  = 2ULL * 8ULL * sizeof(uint16_t);   // 32 B/tok (Q8_0_v2)
-    size_t kv_stride  = (size_t)e->max_ctx * kv_tok_sz;
-    size_t sc_stride  = (size_t)e->max_ctx * sc_tok_sz;
-    size_t pl_stride  = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
+    size_t kv_stride  = (size_t)kv_cap * kv_tok_sz;
+    size_t sc_stride  = (size_t)kv_cap * sc_tok_sz;
+    size_t pl_stride  = (size_t)(kv_cap >> 2) * 128ULL * sizeof(uint16_t);
     size_t raw_stride = (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float);
     size_t raw_slot_s = 3ULL * 128ULL * sizeof(float);
 
@@ -5135,11 +5880,16 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     }
 }
 
-static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
+static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx, uint32_t target_tokens) {
     MalmPrefixSlot *src = &e->prefix_slots[slot_idx];
     uint32_t len = src->len;
+    uint32_t want = (target_tokens > len) ? target_tokens : len;
+    if (!malm_qwen4_fit_kv_cap_reset(e, want, 0u)) {
+        return 0;
+    }
+    uint32_t kv_cap = engine_kv_cap(e);
     size_t kv_1l = (size_t)len * 2ULL * 256ULL * sizeof(int8_t);
-    size_t kv_stride = (size_t)e->max_ctx * 2ULL * 256ULL * sizeof(int8_t);
+    size_t kv_stride = (size_t)kv_cap * 2ULL * 256ULL * sizeof(int8_t);
 
     e->gdn_tape_pending = 0u;
     memcpy(e->b_gdn_S.contents, src->gdn_S, e->b_gdn_S.length);
@@ -5158,7 +5908,7 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
     if (src->K_scales[0] && src->V_scales[0] && src->mtp_K_scales && src->mtp_V_scales) {
         size_t sc_1l = (size_t)len * 2ULL * 8ULL * sizeof(uint16_t);
-        size_t sc_stride = (size_t)e->max_ctx * 2ULL * 8ULL * sizeof(uint16_t);
+        size_t sc_stride = (size_t)kv_cap * 2ULL * 8ULL * sizeof(uint16_t);
         uint8_t *dstKs = (uint8_t *)e->b_K_scales.contents;
         uint8_t *dstVs = (uint8_t *)e->b_V_scales.contents;
         for (uint32_t l = 0; l < 10u; ++l) {
@@ -5185,7 +5935,7 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     uint32_t n_pool = len >> 2;
     if (src->idx_k_pool[0] && n_pool > 0u) {
         size_t idx_pl_1l = (size_t)n_pool * 128ULL * sizeof(uint16_t);
-        size_t pl_stride = (size_t)(e->max_ctx >> 2) * 128ULL * sizeof(uint16_t);
+        size_t pl_stride = (size_t)(kv_cap >> 2) * 128ULL * sizeof(uint16_t);
         uint8_t *dstP = (uint8_t *)e->b_idx_k_pool_cache.contents;
         for (uint32_t l = 0; l < 11u; ++l) {
             memcpy(dstP + (size_t)l * pl_stride, src->idx_k_pool[l], idx_pl_1l);
@@ -5195,13 +5945,18 @@ static void restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     e->mtp_ready      = src->mtp_ready;
     e->rope_pos_delta = src->rope_pos_delta;
     e->live_img_sig   = src->img_sig;
-    if (e->has_dflash2) dflash2_prefix_slot_restore(e, src);
+    if (e->has_dflash2 && !e->df2_shed) dflash2_prefix_slot_restore(e, src);
     malm_hybrid_spec_reset(&e->hybrid_spec);
     e->last_cb_error = 0u;
     memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
     e->live_len = len;
     sync_draft_history_rebuild(e);
     src->last_used = ++e->prefix_lru_tick;
+    return 1;
+}
+
+static int restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
+    return restore_prefix_slot_for_target(e, slot_idx, e->prefix_slots[slot_idx].len);
 }
 
 uint32_t malm_qwen4_prefill_cached_ex(
@@ -5213,11 +5968,15 @@ uint32_t malm_qwen4_prefill_cached_ex(
     if (!eng_handle || !tokens || n_tokens == 0) return 0u;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
+            malm_qwen4_set_resident(eng_handle, 1u);
+        }
         uint32_t start_pos = 0u;
         set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, 0.0);
 
         // 1. Check live GPU state first (0 ms copy!)
-        uint32_t live_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || e->mtp_ready);
+        uint32_t df2_covers = (e->has_dflash2 && !e->df2_shed && n_tokens <= 8192u) ? 1u : 0u;
+        uint32_t live_draft_ok = df2_covers ? 1u : (!e->has_mtp || e->mtp_ready);
         uint32_t disk_hit = 0u;
         if (e->live_len > 0u &&
             e->live_img_sig == 0u &&
@@ -5235,7 +5994,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             uint32_t best_len = 0u;
             for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                 MalmPrefixSlot *s = &e->prefix_slots[i];
-                uint32_t slot_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || s->mtp_ready);
+                uint32_t slot_draft_ok = df2_covers ? 1u : (!e->has_mtp || s->mtp_ready);
                 if (s->len > best_len && s->img_sig == 0u && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
                     slot_draft_ok && s->tokens &&
                     memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -5263,7 +6022,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             if (e->disk_cache && n_tokens > 64u) {
                 uint32_t max_match = (uint32_t)(n_tokens - 1u);
                 if (max_match >= e->max_ctx) max_match = e->max_ctx - 1u;
-                uint32_t req_mtp = (!e->has_dflash2 && e->has_mtp) ? 1u : 0u;
+                uint32_t req_mtp = (!df2_covers && e->has_mtp) ? 1u : 0u;
                 MalmDiskCacheMatch dm;
                 if (max_match > best_len &&
                     malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
@@ -5296,14 +6055,14 @@ uint32_t malm_qwen4_prefill_cached_ex(
                     }
                 }
             }
-            if (best_slot >= 0) {
-                restore_prefix_slot(e, (uint32_t)best_slot);
+            if (best_slot >= 0 && restore_prefix_slot_for_target(e, (uint32_t)best_slot, (uint32_t)n_tokens)) {
                 start_pos = best_len;
                 e->prefix_hits++;
                 e->prefix_tokens_saved += (uint64_t)start_pos;
             } else {
                 reset_live_state(e);
                 start_pos = 0u;
+                disk_hit = 0u;
             }
         }
 
@@ -5322,11 +6081,15 @@ uint32_t malm_qwen4_prefill_cached_ex(
 
         // 4. Optional system+tools anchor snapshot: split prefill at sys_prefix_len once so ANY future
         //    new session with the same OpenCode/pi system prompt cold-starts in <1s!
+        e->prefill_min_kv_tokens = (n_tokens <= (uint64_t)e->max_ctx) ? (uint32_t)n_tokens : e->max_ctx;
         if (sys_prefix_len >= 512u && (uint64_t)sys_prefix_len < n_tokens && start_pos < sys_prefix_len) {
             uint32_t anchor_rc = malm_qwen4_prefill_batch(
                 eng_handle, tokens + start_pos, (uint64_t)(sys_prefix_len - start_pos), start_pos, 0u
             );
-            if (anchor_rc == 0xFFFFFFFFu || anchor_rc == 0xFFFFFFFEu) return anchor_rc;
+            if (anchor_rc == 0xFFFFFFFFu || anchor_rc == 0xFFFFFFFEu) {
+                e->prefill_min_kv_tokens = 0u;
+                return anchor_rc;
+            }
             save_live_to_prefix_cache(e, 1u, -1);
             start_pos = sys_prefix_len;
         }
@@ -5334,6 +6097,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
         uint32_t next_tok = malm_qwen4_prefill_batch(
             eng_handle, tokens + start_pos, n_tokens - (uint64_t)start_pos, start_pos, compute_last_logits
         );
+        e->prefill_min_kv_tokens = 0u;
 
         // 5. Save turn-boundary checkpoint so Thinking: Low/High/Medium follow-ups survive <think> stripping!
         if (next_tok != 0xFFFFFFFFu && next_tok != 0xFFFFFFFEu && e->live_len == (uint32_t)n_tokens) {
@@ -5403,10 +6167,17 @@ uint32_t malm_qwen4_prefill_multimodal(
     }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
+            malm_qwen4_set_resident(eng_handle, 1u);
+        }
         flush_pending_gdn_tape(e);
         if (n_images == 0 || !img_urls_packed || !img_url_lens || !e->vision_handle) {
             if (out_final_kv_len) *out_final_kv_len = (uint32_t)n_tokens;
             return malm_qwen4_prefill_cached_ex(eng_handle, tokens, n_tokens, sys_prefix_len, compute_last_logits);
+        }
+        if (!malm_qwen4_ensure_vision_scratch(e)) {
+            if (out_final_kv_len) *out_final_kv_len = 0u;
+            return 0xFFFFFFFFu;
         }
 
         // 1. Encode each image URL/path via Metal 3.1 Qwen3-VL ViT + merger (with 8-slot LRU cache)
@@ -5527,7 +6298,8 @@ uint32_t malm_qwen4_prefill_multimodal(
         // 4. Multimodal-aware Prefix Cache lookup (reuses live GPU state, system anchor, OR prior image turn!)
         uint32_t start_pos = 0u;
         uint32_t disk_hit = 0u;
-        uint32_t live_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || e->mtp_ready);
+        uint32_t df2_covers = (e->has_dflash2 && !e->df2_shed && cur_kv <= 8192u) ? 1u : 0u;
+        uint32_t live_draft_ok = df2_covers ? 1u : (!e->has_mtp || e->mtp_ready);
         int live_strad = 0;
         uint64_t live_want_sig = (e->live_len > 0u && e->live_len < cur_kv)
             ? compute_img_sig_upto(spans, icur, e->live_len, &live_strad) : 0u;
@@ -5548,7 +6320,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             uint32_t best_len = 0u;
             for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                 MalmPrefixSlot *s = &e->prefix_slots[i];
-                uint32_t slot_draft_ok = e->has_dflash2 ? 1u : (!e->has_mtp || s->mtp_ready);
+                uint32_t slot_draft_ok = df2_covers ? 1u : (!e->has_mtp || s->mtp_ready);
                 if (s->len > best_len && s->len < cur_kv && s->len < e->max_ctx &&
                     slot_draft_ok && s->tokens &&
                     memcmp(s->tokens, exp_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -5577,7 +6349,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             if (e->disk_cache && cur_kv > 64u) {
                 uint32_t max_match = cur_kv - 1u;
                 if (max_match >= e->max_ctx) max_match = e->max_ctx - 1u;
-                uint32_t req_mtp = (!e->has_dflash2 && e->has_mtp) ? 1u : 0u;
+                uint32_t req_mtp = (!df2_covers && e->has_mtp) ? 1u : 0u;
                 uint64_t cand_sigs[2] = { full_img_sig, 0ULL };
                 uint32_t cand_max[2]  = { max_match, (icur > 0u && spans[0].start_kv < max_match) ? spans[0].start_kv : max_match };
                 uint32_t n_cands = (full_img_sig != 0ULL) ? 2u : 1u;
@@ -5619,14 +6391,14 @@ uint32_t malm_qwen4_prefill_multimodal(
                     }
                 }
             }
-            if (best_slot >= 0) {
-                restore_prefix_slot(e, (uint32_t)best_slot);
+            if (best_slot >= 0 && restore_prefix_slot_for_target(e, (uint32_t)best_slot, cur_kv)) {
                 start_pos = best_len;
                 e->prefix_hits++;
                 e->prefix_tokens_saved += (uint64_t)start_pos;
             } else {
                 reset_live_state(e);
                 start_pos = 0u;
+                disk_hit = 0u;
             }
         }
 
@@ -5640,9 +6412,11 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t cancelled = 0u;
         if (eff_sys >= 512u && eff_sys < cur_kv && start_pos < eff_sys &&
             (icur == 0u || eff_sys <= spans[0].start_kv)) {
+            e->prefill_min_kv_tokens = cur_kv;
             uint32_t anchor_rc = malm_qwen4_prefill_batch(
                 eng_handle, exp_tokens + start_pos, (uint64_t)(eff_sys - start_pos), start_pos, 0u
             );
+            e->prefill_min_kv_tokens = 0u;
             if (anchor_rc == 0xFFFFFFFEu) {
                 cancelled = 1u;
             } else if (anchor_rc != 0xFFFFFFFFu) {
@@ -5656,11 +6430,17 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t need_mtp = malm_hybrid_spec_need_mtp_state(&e->hybrid_spec);
         uint32_t do_mtp = (need_mtp && !mtp_env_disable && (start_pos == 0u || e->mtp_ready)) ? 1u : 0u;
         uint32_t failed = 0u;
+        if (!cancelled) {
+            int kv_ok = (start_pos == 0u)
+                ? malm_qwen4_fit_kv_cap_reset(e, cur_kv, 0u)
+                : malm_qwen4_ensure_kv_cap(e, cur_kv, start_pos);
+            if (!kv_ok) failed = 1u;
+        }
 
         uint32_t mm_max_chunk = MALM_MAX_BATCH;
 
         uint32_t pos = start_pos;
-        while (!cancelled && pos < cur_kv) {
+        while (!cancelled && !failed && pos < cur_kv) {
             if (e->cancel_fd >= 0 && malm_eng_peer_closed(e->cancel_fd)) {
                 cancelled = 1u;
                 reset_live_state(e);
@@ -5700,10 +6480,16 @@ uint32_t malm_qwen4_prefill_multimodal(
                 }
             }
 
+            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && (pos + chunk + MALM_DF2_RING_SIZE > cur_kv)) ? 1u : 0u;
+            if (need_df2_tap && !dflash2_ensure_tap_cap(e, chunk)) {
+                need_df2_tap = 0u;
+            }
+            e->df_skip_tap_capture = need_df2_tap ? 0u : 1u;
             e->mrope_active        = 1u;
             e->img_override_active = chunk_has_img;
             e->last_cb_error       = 0u;
             run_trunk_batch_internal(e, exp_tokens + pos, chunk, pos, logits_mode, 0u, 0u);
+            e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
                 e->mrope_active        = 0u;
                 e->img_override_active = 0u;
@@ -5714,7 +6500,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                 failed = 1u;
                 break;
             }
-            if (e->has_dflash2 && (pos + chunk + MALM_DF2_RING_SIZE > cur_kv)) {
+            if (need_df2_tap) {
                 uint32_t win_lo = (cur_kv > MALM_DF2_RING_SIZE) ? (cur_kv - MALM_DF2_RING_SIZE) : 0u;
                 uint32_t skip = (pos < win_lo) ? (win_lo - pos) : 0u;
                 dflash2_commit_ctx_sync(e, skip, chunk - skip, pos + skip);
@@ -5744,6 +6530,9 @@ uint32_t malm_qwen4_prefill_multimodal(
         e->mrope_active        = 0u;
         e->img_override_active = 0u;
         sync_engram_telemetry_stats(e);
+        if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+            (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+        }
 
         uint32_t next_tok = cancelled ? 0xFFFFFFFEu : 0xFFFFFFFFu;
         if (!failed && !cancelled) {
@@ -5793,6 +6582,9 @@ uint32_t malm_qwen4_spec_step(
     malm_ensure_interactive_qos();
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
+            malm_qwen4_set_resident(eng_handle, 1u);
+        }
 
         // Cached env overrides for spec-off / cap benchmarking:
         if (e->env_mtp_k_override >= 0) {
@@ -5802,9 +6594,10 @@ uint32_t malm_qwen4_spec_step(
         const float margin_thresh = 2.0f;
 
         uint32_t need_mtp_state = malm_hybrid_spec_need_mtp_state(&e->hybrid_spec);
-        uint32_t df2_ready = (e->has_dflash2 && (e->df_ring_len + e->df_pend_count == pos)) ? 1u : 0u;
+        uint32_t df2_ready = (e->has_dflash2 && !e->df2_shed && e->b_df_tap && e->b_df_K_ring &&
+                              (e->df_ring_len + e->df_pend_count == pos)) ? 1u : 0u;
         uint32_t mtp_ready = (e->has_mtp && e->mtp_ready) ? 1u : 0u;
-        uint32_t drafter_ready = e->has_dflash2
+        uint32_t drafter_ready = (e->has_dflash2 && !e->df2_shed)
             ? (need_mtp_state ? (df2_ready || mtp_ready) : df2_ready)
             : mtp_ready;
         if (!drafter_ready || max_draft == 0u || pos + 2u >= e->max_ctx) {
@@ -5824,6 +6617,9 @@ uint32_t malm_qwen4_spec_step(
             if (t == 0xFFFFFFFFu) return 0u;
             out_tokens[0] = t;
             return 1u;
+        }
+        if (!malm_qwen4_ensure_kv_cap(e, pos + K_max + 1u, pos)) {
+            return 0u;
         }
 
         // 1. Snapshot small states BEFORE overlapped Engram prefetch & drafting!
@@ -6010,7 +6806,7 @@ uint32_t malm_qwen4_spec_step(
         double t_s1 = CFAbsoluteTimeGetCurrent();
 
         // If a zero-cost fast drafter (TOOL_JUMP/SAM) bypassed encode_dflash2_draft_round, flush any pending DFlash2 taps before verify overwrites b_df_tap!
-        if (e->has_dflash2 && e->df_pend_count > 0u) {
+        if (e->has_dflash2 && !e->df2_shed && e->df_pend_count > 0u) {
             dflash2_flush_pending(e);
         }
 
@@ -6100,7 +6896,7 @@ uint32_t malm_qwen4_spec_step(
             memset(&tp, 0, sizeof(tp));
             tp.n_emitted = n_emitted;
             tp.pos0      = pos;
-            tp.max_ctx   = e->max_ctx;
+            tp.max_ctx   = engine_kv_cap(e);
             uint32_t need_compact = 0u;
             for (uint32_t k = 0u; k < n_emitted; ++k) {
                 tp.win_nodes[k] = win_nodes[k];
@@ -6110,8 +6906,9 @@ uint32_t malm_qwen4_spec_step(
             id<MTLCommandBuffer> pcb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
+            id<MTLBuffer> spec_ghat = e->b_ple_Ghat_spec ? e->b_ple_Ghat_spec : e->b_ple_Ghat;
             [penc setComputePipelineState:e->p_ple_hist_adv_path];
-            [penc setBuffer:e->b_ple_Ghat offset:0 atIndex:0];
+            [penc setBuffer:spec_ghat     offset:0 atIndex:0];
             [penc setBuffer:e->b_ple_hist offset:0 atIndex:1];
             [penc setBytes:&tp length:sizeof(tp) atIndex:2];
             [penc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -6141,7 +6938,7 @@ uint32_t malm_qwen4_spec_step(
             if (e->has_indexer && e->max_ctx > 2051u && tot_b > first_b) {
                 if (need_compact) enc_barrier(penc);
                 uint32_t n_pool = tot_b - first_b;
-                uint32_t max_b = e->max_ctx >> 2;
+                uint32_t max_b = engine_kv_cap(e) >> 2;
                 for (uint32_t ql = 0u; ql < 10u; ++ql) {
                     uint32_t il = ql * 4u + 3u;
                     const MalmTensorRef *Lq = &e->refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
@@ -6319,7 +7116,7 @@ uint32_t malm_qwen4_spec_step(
         // 5+6. Lazy GDN tape folding (BF16 S -> 0 GDN replay in post!), rollback PLE/cstate if m < K, refresh blk.40 KV!
         uint32_t need_rollback = (m < K) ? 1u : 0u;
         uint32_t need_mtp_kv   = (keep_mtp && (used_fast_draft || m >= 1u)) ? 1u : 0u;
-        if (e->has_dflash2) {
+        if (e->has_dflash2 && !e->df2_shed) {
             // Defer committing the n_emitted accepted rows from b_df_tap into DFlash2 KV ring to start of next draft CB (0 post CB on full accept!)
             e->df_pend_pos0  = pos;
             e->df_pend_count = n_emitted;
@@ -6351,10 +7148,11 @@ uint32_t malm_qwen4_spec_step(
             uint32_t replay_p[2] = { n_emitted, 1u };
 
             if (need_rollback) {
+                id<MTLBuffer> spec_ghat = e->b_ple_Ghat_spec ? e->b_ple_Ghat_spec : e->b_ple_Ghat;
                 [penc setComputePipelineState:e->p_ple_conv_inj_b];
                 [penc setBuffer:e->b_R        offset:0 atIndex:0];
                 [penc setBuffer:e->b_ple_G    offset:0 atIndex:1];
-                [penc setBuffer:e->b_ple_Ghat offset:0 atIndex:2];
+                [penc setBuffer:spec_ghat     offset:0 atIndex:2];
                 [penc setBuffer:e->b_ple_hist offset:0 atIndex:3];
                 [penc setBuffer:e->slabs[e->refs[10].slab_idx] offset:e->refs[10].offset atIndex:4];
                 [penc setBytes:replay_p length:sizeof(replay_p) atIndex:5];
@@ -6546,8 +7344,12 @@ void malm_qwen4_clear_prefix_cache(uint64_t eng_handle, uint32_t clear_disk, Mal
         uint64_t ram_slots_freed = 0u;
         uint64_t ram_bytes_freed = (uint64_t)e->prefix_cache_bytes;
         flush_pending_gdn_tape(e);
-        if (e->has_dflash2) dflash2_flush_pending(e);
+        if (e->has_dflash2 && !e->df2_shed) dflash2_flush_pending(e);
         reset_live_state(e);
+        {
+            uint32_t defer = __atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE) ? 0u : 1u;
+            (void)malm_qwen4_fit_kv_cap_reset(e, malm_initial_kv_cap(e->max_ctx), defer);
+        }
         for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
             if (e->prefix_slots[i].len > 0u) ram_slots_freed++;
             free_prefix_slot(&e->prefix_slots[i]);
@@ -6573,4 +7375,134 @@ void malm_qwen4_clear_prefix_cache(uint64_t eng_handle, uint32_t clear_disk, Mal
             out->disk_bytes_freed   = disk_bytes_freed;
         }
     }
+}
+
+void malm_qwen4_set_resident(uint64_t eng_handle, uint32_t resident) {
+    if (!eng_handle) return;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        uint32_t want = resident ? 1u : 0u;
+        if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE) == want) return;
+
+        double t0 = malm_engine_now_ms();
+        if (want == 0u) {
+            // 1. Quiesce any deferred GPU work & save any >4K live session while still resident!
+            flush_pending_gdn_tape(e);
+            if (e->has_dflash2 && !e->df2_shed) dflash2_flush_pending(e);
+
+            uint32_t init_cap = malm_initial_kv_cap(e->max_ctx);
+            int need_shrink = (engine_kv_cap(e) > init_cap) ? 1 : 0;
+            if (need_shrink && e->live_len >= 64u && !e->last_cb_error) {
+                save_live_to_prefix_cache(e, 0u, -1);
+            }
+
+            // 2. Unpin engine_rset & slabs and drop command queues FIRST so shrink-back does ZERO
+            //    redundant requestResidency work and releases AGX's ~660 MiB compute pool immediately!
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    if (e->queue) [e->queue removeResidencySet:rset];
+                    [rset endResidency];
+                }
+            }
+            e->queue = nil;
+            if (e->set_slab_residency_fn) {
+                e->set_slab_residency_fn(e->metal_ctx_raw, 0u);
+            }
+            __atomic_store_n(&e->is_resident, 0u, __ATOMIC_RELEASE);
+
+            // 3. Shrink grown >4K KV back to 4K & trim b_df_tap to 256 rows while unpinned (0 wiring!).
+            if (need_shrink) {
+                reset_live_state(e);
+                (void)malm_qwen4_fit_kv_cap_reset(e, init_cap, 1u);
+            }
+            if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+                (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+            }
+
+            // 4. Mark ~208 MiB dead scratch Empty and 274 MiB CertLM Volatile so macOS never swaps them!
+            malm_qwen4_mark_idle_purgeable(e);
+            fprintf(stderr, "malm_qwen4: released Metal residency (idle, %.1f ms)\n",
+                    malm_engine_now_ms() - t0);
+        } else {
+            // Restore NonVolatile BEFORE requestResidency (detects if Volatile CertLM was purged!).
+            malm_qwen4_restore_nonvolatile(e);
+
+            // Re-pin engine_rset and all active slab residency sets in parallel on GCD for fast warm wake!
+            __block double engine_ms = 0.0;
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_queue_t gq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    dispatch_group_async(grp, gq, ^{
+                        @autoreleasepool {
+                            double te0 = malm_engine_now_ms();
+                            [rset requestResidency];
+                            engine_ms = malm_engine_now_ms() - te0;
+                        }
+                    });
+                }
+            }
+            double ts0 = malm_engine_now_ms();
+            void *q_ptr = NULL;
+            if (e->set_slab_residency_fn) {
+                q_ptr = e->set_slab_residency_fn(e->metal_ctx_raw, 1u);
+            }
+            double slabs_ms = malm_engine_now_ms() - ts0;
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+
+            // Re-acquire fresh command queue created by bridge (or create one in standalone tests)
+            if (q_ptr) {
+                e->queue = (__bridge id<MTLCommandQueue>)q_ptr;
+            }
+            if (!e->queue && e->device) {
+                e->queue = [e->device newCommandQueue];
+            }
+            if (@available(macOS 15.0, *)) {
+                if (e->queue && e->engine_rset) {
+                    [e->queue addResidencySet:(id<MTLResidencySet>)e->engine_rset];
+                }
+            }
+            __atomic_store_n(&e->is_resident, 1u, __ATOMIC_RELEASE);
+
+            // Rebuild certified Q4_0 LM sketch if deferred during an idle 64K->4K shrink (~12 ms).
+            if (e->cert_lm_needs_rebuild && !e->cert_lm_shed && e->cert_lm_capable && e->queue) {
+                (void)malm_qwen4_build_cert_lm_sketch(e, e->queue);
+            }
+
+            fprintf(stderr, "malm_qwen4: restored Metal residency (wake %.1f ms: slabs=%.1f ms engine=%.1f ms, allocated %.1f MiB)\n",
+                    malm_engine_now_ms() - t0, slabs_ms, engine_ms,
+                    (double)malm_qwen4_metal_allocated_bytes(eng_handle) / (1024.0 * 1024.0));
+        }
+    }
+}
+
+uint32_t malm_qwen4_is_resident(uint64_t eng_handle) {
+    if (!eng_handle) return 0u;
+    MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+    return __atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE);
+}
+
+uint64_t malm_qwen4_metal_allocated_bytes(uint64_t eng_handle) {
+    if (!eng_handle) return 0ULL;
+    @autoreleasepool {
+        MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        uint64_t total = e->device ? (uint64_t)e->device.currentAllocatedSize : 0ULL;
+        if (e->df2_shed && e->dflash_slab) {
+            uint64_t df_len = (uint64_t)e->dflash_slab.length;
+            total = (total > df_len) ? (total - df_len) : 0ULL;
+        }
+        return total;
+    }
+}
+
+uint32_t malm_qwen4_idle_unpin_sec(void) {
+    const char *env = getenv("MALM_IDLE_UNPIN_SEC");
+    if (!env || env[0] == '\0') return 3u;
+    char *endp = NULL;
+    long v = strtol(env, &endp, 10);
+    if (endp == env || v < 0) return 3u;
+    if (v > 86400) return 86400u;
+    return (uint32_t)v;
 }

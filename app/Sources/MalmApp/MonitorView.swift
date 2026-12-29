@@ -981,9 +981,14 @@ private struct MonitorRightColumn: View {
             return Double(a) / Double(store.workingSetMib)
         }()
 
+        let isResident = store.stats?.resident ?? true
+
         let memNote: String = {
             if !isUp {
                 return "Model unloaded"
+            }
+            if !isResident {
+                return "Idle · unpinned (freed for macOS)"
             }
             if let a = allocMib {
                 let freeGiB = max(0, wsGiB - Double(a) / 1024.0)

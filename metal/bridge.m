@@ -21,7 +21,134 @@
 typedef struct {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
+    NSMutableArray<id<MTLResidencySet>> *rsets;
+    uint32_t is_resident;
+    void *(*set_residency_fn)(void *ctx, uint32_t resident);
+    NSMutableArray<id<MTLBuffer>> *rset_bufs;
+    NSMutableArray<NSNumber *> *rset_shed;
+    void (*set_buf_shed_fn)(void *ctx, void *buf_ptr, uint32_t shed);
 } MalmMetalCtx;
+
+static id<MTLCommandQueue> malm_new_command_queue(id<MTLDevice> dev) {
+    if (!dev) return nil;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    if (!q) return nil;
+    // Default to stock macOS normal GPU priority (1) so WindowServer can preempt cleanly
+    // for 120 Hz display compositing. Opt-in override via MALM_GPU_PRIORITY=0..2.
+    const char *prio_env = getenv("MALM_GPU_PRIORITY");
+    if (prio_env && prio_env[0] != '\0' && [q respondsToSelector:NSSelectorFromString(@"setGPUPriority:")]) {
+        char *endp = NULL;
+        long prio = strtol(prio_env, &endp, 10);
+        if (endp != prio_env && prio >= 0 && prio <= 2) {
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, NSSelectorFromString(@"setGPUPriority:"), (NSUInteger)prio);
+        }
+    }
+    return q;
+}
+
+static void *malm_metal_set_resident_impl(void *ctx_ptr, uint32_t resident) {
+    if (!ctx_ptr) return NULL;
+    @autoreleasepool {
+        MalmMetalCtx *ctx = (MalmMetalCtx *)ctx_ptr;
+        uint32_t want = resident ? 1u : 0u;
+        uint32_t cur = __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE);
+        if (cur == want) {
+            if (want == 0u) {
+                // Always release any temporary startup command queue so AGX drops its internal
+                // compute spill/CDM pool immediately when idle/unpinned!
+                ctx->queue = nil;
+                return NULL;
+            }
+            if (!ctx->queue) {
+                ctx->queue = malm_new_command_queue(ctx->device);
+            }
+            return (__bridge void *)ctx->queue;
+        }
+        if (@available(macOS 15.0, *)) {
+            if (want == 0u) {
+                NSArray<id<MTLResidencySet>> *snap = nil;
+                if (ctx->rsets) {
+                    @synchronized(ctx->rsets) {
+                        snap = [ctx->rsets copy];
+                    }
+                }
+                for (id<MTLResidencySet> rs in snap) {
+                    if (ctx->queue) [ctx->queue removeResidencySet:rs];
+                    [rs endResidency];
+                }
+                // Dropping the command queue while idle also releases AGX's ~660 MiB internal
+                // compute spill/CDM scratch pool back to macOS until the next request wakes!
+                ctx->queue = nil;
+            } else {
+                if (!ctx->queue) {
+                    ctx->queue = malm_new_command_queue(ctx->device);
+                }
+                NSMutableArray<id<MTLResidencySet>> *activeSnap = [NSMutableArray array];
+                if (ctx->rsets) {
+                    @synchronized(ctx->rsets) {
+                        NSUInteger n = ctx->rsets.count;
+                        for (NSUInteger i = 0; i < n; ++i) {
+                            uint32_t shed = (ctx->rset_shed && i < ctx->rset_shed.count)
+                                ? ctx->rset_shed[i].unsignedIntValue : 0u;
+                            if (!shed) [activeSnap addObject:ctx->rsets[i]];
+                        }
+                    }
+                }
+                if (activeSnap.count > 0) {
+                    dispatch_apply((size_t)activeSnap.count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+                        @autoreleasepool {
+                            id<MTLResidencySet> rs = activeSnap[idx];
+                            [rs requestResidency];
+                        }
+                    });
+                    if (ctx->queue) {
+                        for (id<MTLResidencySet> rs in activeSnap) {
+                            [ctx->queue addResidencySet:rs];
+                        }
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&ctx->is_resident, want, __ATOMIC_RELEASE);
+        return want ? (__bridge void *)ctx->queue : NULL;
+    }
+}
+
+static void malm_metal_set_buf_shed_impl(void *ctx_ptr, void *buf_ptr, uint32_t shed) {
+    if (!ctx_ptr || !buf_ptr) return;
+    @autoreleasepool {
+        MalmMetalCtx *ctx = (MalmMetalCtx *)ctx_ptr;
+        id<MTLBuffer> target = (__bridge id<MTLBuffer>)buf_ptr;
+        uint32_t want_shed = shed ? 1u : 0u;
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> matched = nil;
+            uint32_t prev_shed = want_shed;
+            if (ctx->rsets && ctx->rset_bufs && ctx->rset_shed) {
+                @synchronized(ctx->rsets) {
+                    NSUInteger n = ctx->rsets.count;
+                    for (NSUInteger i = 0; i < n; ++i) {
+                        if (i < ctx->rset_bufs.count && ctx->rset_bufs[i] == target) {
+                            prev_shed = (i < ctx->rset_shed.count) ? ctx->rset_shed[i].unsignedIntValue : 0u;
+                            if (i < ctx->rset_shed.count) ctx->rset_shed[i] = @(want_shed);
+                            matched = ctx->rsets[i];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (matched && prev_shed != want_shed &&
+                __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE) != 0u) {
+                if (want_shed) {
+                    if (ctx->queue) [ctx->queue removeResidencySet:matched];
+                    [matched endResidency];
+                } else {
+                    [matched requestResidency];
+                    if (ctx->queue) [ctx->queue addResidencySet:matched];
+                }
+            }
+        }
+    }
+}
 
 static double malm_now_sec(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -33,16 +160,18 @@ uint64_t malm_metal_init(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 0;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        if (!q) return 0;
-        // High GPU priority (AGXG14XFamilyCommandQueue SPI): cuts WindowServer preemption.
-        if ([q respondsToSelector:NSSelectorFromString(@"setGPUPriority:")]) {
-            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(q, NSSelectorFromString(@"setGPUPriority:"), (NSUInteger)0);
-        }
         MalmMetalCtx *ctx = (MalmMetalCtx *)calloc(1, sizeof(MalmMetalCtx));
         if (!ctx) return 0;
         ctx->device = dev;
-        ctx->queue = q;
+        // Start UNPINNED with NO command queue so launching Malm.app allocates 0 MiB of AGX
+        // compute spill/command pool and wires 0 slabs until the first request wakes it!
+        ctx->queue = nil;
+        ctx->rsets = [NSMutableArray array];
+        ctx->rset_bufs = [NSMutableArray array];
+        ctx->rset_shed = [NSMutableArray array];
+        ctx->is_resident = 0u;
+        ctx->set_residency_fn = malm_metal_set_resident_impl;
+        ctx->set_buf_shed_fn = malm_metal_set_buf_shed_impl;
         return (uint64_t)(uintptr_t)ctx;
     }
 }
@@ -51,6 +180,9 @@ void malm_metal_destroy(uint64_t ctx_handle) {
     if (!ctx_handle) return;
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        ctx->rset_shed = nil;
+        ctx->rset_bufs = nil;
+        ctx->rsets = nil;
         ctx->queue = nil;
         ctx->device = nil;
         free(ctx);
@@ -227,6 +359,7 @@ double malm_metal_dispatch_1d(
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pipe_handle;
 
         double t0 = malm_now_sec();
+        if (!ctx->queue) ctx->queue = malm_new_command_queue(ctx->device);
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (!cb) return -2.0;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -261,10 +394,15 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
         if (@available(macOS 15.0, *)) {
-            // Create 1 MTLResidencySet per slab and requestResidency in parallel across GCD workers.
-            // Saturates NVMe (~5.5 GB/s cold) and drops warm restart residency to ~230 ms!
+            // Create & commit 1 MTLResidencySet per slab. Only wire immediately if ctx->is_resident == 1;
+            // at startup (is_resident == 0) slabs stay unpinned until first inference wakes them in parallel!
+            uint32_t pin_now = __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE);
             NSMutableArray *rsets = [NSMutableArray arrayWithCapacity:(NSUInteger)n_bufs];
-            for (uint64_t i = 0; i < n_bufs; ++i) [rsets addObject:[NSNull null]];
+            NSMutableArray *rbufs = [NSMutableArray arrayWithCapacity:(NSUInteger)n_bufs];
+            for (uint64_t i = 0; i < n_bufs; ++i) {
+                [rsets addObject:[NSNull null]];
+                [rbufs addObject:(__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handles[i]];
+            }
 
             __block int failed = 0;
             id<MTLDevice> dev = ctx->device;
@@ -283,7 +421,9 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                     }
                     [rs addAllocation:b];
                     [rs commit];
-                    [rs requestResidency];
+                    if (pin_now) {
+                        [rs requestResidency];
+                    }
                     @synchronized(rsets) {
                         rsets[idx] = rs;
                     }
@@ -291,15 +431,28 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
             });
 
             if (failed) {
-                for (id item in rsets) {
-                    if ([item conformsToProtocol:@protocol(MTLResidencySet)]) {
-                        [(id<MTLResidencySet>)item endResidency];
+                if (pin_now) {
+                    for (id item in rsets) {
+                        if ([item conformsToProtocol:@protocol(MTLResidencySet)]) {
+                            [(id<MTLResidencySet>)item endResidency];
+                        }
                     }
                 }
                 return 0;
             }
-            for (id<MTLResidencySet> rs in rsets) {
-                [ctx->queue addResidencySet:rs];
+            if (pin_now && ctx->queue) {
+                for (id<MTLResidencySet> rs in rsets) {
+                    [ctx->queue addResidencySet:rs];
+                }
+            }
+            if (ctx->rsets) {
+                @synchronized(ctx->rsets) {
+                    for (NSUInteger i = 0; i < rsets.count; ++i) {
+                        [ctx->rsets addObject:rsets[i]];
+                        if (ctx->rset_bufs) [ctx->rset_bufs addObject:rbufs[i]];
+                        if (ctx->rset_shed) [ctx->rset_shed addObject:@(0u)];
+                    }
+                }
             }
             NSArray<id<MTLResidencySet>> *frozen = [rsets copy];
             return (uint64_t)(uintptr_t)(__bridge_retained void *)frozen;
@@ -315,13 +468,36 @@ void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
             NSArray<id<MTLResidencySet>> *rsets =
                 (__bridge_transfer NSArray<id<MTLResidencySet>> *)(void *)(uintptr_t)rset_handle;
             MalmMetalCtx *ctx = ctx_handle ? (MalmMetalCtx *)(uintptr_t)ctx_handle : NULL;
+            if (ctx && ctx->rsets) {
+                @synchronized(ctx->rsets) {
+                    for (id<MTLResidencySet> rs in rsets) {
+                        NSUInteger idx = [ctx->rsets indexOfObjectIdenticalTo:rs];
+                        if (idx != NSNotFound) {
+                            [ctx->rsets removeObjectAtIndex:idx];
+                            if (ctx->rset_bufs && idx < ctx->rset_bufs.count) [ctx->rset_bufs removeObjectAtIndex:idx];
+                            if (ctx->rset_shed && idx < ctx->rset_shed.count) [ctx->rset_shed removeObjectAtIndex:idx];
+                        }
+                    }
+                }
+            }
             for (id<MTLResidencySet> rs in rsets) {
-                if (ctx) [ctx->queue removeResidencySet:rs];
+                if (ctx && ctx->queue) [ctx->queue removeResidencySet:rs];
                 [rs endResidency];
             }
             (void)rsets;
         }
     }
+}
+
+void malm_metal_set_resident(uint64_t ctx_handle, uint32_t resident) {
+    if (!ctx_handle) return;
+    malm_metal_set_resident_impl((void *)(uintptr_t)ctx_handle, resident);
+}
+
+uint32_t malm_metal_is_resident(uint64_t ctx_handle) {
+    if (!ctx_handle) return 0u;
+    MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+    return __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE);
 }
 
 // Direct XNU F_NOCACHE pread straight into MTLResourceStorageModeShared buffer contents.

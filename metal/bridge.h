@@ -43,6 +43,8 @@ double malm_metal_dispatch_1d(
 uint64_t malm_metal_device_allocated_bytes(uint64_t ctx_handle);
 uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_handles, uint64_t n_bufs);
 void     malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle);
+void     malm_metal_set_resident(uint64_t ctx_handle, uint32_t resident);
+uint32_t malm_metal_is_resident(uint64_t ctx_handle);
 int64_t  malm_metal_buf_pread_fd(uint64_t buf_handle, uint64_t buf_offset, int32_t fd, uint64_t file_offset, uint64_t len);
 
 int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache);

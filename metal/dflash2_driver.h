@@ -5,6 +5,7 @@
 
 #define MALM_DF2_LAYERS         5u
 #define MALM_DF2_RING_SIZE      2048u
+#define MALM_DF2_TAP_MIN_ROWS   256u
 #define MALM_DF2_MASK_TOK       248077u
 #define MALM_DF2_NARROW_BASE    95744u
 #define MALM_DF2_NARROW_SPEC    248000u
@@ -22,13 +23,108 @@ static void dflash2_reset_live(MalmQwen4Engine *e) {
     e->df_pend_pos0  = 0u;
 }
 
+static int dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows) {
+    if (!e || !e->device) return 0;
+    if (target_rows == 0u) {
+        if (e->b_df_tap) {
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    [rset removeAllocation:e->b_df_tap];
+                    [rset commit];
+                }
+            }
+            e->b_df_tap = nil;
+        }
+        e->df_tap_cap = 0u;
+        return 1;
+    }
+    if (e->b_df_tap && e->df_tap_cap == target_rows) return 1;
+    // Remove and release old b_df_tap FIRST (dead whenever resizing) so wired RAM never spikes!
+    if (e->b_df_tap) {
+        if (@available(macOS 15.0, *)) {
+            if (e->engine_rset) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                [rset removeAllocation:e->b_df_tap];
+                [rset commit];
+            }
+        }
+        e->b_df_tap = nil;
+        e->df_tap_cap = 0u;
+    }
+    id<MTLBuffer> nt = alloc_shared(e->device, (size_t)target_rows * 10240ULL * sizeof(float));
+    if (!nt) return 0;
+    e->b_df_tap = nt;
+    e->df_tap_cap = target_rows;
+    if (@available(macOS 15.0, *)) {
+        if (e->engine_rset) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+            [rset addAllocation:nt];
+            [rset commit];
+            if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                [rset requestResidency];
+            }
+        }
+    }
+    return 1;
+}
+
+static int dflash2_ensure_tap_cap(MalmQwen4Engine *e, uint32_t need_rows) {
+    if (!e || !e->has_dflash2 || e->df2_shed) return 0;
+    if (e->b_df_tap && need_rows <= e->df_tap_cap) return 1;
+    uint32_t cap = (need_rows <= MALM_DF2_TAP_MIN_ROWS) ? MALM_DF2_TAP_MIN_ROWS : MALM_MAX_BATCH;
+    return dflash2_set_tap_rows(e, cap);
+}
+
+static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
+    if (!e || !e->device) return;
+    dflash2_reset_live(e);
+    if (shed) {
+        if (@available(macOS 15.0, *)) {
+            if (e->engine_rset) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                id<MTLBuffer> drop[] = { e->b_df_tap, e->b_df_K_ring, e->b_df_V_ring, e->b_df_logits };
+                for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                    if (drop[i]) [rset removeAllocation:drop[i]];
+                }
+                [rset commit];
+            }
+        }
+        e->b_df_tap    = nil;
+        e->b_df_K_ring = nil;
+        e->b_df_V_ring = nil;
+        e->b_df_logits = nil;
+        e->df_tap_cap  = 0u;
+    } else {
+        size_t rb = dflash2_ring_bytes();
+        if (!e->b_df_tap)    e->b_df_tap    = alloc_shared(e->device, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+        if (!e->b_df_K_ring) e->b_df_K_ring = alloc_shared(e->device, rb);
+        if (!e->b_df_V_ring) e->b_df_V_ring = alloc_shared(e->device, rb);
+        if (!e->b_df_logits) e->b_df_logits = alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float));
+        e->df_tap_cap = e->b_df_tap ? MALM_DF2_TAP_MIN_ROWS : 0u;
+        if (@available(macOS 15.0, *)) {
+            if (e->engine_rset) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                id<MTLBuffer> add[] = { e->b_df_tap, e->b_df_K_ring, e->b_df_V_ring, e->b_df_logits };
+                for (size_t i = 0; i < sizeof(add) / sizeof(add[0]); ++i) {
+                    if (add[i]) [rset addAllocation:add[i]];
+                }
+                [rset commit];
+                if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                    [rset requestResidency];
+                }
+            }
+        }
+    }
+}
+
 static inline void dflash2_maybe_capture_layer_tap(
     __unsafe_unretained MalmQwen4Engine *e,
     __unsafe_unretained id<MTLComputeCommandEncoder> enc,
     uint32_t il,
     uint32_t B
 ) {
-    if (!e->has_dflash2) return;
+    if (!e->has_dflash2 || e->df2_shed || e->df_skip_tap_capture || !e->b_df_tap || B > e->df_tap_cap) return;
     // target_layer_ids = [19, 23, 27, 31, 35] -> next-layer HC-mixed b_cur at il in {20, 24, 28, 32, 36}
     if (il < 20u || il > 36u || ((il - 20u) & 3u) != 0u) return;
     uint32_t slot = (il - 20u) >> 2;
@@ -87,7 +183,8 @@ static void dflash2_encode_ctx_kv_commit_in_cb(
 
 // Synchronously commit context rows after prefill chunk (or before prefix-cache save)
 static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint32_t n_rows, uint32_t pos0) {
-    if (!e || !e->has_dflash2 || n_rows == 0u) return;
+    if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_tap || !e->b_df_K_ring || !e->b_df_V_ring || n_rows == 0u) return;
+    if (tap_row0 + n_rows > e->df_tap_cap) return;
     id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     dflash2_encode_ctx_kv_commit_in_cb(e, enc, tap_row0, n_rows, pos0);
@@ -103,13 +200,13 @@ static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint3
 }
 
 static void dflash2_flush_pending(MalmQwen4Engine *e) {
-    if (!e || !e->has_dflash2 || e->df_pend_count == 0u) return;
+    if (!e || !e->has_dflash2 || e->df2_shed || e->df_pend_count == 0u) return;
     dflash2_commit_ctx_sync(e, 0u, e->df_pend_count, e->df_pend_pos0);
 }
 
 // Prefix cache snapshot helpers (10 MiB max per slot)
 static void dflash2_prefix_slot_save(MalmQwen4Engine *e, MalmPrefixSlot *dst) {
-    if (!e || !e->has_dflash2) {
+    if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_K_ring || !e->b_df_V_ring) {
         dst->df_valid = 0u;
         return;
     }
@@ -130,7 +227,7 @@ static void dflash2_prefix_slot_save(MalmQwen4Engine *e, MalmPrefixSlot *dst) {
 }
 
 static void dflash2_prefix_slot_restore(MalmQwen4Engine *e, const MalmPrefixSlot *src) {
-    if (!e || !e->has_dflash2) return;
+    if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_K_ring || !e->b_df_V_ring) return;
     if (src->df_valid && src->df_K_ring && src->df_V_ring) {
         size_t rb = dflash2_ring_bytes();
         memcpy(e->b_df_K_ring.contents, src->df_K_ring, rb);
@@ -144,8 +241,9 @@ static void dflash2_prefix_slot_restore(MalmQwen4Engine *e, const MalmPrefixSlot
 }
 
 static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
-    // Requires certified full-248K Q4_0 LM head sketch so we reuse it with 0 extra LM head RAM.
-    if (!e->b_draft_lm_qs || !e->b_draft_lm_sc) {
+    // Requires certified full-248K Q4_0 LM head sketch capability (built lazily on first wake!)
+    // so we reuse it with 0 extra LM head RAM and 0 startup GPU dispatches.
+    if (!e->cert_lm_capable && (!e->b_draft_lm_qs || !e->b_draft_lm_sc)) {
         fprintf(stderr, "malm_dflash2: requires certified 248K Q4_0 LM head sketch\n");
         return 0;
     }
@@ -178,11 +276,26 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
 
     size_t MB = (size_t)MALM_MAX_BATCH;
     size_t rb = dflash2_ring_bytes();
-    e->b_df_tap      = alloc_shared(e->device, MB * 10240ULL * sizeof(float)); // 20 MiB
-    e->b_df_hc0      = alloc_shared(e->device, MB * 2048ULL * sizeof(float));  // 4 MiB
-    e->b_df_hc       = alloc_shared(e->device, MB * 2048ULL * sizeof(float));  // 4 MiB
-    e->b_df_kraw     = alloc_shared(e->device, MB * 256ULL * sizeof(float));   // 0.5 MiB
-    e->b_df_vraw     = alloc_shared(e->device, MB * 256ULL * sizeof(float));   // 0.5 MiB
+    // Start with 256-row tap buffer (10 MiB, saves -30 MiB vs 1024-row!); grows lazily to 1024 only
+    // during 257..8192-token prefill chunks and shrinks right back to 256 rows for decode & idle.
+    e->b_df_tap      = alloc_shared(e->device, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+    e->df_tap_cap    = e->b_df_tap ? MALM_DF2_TAP_MIN_ROWS : 0u;
+    e->df2_shed      = 0u;
+    // Alias transient DFlash2 context-projection scratch (18 MiB) onto trunk scratch_heap:
+    // ONLY used in dflash2_encode_ctx_kv_commit_in_cb / encode_dflash2_draft_round when trunk is 100% idle!
+    int df_proj_in_heap = (e->scratch_heap != nil) ? 1 : 0;
+    if (df_proj_in_heap) {
+        const size_t kMiB = 1024ULL * 1024ULL;
+        e->b_df_hc0  = [e->scratch_heap newBufferWithLength:MB * 2048ULL * sizeof(float) options:MTLResourceStorageModeShared offset:0ULL];
+        e->b_df_hc   = [e->scratch_heap newBufferWithLength:MB * 2048ULL * sizeof(float) options:MTLResourceStorageModeShared offset:8ULL * kMiB];
+        e->b_df_kraw = [e->scratch_heap newBufferWithLength:MB * 256ULL  * sizeof(float) options:MTLResourceStorageModeShared offset:16ULL * kMiB];
+        e->b_df_vraw = [e->scratch_heap newBufferWithLength:MB * 256ULL  * sizeof(float) options:MTLResourceStorageModeShared offset:17ULL * kMiB];
+    } else {
+        e->b_df_hc0  = alloc_shared(e->device, MB * 2048ULL * sizeof(float));
+        e->b_df_hc   = alloc_shared(e->device, MB * 2048ULL * sizeof(float));
+        e->b_df_kraw = alloc_shared(e->device, MB * 256ULL  * sizeof(float));
+        e->b_df_vraw = alloc_shared(e->device, MB * 256ULL  * sizeof(float));
+    }
     e->b_df_K_ring   = alloc_shared(e->device, rb);                            // 5 MiB
     e->b_df_V_ring   = alloc_shared(e->device, rb);                            // 5 MiB
 
@@ -215,12 +328,18 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         return 0;
     }
 
-    // Add DFlash2 slab + buffers into engine residency set (macOS 15+)
+    // Add DFlash2 dedicated buffers into engine residency set (macOS 15+).
+    // Skip e->dflash_slab (already managed in its own MTLResidencySet by load_weights_to_metal)
+    // and skip heap-aliased b_df_hc0/hc/kraw/vraw (covered by e->scratch_heap in engine_rset!).
     if (@available(macOS 15.0, *)) {
         if (e->engine_rset) {
             id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
             id<MTLBuffer> df_bufs[] = {
-                e->dflash_slab, e->b_df_tap, e->b_df_hc0, e->b_df_hc, e->b_df_kraw, e->b_df_vraw,
+                e->b_df_tap,
+                df_proj_in_heap ? nil : e->b_df_hc0,
+                df_proj_in_heap ? nil : e->b_df_hc,
+                df_proj_in_heap ? nil : e->b_df_kraw,
+                df_proj_in_heap ? nil : e->b_df_vraw,
                 e->b_df_K_ring, e->b_df_V_ring, e->b_df_h, e->b_df_xn, e->b_df_dyn, e->b_df_c0,
                 e->b_df_Q, e->b_df_Qrot, e->b_df_Kblk, e->b_df_ao, e->b_df_oout,
                 e->b_df_gate, e->b_df_up, e->b_df_hmlp, e->b_df_hfin, e->b_df_selh,
@@ -230,8 +349,17 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
                 if (df_bufs[i]) [rset addAllocation:df_bufs[i]];
             }
             [rset commit];
-            [rset requestResidency];
+            if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                [rset requestResidency];
+            }
         }
+    }
+    // Start idle/purgeable when engine is still unpinned at startup so macOS never swaps dead scratch!
+    if (!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+        [e->b_df_tap setPurgeableState:MTLPurgeableStateEmpty];
+        [e->b_df_logits setPurgeableState:MTLPurgeableStateEmpty];
+        [e->b_df_K_ring setPurgeableState:MTLPurgeableStateEmpty];
+        [e->b_df_V_ring setPurgeableState:MTLPurgeableStateEmpty];
     }
     return 1;
 }
@@ -269,7 +397,8 @@ static int encode_dflash2_draft_round(
     float    *draft_q_chosen_p,
     uint32_t *out_k
 ) {
-    if (!e || !e->has_dflash2 || max_draft == 0u || !out_draft_toks || !out_k) return 0;
+    if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_K_ring || !e->b_df_V_ring || !e->b_df_logits ||
+        !e->b_draft_lm_qs || !e->b_draft_lm_sc || max_draft == 0u || !out_draft_toks || !out_k) return 0;
     uint32_t K = (max_draft > 7u) ? 7u : max_draft;
 
     const MalmTensorRef *R = e->dflash_refs;

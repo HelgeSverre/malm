@@ -93,16 +93,11 @@ struct MalmApp: App {
             MenuBarView(store: store)
                 .preferredColorScheme(.dark)
         } label: {
-            // Design rule: "The icon has no label when idle, and Busy during a reply.
-            // Do not show a live speed there; the engine cannot report one mid-reply."
-            HStack(spacing: 4) {
-                Image(nsImage: MenuBarMarkImage.makeTemplateImage(dimmed: !store.engineMode.isUp))
-                if store.isBusy {
-                    Text("Busy")
-                        .font(.system(size: 11, weight: .medium))
-                }
-            }
-            .accessibilityElement(children: .ignore)
+            Image(
+                nsImage: store.isBusy
+                    ? MenuBarMarkImage.busyFrame(store.menuBarAnimFrame)
+                    : MenuBarMarkImage.makeTemplateImage(dimmed: !store.engineMode.isUp)
+            )
             .accessibilityLabel(store.isBusy ? "malm Busy" : "malm")
         }
         .menuBarExtraStyle(.window)

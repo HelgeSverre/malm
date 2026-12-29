@@ -204,24 +204,56 @@ struct MalmIcon: View {
 }
 
 /// Renders `docs/design/icons/mark.svg` as a crisp macOS template `NSImage` for `MenuBarExtra`.
+@MainActor
 enum MenuBarMarkImage {
-    @MainActor
+    private static let columnXs: [CGFloat] = [2, 6, 10, 14]
+    private static let rowYs: [CGFloat] = [12, 9, 6, 3]
+    private static let canonicalHeights: [Int] = [2, 4, 3, 4]
+    private static let busyHeightFrames: [[Int]] = [
+        [2, 4, 3, 4], // Frame 0: canonical Malm mark
+        [3, 3, 4, 3], // Frame 1
+        [4, 2, 3, 2], // Frame 2
+        [3, 2, 2, 3], // Frame 3
+        [2, 3, 2, 4], // Frame 4
+        [1, 4, 3, 3], // Frame 5
+        [2, 3, 4, 2], // Frame 6
+        [2, 3, 3, 3], // Frame 7
+    ]
+
+    static let busyFrameCount: Int = busyHeightFrames.count
+
+    private static let cachedNormal: NSImage = render(heights: canonicalHeights, dimmed: false)
+    private static let cachedDimmed: NSImage = render(heights: canonicalHeights, dimmed: true)
+    private static let cachedBusyFrames: [NSImage] = busyHeightFrames.map {
+        render(heights: $0, dimmed: false)
+    }
+
     static func makeTemplateImage(dimmed: Bool = false) -> NSImage {
+        dimmed ? cachedDimmed : cachedNormal
+    }
+
+    static func busyFrame(_ index: Int) -> NSImage {
+        let count = cachedBusyFrames.count
+        guard count > 0 else { return cachedNormal }
+        let safeIdx = ((index % count) + count) % count
+        return cachedBusyFrames[safeIdx]
+    }
+
+    private static func render(heights: [Int], dimmed: Bool) -> NSImage {
         let size = NSSize(width: 15, height: 15)
         let img = NSImage(size: size, flipped: true) { rect in
             let sx = rect.width / 16.0
             let sy = rect.height / 16.0
-            let pts: [(CGFloat, CGFloat)] = [
-                (2, 12), (2, 9),
-                (6, 12), (6, 9), (6, 6), (6, 3),
-                (10, 12), (10, 9), (10, 6),
-                (14, 12), (14, 9), (14, 6), (14, 3),
-            ]
             NSColor.labelColor.withAlphaComponent(dimmed ? 0.55 : 1.0).setFill()
-            for (cx, cy) in pts {
-                let r = 1.15 * sx
-                let dotRect = NSRect(x: cx * sx - r, y: cy * sy - r, width: r * 2, height: r * 2)
-                NSBezierPath(ovalIn: dotRect).fill()
+            let r = 1.15 * sx
+            for (colIdx, count) in heights.enumerated() where colIdx < columnXs.count {
+                let cx = columnXs[colIdx]
+                let clamped = min(max(count, 0), rowYs.count)
+                for rowIdx in 0..<clamped {
+                    let cy = rowYs[rowIdx]
+                    let dotRect = NSRect(x: cx * sx - r, y: cy * sy - r, width: r * 2, height: r * 2)
+                    NSBezierPath(ovalIn: dotRect).fill()
+                }
             }
             return true
         }

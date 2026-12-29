@@ -1,15 +1,46 @@
 #!/bin/zsh
 # Assemble dist/Malm.app from the Swift Malm executable and the Blood malm engine binary.
-#   tools/bundle.sh debug
-#   tools/bundle.sh release [install]
+#   tools/bundle.sh debug [--version X.Y.Z]
+#   tools/bundle.sh release [install] [--version X.Y.Z]
 set -euo pipefail
 cd "${0:A:h}/.."
 
-CONFIG="${1:-debug}"
-ACTION="${2:-}"
+CONFIG="debug"
+ACTION=""
+VERSION_OVERRIDE="${MALM_VERSION:-}"
+
+while (( $# > 0 )); do
+  case "$1" in
+    debug|release) CONFIG="$1" ;;
+    install) ACTION="install" ;;
+    --version)
+      shift
+      [[ $# -gt 0 ]] || { print -u2 "error: --version requires a value"; exit 2; }
+      VERSION_OVERRIDE="$1"
+      ;;
+    --version=*) VERSION_OVERRIDE="${1#*=}" ;;
+    *)
+      if [[ -z "$VERSION_OVERRIDE" ]]; then
+        VERSION_OVERRIDE="$1"
+      else
+        print -u2 "Usage: tools/bundle.sh [debug|release] [install] [--version X.Y.Z]"
+        exit 2
+      fi
+      ;;
+  esac
+  shift
+done
+
 APP="dist/Malm.app"
-VERSION="${MALM_VERSION:-$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)}"
-[[ -n "$VERSION" ]] || { print -u2 "could not read version from package.blood"; exit 1; }
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+  VERSION="${VERSION_OVERRIDE#v}"
+elif [[ -f VERSION ]]; then
+  VERSION="$(tr -d '[:space:]' < VERSION)"
+else
+  print -u2 "error: missing repo root VERSION file"
+  exit 1
+fi
+[[ -n "$VERSION" ]] || { print -u2 "error: VERSION is empty"; exit 1; }
 IDENTIFIER="no.helgesverre.malm"
 
 if [[ "$CONFIG" == "release" ]]; then
@@ -57,7 +88,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>LSUIElement</key>

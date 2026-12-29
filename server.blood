@@ -1,5 +1,7 @@
 namespace malm
 
+pub const MALM_VERSION: str = "0.4.0"
+
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
 pub const QWEN4_IM_END_ID: u32 = 248046u32
@@ -86,6 +88,7 @@ pub struct EngineStats {
     pub working_set_mib: u64
     pub max_buffer_mib: u64
     pub allocated_mib: u64
+    pub resident: bool = true
     pub engram_cache_mib: u64
     pub max_ctx: u64
     pub decode_tok_s: f64
@@ -159,13 +162,14 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
         stats: EngineStats {
             status: "ready",
             engine: "malm",
-            version: "0.3.0",
+            version: MALM_VERSION,
             backend: "metal-stub",
             model: "qwen4-35b-a3b",
             gpu_name: gpu_name.clone(),
             working_set_mib,
             max_buffer_mib,
             allocated_mib: 0,
+            resident: true,
             engram_cache_mib: 0,
             max_ctx: 65536,
             decode_tok_s: 0.0,
@@ -1131,7 +1135,7 @@ pub fn models_json() -> str {
 pub fn health_json(state: ServerState) -> str {
     let gpu = json_escape(state.stats.gpu_name)
     let st = json_escape(state.stats.status)
-    "{\"status\":\"$st\",\"engine\":\"malm\",\"version\":\"0.3.0\",\"gpu\":\"$gpu\"}"
+    "{\"status\":\"$st\",\"engine\":\"malm\",\"version\":\"$MALM_VERSION\",\"gpu\":\"$gpu\"}"
 }
 
 pub fn stats_json(state: ServerState) -> str {
@@ -1187,7 +1191,7 @@ priv fn build_stub_tokens(prompt: str, total_images: u64, state: ServerState) ->
         out.push(vision_unavailable_note(total_images))
     }
     out.push("[malm ")
-    out.push("0.3.0 ")
+    out.push("$MALM_VERSION ")
     out.push("| ")
     out.push(gpu)
     out.push(" ")
@@ -1491,17 +1495,21 @@ priv fn try_send_str(conn: std.os.Fd, s: str) -> bool needs { std.sys.Net } {
 priv const HTTP_WORKER_COUNT: u64 = 12u64
 priv const JOB_KIND_CHAT: u32 = 0u32
 priv const JOB_KIND_CLEAR_CACHE: u32 = 1u32
+priv const JOB_KIND_IDLE_UNPIN: u32 = 2u32
 
 priv linear struct GpuJob {
     kind: u32
-    conn: std.os.Fd
+    conn: Option<std.os.Fd>
     req: ChatCompletionRequest
     clear_disk: bool
 }
 
 priv fn drop_gpu_job(move job: GpuJob) needs { std.sys.Net } {
     let GpuJob { kind: _, conn, req: _, clear_disk: _ } = job
-    std.sys.Net.close_quiet(move conn)
+    match move conn {
+        .Some(c) => std.sys.Net.close_quiet(move c)
+        .None => {}
+    }
 }
 
 priv fn atomic_bool_load(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
@@ -1526,9 +1534,17 @@ priv fn build_live_stats_json(
     let has_live = eng_raw != 0u64
     let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
     let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+    let is_res = if has_live { qwen4_engine_is_resident_raw(eng_raw) } else { true }
+    let alloc_b = if has_live { qwen4_engine_metal_allocated_bytes_raw(eng_raw) } else { 0u64 }
     let now_ns = std.perf.now_ns()
     state_mu.with({ mut st =>
         apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, has_live)
+        if has_live {
+            st.stats.resident = is_res
+            if alloc_b > 0u64 {
+                st.stats.allocated_mib = alloc_b / 1048576u64
+            }
+        }
         stats_json(st)
     })
 }
@@ -1580,7 +1596,7 @@ priv fn handle_http_connection(
         let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
         let job = GpuJob {
             kind: JOB_KIND_CLEAR_CACHE,
-            conn: move conn,
+            conn: .Some(move conn),
             req: ChatCompletionRequest {},
             clear_disk,
         }
@@ -1589,9 +1605,14 @@ priv fn handle_http_connection(
             .Err(err) => {
                 match move err {
                     .Full { item } | .Closed { item } => {
-                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
-                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                        std.sys.Net.close_quiet(move c_back)
+                        let GpuJob { kind: _, conn: c_back_opt, req: _, clear_disk: _ } = item
+                        match move c_back_opt {
+                            .Some(c_back) => {
+                                let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                std.sys.Net.close_quiet(move c_back)
+                            }
+                            .None => {}
+                        }
                     }
                 }
             }
@@ -1610,7 +1631,7 @@ priv fn handle_http_connection(
         let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
         let job = GpuJob {
             kind: JOB_KIND_CHAT,
-            conn: move conn,
+            conn: .Some(move conn),
             req: parsed,
             clear_disk: false,
         }
@@ -1620,9 +1641,14 @@ priv fn handle_http_connection(
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 match move err {
                     .Full { item } | .Closed { item } => {
-                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
-                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                        std.sys.Net.close_quiet(move c_back)
+                        let GpuJob { kind: _, conn: c_back_opt, req: _, clear_disk: _ } = item
+                        match move c_back_opt {
+                            .Some(c_back) => {
+                                let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                std.sys.Net.close_quiet(move c_back)
+                            }
+                            .None => {}
+                        }
                     }
                 }
             }
@@ -1678,7 +1704,7 @@ priv fn handle_http_connection_stub(
         let clear_disk = parse_clear_cache_disk_flag(req.query, req.body)
         let job = GpuJob {
             kind: JOB_KIND_CLEAR_CACHE,
-            conn: move conn,
+            conn: .Some(move conn),
             req: ChatCompletionRequest {},
             clear_disk,
         }
@@ -1687,9 +1713,14 @@ priv fn handle_http_connection_stub(
             .Err(err) => {
                 match move err {
                     .Full { item } | .Closed { item } => {
-                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
-                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                        std.sys.Net.close_quiet(move c_back)
+                        let GpuJob { kind: _, conn: c_back_opt, req: _, clear_disk: _ } = item
+                        match move c_back_opt {
+                            .Some(c_back) => {
+                                let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                std.sys.Net.close_quiet(move c_back)
+                            }
+                            .None => {}
+                        }
                     }
                 }
             }
@@ -1708,7 +1739,7 @@ priv fn handle_http_connection_stub(
         let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
         let job = GpuJob {
             kind: JOB_KIND_CHAT,
-            conn: move conn,
+            conn: .Some(move conn),
             req: parsed,
             clear_disk: false,
         }
@@ -1718,9 +1749,14 @@ priv fn handle_http_connection_stub(
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 match move err {
                     .Full { item } | .Closed { item } => {
-                        let GpuJob { kind: _, conn: c_back, req: _, clear_disk: _ } = item
-                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                        std.sys.Net.close_quiet(move c_back)
+                        let GpuJob { kind: _, conn: c_back_opt, req: _, clear_disk: _ } = item
+                        match move c_back_opt {
+                            .Some(c_back) => {
+                                let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                std.sys.Net.close_quiet(move c_back)
+                            }
+                            .None => {}
+                        }
                     }
                 }
             }
@@ -2697,12 +2733,22 @@ pub fn serve_concurrent_stub_on_listener(
                         }
                         std.json.encode<CacheClearResponse>(resp)
                     })
-                    let _ = try_send_str(conn, http_json_response("200 OK", body))
-                    std.sys.Net.close_quiet(move conn)
+                    match move conn {
+                        .Some(c) => {
+                            let _ = try_send_str(c, http_json_response("200 OK", body))
+                            std.sys.Net.close_quiet(move c)
+                        }
+                        .None => {}
+                    }
                 } else {
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    serve_stub_chat_concurrent(conn, req, state_mu, delay_ms)
-                    std.sys.Net.close_quiet(move conn)
+                    match move conn {
+                        .Some(c) => {
+                            serve_stub_chat_concurrent(c, req, state_mu, delay_ms)
+                            std.sys.Net.close_quiet(move c)
+                        }
+                        .None => {}
+                    }
                 }
             }
         }
@@ -2784,6 +2830,7 @@ pub fn run_server_live(
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
     state.stats.backend = "qwen4-metal3"
     state.stats.allocated_mib = allocated_mib
+    state.stats.resident = qwen4_engine_is_resident_raw(eng_raw)
     state.stats.engram_cache_mib = engram_cache_mib
     state.stats.max_ctx = max_ctx
     state.stats.vision_ready = qwen4_engine_has_vision(eng)
@@ -2797,6 +2844,11 @@ pub fn run_server_live(
 
     let state_mu = std.sync.Mutex.new<ServerState>(move state)
     let queued = std.sync.Atomic.new<u64>(0u64)
+    let last_gpu_ns = std.sync.Atomic.new<u64>(std.perf.now_ns())
+    let gpu_busy = std.sync.Atomic.new<bool>(false)
+    let unpin_queued = std.sync.Atomic.new<bool>(false)
+    let idle_stop = std.sync.Atomic.new<bool>(false)
+    let idle_unpin_sec = qwen4_engine_idle_unpin_sec()
     let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
     let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
 
@@ -2805,13 +2857,41 @@ pub fn run_server_live(
             loop {
                 let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
                 let GpuJob { kind, conn, req, clear_disk } = job
-                if kind == JOB_KIND_CLEAR_CACHE {
+                if kind == JOB_KIND_IDLE_UNPIN {
+                    unpin_queued.store(false, std.sync.Ordering.Release)
+                    if idle_unpin_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
+                        let now_ns = std.perf.now_ns()
+                        let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
+                        if now_ns >= last_ns && (now_ns - last_ns) >= idle_unpin_sec * 1000000000u64 {
+                            qwen4_engine_set_resident_raw(eng_raw, false)
+                            let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                            let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                            let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                            let q = queued.load(std.sync.Ordering.Acquire)
+                            state_mu.with({ mut st =>
+                                st.stats.resident = false
+                                if alloc_idle > 0u64 {
+                                    st.stats.allocated_mib = alloc_idle / 1048576u64
+                                }
+                                apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                            })
+                        }
+                    }
+                    match move conn {
+                        .Some(c) => std.sys.Net.close_quiet(move c)
+                        .None => {}
+                    }
+                } else if kind == JOB_KIND_CLEAR_CACHE {
                     let res = qwen4_engine_clear_prefix_cache_raw(eng_raw, clear_disk)
                     let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
                     let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                    let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                     let now_ns = std.perf.now_ns()
                     let q = queued.load(std.sync.Ordering.Acquire)
                     state_mu.with({ mut st =>
+                        if alloc_b > 0u64 {
+                            st.stats.allocated_mib = alloc_b / 1048576u64
+                        }
                         apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
                     })
                     let body = std.json.encode<CacheClearResponse>(CacheClearResponse {
@@ -2823,12 +2903,84 @@ pub fn run_server_live(
                         disk_entries_freed: res.disk_entries_freed,
                         disk_mib_freed: res.disk_bytes_freed.to_f64() / 1048576.0,
                     })
-                    let _ = try_send_str(conn, http_json_response("200 OK", body))
-                    std.sys.Net.close_quiet(move conn)
+                    match move conn {
+                        .Some(c) => {
+                            let _ = try_send_str(c, http_json_response("200 OK", body))
+                            std.sys.Net.close_quiet(move c)
+                        }
+                        .None => {}
+                    }
                 } else {
+                    gpu_busy.store(true, std.sync.Ordering.Release)
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    serve_qwen4_chat_concurrent(conn, req, tok, eng_raw, state_mu, queued)
-                    std.sys.Net.close_quiet(move conn)
+                    match move conn {
+                        .Some(c) => {
+                            let raw_fd = c.borrow().raw_fd()
+                            if NetAuxSys.peer_closed(raw_fd) == 0i32 {
+                                qwen4_engine_set_resident_raw(eng_raw, true)
+                                let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                state_mu.with({ mut st =>
+                                    st.stats.resident = true
+                                    if alloc_b > 0u64 {
+                                        st.stats.allocated_mib = alloc_b / 1048576u64
+                                    }
+                                })
+                                serve_qwen4_chat_concurrent(c, req, tok, eng_raw, state_mu, queued)
+                                let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                if alloc_after > 0u64 {
+                                    state_mu.with({ mut st =>
+                                        st.stats.allocated_mib = alloc_after / 1048576u64
+                                    })
+                                }
+                            }
+                            std.sys.Net.close_quiet(move c)
+                        }
+                        .None => {}
+                    }
+                    last_gpu_ns.store(std.perf.now_ns(), std.sync.Ordering.Release)
+                    gpu_busy.store(false, std.sync.Ordering.Release)
+                }
+            }
+        }
+
+        let idle_task = fork {
+            loop {
+                if idle_stop.load(std.sync.Ordering.Acquire) {
+                    break
+                }
+                NetAuxSys.sleep_ms(500u32)
+                if idle_stop.load(std.sync.Ordering.Acquire) {
+                    break
+                }
+                if idle_unpin_sec == 0u64 {
+                    continue
+                }
+                if gpu_busy.load(std.sync.Ordering.Acquire) || queued.load(std.sync.Ordering.Acquire) > 0u64 {
+                    continue
+                }
+                if unpin_queued.load(std.sync.Ordering.Acquire) || !qwen4_engine_is_resident_raw(eng_raw) {
+                    continue
+                }
+                let now_ns = std.perf.now_ns()
+                let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
+                if now_ns >= last_ns && (now_ns - last_ns) >= idle_unpin_sec * 1000000000u64 {
+                    unpin_queued.store(true, std.sync.Ordering.Release)
+                    let unpin_job = GpuJob {
+                        kind: JOB_KIND_IDLE_UNPIN,
+                        conn: .None,
+                        req: ChatCompletionRequest {},
+                        clear_disk: false,
+                    }
+                    match std.sync.Channel.send(gpu_ch, move unpin_job) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            unpin_queued.store(false, std.sync.Ordering.Release)
+                            match move err {
+                                .Full { item } | .Closed { item } => drop_gpu_job(move item)
+                            }
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -2861,6 +3013,8 @@ pub fn run_server_live(
         for t in move http_tasks {
             std.tasks.Task.join_ok(move t)
         }
+        idle_stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move idle_task)
         std.sync.Channel.close(gpu_ch)
         std.tasks.Task.join_ok(move gpu_task)
     }

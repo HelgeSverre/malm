@@ -3124,6 +3124,546 @@ static void test_telemetry_and_prefix_cache_clear(id<MTLDevice> dev) {
     (void)rmdir(dir);
 }
 
+static int ptr_ranges_disjoint(id<MTLBuffer> a, id<MTLBuffer> b) {
+    assert(a != nil && b != nil);
+    uintptr_t a0 = (uintptr_t)a.contents, a1 = a0 + (uintptr_t)a.length;
+    uintptr_t b0 = (uintptr_t)b.contents, b1 = b0 + (uintptr_t)b.length;
+    return (a1 <= b0) || (b1 <= a0);
+}
+
+static void assert_all_pairwise_disjoint(id<MTLBuffer> __strong const *bufs, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            assert(ptr_ranges_disjoint(bufs[i], bufs[j]));
+        }
+    }
+}
+
+static void test_scratch_heap_aliasing(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    MalmQwen4Engine *se = [MalmQwen4Engine new];
+    se->device = dev;
+    se->queue = queue;
+    se->max_ctx = 65536u;
+    se->kv_alloc_cap = malm_initial_kv_cap(se->max_ctx);
+    assert(se->kv_alloc_cap == 4096u);
+
+    uint64_t alloc_before = (uint64_t)dev.currentAllocatedSize;
+    assert(malm_init_scratch_heap(se) == 1);
+    assert(se->scratch_heap != nil);
+    assert(se->scratch_heap.size == MALM_SCRATCH_HEAP_BYTES);
+    uint64_t alloc_after = (uint64_t)dev.currentAllocatedSize;
+    // Heap + all 37 aliased sub-buffers must add ~113 MiB total (NOT 470+ MiB!)
+    assert(alloc_after >= alloc_before);
+    assert((alloc_after - alloc_before) <= (MALM_SCRATCH_HEAP_BYTES + 8ULL * 1024ULL * 1024ULL));
+
+    se->b_ple_Ghat_spec = alloc_shared(dev, (size_t)MALM_MAX_SPEC_M * 8192ULL * sizeof(float));
+    assert(ptr_ranges_disjoint(se->b_ple_Ghat_spec, se->b_ple_Ghat));
+    assert(ptr_ranges_disjoint(se->b_ple_Ghat_spec, se->b_moe_h_down));
+
+    // Phase 1 (PLE): K, V, G, Ghat simultaneously live
+    id<MTLBuffer> p1[] = { se->b_ple_K, se->b_ple_V, se->b_ple_G, se->b_ple_Ghat };
+    assert_all_pairwise_disjoint(p1, sizeof(p1) / sizeof(p1[0]));
+
+    // Phase 2 (HC Mix): xhat, hc_g, hc_u, hc_lo simultaneously live
+    id<MTLBuffer> p2[] = { se->b_xhat, se->b_hc_g, se->b_hc_u, se->b_hc_lo };
+    assert_all_pairwise_disjoint(p2, sizeof(p2) / sizeof(p2[0]));
+
+    // Phase 3 (GDN): qkvz, qkv_conv, gdn_o, gdn_wy_scratch, beta_alpha simultaneously live;
+    // then gdn_gate_norm reads qkvz + gdn_o -> writes gdn_y; then ssm_out reads gdn_y -> writes sub_out!
+    id<MTLBuffer> p3a[] = { se->b_qkvz, se->b_qkv_conv, se->b_gdn_o, se->b_gdn_wy_scratch, se->b_beta_alpha };
+    assert_all_pairwise_disjoint(p3a, sizeof(p3a) / sizeof(p3a[0]));
+    id<MTLBuffer> p3b[] = { se->b_qkvz, se->b_gdn_o, se->b_gdn_y };
+    assert_all_pairwise_disjoint(p3b, sizeof(p3b) / sizeof(p3b[0]));
+    id<MTLBuffer> p3c[] = { se->b_gdn_y, se->b_sub_out, se->b_xhat };
+    assert_all_pairwise_disjoint(p3c, sizeof(p3c) / sizeof(p3c[0]));
+
+    // Phase 4 (QSA): Step 1 projections + Step 2 qknorm + Step 3a idx_score + Step 3b topk + Step 3c attn
+    id<MTLBuffer> p4a[] = { se->b_Q_full, se->b_K_raw, se->b_V_raw, se->b_idx_q_raw, se->b_idx_k_raw_tmp,
+                            se->b_Q_rot, se->b_G_attn, se->b_idx_q_rot };
+    assert_all_pairwise_disjoint(p4a, sizeof(p4a) / sizeof(p4a[0]));
+    id<MTLBuffer> p4b[] = { se->b_idx_scores, se->b_Q_rot, se->b_G_attn, se->b_idx_q_rot };
+    assert_all_pairwise_disjoint(p4b, sizeof(p4b) / sizeof(p4b[0]));
+    id<MTLBuffer> p4c[] = { se->b_idx_scores, se->b_Q_rot, se->b_G_attn, se->b_idx_sel_pos, se->b_idx_sel_len };
+    assert_all_pairwise_disjoint(p4c, sizeof(p4c) / sizeof(p4c[0]));
+    id<MTLBuffer> p4d[] = { se->b_attn_o, se->b_attn_part_o, se->b_attn_part_ml,
+                            se->b_Q_rot, se->b_G_attn, se->b_idx_sel_pos, se->b_idx_sel_len, se->b_sub_out };
+    assert_all_pairwise_disjoint(p4d, sizeof(p4d) / sizeof(p4d[0]));
+
+    // Phase 5 (MoE + Shared Expert): ALL live buffers + sub_out, AND ffn_shexp_comb_norm (shexp_y + sub_out -> xhat!)
+    id<MTLBuffer> p5a[] = { se->b_moe_h_down, se->b_moe_h, se->b_shexp_y, se->b_shexp_g, se->b_shexp_u,
+                            se->b_shexp_h, se->b_router_logits, se->b_moe_exp_pairs, se->b_top_ids, se->b_top_w, se->b_sub_out };
+    assert_all_pairwise_disjoint(p5a, sizeof(p5a) / sizeof(p5a[0]));
+    id<MTLBuffer> p5b[] = { se->b_xhat, se->b_shexp_y, se->b_sub_out };
+    assert_all_pairwise_disjoint(p5b, sizeof(p5b) / sizeof(p5b[0]));
+
+    // Phase 8 (Spec-verify B<=8 only): b_spec_qkvz sits in [20.5 MiB .. 31.75 MiB), strictly disjoint from
+    // all B<=8 active sub-ranges (offset-0 bufs <= 1 MiB, b_attn_part_o [16..20), b_attn_part_ml [20..20.06),
+    // and every >= 32 MiB buffer)!
+    {
+        uintptr_t sq0 = (uintptr_t)se->b_spec_qkvz.contents;
+        uintptr_t sq1 = sq0 + (uintptr_t)se->b_spec_qkvz.length;
+        uintptr_t pm1 = (uintptr_t)se->b_attn_part_ml.contents + (uintptr_t)se->b_attn_part_ml.length;
+        uintptr_t h32 = (uintptr_t)se->b_K_raw.contents;
+        assert(sq0 >= pm1 && sq1 <= h32);
+    }
+
+    // Real GPU compute parity through aliased heap buffers (SwiGLU on b_shexp_g/u -> b_shexp_h!)
+    id<MTLComputePipelineState> p_swiglu = make_pso(dev, lib, @"swiglu_vec");
+    assert(p_swiglu != nil);
+    float *g_ptr = (float *)se->b_shexp_g.contents;
+    float *u_ptr = (float *)se->b_shexp_u.contents;
+    float *h_ptr = (float *)se->b_shexp_h.contents;
+    const uint32_t n = 4096u;
+    for (uint32_t i = 0; i < n; ++i) {
+        g_ptr[i] = ((float)(i % 19) - 9.0f) * 0.25f;
+        u_ptr[i] = ((float)(i % 13) - 6.0f) * 0.25f;
+        h_ptr[i] = -999.0f;
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [enc setComputePipelineState:p_swiglu];
+    [enc setBuffer:se->b_shexp_g offset:0 atIndex:0];
+    [enc setBuffer:se->b_shexp_u offset:0 atIndex:1];
+    [enc setBuffer:se->b_shexp_h offset:0 atIndex:2];
+    [enc setBytes:&n length:sizeof(n) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish(cb, enc);
+    for (uint32_t i = 0; i < n; ++i) {
+        float g = g_ptr[i], u = u_ptr[i];
+        float exp_v = (g / (1.0f + expf(-g))) * u;
+        assert(fabsf(h_ptr[i] - exp_v) < 1e-4f);
+    }
+}
+
+typedef struct {
+    uint32_t shed_calls;
+    uint32_t unshed_calls;
+    uint32_t is_shed;
+    void    *last_buf;
+} MockBufShed;
+
+static void mock_buf_shed_cb(void *ctx, void *buf_ptr, uint32_t shed) {
+    MockBufShed *m = (MockBufShed *)ctx;
+    m->last_buf = buf_ptr;
+    if (shed) { m->shed_calls++; m->is_shed = 1u; }
+    else      { m->unshed_calls++; m->is_shed = 0u; }
+}
+
+static void test_lazy_kv_growth(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    MalmQwen4Engine *ke = [MalmQwen4Engine new];
+    ke->device = dev;
+    ke->queue = queue;
+    ke->max_ctx = 65536u;
+    ke->has_indexer = 1u;
+    ke->has_mtp = 1u;
+    ke->has_dflash2 = 1u;
+    ke->is_resident = 1u;
+    ke->kv_alloc_cap = malm_initial_kv_cap(ke->max_ctx);
+    assert(ke->kv_alloc_cap == 4096u);
+
+    MockBufShed mock_shed = { 0u, 0u, 0u, NULL };
+    ke->metal_ctx_raw = &mock_shed;
+    ke->set_slab_buf_shed_fn = mock_buf_shed_cb;
+    ke->dflash_slab = alloc_shared(dev, 4096ULL);
+    ke->b_df_tap    = alloc_shared(dev, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+    ke->df_tap_cap  = MALM_DF2_TAP_MIN_ROWS;
+    ke->b_df_K_ring = alloc_shared(dev, dflash2_ring_bytes());
+    ke->b_df_V_ring = alloc_shared(dev, dflash2_ring_bytes());
+    ke->b_df_logits = alloc_shared(dev, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float));
+
+    // Mock CertLM sketch to verify shedding > 24K and deferred restore <= 24K
+    ke->cert_lm_capable = 1u;
+    ke->use_certified_lm = 1u;
+    ke->use_draft_shortlist = 1u;
+    ke->b_draft_lm_qs = alloc_shared(dev, 4096ULL);
+    ke->b_draft_lm_sc = alloc_shared(dev, 4096ULL);
+    ke->b_lm_sketch_err = alloc_shared(dev, 4096ULL);
+
+    uint32_t cap0 = ke->kv_alloc_cap;
+    size_t kv_1l = (size_t)cap0 * 512ULL;
+    size_t sc_1l = (size_t)cap0 * 32ULL;
+    size_t pl_1l = (size_t)(cap0 >> 2) * 256ULL;
+    ke->b_K_cache          = alloc_shared(dev, 10ULL * kv_1l);
+    ke->b_V_cache          = alloc_shared(dev, 10ULL * kv_1l);
+    ke->b_K_scales         = alloc_shared(dev, 10ULL * sc_1l);
+    ke->b_V_scales         = alloc_shared(dev, 10ULL * sc_1l);
+    ke->b_mtp_K_cache      = alloc_shared(dev, kv_1l);
+    ke->b_mtp_V_cache      = alloc_shared(dev, kv_1l);
+    ke->b_mtp_K_scales     = alloc_shared(dev, sc_1l);
+    ke->b_mtp_V_scales     = alloc_shared(dev, sc_1l);
+    ke->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl_1l);
+
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+        rd.initialCapacity = 32;
+        NSError *err = nil;
+        id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&err];
+        assert(rset != nil);
+        id<MTLBuffer> init_b[] = {
+            ke->b_K_cache, ke->b_V_cache, ke->b_K_scales, ke->b_V_scales,
+            ke->b_mtp_K_cache, ke->b_mtp_V_cache, ke->b_mtp_K_scales, ke->b_mtp_V_scales,
+            ke->b_idx_k_pool_cache,
+            ke->b_df_tap, ke->b_df_K_ring, ke->b_df_V_ring, ke->b_df_logits,
+            ke->b_draft_lm_qs, ke->b_draft_lm_sc, ke->b_lm_sketch_err
+        };
+        for (size_t i = 0; i < sizeof(init_b) / sizeof(init_b[0]); ++i) [rset addAllocation:init_b[i]];
+        [rset commit];
+        [rset requestResidency];
+        [queue addResidencySet:rset];
+        ke->engine_rset = rset;
+    }
+
+    // Verify lazy b_df_tap 256 -> 1024 -> 256 resize
+    assert(dflash2_ensure_tap_cap(ke, 200u) == 1 && ke->df_tap_cap == 256u);
+    assert(dflash2_ensure_tap_cap(ke, 512u) == 1 && ke->df_tap_cap == 1024u);
+    assert(dflash2_set_tap_rows(ke, MALM_DF2_TAP_MIN_ROWS) == 1 && ke->df_tap_cap == 256u);
+
+    // Seed sentinel values across [0..4095] in all 10 trunk layers, MTP layer, and 11 indexer pool layers
+    const uint32_t sample_pos[] = { 0u, 1u, 17u, 2051u, 4094u, 4095u };
+    for (uint32_t l = 0; l < 10u; ++l) {
+        uint8_t *kl = (uint8_t *)ke->b_K_cache.contents + (size_t)l * kv_1l;
+        uint8_t *vl = (uint8_t *)ke->b_V_cache.contents + (size_t)l * kv_1l;
+        uint16_t *ksl = (uint16_t *)((uint8_t *)ke->b_K_scales.contents + (size_t)l * sc_1l);
+        uint16_t *vsl = (uint16_t *)((uint8_t *)ke->b_V_scales.contents + (size_t)l * sc_1l);
+        for (size_t si = 0; si < sizeof(sample_pos) / sizeof(sample_pos[0]); ++si) {
+            uint32_t p = sample_pos[si];
+            kl[(size_t)p * 512ULL + 0]   = (uint8_t)((l * 31u + p) & 0xFFu);
+            kl[(size_t)p * 512ULL + 511] = (uint8_t)((l * 17u + p + 3u) & 0xFFu);
+            vl[(size_t)p * 512ULL + 0]   = (uint8_t)((l * 13u + p + 9u) & 0xFFu);
+            ksl[(size_t)p * 16ULL + 7]   = (uint16_t)((l << 8) | (p & 0xFFu));
+            vsl[(size_t)p * 16ULL + 15]  = (uint16_t)(((l + 1u) << 8) | ((p + 5u) & 0xFFu));
+        }
+    }
+    for (size_t si = 0; si < sizeof(sample_pos) / sizeof(sample_pos[0]); ++si) {
+        uint32_t p = sample_pos[si];
+        ((uint8_t *)ke->b_mtp_K_cache.contents)[(size_t)p * 512ULL + 42] = (uint8_t)((p * 7u + 11u) & 0xFFu);
+        ((uint8_t *)ke->b_mtp_V_cache.contents)[(size_t)p * 512ULL + 99] = (uint8_t)((p * 5u + 23u) & 0xFFu);
+        ((uint16_t *)ke->b_mtp_K_scales.contents)[(size_t)p * 16ULL + 3] = (uint16_t)(0x3C00u ^ (p & 0xFFu));
+        ((uint16_t *)ke->b_mtp_V_scales.contents)[(size_t)p * 16ULL + 4] = (uint16_t)(0x3800u ^ (p & 0xFFu));
+    }
+    for (uint32_t l = 0; l < 11u; ++l) {
+        uint16_t *pl = (uint16_t *)((uint8_t *)ke->b_idx_k_pool_cache.contents + (size_t)l * pl_1l);
+        pl[0] = (uint16_t)(0x1000u + l);
+        pl[(size_t)(1023u) * 128ULL + 127] = (uint16_t)(0x2000u + l);
+    }
+
+    // 1. Grow 4K -> 8K (DF2 stays active, CertLM stays active)
+    assert(malm_qwen4_ensure_kv_cap(ke, 6000u, 4096u) == 1);
+    assert(ke->kv_alloc_cap == 8192u);
+    assert(ke->df2_shed == 0u && mock_shed.is_shed == 0u && ke->cert_lm_shed == 0u);
+
+    // 2. Grow 8K -> 24K (20,000 tokens): DF2 sheds (-224 MiB), CertLM stays active!
+    assert(malm_qwen4_ensure_kv_cap(ke, 20000u, 4096u) == 1);
+    assert(ke->kv_alloc_cap == 24576u);
+    assert(ke->df2_shed == 1u && mock_shed.is_shed == 1u && mock_shed.shed_calls == 1u);
+    assert(ke->b_df_tap == nil && ke->b_df_K_ring == nil && ke->b_df_V_ring == nil && ke->b_df_logits == nil);
+    assert(ke->cert_lm_shed == 0u && ke->use_certified_lm == 1u);
+
+    size_t kv_1l_24 = 24576ULL * 512ULL;
+    size_t sc_1l_24 = 24576ULL * 32ULL;
+    size_t pl_1l_24 = (24576ULL >> 2) * 256ULL;
+    assert(ke->b_K_cache.length == 10ULL * kv_1l_24);
+    assert(ke->b_idx_k_pool_cache.length == 11ULL * pl_1l_24);
+
+    for (uint32_t l = 0; l < 10u; ++l) {
+        const uint8_t *kl = (const uint8_t *)ke->b_K_cache.contents + (size_t)l * kv_1l_24;
+        const uint8_t *vl = (const uint8_t *)ke->b_V_cache.contents + (size_t)l * kv_1l_24;
+        const uint16_t *ksl = (const uint16_t *)((const uint8_t *)ke->b_K_scales.contents + (size_t)l * sc_1l_24);
+        const uint16_t *vsl = (const uint16_t *)((const uint8_t *)ke->b_V_scales.contents + (size_t)l * sc_1l_24);
+        for (size_t si = 0; si < sizeof(sample_pos) / sizeof(sample_pos[0]); ++si) {
+            uint32_t p = sample_pos[si];
+            assert(kl[(size_t)p * 512ULL + 0]   == (uint8_t)((l * 31u + p) & 0xFFu));
+            assert(kl[(size_t)p * 512ULL + 511] == (uint8_t)((l * 17u + p + 3u) & 0xFFu));
+            assert(vl[(size_t)p * 512ULL + 0]   == (uint8_t)((l * 13u + p + 9u) & 0xFFu));
+            assert(ksl[(size_t)p * 16ULL + 7]   == (uint16_t)((l << 8) | (p & 0xFFu)));
+            assert(vsl[(size_t)p * 16ULL + 15]  == (uint16_t)(((l + 1u) << 8) | ((p + 5u) & 0xFFu)));
+        }
+    }
+    for (size_t si = 0; si < sizeof(sample_pos) / sizeof(sample_pos[0]); ++si) {
+        uint32_t p = sample_pos[si];
+        assert(((const uint8_t *)ke->b_mtp_K_cache.contents)[(size_t)p * 512ULL + 42] == (uint8_t)((p * 7u + 11u) & 0xFFu));
+        assert(((const uint8_t *)ke->b_mtp_V_cache.contents)[(size_t)p * 512ULL + 99] == (uint8_t)((p * 5u + 23u) & 0xFFu));
+        assert(((const uint16_t *)ke->b_mtp_K_scales.contents)[(size_t)p * 16ULL + 3] == (uint16_t)(0x3C00u ^ (p & 0xFFu)));
+        assert(((const uint16_t *)ke->b_mtp_V_scales.contents)[(size_t)p * 16ULL + 4] == (uint16_t)(0x3800u ^ (p & 0xFFu)));
+    }
+    for (uint32_t l = 0; l < 11u; ++l) {
+        const uint16_t *pl = (const uint16_t *)((const uint8_t *)ke->b_idx_k_pool_cache.contents + (size_t)l * pl_1l_24);
+        assert(pl[0] == (uint16_t)(0x1000u + l));
+        assert(pl[(size_t)(1023u) * 128ULL + 127] == (uint16_t)(0x2000u + l));
+    }
+
+    // 3. Grow 24K -> 40K (35,378 tokens) & 40K -> 64K (58,000 tokens): CertLM sheds on <=24 GiB Macs!
+    ((uint8_t *)ke->b_K_cache.contents)[(size_t)9u * kv_1l_24 + 24575ULL * 512ULL + 12] = 0xABu;
+    ((uint16_t *)((uint8_t *)ke->b_idx_k_pool_cache.contents + (size_t)10u * pl_1l_24))[6143ULL * 128ULL + 63] = 0xBEEFu;
+
+    assert(malm_qwen4_ensure_kv_cap(ke, 35378u, 24576u) == 1);
+    assert(ke->kv_alloc_cap == 40960u);
+    if (malm_qwen4_is_tight_gpu_budget(ke)) {
+        assert(ke->cert_lm_shed == 1u && ke->use_certified_lm == 0u && ke->b_draft_lm_qs == nil);
+    }
+
+    assert(malm_qwen4_ensure_kv_cap(ke, 58000u, 24576u) == 1);
+    assert(ke->kv_alloc_cap == 65536u);
+    size_t kv_1l_64 = 65536ULL * 512ULL;
+    size_t pl_1l_64 = (65536ULL >> 2) * 256ULL;
+    assert(((const uint8_t *)ke->b_K_cache.contents)[(size_t)9u * kv_1l_64 + 24575ULL * 512ULL + 12] == 0xABu);
+    assert(((const uint8_t *)ke->b_K_cache.contents)[(size_t)0u * kv_1l_64 + 4095ULL * 512ULL + 0] == (uint8_t)(4095u & 0xFFu));
+    assert(((const uint16_t *)((const uint8_t *)ke->b_idx_k_pool_cache.contents + (size_t)10u * pl_1l_64))[6143ULL * 128ULL + 63] == 0xBEEFu);
+    assert(((const uint16_t *)((const uint8_t *)ke->b_idx_k_pool_cache.contents + (size_t)0u * pl_1l_64))[1023ULL * 128ULL + 127] == 0x2000u);
+
+    // Out-of-bounds beyond max_ctx must fail cleanly without corrupting kv_alloc_cap
+    assert(malm_qwen4_ensure_kv_cap(ke, 65537u, 65536u) == 0);
+    assert(ke->kv_alloc_cap == 65536u);
+
+    // 4. Shrink back 64K -> 4K (deferred CertLM rebuild): DF2 buffers & slab residency restore cleanly!
+    assert(malm_qwen4_fit_kv_cap_reset(ke, 128u, 1u) == 1);
+    assert(ke->kv_alloc_cap == 4096u);
+    assert(ke->b_K_cache.length == 10ULL * 4096ULL * 512ULL);
+    assert(ke->df2_shed == 0u && mock_shed.is_shed == 0u && mock_shed.unshed_calls == 1u);
+    assert(ke->b_df_tap != nil && ke->df_tap_cap == MALM_DF2_TAP_MIN_ROWS);
+    assert(ke->b_df_K_ring != nil && ke->b_df_V_ring != nil && ke->b_df_logits != nil);
+    if (malm_qwen4_is_tight_gpu_budget(ke)) {
+        assert(ke->cert_lm_shed == 0u && ke->cert_lm_needs_rebuild == 1u);
+    }
+
+    // 5. Verify restore_prefix_slot auto-grows 4K -> 24K on a 20K snapshot, and shrinks 24K -> 4K on a 1K snapshot!
+    MalmQwen4Engine *re = [MalmQwen4Engine new];
+    re->device = dev;
+    re->queue = queue;
+    re->max_ctx = 65536u;
+    re->has_indexer = 1u;
+    re->has_mtp = 1u;
+    re->is_resident = 1u;
+    re->kv_alloc_cap = malm_initial_kv_cap(re->max_ctx);
+    assert(re->kv_alloc_cap == 4096u);
+    re->b_gdn_S = alloc_shared(dev, 64);
+    re->b_gdn_cstate = alloc_shared(dev, 64);
+    re->b_ple_hist = alloc_shared(dev, 64);
+    re->b_mtp_h_pending = alloc_shared(dev, 64);
+    re->b_idx_k_raw_cache = alloc_shared(dev, 11ULL * MALM_IDX_RAW_RING * 128ULL * sizeof(float));
+    re->b_K_cache = alloc_shared(dev, 10ULL * kv_1l);
+    re->b_V_cache = alloc_shared(dev, 10ULL * kv_1l);
+    re->b_K_scales = alloc_shared(dev, 10ULL * sc_1l);
+    re->b_V_scales = alloc_shared(dev, 10ULL * sc_1l);
+    re->b_mtp_K_cache = alloc_shared(dev, kv_1l);
+    re->b_mtp_V_cache = alloc_shared(dev, kv_1l);
+    re->b_mtp_K_scales = alloc_shared(dev, sc_1l);
+    re->b_mtp_V_scales = alloc_shared(dev, sc_1l);
+    re->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl_1l);
+    re->live_tokens = (uint32_t *)calloc(re->max_ctx, sizeof(uint32_t));
+    malm_sam_init(&re->sam, re->max_ctx);
+    malm_recycle_init(&re->recycle);
+
+    uint32_t slen = 20000u;
+    MalmPrefixSlot *slot = &re->prefix_slots[0];
+    slot->len = slen;
+    slot->cap = slen;
+    slot->mtp_ready = 1u;
+    slot->tokens = (uint32_t *)calloc(slen, sizeof(uint32_t));
+    slot->tokens[19999] = 4242u;
+    slot->gdn_S = calloc(1, 64);
+    slot->gdn_cstate = calloc(1, 64);
+    slot->ple_hist = calloc(1, 64);
+    slot->mtp_h_pending = calloc(1, 64);
+    for (uint32_t l = 0; l < 10u; ++l) {
+        slot->K_cache[l] = calloc(slen, 512ULL);
+        slot->V_cache[l] = calloc(slen, 512ULL);
+        slot->K_scales[l] = calloc(slen, 32ULL);
+        slot->V_scales[l] = calloc(slen, 32ULL);
+        ((uint8_t *)slot->K_cache[l])[19999ULL * 512ULL + 7] = (uint8_t)(0x70u + l);
+    }
+    slot->mtp_K_cache = calloc(slen, 512ULL);
+    slot->mtp_V_cache = calloc(slen, 512ULL);
+    slot->mtp_K_scales = calloc(slen, 32ULL);
+    slot->mtp_V_scales = calloc(slen, 32ULL);
+    ((uint8_t *)slot->mtp_K_cache)[19999ULL * 512ULL + 3] = 0x5Au;
+    for (uint32_t l = 0; l < 11u; ++l) {
+        slot->idx_k_pool[l] = calloc(slen >> 2, 256ULL);
+        ((uint16_t *)slot->idx_k_pool[l])[4999ULL * 128ULL + 11] = (uint16_t)(0x4000u + l);
+    }
+    assert(restore_prefix_slot(re, 0u) == 1);
+    assert(re->kv_alloc_cap == 24576u);
+    assert(re->live_len == slen);
+    assert(re->live_tokens[19999] == 4242u);
+    assert(((const uint8_t *)re->b_K_cache.contents)[(size_t)9u * kv_1l_24 + 19999ULL * 512ULL + 7] == 0x79u);
+    assert(((const uint8_t *)re->b_mtp_K_cache.contents)[19999ULL * 512ULL + 3] == 0x5Au);
+    assert(((const uint16_t *)((const uint8_t *)re->b_idx_k_pool_cache.contents + (size_t)10u * pl_1l_24))[4999ULL * 128ULL + 11] == 0x400Au);
+
+    // Small 1K slot restore shrinks 24K -> 4K immediately!
+    uint32_t s1_len = 1024u;
+    MalmPrefixSlot *slot1 = &re->prefix_slots[1];
+    slot1->len = s1_len;
+    slot1->cap = s1_len;
+    slot1->mtp_ready = 1u;
+    slot1->tokens = (uint32_t *)calloc(s1_len, sizeof(uint32_t));
+    slot1->tokens[1023] = 777u;
+    slot1->gdn_S = calloc(1, 64);
+    slot1->gdn_cstate = calloc(1, 64);
+    slot1->ple_hist = calloc(1, 64);
+    slot1->mtp_h_pending = calloc(1, 64);
+    for (uint32_t l = 0; l < 10u; ++l) {
+        slot1->K_cache[l] = calloc(s1_len, 512ULL);
+        slot1->V_cache[l] = calloc(s1_len, 512ULL);
+        slot1->K_scales[l] = calloc(s1_len, 32ULL);
+        slot1->V_scales[l] = calloc(s1_len, 32ULL);
+        ((uint8_t *)slot1->K_cache[l])[1023ULL * 512ULL + 5] = (uint8_t)(0x20u + l);
+    }
+    slot1->mtp_K_cache = calloc(s1_len, 512ULL);
+    slot1->mtp_V_cache = calloc(s1_len, 512ULL);
+    slot1->mtp_K_scales = calloc(s1_len, 32ULL);
+    slot1->mtp_V_scales = calloc(s1_len, 32ULL);
+    for (uint32_t l = 0; l < 11u; ++l) {
+        slot1->idx_k_pool[l] = calloc(s1_len >> 2, 256ULL);
+    }
+    assert(restore_prefix_slot_for_target(re, 1u, 1500u) == 1);
+    assert(re->kv_alloc_cap == 4096u);
+    assert(re->live_len == s1_len && re->live_tokens[1023] == 777u);
+    assert(((const uint8_t *)re->b_K_cache.contents)[(size_t)9u * kv_1l + 1023ULL * 512ULL + 5] == 0x29u);
+}
+
+typedef struct {
+    uint32_t calls_unpin;
+    uint32_t calls_repin;
+    uint32_t state;
+} MockSlabResidency;
+
+static void *mock_slab_residency_cb(void *ctx, uint32_t resident) {
+    MockSlabResidency *m = (MockSlabResidency *)ctx;
+    if (resident) { m->calls_repin++; m->state = 1u; }
+    else          { m->calls_unpin++; m->state = 0u; }
+    return NULL;
+}
+
+static void test_residency_toggle(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    MalmQwen4Engine *re = [MalmQwen4Engine new];
+    re->device = dev;
+    re->queue = queue;
+    re->is_resident = 1u;
+    MockSlabResidency mock = { 0u, 0u, 1u };
+    re->metal_ctx_raw = &mock;
+    re->set_slab_residency_fn = mock_slab_residency_cb;
+
+    id<MTLBuffer> ba = alloc_shared(dev, 4096 * sizeof(float));
+    id<MTLBuffer> bb = alloc_shared(dev, 4096 * sizeof(float));
+    id<MTLBuffer> bc = alloc_shared(dev, 4096 * sizeof(float));
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+        rd.initialCapacity = 4;
+        NSError *err = nil;
+        id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&err];
+        assert(rset != nil);
+        [rset addAllocation:ba];
+        [rset addAllocation:bb];
+        [rset addAllocation:bc];
+        [rset commit];
+        [rset requestResidency];
+        [queue addResidencySet:rset];
+        re->engine_rset = rset;
+    }
+
+    uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)re;
+    assert(malm_qwen4_is_resident(h) == 1u);
+    assert(malm_qwen4_metal_allocated_bytes(h) > 0ULL);
+
+    // Unpin (1 -> 0) and verify idempotency on duplicate call (also releases queue cleanly!)
+    malm_qwen4_set_resident(h, 0u);
+    assert(malm_qwen4_is_resident(h) == 0u);
+    assert(re->queue == nil);
+    assert(mock.state == 0u && mock.calls_unpin == 1u && mock.calls_repin == 0u);
+    malm_qwen4_set_resident(h, 0u);
+    assert(mock.calls_unpin == 1u);
+
+    // Re-pin (0 -> 1) and verify idempotency on duplicate call (recreates fresh queue!)
+    malm_qwen4_set_resident(h, 1u);
+    assert(malm_qwen4_is_resident(h) == 1u);
+    assert(re->queue != nil);
+    assert(mock.state == 1u && mock.calls_unpin == 1u && mock.calls_repin == 1u);
+    malm_qwen4_set_resident(h, 1u);
+    assert(mock.calls_repin == 1u);
+
+    // Execute real Metal kernel on buffers via recreated queue after 1 -> 0 -> 1 round-trip
+    id<MTLComputePipelineState> p_swiglu = make_pso(dev, lib, @"swiglu_vec");
+    assert(p_swiglu != nil);
+    const uint32_t n = 1024u;
+    for (uint32_t i = 0; i < n; ++i) {
+        ((float *)ba.contents)[i] = 1.5f;
+        ((float *)bb.contents)[i] = 2.0f;
+        ((float *)bc.contents)[i] = 0.0f;
+    }
+    id<MTLCommandBuffer> cb = [re->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    [enc setComputePipelineState:p_swiglu];
+    [enc setBuffer:ba offset:0 atIndex:0];
+    [enc setBuffer:bb offset:0 atIndex:1];
+    [enc setBuffer:bc offset:0 atIndex:2];
+    [enc setBytes:&n length:sizeof(n) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish(cb, enc);
+    float expected = (1.5f / (1.0f + expf(-1.5f))) * 2.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        assert(fabsf(((const float *)bc.contents)[i] - expected) < 1e-4f);
+    }
+
+    // Verify idle unpin shrinks a grown 24K KV cache back to 4K cleanly (saving live session first),
+    // marks dead scratch Empty / CertLM Volatile, and restores NonVolatile + GPU compute cleanly on wake!
+    re->max_ctx = 65536u;
+    re->kv_alloc_cap = 24576u;
+    re->has_indexer = 1u;
+    re->has_mtp = 1u;
+    assert(malm_init_scratch_heap(re) == 1);
+    re->b_R = alloc_shared(dev, 64ULL * 1024ULL);
+    re->b_gdn_S = alloc_shared(dev, 64);
+    re->b_gdn_cstate = alloc_shared(dev, 64);
+    re->b_ple_hist = alloc_shared(dev, 64);
+    re->b_mtp_h_pending = alloc_shared(dev, 64);
+    re->b_idx_k_raw_cache = alloc_shared(dev, 11ULL * MALM_IDX_RAW_RING * 128ULL * sizeof(float));
+    re->b_K_cache = alloc_shared(dev, 10ULL * 24576ULL * 512ULL);
+    re->b_V_cache = alloc_shared(dev, 10ULL * 24576ULL * 512ULL);
+    re->b_K_scales = alloc_shared(dev, 10ULL * 24576ULL * 32ULL);
+    re->b_V_scales = alloc_shared(dev, 10ULL * 24576ULL * 32ULL);
+    re->b_mtp_K_cache = alloc_shared(dev, 24576ULL * 512ULL);
+    re->b_mtp_V_cache = alloc_shared(dev, 24576ULL * 512ULL);
+    re->b_mtp_K_scales = alloc_shared(dev, 24576ULL * 32ULL);
+    re->b_mtp_V_scales = alloc_shared(dev, 24576ULL * 32ULL);
+    re->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * (24576ULL >> 2) * 256ULL);
+    re->live_tokens = (uint32_t *)calloc(re->max_ctx, sizeof(uint32_t));
+    malm_sam_init(&re->sam, re->max_ctx);
+    malm_recycle_init(&re->recycle);
+    re->live_len = 5000u;
+    for (uint32_t i = 0; i < re->live_len; ++i) re->live_tokens[i] = 100u + i;
+    malm_qwen4_set_resident(h, 0u);
+    assert(malm_qwen4_is_resident(h) == 0u);
+    assert(re->kv_alloc_cap == 4096u);
+    assert(re->live_len == 0u);
+    assert(re->prefix_slots[0].len == 5000u);
+    assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+    assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+
+    // Wake back up and verify scratch_heap + b_R restore to NonVolatile and run a real Metal kernel!
+    malm_qwen4_set_resident(h, 1u);
+    assert(malm_qwen4_is_resident(h) == 1u);
+    assert([re->scratch_heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    assert([re->b_R setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+    {
+        float *gp = (float *)re->b_shexp_g.contents;
+        float *up = (float *)re->b_shexp_u.contents;
+        float *hp = (float *)re->b_shexp_h.contents;
+        for (uint32_t i = 0; i < n; ++i) { gp[i] = 1.5f; up[i] = 2.0f; hp[i] = 0.0f; }
+        id<MTLCommandBuffer> cb2 = [re->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc2 setComputePipelineState:p_swiglu];
+        [enc2 setBuffer:re->b_shexp_g offset:0 atIndex:0];
+        [enc2 setBuffer:re->b_shexp_u offset:0 atIndex:1];
+        [enc2 setBuffer:re->b_shexp_h offset:0 atIndex:2];
+        [enc2 setBytes:&n length:sizeof(n) atIndex:3];
+        [enc2 dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        finish(cb2, enc2);
+        for (uint32_t i = 0; i < n; ++i) {
+            assert(fabsf(hp[i] - expected) < 1e-4f);
+        }
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -3248,8 +3788,11 @@ int main(void) {
         test_sprint_t_gdn_hc_prefill(e);
         test_sprint_t_spec_and_hybrid(e);
         test_telemetry_and_prefix_cache_clear(e->device);
+        test_scratch_heap_aliasing(e->device, e->queue, e->lib);
+        test_lazy_kv_growth(e->device, e->queue);
+        test_residency_toggle(e->device, e->queue, e->lib);
 
-        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear and MTLBinaryArchive checks passed");
+        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
     }
     return 0;
 }

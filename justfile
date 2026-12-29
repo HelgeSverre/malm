@@ -151,6 +151,19 @@ uninstall:
 
 # ── release ───────────────────────────────────────────────────────────
 
+# Bump Malm version across VERSION, package.blood, and server.blood.
+[group('release')]
+bump version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    v="{{version}}"
+    v="${v#v}"
+    [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: expected SemVer X.Y.Z (got '$v')" >&2; exit 1; }
+    printf '%s\n' "$v" > VERSION
+    perl -pi -e "s/^(\s*version:\s*\")[^\"]+(\")/\${1}${v}\${2}/" package.blood
+    perl -pi -e "s/^(pub const MALM_VERSION: str = \")[^\"]+(\")/\${1}${v}\${2}/" server.blood
+    echo "Bumped Malm to $v (VERSION, package.blood, server.blood)"
+
 # Check Developer ID signing identity and notary profile.
 [group('release')]
 @release-status:

@@ -453,6 +453,7 @@ struct EngineStats: Codable, Sendable {
     var workingSetMib: UInt64
     var maxBufferMib: UInt64
     var allocatedMib: UInt64?
+    var resident: Bool?
     var engramCacheMib: UInt64?
     var maxCtx: UInt64?
     var decodeTokS: Double
@@ -488,6 +489,7 @@ struct EngineStats: Codable, Sendable {
         case workingSetMib = "working_set_mib"
         case maxBufferMib = "max_buffer_mib"
         case allocatedMib = "allocated_mib"
+        case resident
         case engramCacheMib = "engram_cache_mib"
         case maxCtx = "max_ctx"
         case decodeTokS = "decode_tok_s"
@@ -529,6 +531,7 @@ struct EngineStats: Codable, Sendable {
         workingSetMib = try c.decode(UInt64.self, forKey: .workingSetMib)
         maxBufferMib = try c.decode(UInt64.self, forKey: .maxBufferMib)
         allocatedMib = try c.decodeIfPresent(UInt64.self, forKey: .allocatedMib)
+        resident = try c.decodeIfPresent(Bool.self, forKey: .resident)
         engramCacheMib = try c.decodeIfPresent(UInt64.self, forKey: .engramCacheMib)
         maxCtx = try c.decodeIfPresent(UInt64.self, forKey: .maxCtx)
         decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
@@ -895,8 +898,13 @@ final class MalmStore {
     var toastMessage: String?
 
     // Engine state
-    var stats: EngineStats?
-    var engineMode: EngineStatusMode = .stopped
+    var stats: EngineStats? {
+        didSet { syncMenuBarAnimation() }
+    }
+    var engineMode: EngineStatusMode = .stopped {
+        didSet { syncMenuBarAnimation() }
+    }
+    var menuBarAnimFrame: Int = 0
     var isManagingDaemon = false
     var isClearingCache = false
     var engineStartedAt: Date?
@@ -918,7 +926,9 @@ final class MalmStore {
     var chatTitle: String = "New chat"
 
     // Live generation state
-    var isGenerating = false
+    var isGenerating = false {
+        didSet { syncMenuBarAnimation() }
+    }
     var streamingPhase: StreamingPhase?
     var liveElapsedSeconds: Double = 0
     var activeTurnID: UUID?
@@ -949,6 +959,7 @@ final class MalmStore {
     private var tickTask: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var menuBarAnimTask: Task<Void, Never>?
     private var daemonProcess: Process?
     private var didAutoStart = false
 
@@ -1041,7 +1052,9 @@ final class MalmStore {
     }
 
     var engineVersion: String {
-        stats?.version ?? "0.3.0"
+        stats?.version
+            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            ?? "0.0.0"
     }
 
     var workingSetMib: UInt64 {
@@ -1280,6 +1293,33 @@ final class MalmStore {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         showToast(toast)
+    }
+
+    private func syncMenuBarAnimation() {
+        let shouldAnimate = isBusy && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldAnimate {
+            guard menuBarAnimTask == nil else { return }
+            menuBarAnimTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(135))
+                    guard !Task.isCancelled, let self else { break }
+                    guard self.isBusy && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+                        break
+                    }
+                    self.menuBarAnimFrame = (self.menuBarAnimFrame + 1) % MenuBarMarkImage.busyFrameCount
+                }
+                if let self, !Task.isCancelled {
+                    self.menuBarAnimTask = nil
+                    self.menuBarAnimFrame = 0
+                }
+            }
+        } else {
+            menuBarAnimTask?.cancel()
+            menuBarAnimTask = nil
+            if menuBarAnimFrame != 0 {
+                menuBarAnimFrame = 0
+            }
+        }
     }
 
     func showToast(_ message: String) {
@@ -1649,6 +1689,9 @@ final class MalmStore {
     }
 
     func shutdownOwnedDaemon() {
+        menuBarAnimTask?.cancel()
+        menuBarAnimTask = nil
+        menuBarAnimFrame = 0
         if let proc = daemonProcess, proc.isRunning {
             proc.terminate()
         }

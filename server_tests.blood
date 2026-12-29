@@ -21,6 +21,7 @@ test "openai endpoints return expected json and update stats" {
 
     let r_health = handle_buffered_route(HttpRequest { method: "GET", path: "/health", body: "" }, mut state)
     assert r_health.contains("Apple M2 Max")
+    assert r_health.contains("\"version\":\"$MALM_VERSION\"")
 
     let chat_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"ping malm"}],"stream":false}"#
     let r_chat = handle_buffered_route(HttpRequest { method: "POST", path: "/v1/chat/completions", body: chat_body }, mut state)
@@ -31,6 +32,7 @@ test "openai endpoints return expected json and update stats" {
     assert state.stats.total_tokens > 0
 
     let r_stats = handle_buffered_route(HttpRequest { method: "GET", path: "/v1/stats", body: "" }, mut state)
+    assert r_stats.contains("\"version\":\"$MALM_VERSION\"")
     assert r_stats.contains("\"gpu_name\":\"Apple M2 Max\"")
     assert r_stats.contains("\"total_requests\":1")
     assert r_stats.contains("\"vision_ready\":false")
@@ -38,6 +40,7 @@ test "openai endpoints return expected json and update stats" {
     assert r_stats.contains("\"kv_quant\":\"none\"")
     assert r_stats.contains("\"reasoning_effort_default\":\"off\"")
     assert r_stats.contains("\"allocated_mib\":0")
+    assert r_stats.contains("\"resident\":true")
     assert r_stats.contains("\"engram_cache_mib\":0")
     assert r_stats.contains("\"max_ctx\":65536")
     assert r_stats.contains("\"recent_requests\":[")
@@ -645,5 +648,39 @@ test "concurrent http server handles parallel chat queueing, non-blocking stats,
 
         std.sync.Channel.release(move port_ch)
         std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "VERSION, package.blood, and MALM_VERSION stay in sync" {
+    provide { std.sys.Host } {
+        let ver_raw = std.sys.Fs.read_text("VERSION") catch {
+            std.sys.IoError | std.Malformed => {
+                assert false
+                return
+            }
+        }
+        let ver = ver_raw.trim()
+        assert !ver.is_empty()
+        assert ver == MALM_VERSION
+
+        let pkg_raw = std.sys.Fs.read_text("package.blood") catch {
+            std.sys.IoError | std.Malformed => {
+                assert false
+                return
+            }
+        }
+        let pkg_ver = ""
+        for line in pkg_raw.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("version:") {
+                let parts = trimmed.split("\"")
+                if parts.len() >= 2 {
+                    pkg_ver = parts[1].clone()
+                    break
+                }
+            }
+        }
+        assert pkg_ver == ver
+        assert pkg_ver == MALM_VERSION
     }
 }

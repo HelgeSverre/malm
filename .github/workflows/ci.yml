@@ -44,6 +44,16 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
 
+      - name: Validate VERSION sync
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < VERSION)
+          test -n "$version" || { echo "::error::VERSION file is empty"; exit 1; }
+          pkg_version=$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n 1)
+          blood_version=$(sed -n 's/^pub const MALM_VERSION: str = "\([^"]*\)".*/\1/p' server.blood | head -n 1)
+          [[ "$pkg_version" == "$version" ]] || { echo "::error::package.blood version ($pkg_version) != VERSION ($version)"; exit 1; }
+          [[ "$blood_version" == "$version" ]] || { echo "::error::server.blood MALM_VERSION ($blood_version) != VERSION ($version)"; exit 1; }
+
       - name: Blood check, lint, and unit tests
         run: |
           blood pkg fetch
