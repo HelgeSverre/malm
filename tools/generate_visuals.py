@@ -2,6 +2,7 @@
 """Generate data-driven README SVG graphics from docs/benchmarks/benchmarks.json.
 
 Zero external dependencies (Python 3 stdlib only). Run via `just visuals`:
+  - assets/banner.svg             (Swiss Monolith README header)
   - assets/benchmarks.svg         (Obsidian Hairline benchmark comparison)
   - assets/memory-residency.svg   (32 GB unified memory & 3 s idle unpin)
   - assets/pipeline.svg           (End-to-end inference pipeline schematic)
@@ -80,6 +81,61 @@ def ember_defs(prefix: str) -> str:
     </linearGradient>
   </defs>
 """
+
+
+def build_banner(data: dict) -> str:
+    W, H = 960, 204
+    meta = data["meta"]
+    bn = data["banner"]
+    defs = f"""  <defs>
+    <clipPath id="bn-clip">
+      <rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12"/>
+    </clipPath>
+    <linearGradient id="bn-filament" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="{EMBER_DEEP}" stop-opacity="0"/>
+      <stop offset="28%" stop-color="{EMBER_RED}" stop-opacity="0.75"/>
+      <stop offset="72%" stop-color="{EMBER_ORANGE}" stop-opacity="0.95"/>
+      <stop offset="94%" stop-color="{EMBER_GOLD}" stop-opacity="1"/>
+      <stop offset="100%" stop-color="{EMBER_SPARK}" stop-opacity="1"/>
+    </linearGradient>
+    <radialGradient id="bn-spark" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="{EMBER_SPARK}" stop-opacity="0.95"/>
+      <stop offset="40%" stop-color="{EMBER_BRIGHT}" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="{EMBER_ORANGE}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+"""
+    p: list[str] = []
+    p.append(f'  <rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{BG}" stroke="{BORDER}"/>')
+    p.append('  <g clip-path="url(#bn-clip)">')
+
+    # Whisper-quiet 48 px architectural grid
+    for gx in range(48, W, 48):
+        p.append(f'    <line x1="{gx}" y1="0" x2="{gx}" y2="{H}" stroke="#FFFFFF" stroke-opacity="0.024" stroke-width="1"/>')
+    for gy in range(48, H, 48):
+        p.append(f'    <line x1="0" y1="{gy}" x2="{W}" y2="{gy}" stroke="#FFFFFF" stroke-opacity="0.024" stroke-width="1"/>')
+
+    # Subtle registration crosshairs at top corners
+    for cx in (28, W - 28):
+        p.append(f'    <line x1="{cx - 4}" y1="26" x2="{cx + 4}" y2="26" stroke="#2E2E38" stroke-width="1"/>')
+        p.append(f'    <line x1="{cx}" y1="22" x2="{cx}" y2="30" stroke="#2E2E38" stroke-width="1"/>')
+
+    # Centered monumental wordmark
+    p.append(f'    <text x="{W/2:.0f}" y="106" text-anchor="middle" fill="{TEXT}" font-family="{SANS}" font-size="68" font-weight="700" letter-spacing="-2.8">{escape(meta["brand"])}</text>')
+
+    # Horizontal molten filament ending in a glowing spark tip
+    fx1, fx2, fy = 260, 700, 130
+    p.append(f'    <rect x="{fx1}" y="{fy - 1}" width="{fx2 - fx1}" height="2" rx="1" fill="url(#bn-filament)"/>')
+    p.append(f'    <circle cx="{fx2}" cy="{fy}" r="11" fill="url(#bn-spark)"/>')
+    p.append(f'    <circle cx="{fx2}" cy="{fy}" r="2.8" fill="{EMBER_SPARK}"/>')
+
+    # Centered descriptor and corner technical marks
+    p.append(f'    <text x="{W/2:.0f}" y="156" text-anchor="middle" fill="{TEXT_MUTED}" font-family="{SANS}" font-size="13">{escape(bn["subtitle"])}</text>')
+    p.append(f'    <text x="28" y="184" fill="{TEXT_DIM}" font-family="{MONO}" font-size="9.5">{escape(bn["footer_left"])}</text>')
+    p.append(f'    <text x="{W - 28}" y="184" text-anchor="end" fill="{TEXT_DIM}" font-family="{MONO}" font-size="9.5">{escape(bn["footer_right"])}</text>')
+    p.append('  </g>')
+
+    return svg_wrap(W, H, "\n".join(p), f'{meta["brand"]} — {bn["subtitle"]}', defs)
 
 
 def build_benchmarks(data: dict) -> str:
@@ -280,6 +336,7 @@ def build_pipeline(data: dict) -> str:
 def main() -> None:
     data = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     outputs = {
+        ASSETS_DIR / "banner.svg": build_banner(data),
         ASSETS_DIR / "benchmarks.svg": build_benchmarks(data),
         ASSETS_DIR / "memory-residency.svg": build_memory_residency(data),
         ASSETS_DIR / "pipeline.svg": build_pipeline(data),

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="malm — Apple M2 Max Qwen4-35B-A3B Metal 3 LLM inference engine" width="100%" />
+  <img src="assets/banner.svg" alt="malm — Apple M2 Max Qwen4-35B-A3B Metal 3 LLM inference engine" width="100%" />
 </p>
 
 <p align="center">

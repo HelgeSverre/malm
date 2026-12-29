@@ -11,6 +11,11 @@
     "kernels": 165,
     "source_doc": "docs/benchmarks/2026-12-29-sprint-u.md"
   },
+  "banner": {
+    "subtitle": "Bare-metal Qwen4-35B-A3B inference engine for Apple Silicon",
+    "footer_left": "APPLE M2 MAX · 32 GB · 64K QSA",
+    "footer_right": "BLOOD 0.0.26 · METAL 3.1"
+  },
   "headlines": [
     { "value": "203.5", "label": "tok/s mean", "accent": true },
     { "value": "1,282", "label": "tok/s prefill", "accent": false },
