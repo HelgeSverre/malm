@@ -825,3 +825,30 @@ test "VERSION, package.blood, and MALM_VERSION stay in sync" {
         assert pkg_ver == MALM_VERSION
     }
 }
+
+test "model path discovery candidates cover repo, macOS App Support, and explicit dirs" {
+    assert strip_trailing_slashes("/tmp/models///") == "/tmp/models"
+    assert strip_trailing_slashes("/") == "/"
+
+    let roots = default_model_roots(.Some("/Users/alice/"))
+    assert roots.len() == 3
+    assert roots[0] == "models"
+    assert roots[1] == "/Users/alice/Library/Application Support/Malm/models"
+    assert roots[2] == "/Users/alice/.cache/malm/models"
+
+    let shards = shard_candidate_dirs("/data/Qwen4-35B-A3B/")
+    assert shards.len() == 3
+    assert shards[0] == "/data/Qwen4-35B-A3B"
+    assert shards[1] == "/data/Qwen4-35B-A3B/UD-IQ4_XS"
+    assert shards[2] == "/data/Qwen4-35B-A3B/Qwen4-35B-A3B/UD-IQ4_XS"
+
+    let mm = mmproj_candidates(.Some("/data/Qwen4-35B-A3B"), .Some("/Users/alice"))
+    assert mm[0] == "/data/Qwen4-35B-A3B/mmproj-F16.gguf"
+    assert mm[1] == "/data/Qwen4-35B-A3B/Qwen4-35B-A3B/mmproj-F16.gguf"
+    assert mm[2] == "/data/Qwen4-35B-A3B/../mmproj-F16.gguf"
+
+    let df = dflash2_candidates(.Some("/data/Qwen4-35B-A3B"), .Some("/Users/alice"))
+    assert df[0] == "/data/Qwen4-35B-A3B/dflash2-q4_k.gguf"
+    assert df[1] == "/data/Qwen4-35B-A3B/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf"
+    assert df[2] == "/data/Qwen4-35B-A3B/../Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf"
+}

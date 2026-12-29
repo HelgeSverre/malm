@@ -16,7 +16,39 @@ Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3
 
 - **Stack:** [Blood](https://github.com/anomalyco/blood) host and concurrent OpenAI HTTP/SSE server, thin ObjC/C Metal bridge, **165 hand-written Metal 3.1 compute shaders** across 9 modules, and a native SwiftUI menubar & chat app (`Malm.app`).
 - **Model support:** Full Qwen4-35B-A3B architecture — 40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention (64K `Q8_0_v2` KV + Lightning Indexer), 256-expert MoE (8+1 active), 4-stream Hyper-Connections, NVMe-paged 20.5B Engram PLE table, hybrid `DFlash2` + branching `blk.40` MTP tree speculation, and Qwen3-VL ViT + 3D Interleaved M-RoPE vision.
-- **Zero-flag defaults:** `malm serve` and `Malm.app` auto-detect `dflash2-q4_k.gguf` and `mmproj-F16.gguf`, start unpinned with 0 MiB wired GPU RAM, release `~20.6 GiB` back to macOS after `3 s` idle, and serve a 64K context over `http://127.0.0.1:7420`.
+- **Zero-flag defaults:** `Malm.app` and `malm serve` auto-discover weights, `mmproj-F16.gguf`, and `dflash2-q4_k.gguf`, start unpinned with 0 MiB wired GPU RAM, release `~20.6 GiB` back to macOS after `3 s` idle, and serve a 64K context over `http://127.0.0.1:7420`.
+
+---
+
+## Quickstart
+
+*Requires an Apple Silicon Mac (32 GB+ unified memory recommended) running macOS 15 Sequoia or later.*
+
+```sh
+# 1. Install signed, notarized Malm.app (/Applications) and the `malm` CLI
+brew install --cask helgesverre/tap/malm
+
+# 2. Download Qwen4-35B-A3B (UD-IQ4_XS 2-shard GGUF + vision projector, ~33 GB)
+brew install hf
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  --include "UD-IQ4_XS/*.gguf" --include "mmproj-F16.gguf" \
+  --local-dir "$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B"
+
+# 3. Launch Malm.app (menubar monitor, chat UI, and local API on 127.0.0.1:7420)
+open -a Malm
+```
+
+Or run headless from the terminal and check readiness:
+
+```sh
+malm serve --port 7420
+curl -s http://127.0.0.1:7420/health
+# {"status":"ready","engine":"malm","version":"0.5.2","gpu":"Apple M2 Max"}
+```
+
+- **Out-of-the-box speed:** The 2-shard GGUF already embeds Qwen4's `blk.40` MTP head (**177 tok/s** mean) and `mmproj-F16.gguf` enables Vision with zero conversion steps. To add the optional `201 MiB` `DFlash2` block drafter (**204 tok/s** mean, **326 tok/s** peak), see [Optional `DFlash2` Drafter](#optional-dflash2-drafter).
+- **Existing weights:** Already have the shards in another folder? Set `MALM_MODEL_DIR=/path/to/models` or pass `--model-dir`.
+- **Building from source?** See [Development](#development) below.
 
 ---
 
@@ -79,113 +111,9 @@ Full methodology and logs: [v0.5.0 (Sprint U) Benchmarks](docs/benchmarks/2026-1
 
 ---
 
-## Quickstart & Commands
-
-### Install via Homebrew (macOS 15+, Apple Silicon)
-
-```sh
-brew install --cask helgesverre/tap/malm
-```
-
-Installs signed, Apple-notarized `Malm.app` to `/Applications` and links the `malm` CLI binary onto `PATH`.
-
-### Build from Source
-
-```sh
-just fetch-model              # download Qwen4-35B-A3B (2 shards + MTP), mmproj-F16.gguf, and DFlash2 (auto-converts dflash2-q4_k.gguf)
-just install                  # compile Metal 3.1 shaders + opt-3 Blood binary + release Malm.app -> ~/Applications/Malm.app
-open ~/Applications/Malm.app  # launch menubar app + local API server on 127.0.0.1:7420
-```
-
-### `just` Recipes
-
-| Command | Description |
-| --- | --- |
-| `just metal` | Compile Metal 3.1 shaders → `target/malm.metallib` (`-std=metal3.1 -O3`) |
-| `just build` | Build dev Blood binary → `target/debug/malm` |
-| `just release-build` | Build M2-native optimized binary (`BLOOD_CPU=native --opt 3 --lto thin`) → `target/malm` |
-| `just app-build` / `just app-release-build` | Build and bundle `dist/Malm.app` (debug or release) |
-| `just install` / `just reinstall` | Build and install release `Malm.app` to `~/Applications` |
-| `just uninstall` | Remove `~/Applications/Malm.app` |
-| `just serve [port]` | Run optimized `./target/malm serve` in the foreground (default port `7420`) |
-| `just dev` | Build and launch debug `dist/Malm.app` |
-| `just inspect <gguf...>` | Print GGUF metadata, quant breakdown, and M2 Max slab plan |
-| `just fetch-model [quant]` | Download split GGUF shards, MTP, `mmproj-F16.gguf`, and `DFlash2` (converts `dflash2-q4_k.gguf`) |
-| `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
-| `just check` / `just lint` | Run `blood check` and `blood lint` |
-| `just test` | Run the Blood unit test suite (`25` tests, including `VERSION` sync, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
-| `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
-| `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
-| `just visuals` | Regenerate data-driven README SVGs (`assets/benchmarks.svg`, `assets/memory-residency.svg`, `assets/pipeline.svg`) from `docs/benchmarks/benchmarks.json` |
-| `tools/bench-qsa.sh <base-dir> target` | Interleaved A/B benchmark and byte-exact output comparison between two builds |
-| `just bump <version>` | Update `VERSION`, `package.blood`, and `server.blood` (`MALM_VERSION`) together |
-| `just package` | Sign and archive `Malm.app` with Developer ID (no notarization) |
-| `just release` | Sign, notarize, staple, and archive `Malm.app` |
-
-### CLI Subcommands (`./target/malm`)
-
-```sh
-./target/malm                                  # Metal device info + compute self-check
-./target/malm serve --port 7420                # OpenAI HTTP/SSE server (--ctx 65536, auto-DFlash2, auto-Vision; flags: --shard1/--shard2/--model-dir/--mmproj/--no-vision/--dflash/--no-dflash/--stub)
-./target/malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [path]] [--no-dflash]
-./target/malm load-check <shard1>              # measure zero-copy mmap + residency load time
-./target/malm inspect <gguf...>                # inspect GGUF headers & slab layout
-./target/malm tokenize <shard1> <text>         # encode + decode round-trip check
-```
-
-### HTTP API (`http://127.0.0.1:7420`)
-
-| Endpoint | Purpose |
-| --- | --- |
-| `GET /health`, `GET /v1/health` | Non-blocking readiness check (`<1 ms` during active inference) |
-| `GET /v1/models` | OpenAI model listing (`qwen4-35b-a3b`) |
-| `GET /v1/stats` | Non-blocking telemetry: residency, active stage/speed, queue depth, tok/s, TTFT, `tokens_per_step`, Engram hits, RAM/NVMe prefix usage, Metal MiB, vision readiness, and per-request history |
-| `POST /v1/chat/completions` | OpenAI chat completions (SSE streaming & buffered, vision, tools, `reasoning_effort`) with FIFO multi-client queueing and instant disconnect cancellation |
-| `POST /v1/cache/clear` | Clear live KV + RAM prefix cache slots (pass `?disk=true` or `{"disk":true}` to also purge NVMe `.mpfx` snapshots) |
-
-### Environment Variables (22)
-
-#### Model & Speculation
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MALM_MODEL_DIR` | `models/Qwen4-35B-A3B` | Directory for split GGUF shards and `mmproj-F16.gguf` |
-| `MALM_SHARD1` / `MALM_SHARD2` | auto-discovered | Explicit shard 1 and shard 2 GGUF paths |
-| `MALM_MMPROJ` | `models/Qwen4-35B-A3B/mmproj-F16.gguf` | Vision projector GGUF path |
-| `MALM_NO_VISION` | unset (`0`) | Set `1` to disable vision encoder auto-attach |
-| `MALM_VISION_MAX_PIXELS` | `589824` (`768²`) | Max resized image pixels (`smart_resize` multiples of 32) |
-| `MALM_DFLASH_PATH` | `models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf` | Converted `DFlash2` GGUF path |
-| `MALM_NO_DFLASH` | unset (`0`) | Set `1` to disable `DFlash2` and use `blk.40` MTP only |
-| `MALM_MTP_K` | `6` | Speculative draft horizon (`0` disables speculation) |
-| `MALM_MTP_TREE` | `1` | Adaptive branching `blk.40` MTP tree (`0` forces linear MTP chain) |
-
-#### Memory, Cache & Scheduling
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MALM_CACHE_MAX_MB` | `1024` | Max pageable CPU RAM (MiB) for the 6-slot LRU prefix cache |
-| `MALM_DISK_CACHE_MB` | `4096` | NVMe persistent prefix cache budget in MiB (`0` disables) |
-| `MALM_DISK_CACHE_DIR` | `~/Library/Caches/malm/prefix_cache` | Directory for `.mpfx` v2 prefix snapshots |
-| `MALM_DISK_CACHE_THREADS` | `4` | Parallel `pread` worker threads for NVMe snapshot restore |
-| `MALM_PSO_CACHE_DIR` | `~/Library/Caches/malm` | Directory for the `MTLBinaryArchive` PSO cache |
-| `MALM_IDLE_UNPIN_SEC` | `3` | Idle seconds before unpinning Metal residency and dropping the command queue (`0` disables) |
-| `MALM_PREFILL_CB_LAYERS` | `4` | Layers per pipelined prefill `MTLCommandBuffer` (`0` = single 40-layer CB) |
-| `MALM_GPU_PRIORITY` | unset (normal `1`) | Opt-in Metal command queue priority (`0` high, `1` normal, `2` low) |
-
-#### Diagnostics
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MALM_DEBUG` | unset (`0`) | Verbose engine and vision debug logging |
-| `MALM_GPU_TIME` | unset (`0`) | Per-command-buffer GPU execution timings |
-| `MALM_SPEC_PROFILE` | unset (`0`) | Per-round speculative draft/verify acceptance breakdown |
-| `MALM_PREFIX_DEBUG` | unset (`0`) | RAM and NVMe prefix cache hits, misses, and evictions |
-
----
-
 ## Coding Agents & Clients
 
-Verify `Malm.app` or `./target/malm serve` is running:
+Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
@@ -282,7 +210,74 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 
 ---
 
-## Techniques
+## CLI, API & Configuration
+
+### CLI Commands (`malm`)
+
+```sh
+malm                                           # Metal device info + compute self-check
+malm --help                                    # usage & model search paths
+malm serve --port 7420                         # OpenAI HTTP/SSE server (--ctx 65536, auto-DFlash2, auto-Vision)
+malm serve --model-dir /path/to/models         # explicit model directory (--shard1/--shard2/--mmproj/--no-vision/--dflash/--no-dflash/--stub)
+malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [path]] [--no-dflash]
+malm inspect <gguf...>                         # inspect GGUF headers & slab layout
+malm load-check <shard1>                       # measure zero-copy mmap + residency load time
+malm tokenize <shard1> <text>                  # encode + decode round-trip check
+```
+
+Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/Library/Application Support/Malm/models`, and `~/.cache/malm/models` in order.
+
+### HTTP API (`http://127.0.0.1:7420`)
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health`, `GET /v1/health` | Non-blocking readiness check (`<1 ms` during active inference) |
+| `GET /v1/models` | OpenAI model listing (`qwen4-35b-a3b`) |
+| `GET /v1/stats` | Non-blocking telemetry: residency, active stage/speed, queue depth, tok/s, TTFT, `tokens_per_step`, Engram hits, RAM/NVMe prefix usage, Metal MiB, vision readiness, and per-request history |
+| `POST /v1/chat/completions` | OpenAI chat completions (SSE streaming & buffered, vision, tools, `reasoning_effort`) with FIFO multi-client queueing and instant disconnect cancellation |
+| `POST /v1/cache/clear` | Clear live KV + RAM prefix cache slots (pass `?disk=true` or `{"disk":true}` to also purge NVMe `.mpfx` snapshots) |
+
+### Environment Variables
+
+#### Model & Speculation
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MALM_MODEL_DIR` | auto-discovered | Root, `Qwen4-35B-A3B/`, or flat shard directory for GGUF weights, `mmproj-F16.gguf`, and sibling `DFlash2` |
+| `MALM_SHARD1` / `MALM_SHARD2` | auto-discovered | Explicit shard 1 and shard 2 GGUF paths |
+| `MALM_MMPROJ` | auto-discovered | Explicit vision projector (`mmproj-F16.gguf`) path |
+| `MALM_NO_VISION` | unset (`0`) | Set `1` to disable vision encoder auto-attach |
+| `MALM_VISION_MAX_PIXELS` | `589824` (`768²`) | Max resized image pixels (`smart_resize` multiples of 32) |
+| `MALM_DFLASH_PATH` | auto-discovered | Explicit converted `DFlash2` (`dflash2-q4_k.gguf`) path |
+| `MALM_NO_DFLASH` | unset (`0`) | Set `1` to disable `DFlash2` and use `blk.40` MTP only |
+| `MALM_MTP_K` | `6` | Speculative draft horizon (`0` disables speculation) |
+| `MALM_MTP_TREE` | `1` | Adaptive branching `blk.40` MTP tree (`0` forces linear MTP chain) |
+
+#### Memory, Cache & Scheduling
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MALM_CACHE_MAX_MB` | `1024` | Max pageable CPU RAM (MiB) for the 6-slot LRU prefix cache |
+| `MALM_DISK_CACHE_MB` | `4096` | NVMe persistent prefix cache budget in MiB (`0` disables) |
+| `MALM_DISK_CACHE_DIR` | `~/Library/Caches/malm/prefix_cache` | Directory for `.mpfx` v2 prefix snapshots |
+| `MALM_DISK_CACHE_THREADS` | `4` | Parallel `pread` worker threads for NVMe snapshot restore |
+| `MALM_PSO_CACHE_DIR` | `~/Library/Caches/malm` | Directory for the `MTLBinaryArchive` PSO cache |
+| `MALM_IDLE_UNPIN_SEC` | `3` | Idle seconds before unpinning Metal residency and dropping the command queue (`0` disables) |
+| `MALM_PREFILL_CB_LAYERS` | `4` | Layers per pipelined prefill `MTLCommandBuffer` (`0` = single 40-layer CB) |
+| `MALM_GPU_PRIORITY` | unset (normal `1`) | Opt-in Metal command queue priority (`0` high, `1` normal, `2` low) |
+
+#### Diagnostics
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MALM_DEBUG` | unset (`0`) | Verbose engine and vision debug logging |
+| `MALM_GPU_TIME` | unset (`0`) | Per-command-buffer GPU execution timings |
+| `MALM_SPEC_PROFILE` | unset (`0`) | Per-round speculative draft/verify acceptance breakdown |
+| `MALM_PREFIX_DEBUG` | unset (`0`) | RAM and NVMe prefix cache hits, misses, and evictions |
+
+---
+
+## Architecture & Techniques
 
 <p align="center">
   <img src="assets/pipeline.svg" alt="Malm End-to-End Inference Pipeline" width="100%" />
@@ -312,7 +307,70 @@ Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK
 
 ---
 
-## Layout
+## Development
+
+### Building from Source
+
+Requires macOS 15+, Xcode Command Line Tools (`metal` 3.1 + Swift), [Blood](https://github.com/anomalyco/blood) `0.0.26`, [`just`](https://github.com/casey/just), and [`uv`](https://docs.astral.sh/uv/) (for `DFlash2` conversion).
+
+```sh
+git clone https://github.com/HelgeSverre/malm.git && cd malm
+just fetch-model              # download Qwen4-35B-A3B, mmproj-F16.gguf, and convert dflash2-q4_k.gguf into ./models
+just install                  # compile Metal 3.1 shaders + opt-3 Blood binary + Malm.app -> ~/Applications/Malm.app
+open ~/Applications/Malm.app  # or run headless via `just serve`
+```
+
+### Optional `DFlash2` Drafter
+
+`just fetch-model` downloads and converts `DFlash2` automatically. If you installed via Homebrew and want to add `DFlash2` (`+15%` short-context decode to **204 tok/s** mean / **326 tok/s** peak) into the macOS model folder, run from a checkout of this repo:
+
+```sh
+DFLASH_DIR="$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B-DFlash2"
+hf download incoai/Qwen4-35B-A3B-DFlash2 \
+  --include "config.json" --include "model.safetensors" \
+  --local-dir "$DFLASH_DIR"
+uv run --with numpy tools/convert_dflash2.py "$DFLASH_DIR"
+```
+
+`Malm.app` and `malm serve` auto-detect `dflash2-q4_k.gguf` on next startup.
+
+### `just` Recipes
+
+#### Setup, Build & Run
+
+| Command | Description |
+| --- | --- |
+| `just fetch-model [quant] [dir]` | Download 2-shard GGUF, `mmproj-F16.gguf`, and `DFlash2` (auto-converts `dflash2-q4_k.gguf`; defaults: `UD-IQ4_XS`, `models`) |
+| `just install` / `just reinstall` | Build and install release `Malm.app` to `~/Applications` |
+| `just uninstall` | Remove `~/Applications/Malm.app` |
+| `just serve [port]` | Run optimized `./target/malm serve` in the foreground (default port `7420`) |
+| `just dev` | Build and launch debug `dist/Malm.app` |
+| `just metal` | Compile Metal 3.1 shaders → `target/malm.metallib` (`-std=metal3.1 -O3`) |
+| `just build` | Build dev Blood binary → `target/debug/malm` |
+| `just release-build` | Build M2-native optimized binary (`BLOOD_CPU=native --opt 3 --lto thin`) → `target/malm` |
+| `just app-build` / `just app-release-build` | Build and bundle `dist/Malm.app` (debug or release) |
+| `just inspect <gguf...>` | Print GGUF metadata, quant breakdown, and M2 Max slab plan |
+| `just wired-limit [mb]` | Raise macOS `iogpu.wired_limit_mb` cap (default `26624` MiB) |
+| `just clean` | Remove `target/`, `dist/`, `.build/`, and `app/.build/` |
+
+#### Testing, Benchmarks & Releases
+
+| Command | Description |
+| --- | --- |
+| `just check` / `just lint` | Run `blood check` and `blood lint` |
+| `just test` | Run the Blood unit test suite (`26` tests: `VERSION` sync, model path discovery, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
+| `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
+| `just bench` | Run Blood microbenchmarks (`BLOOD_CPU=native blood bench`) |
+| `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
+| `just profile` | Profile `malm.main` with Blood's profiler |
+| `just visuals` | Regenerate data-driven README SVGs (`banner.svg`, `benchmarks.svg`, `memory-residency.svg`, `pipeline.svg`) from `docs/benchmarks/benchmarks.json` |
+| `tools/bench-qsa.sh <base-dir> target` | Interleaved A/B benchmark and byte-exact output comparison between two builds |
+| `just bump <version>` | Update `VERSION`, `package.blood`, and `server.blood` (`MALM_VERSION`) together |
+| `just release-status` | Verify Developer ID signing identity and notary profile |
+| `just package` | Sign and archive `Malm.app` with Developer ID (no notarization) |
+| `just release` | Sign, notarize, staple, and archive `Malm.app` |
+
+### Repository Layout
 
 - `VERSION`, `CHANGELOG.md`, `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `gguf_loader.blood`, `weights.blood`, `engine.blood`, `metal.blood` — version source of truth (`just bump`), release history, Blood engine host, GGUF loader & slab planner, BPE + streaming UTF-8 tokenizer, concurrent OpenAI HTTP/SSE server, telemetry, and XML tool-call parser
 - `metal/` — **165** Metal 3.1 compute shaders across 9 modules:

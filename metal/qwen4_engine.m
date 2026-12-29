@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <pthread/qos.h>
 
@@ -1477,17 +1478,25 @@ static id<MTLLibrary> load_kernels_library_ex(id<MTLDevice> dev, uint64_t *lib_h
     NSMutableArray<NSString *> *libPaths = [NSMutableArray array];
     NSString *resPath = NSBundle.mainBundle.resourcePath;
     if (resPath) [libPaths addObject:[resPath stringByAppendingPathComponent:@"malm.metallib"]];
-    // Symlink-safe lookup for CLI invocation (e.g. /opt/homebrew/bin/malm -> Malm.app/Contents/MacOS/malm-engine).
-    NSString *exeArg = NSProcessInfo.processInfo.arguments.firstObject;
-    if (exeArg.length > 0) {
-        NSString *realExe = [exeArg stringByResolvingSymlinksInPath];
-        NSString *appRes = [[[realExe stringByDeletingLastPathComponent]
-                              stringByDeletingLastPathComponent]
-                             stringByAppendingPathComponent:@"Resources/malm.metallib"];
+    // Symlink-safe executable lookup for CLI invocation (e.g. /opt/homebrew/bin/malm -> Malm.app/Contents/MacOS/malm-engine).
+    char rawExe[4096];
+    uint32_t exeSize = (uint32_t)sizeof(rawExe);
+    NSString *exePath = nil;
+    if (_NSGetExecutablePath(rawExe, &exeSize) == 0) {
+        exePath = [NSString stringWithUTF8String:rawExe];
+    } else {
+        exePath = NSProcessInfo.processInfo.arguments.firstObject;
+    }
+    if (exePath.length > 0) {
+        NSString *realExe = [exePath stringByResolvingSymlinksInPath];
+        NSString *exeDir = [realExe stringByDeletingLastPathComponent];
+        NSString *appRes = [[exeDir stringByDeletingLastPathComponent]
+                            stringByAppendingPathComponent:@"Resources/malm.metallib"];
+        NSString *siblingLib = [exeDir stringByAppendingPathComponent:@"malm.metallib"];
         if (![libPaths containsObject:appRes]) [libPaths addObject:appRes];
+        if (![libPaths containsObject:siblingLib]) [libPaths addObject:siblingLib];
     }
     [libPaths addObject:@"target/malm.metallib"];
-    [libPaths addObject:@"/Users/helge/code/malm/target/malm.metallib"];
     for (NSString *p in libPaths) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
             id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
@@ -1498,8 +1507,7 @@ static id<MTLLibrary> load_kernels_library_ex(id<MTLDevice> dev, uint64_t *lib_h
         }
     }
     NSArray<NSString *> *srcPaths = @[
-        @"metal/kernels.metal",
-        @"/Users/helge/code/malm/metal/kernels.metal"
+        @"metal/kernels.metal"
     ];
     for (NSString *p in srcPaths) {
         NSString *src = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];

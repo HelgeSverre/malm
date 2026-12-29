@@ -8,6 +8,79 @@ export MALM_ROOT := justfile_directory()
 default:
     @just --list --unsorted
 
+# ── models ────────────────────────────────────────────────────────────
+
+# Download Qwen4-35B-A3B (2-shard GGUF with built-in blk.40 MTP), vision projector, and DFlash2 drafter.
+[group('models')]
+fetch-model quant="UD-IQ4_XS" dir="models":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    hf_dl() {
+      local repo="$1" dest="$2"; shift 2
+      if command -v hf >/dev/null 2>&1; then
+        local args=()
+        for pat in "$@"; do args+=(--include "$pat"); done
+        hf download "$repo" "${args[@]}" --local-dir "$dest"
+      elif command -v huggingface-cli >/dev/null 2>&1; then
+        huggingface-cli download "$repo" --include "$@" --local-dir "$dest"
+      else
+        local args=()
+        for pat in "$@"; do args+=(--include "$pat"); done
+        uvx --from huggingface_hub hf download "$repo" "${args[@]}" --local-dir "$dest"
+      fi
+    }
+    mkdir -p "{{dir}}/Qwen4-35B-A3B" "{{dir}}/Qwen4-35B-A3B-DFlash2"
+    hf_dl unsloth/Qwen4-35B-A3B-GGUF "{{dir}}/Qwen4-35B-A3B" "{{quant}}/*.gguf" "mmproj-F16.gguf"
+    hf_dl incoai/Qwen4-35B-A3B-DFlash2 "{{dir}}/Qwen4-35B-A3B-DFlash2" "config.json" "model.safetensors"
+    if [ ! -f "{{dir}}/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf" ]; then
+      uv run --with numpy tools/convert_dflash2.py --self-test
+      uv run --with numpy tools/convert_dflash2.py "{{dir}}/Qwen4-35B-A3B-DFlash2"
+    fi
+
+# ── install ───────────────────────────────────────────────────────────
+
+# Install an optimized Malm.app to ~/Applications.
+[group('install')]
+@install: release-build
+    swift build --package-path app -c release
+    tools/bundle.sh release install
+
+# Rebuild and replace ~/Applications/Malm.app.
+[group('install')]
+reinstall: install
+
+# Remove ~/Applications/Malm.app.
+[group('install')]
+uninstall:
+    rm -rf "$HOME/Applications/Malm.app"
+
+# ── run ───────────────────────────────────────────────────────────────
+
+# Start the local OpenAI-compatible HTTP server on 127.0.0.1:<port>.
+[group('run')]
+@serve port="7420": release-build
+    ./target/malm serve --port "{{port}}"
+
+# Launch the development Malm.app menubar & chat app.
+[group('run')]
+@dev: app-build
+    open "$MALM_ROOT/dist/Malm.app"
+
+# Run the Blood engine; extra args pass through.
+[group('run')]
+@run *args:
+    blood run malm.main -- "$@"
+
+# Inspect one or more GGUF files (metadata, quant breakdown, M2 Max slab plan).
+[group('run')]
+@inspect *paths: build
+    ./target/debug/malm inspect "$@"
+
+# Raise macOS Metal wired memory cap (default 26 GiB for 32 GB M2 Max).
+[group('run')]
+wired-limit mb="26624":
+    sudo sysctl iogpu.wired_limit_mb={{mb}}
+
 # ── build ─────────────────────────────────────────────────────────────
 
 # Compile Metal 3 compute shaders to target/malm.metallib.
@@ -44,67 +117,6 @@ default:
 [group('build')]
 clean:
     rm -rf target dist .build app/.build
-
-# ── run ───────────────────────────────────────────────────────────────
-
-# Run the Blood engine; extra args pass through.
-[group('run')]
-@run *args:
-    blood run malm.main -- "$@"
-
-# Start the local OpenAI-compatible HTTP server on 127.0.0.1:<port>.
-[group('run')]
-@serve port="7420": release-build
-    ./target/malm serve --port "{{port}}"
-
-# Launch the development Malm.app menubar & chat app.
-[group('run')]
-@dev: app-build
-    open "$MALM_ROOT/dist/Malm.app"
-
-# Inspect one or more GGUF files (metadata, quant breakdown, M2 Max slab plan).
-[group('run')]
-@inspect *paths: build
-    ./target/debug/malm inspect "$@"
-
-# Raise macOS Metal wired memory cap (default 26 GiB for 32 GB M2 Max).
-[group('run')]
-wired-limit mb="26624":
-    sudo sysctl iogpu.wired_limit_mb={{mb}}
-
-# ── models ────────────────────────────────────────────────────────────
-
-# Download Qwen4-35B-A3B (backbone + engram + MTP), vision projector, and DFlash2 drafter (converted to GGUF).
-[group('models')]
-fetch-model quant="UD-IQ4_XS":
-    mkdir -p models/Qwen4-35B-A3B models/Qwen4-35B-A3B-DFlash2
-    huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF \
-      --include "{{quant}}/*.gguf" "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" "mmproj-F16.gguf" \
-      --local-dir models/Qwen4-35B-A3B
-    huggingface-cli download incoai/Qwen4-35B-A3B-DFlash2 \
-      --include "config.json" "model.safetensors" \
-      --local-dir models/Qwen4-35B-A3B-DFlash2
-    if [ ! -f models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf ]; then \
-      uv run --with numpy tools/convert_dflash2.py --self-test && \
-      uv run --with numpy tools/convert_dflash2.py models/Qwen4-35B-A3B-DFlash2; \
-    fi
-
-# ── install ───────────────────────────────────────────────────────────
-
-# Install an optimized Malm.app to ~/Applications.
-[group('install')]
-@install: release-build
-    swift build --package-path app -c release
-    tools/bundle.sh release install
-
-# Rebuild and replace ~/Applications/Malm.app.
-[group('install')]
-reinstall: install
-
-# Remove ~/Applications/Malm.app.
-[group('install')]
-uninstall:
-    rm -rf "$HOME/Applications/Malm.app"
 
 # ── check ─────────────────────────────────────────────────────────────
 

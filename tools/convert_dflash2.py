@@ -4,8 +4,8 @@
 Pure Python + NumPy (zero torch / safetensors dependency).
 Run with:
     uv run --with numpy tools/convert_dflash2.py \\
-        /Users/helge/code/malm/models/Qwen4-35B-A3B-DFlash2 \\
-        -o /Users/helge/code/malm/models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf
+        models/Qwen4-35B-A3B-DFlash2 \\
+        -o models/Qwen4-35B-A3B-DFlash2/dflash2-q4_k.gguf
 
 Or run self-test verifying exact byte compatibility with metal/kernels.metal:
     uv run --with numpy tools/convert_dflash2.py --self-test
@@ -860,7 +860,7 @@ def main() -> None:
     ap.add_argument(
         "input_dir",
         nargs="?",
-        default="/Users/helge/code/malm/models/Qwen4-35B-A3B-DFlash2",
+        default="models/Qwen4-35B-A3B-DFlash2",
         help="Directory containing config.json and model.safetensors",
     )
     ap.add_argument(
