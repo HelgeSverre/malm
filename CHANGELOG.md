@@ -4,6 +4,18 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.9] - 2026-12-29
+
+### Fixed
+- **Engram Disk-Read Error Propagation (`metal/engram.h`, `metal/engram.c`, `metal/qwen4_engine.m`):** Made `io_errors` an atomic monotonic counter (`malm_engram_io_errors`) incremented immediately on any failed `read_row_direct` or short coalesced `pread`, and added `engine_check_engram_io_error` across `malm_qwen4_step`, `run_trunk_batch_internal_ex`, `malm_qwen4_prefill_batch`, `malm_qwen4_prefill_multimodal`, and `malm_qwen4_spec_step` so failed disk reads abort inference with `MALM_ERR_INVALID_STATE` instead of continuing with zero-valued embeddings.
+- **DFlash2 KV Commit Error Handling (`metal/dflash2_driver.h`, `metal/qwen4_engine.m`):** Reset `df_ring_len`, `df_pend_count`, and `df_pend_pos0` while setting `last_cb_error` and `MALM_ERR_GPU_CB` on any `dflash2_commit_ctx_sync` command-buffer error so an incomplete DFlash2 ring can never be treated as valid, and propagated commit failures out of `malm_qwen4_step`.
+- **Vision `mmproj` Weight Fingerprinting (`metal/vision.h`, `metal/vision.m`):** Computed `mmproj_fingerprint` (file identity + full GGUF header + first 64 bytes of all 334 parsed tensors + 32 strided 4 KiB slices) during `malm_vision_create` and mixed it into `out_hash`, invalidating RAM and NVMe multimodal prefix caches whenever `mmproj` weights are replaced while preserving text-only prefix reuse.
+- **CLI Metal Init & `malm generate` Argument Exit Codes (`main.blood`):** Wrote `metal_init()`, `metal_device_info()`, and `metal_self_check()` errors to `stderr` with exit code `1`, and rejected incomplete `malm generate` invocations with usage on `stderr` and exit code `2`.
+- **Safe `MalmQwen4Engine` Default Initializer (`metal/qwen4_engine.m`, `tests/qsa_test.m`):** Added `- (instancetype)init` initializing `cancel_fd = -1` and `env_mtp_k_override = -1`, fixing closed-stdin EOF cancellation in CI and ensuring synthetic speculative tests actually exercise the SAM draft → verify path.
+
+### Added
+- **Tightened White-Box Failure Tests (`tests/qsa_test.m`):** Verified SAM speculative verify error injection (`env_mtp_k_override == -1`, `sam_hits == 1`), live-prefix multimodal anchor-prefill one-shot error recovery (`prefix_hits == 1`), truncated-shard Engram I/O error propagation (no cache insertion + `MALM_ERR_INVALID_STATE`), DFlash2 commit CB error ring reset, and 1-byte `mmproj` weight flips invalidating `malm_vision_fingerprint` and `out_hash`.
+
 ## [0.5.8] - 2026-12-29
 
 ### Fixed

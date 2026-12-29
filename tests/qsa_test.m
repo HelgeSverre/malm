@@ -5736,6 +5736,7 @@ static void test_engram_thread_and_inline_fallback(void) {
         malm_engram_wait(p);
         assert(__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 1);
         // Every element of token 0's 16x128=2048 embedding MUST equal +113.0f (never zero-substituted!)
+        assert(malm_engram_io_errors(p) == 0ULL);
         for (int j = 0; j < 2048; ++j) {
             assert(fabsf(out[j] - 113.0f) < 1e-3f);
         }
@@ -5755,6 +5756,31 @@ static void test_engram_thread_and_inline_fallback(void) {
     }
     unsetenv("MALM_ENGRAM_THREADS");
     unlink(tmpl);
+
+    // Truncated shard2 MUST record atomic io_errors and MUST NOT insert failed rows into cache!
+    {
+        char bad_tmpl[] = "/tmp/malm-engram-trunc-XXXXXX";
+        int bfd = mkstemp(bad_tmpl);
+        assert(bfd >= 0);
+        close(bfd);
+        MalmEngramPager *bp = malm_engram_create(bad_tmpl, 0ULL, 1024ULL * 1024ULL);
+        assert(bp != NULL);
+        assert(malm_engram_io_errors(bp) == 0ULL);
+        malm_engram_fetch_batch_async(bp, toks, 1u, out, NULL, NULL);
+        malm_engram_wait(bp);
+        uint64_t err1 = malm_engram_io_errors(bp);
+        assert(err1 >= 16ULL);
+        // Re-fetching the exact same token MUST miss again (failed rows were never cached!)
+        malm_engram_reset(bp);
+        malm_engram_fetch_batch_async(bp, toks, 1u, out, NULL, NULL);
+        malm_engram_wait(bp);
+        assert(malm_engram_io_errors(bp) >= err1 + 16ULL);
+        uint64_t bh = 0, bm = 0;
+        malm_engram_stats(bp, &bh, &bm);
+        assert(bh == 0ULL && bm >= 32ULL);
+        malm_engram_destroy(bp);
+        unlink(bad_tmpl);
+    }
 }
 
 static void test_model_content_fingerprint_cpu(void) {
@@ -5929,17 +5955,62 @@ static void test_kv_alloc_failure_recovery_and_odd_stride(id<MTLDevice> dev, id<
         assert(ae->live_len == 0u);
 
         // 4b. Injected post_cb error during spec_step (SAM fast-draft -> run_trunk_batch_internal verify path!)
+        //     Verify env_mtp_k_override == -1 and assert sam_hits == 1 so we PROVE spec_step genuinely ran
+        //     the SAM speculative draft + verify path instead of falling back to malm_qwen4_step!
+        assert(ae->env_mtp_k_override == -1);
         ae->has_mtp = 1u;
         ae->mtp_ready = 1u;
         ae->live_len = 24u;
+        ae->sam_hits = 0u;
         for (uint32_t i = 0u; i < 24u; ++i) ae->live_tokens[i] = 100u + (i % 10u);
         malm_sam_init(&ae->sam, ae->max_ctx);
         for (uint32_t i = 0u; i < 24u; ++i) malm_sam_extend(&ae->sam, ae->live_tokens[i], i);
         ae->test_force_post_cb_err = 1u;
         uint32_t out_toks[8] = {0};
-        assert(malm_qwen4_spec_step(ah, ae->live_tokens[23], 24u, 4u, out_toks, 8u) == 0u);
+        assert(malm_qwen4_spec_step(ah, 100u + (24u % 10u), 24u, 4u, out_toks, 8u) == 0u);
+        assert(ae->sam_hits == 1u);
+        assert(ae->test_force_post_cb_err == 0u);
         assert(malm_qwen4_last_error(ah) == MALM_ERR_GPU_CB);
         assert(ae->live_len == 0u);
+
+        // 4c. DFlash2 KV commit CB failure MUST set last_cb_error, MALM_ERR_GPU_CB, and clear df_ring_len!
+        ae->has_dflash2 = 1u;
+        ae->df2_shed = 0u;
+        ae->df_tap_cap = 16u;
+        ae->df_ring_len = 24u;
+        ae->df_pend_count = 3u;
+        ae->df_pend_pos0 = 24u;
+        ae->b_df_tap = alloc_shared(dev, 64);
+        ae->b_df_K_ring = alloc_shared(dev, 64);
+        ae->b_df_V_ring = alloc_shared(dev, 64);
+        ae->last_cb_error = 0u;
+        ae->last_error_code = MALM_ERR_NONE;
+        ae->test_force_df2_commit_err = 1u;
+        dflash2_commit_ctx_sync(ae, 0u, 3u, 24u);
+        assert(ae->last_cb_error == 1u);
+        assert(ae->last_error_code == MALM_ERR_GPU_CB);
+        assert(ae->df_ring_len == 0u);
+        assert(ae->df_pend_count == 0u);
+
+        // 4d. Engram disk read failure MUST be caught by run_trunk_batch_internal_ex / engine_check_engram_io_error!
+        char ebad[] = "/tmp/malm-engram-eng-err-XXXXXX";
+        int efd = mkstemp(ebad);
+        assert(efd >= 0);
+        close(efd);
+        ae->engram = malm_engram_create(ebad, 0ULL, 1024ULL * 1024ULL);
+        assert(ae->engram != NULL);
+        ae->b_emb_ple = alloc_shared(dev, 2048ULL * sizeof(float));
+        ae->last_cb_error = 0u;
+        ae->last_error_code = MALM_ERR_NONE;
+        ae->engram_err_seen = malm_engram_io_errors(ae->engram);
+        malm_engram_fetch_async(ae->engram, 10u, (float *)ae->b_emb_ple.contents, NULL, NULL);
+        uint32_t vtoks[2] = { 10u, 11u };
+        run_trunk_batch_internal_ex(ae, vtoks, 2u, 0u, 0u, 0u, 1u, 0ULL, NULL, 0u, NULL);
+        assert(ae->last_cb_error == 1u);
+        assert(ae->last_error_code == MALM_ERR_INVALID_STATE);
+        malm_engram_destroy(ae->engram);
+        ae->engram = NULL;
+        unlink(ebad);
     }
 }
 
@@ -5997,29 +6068,44 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
     // 0. Direct multimodal system-prefix anchor prefill failure test:
-    //    Encode valid 1x1 PNG against synthetic mmproj, enter sys_prefix_len=520 anchor prefill,
-    //    fail anchor prefill via KV alloc injection -> MUST reset live state (zeroing b_ple_hist),
-    //    preserve MALM_ERR_KV_ALLOC, and return 0xFFFFFFFFu + out_kv=0 without falling through!
+    //    Seed a matching 12-token live prefix + valid 4K KV buffers so step 4 takes a LIVE PREFIX HIT
+    //    (leaving b_ple_hist[0] == 0xAB intact!), then inject a ONE-SHOT failure inside the anchor
+    //    prefill call (test_force_prefill_batch_err_once = 1). If anchor failure fell through into
+    //    step 5, kv_alloc_cap is already valid (4096) and b_ple_hist[0] would remain 0xAB before crashing
+    //    on nil trunk PSOs. With the fix, anchor failure MUST call reset_live_state (zeroing b_ple_hist[0]
+    //    and live_len), preserve MALM_ERR_GPU_CB, skip step 5, and return 0xFFFFFFFFu + out_kv = 0!
     {
         MalmQwen4Engine *ae = [MalmQwen4Engine new];
         ae->device = dev;
         ae->queue = queue;
         ae->max_ctx = 4096u;
-        ae->kv_alloc_cap = 0u;
+        ae->kv_alloc_cap = 4096u;
+        ae->has_indexer = 0u;
+        ae->has_mtp = 0u;
         ae->is_resident = 1u;
         ae->vision_handle = vh;
+        size_t kv0 = 4096ULL * 512ULL, sc0 = 4096ULL * 32ULL;
+        ae->b_K_cache      = alloc_shared(dev, 10ULL * kv0);
+        ae->b_V_cache      = alloc_shared(dev, 10ULL * kv0);
+        ae->b_K_scales     = alloc_shared(dev, 10ULL * sc0);
+        ae->b_V_scales     = alloc_shared(dev, 10ULL * sc0);
+        ae->b_mtp_K_cache  = alloc_shared(dev, kv0);
+        ae->b_mtp_V_cache  = alloc_shared(dev, kv0);
+        ae->b_mtp_K_scales = alloc_shared(dev, sc0);
+        ae->b_mtp_V_scales = alloc_shared(dev, sc0);
         ae->live_tokens = (uint32_t *)calloc(ae->max_ctx, sizeof(uint32_t));
+        uint32_t mtoks[600];
+        for (uint32_t i = 0u; i < 600u; ++i) mtoks[i] = 10u + (i % 17u);
+        mtoks[550] = 248056u; // <|image_pad|> strictly after sys_prefix_len=520
+        memcpy(ae->live_tokens, mtoks, 12u * sizeof(uint32_t));
         ae->live_len = 12u;
         ae->b_ple_hist = alloc_shared(dev, 64);
         ae->b_gdn_S = alloc_shared(dev, 64);
         ae->b_gdn_cstate = alloc_shared(dev, 64);
         ae->b_mtp_h_pending = alloc_shared(dev, 64);
         memset(ae->b_ple_hist.contents, 0xAB, 64);
-        ae->test_fail_kv_alloc_cap = 1u;
+        ae->test_force_prefill_batch_err_once = 1u;
 
-        uint32_t mtoks[600];
-        for (uint32_t i = 0u; i < 600u; ++i) mtoks[i] = 10u + (i % 17u);
-        mtoks[550] = 248056u; // <|image_pad|> strictly after sys_prefix_len=520
         uint32_t ulen = (uint32_t)strlen(valid_png_uri);
         uint32_t out_kv = 777u;
         uint64_t aeh = (uint64_t)(uintptr_t)(__bridge void *)ae;
@@ -6028,13 +6114,48 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
             aeh, mtoks, 600u, 520u,
             (const uint8_t *)valid_png_uri, ulen, &ulen, 1u, 1u, &out_kv
         ) == 0xFFFFFFFFu);
+        assert(ae->prefix_hits == 1u); // proves step 4 took live prefix hit & did NOT pre-reset!
+        assert(ae->test_force_prefill_batch_err_once == 0u); // proves anchor prefill ran and failed!
         assert(out_kv == 0u);
         assert(ae->live_len == 0u);
-        assert(((uint8_t *)ae->b_ple_hist.contents)[0] == 0u);
-        assert(malm_qwen4_last_error(aeh) == MALM_ERR_KV_ALLOC);
+        assert(((uint8_t *)ae->b_ple_hist.contents)[0] == 0u); // proves anchor error reset live state!
+        assert(malm_qwen4_last_error(aeh) == MALM_ERR_GPU_CB);
         free(ae->live_tokens);
         ae->live_tokens = NULL;
         ae->vision_handle = 0ULL;
+    }
+
+    // 0b. Replacing mmproj weight bytes (identical file size + layout) MUST change mmproj_fingerprint
+    //     and out_hash for the exact same image so stale multimodal prefixes are never reused!
+    {
+        float *e1 = NULL, *e2 = NULL;
+        uint32_t nt1 = 0, ph1 = 0, pw1 = 0, nt2 = 0, ph2 = 0, pw2 = 0;
+        uint64_t h1 = 0ULL, h2 = 0ULL;
+        uint64_t fp1 = malm_vision_fingerprint(vh);
+        assert(fp1 != 0ULL);
+        assert(malm_vision_encode_url(vh, valid_png_uri, strlen(valid_png_uri), &e1, &nt1, &ph1, &pw1, &h1) == 1);
+        free(e1);
+
+        // Flip 1 byte in the tensor payload region of tmpl without changing file size
+        int wfd = open(tmpl, O_RDWR);
+        assert(wfd >= 0);
+        struct stat st;
+        assert(fstat(wfd, &st) == 0 && st.st_size > 256);
+        uint8_t b = 0;
+        off_t flip_off = st.st_size - 64;
+        assert(pread(wfd, &b, 1, flip_off) == 1);
+        b ^= 0x5Au;
+        assert(pwrite(wfd, &b, 1, flip_off) == 1);
+        close(wfd);
+
+        uint64_t vh2 = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, tmpl);
+        assert(vh2 != 0ULL);
+        uint64_t fp2 = malm_vision_fingerprint(vh2);
+        assert(fp2 != 0ULL && fp2 != fp1);
+        assert(malm_vision_encode_url(vh2, valid_png_uri, strlen(valid_png_uri), &e2, &nt2, &ph2, &pw2, &h2) == 1);
+        free(e2);
+        assert(h2 != h1);
+        malm_vision_destroy(vh2);
     }
 
     // Re-create vision handle with unlinked mmproj so LRU cache is empty and valid PNG hits MALM_VIS_ERR_IO

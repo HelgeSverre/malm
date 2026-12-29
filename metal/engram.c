@@ -163,7 +163,7 @@ struct MalmEngramPager {
 
     uint64_t hits;
     uint64_t misses;
-    uint64_t io_errors;
+    _Atomic uint64_t io_errors;
 };
 
 static int cmp_miss_item(const void *a, const void *b) {
@@ -288,6 +288,7 @@ static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int n
                     } else {
                         memset(p->uniq_raw[r], 0, ENGRAM_ROW_BYTES);
                         p->uniq_ok[r] = 0u;
+                        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
                     }
                     float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
                     dequant_iq4_nl_row(p->uniq_raw[r], first_dst);
@@ -300,7 +301,11 @@ static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int n
             }
         }
         EngramUniqJob job = p->uniq_jobs[u];
-        p->uniq_ok[u] = (uint8_t)read_row_direct(p->fd, p->data_offset, job.row_id, scratch, p->uniq_raw[u]);
+        int ok = read_row_direct(p->fd, p->data_offset, job.row_id, scratch, p->uniq_raw[u]);
+        p->uniq_ok[u] = (uint8_t)ok;
+        if (!ok) {
+            atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        }
         float *first_dst = p->cur_dst + p->miss_items[job.start_idx].dst_off;
         dequant_iq4_nl_row(p->uniq_raw[u], first_dst);
         for (int k = 1; k < job.count; ++k) {
@@ -340,8 +345,6 @@ static void *engram_worker_fn(void *arg) {
                 for (int u = 0; u < ucount; ++u) {
                     if (p->uniq_ok[u]) {
                         cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
-                    } else {
-                        p->io_errors++;
                     }
                 }
                 pthread_mutex_lock(&p->mu);
@@ -531,8 +534,6 @@ static void engram_dispatch_misses(
         for (int u = 0; u < ucount; ++u) {
             if (p->uniq_ok[u]) {
                 cache_insert(p, p->uniq_jobs[u].row_id, p->uniq_raw[u]);
-            } else {
-                p->io_errors++;
             }
         }
         return;
@@ -696,4 +697,9 @@ void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_
     }
     if (hits_out) *hits_out = p->hits;
     if (misses_out) *misses_out = p->misses;
+}
+
+uint64_t malm_engram_io_errors(MalmEngramPager *p) {
+    if (!p) return 0ULL;
+    return atomic_load_explicit(&p->io_errors, memory_order_acquire);
 }

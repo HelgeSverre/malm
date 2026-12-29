@@ -39,6 +39,9 @@ int malm_vision_encode_url(
 // Returns the MALM_VIS_ERR_* code from the most recent malm_vision_encode_url call.
 uint32_t malm_vision_last_error(uint64_t vis_handle);
 
+// Returns the content fingerprint of the attached mmproj GGUF weights (0 if unavailable).
+uint64_t malm_vision_fingerprint(uint64_t vis_handle);
+
 // Compute canonical content hash for an image URL/path (hashes loaded image bytes + max_pixels).
 // Returns 0 if the image data cannot be loaded.
 uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels);

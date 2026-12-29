@@ -74,8 +74,11 @@ typedef struct {
     uint64_t lru_clock;
     VisCacheEntry cache[VIS_CACHE_SLOTS];
     uint32_t last_error;
+    uint64_t mmproj_fingerprint;
 }
 @end
+
+static uint64_t vis_fnv1a64_bytes(uint64_t h, const void *data, size_t len);
 
 @implementation MalmVisionEncoder
 @end
@@ -256,6 +259,43 @@ uint64_t malm_vision_create(
         v->map_sz = map_sz;
 
         int parsed_ok = vis_parse_gguf((const uint8_t *)mapped, fsize, v->slots, &v->data_off);
+        if (parsed_ok) {
+            // Mix mmproj file identity + GGUF header + every tensor's leading bytes + 32 strided 4 KiB slices
+            // into mmproj_fingerprint so replacing mmproj invalidates multimodal RAM & NVMe prefix caches.
+            uint64_t fp = 14695981039346656037ULL;
+            uint64_t meta[5] = {
+                (uint64_t)st.st_size,
+                (uint64_t)st.st_ino,
+                (uint64_t)st.st_mtimespec.tv_sec,
+                (uint64_t)st.st_mtimespec.tv_nsec,
+                v->data_off
+            };
+            fp = vis_fnv1a64_bytes(fp, meta, sizeof(meta));
+            const uint8_t *base = (const uint8_t *)mapped;
+            size_t hdr_len = (size_t)((v->data_off < 262144ULL) ? v->data_off : 262144ULL);
+            if (hdr_len > fsize) hdr_len = fsize;
+            fp = vis_fnv1a64_bytes(fp, base, hdr_len);
+            for (int si = 0; si < VIS_TOTAL_SLOTS; ++si) {
+                uint64_t toff = v->data_off + v->slots[si].offset;
+                if (toff < (uint64_t)fsize) {
+                    size_t avail = fsize - (size_t)toff;
+                    size_t n = (avail < 64u) ? avail : 64u;
+                    fp = vis_fnv1a64_bytes(fp, base + toff, n);
+                }
+            }
+            const size_t kSlice = 4096u;
+            const uint32_t kSamples = 32u;
+            if (fsize <= kSlice) {
+                fp = vis_fnv1a64_bytes(fp, base, fsize);
+            } else {
+                uint64_t max_off = (uint64_t)(fsize - kSlice);
+                for (uint32_t k = 0u; k < kSamples; ++k) {
+                    size_t off = (size_t)((max_off * (uint64_t)k) / (uint64_t)(kSamples - 1u));
+                    fp = vis_fnv1a64_bytes(fp, base + off, kSlice);
+                }
+            }
+            v->mmproj_fingerprint = fp ? fp : 1ULL;
+        }
         munmap(mapped, map_sz);
         close(fd);
         if (!parsed_ok || !v->mmproj_path) {
@@ -522,6 +562,12 @@ uint32_t malm_vision_last_error(uint64_t vis_handle) {
     return v->last_error;
 }
 
+uint64_t malm_vision_fingerprint(uint64_t vis_handle) {
+    if (!vis_handle) return 0ULL;
+    MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+    return v->mmproj_fingerprint;
+}
+
 uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels) {
     if (!url || url_len == 0) return 0ULL;
     @autoreleasepool {
@@ -557,10 +603,12 @@ int malm_vision_encode_url(
         const char *env_mp = getenv("MALM_VISION_MAX_PIXELS");
         if (env_mp && atoi(env_mp) >= 4096) max_pixels = (uint32_t)atoi(env_mp);
 
-        // Hash actual image content bytes (+ max_pixels) rather than the file path / URL string,
-        // so overwriting an image at the same path always invalidates both the ViT LRU cache
-        // and the downstream multimodal LLM prefix cache!
+        // Hash actual image content bytes (+ max_pixels + mmproj weights fingerprint) rather than
+        // the file path / URL string, so overwriting an image OR replacing mmproj always invalidates
+        // both the ViT LRU cache and downstream RAM / NVMe multimodal prefix caches!
         uint64_t hash = vis_hash_image_content(imgData.bytes, (size_t)imgData.length, max_pixels);
+        hash = vis_fnv1a64_bytes(hash, &v->mmproj_fingerprint, sizeof(v->mmproj_fingerprint));
+        if (!hash) hash = 1ULL;
         if (out_hash) *out_hash = hash;
 
         // Check in-memory LRU encoded-image cache (instant multi-turn follow-ups!)

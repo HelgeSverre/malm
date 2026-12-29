@@ -187,6 +187,16 @@ static void dflash2_encode_ctx_kv_commit_in_cb(
 static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint32_t n_rows, uint32_t pos0) {
     if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_tap || !e->b_df_K_ring || !e->b_df_V_ring || n_rows == 0u) return;
     if (tap_row0 + n_rows > e->df_tap_cap) return;
+    if (e->test_force_df2_commit_err) {
+        e->test_force_df2_commit_err = 0u;
+        (void)flush_pending_post_cb(e);
+        e->df_ring_len = 0u;
+        e->df_pend_count = 0u;
+        e->df_pend_pos0 = 0u;
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+        return;
+    }
     id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     dflash2_encode_ctx_kv_commit_in_cb(e, enc, tap_row0, n_rows, pos0);
@@ -198,10 +208,11 @@ static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint3
         e->df_ring_len = pos0 + n_rows;
         e->df_pend_count = 0u;
     } else {
-        if (post_err) {
-            e->last_cb_error = 1u;
-            e->last_error_code = MALM_ERR_GPU_CB;
-        }
+        e->df_ring_len = 0u;
+        e->df_pend_count = 0u;
+        e->df_pend_pos0 = 0u;
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
         if (cb.error) {
             fprintf(stderr, "malm_dflash2: ctx KV commit CB error: %s\n", cb.error.localizedDescription.UTF8String);
         }

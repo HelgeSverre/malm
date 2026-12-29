@@ -369,6 +369,9 @@ static int cmp_score_desc(const void *a, const void *b) {
     uint32_t kv_alloc_invalid;      // 1 if KV buffers were dropped and not yet reallocated
     uint32_t test_fail_kv_alloc_cap;// White-box test hook: fail KV resize when new_cap >= this (0 = off)
     uint32_t test_force_post_cb_err;// White-box test hook: simulate failed async pending_post_cb (0 = off)
+    uint32_t test_force_df2_commit_err;// White-box test hook: simulate failed dflash2_commit_ctx_sync CB (0 = off)
+    uint32_t test_force_prefill_batch_err_once;// White-box test hook: one-shot prefill_batch GPU error (0 = off)
+    uint64_t engram_err_seen;       // Monotonic Engram io_errors watermark for detecting failed disk reads
     uint32_t idx_scores_in_heap;    // 1 when b_idx_scores is sub-allocated inside scratch_heap (<=64K)
 
     // Shared 113 MiB MTLHeapTypePlacement for strictly disjoint sublayer prefill scratch
@@ -651,6 +654,15 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
 }
 
 @implementation MalmQwen4Engine
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        cancel_fd = -1;
+        env_mtp_k_override = -1;
+    }
+    return self;
+}
+
 - (void)dealloc {
     if (pending_post_cb) {
         if (pending_post_cb.status < MTLCommandBufferStatusCompleted) {
@@ -5647,12 +5659,27 @@ static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
 // Public Entry Point 1: Single-Token Decode Step
 // ============================================================================
 
+static int engine_check_engram_io_error(MalmQwen4Engine *e) {
+    if (!e || !e->engram) return 0;
+    uint64_t cur = malm_engram_io_errors(e->engram);
+    if (cur != e->engram_err_seen) {
+        e->engram_err_seen = cur;
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_INVALID_STATE;
+        fprintf(stderr, "malm_qwen4: Engram disk read failed (io_errors=%llu)\n",
+                (unsigned long long)cur);
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, uint32_t compute_logits) {
     if (!eng_handle) return 0xFFFFFFFFu;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         e->last_error_code = MALM_ERR_NONE;
         e->last_cb_error = 0u;
+        e->engram_err_seen = malm_engram_io_errors(e->engram);
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
@@ -5763,24 +5790,34 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         [cb commit];
         [cb waitUntilCompleted];
         malm_engram_wait(e->engram);
-        if (cb.error) {
+        if (cb.error || engine_check_engram_io_error(e)) {
             e->last_cb_error = 1u;
-            e->last_error_code = MALM_ERR_GPU_CB;
+            if (cb.error) {
+                e->last_error_code = MALM_ERR_GPU_CB;
+                fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
+            }
             e->live_len = 0u;
             sync_draft_history_reset(e);
-            fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
             return 0xFFFFFFFFu;
         }
         if (compute_logits && e->use_certified_lm && e->temperature <= 0.0f) {
             resolve_certified_lm_overflow(e, e->b_cur, 0ULL, 1u);
             if (e->last_cb_error) {
                 e->last_error_code = MALM_ERR_GPU_CB;
+                e->live_len = 0u;
+                sync_draft_history_reset(e);
                 return 0xFFFFFFFFu;
             }
         }
         e->mtp_ready = 0u; // single-step does not advance blk.40 KV cache
         if (e->has_dflash2 && !e->df2_shed) {
             dflash2_commit_ctx_sync(e, 0u, 1u, pos);
+            if (e->last_cb_error) {
+                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+                e->live_len = 0u;
+                sync_draft_history_reset(e);
+                return 0xFFFFFFFFu;
+            }
         }
         if (e->live_tokens && pos == e->live_len && pos < e->max_ctx) {
             e->live_tokens[pos] = token_id;
@@ -5830,6 +5867,12 @@ static void run_trunk_batch_internal_ex(
 
     uint64_t wait_val = pre_wait_val;
     if (pre_wait_val == 0ULL) {
+        if (!e->tree_verify_active && engram_prefetched > 0u) {
+            malm_engram_wait(e->engram);
+            if (engine_check_engram_io_error(e)) {
+                return;
+            }
+        }
         wait_val = ++e->ple_event_val;
         e->sig_ctx.event = e->ple_event;
         e->sig_ctx.value = wait_val;
@@ -6015,7 +6058,8 @@ static void run_trunk_batch_internal_ex(
     cbs[n_cbs++] = cb;
     // Overlap next prefill chunk's NVMe Engram reads with current chunk's GPU execution!
     malm_engram_wait(e->engram);
-    if (next_tokens && next_B > 0u && e->b_emb_ple_alt) {
+    int cur_engram_err = engine_check_engram_io_error(e);
+    if (!cur_engram_err && next_tokens && next_B > 0u && e->b_emb_ple_alt) {
         uint64_t nval = ++e->ple_event_val;
         e->sig_ctx.event = e->ple_event;
         e->sig_ctx.value = nval;
@@ -6177,6 +6221,13 @@ uint32_t malm_qwen4_prefill_batch(
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         e->last_error_code = MALM_ERR_NONE;
         e->last_cb_error = 0u;
+        e->engram_err_seen = malm_engram_io_errors(e->engram);
+        if (e->test_force_prefill_batch_err_once) {
+            e->test_force_prefill_batch_err_once = 0u;
+            e->last_cb_error = 1u;
+            e->last_error_code = MALM_ERR_GPU_CB;
+            return 0xFFFFFFFFu;
+        }
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
@@ -6248,7 +6299,7 @@ uint32_t malm_qwen4_prefill_batch(
             );
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
-                e->last_error_code = MALM_ERR_GPU_CB;
+                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
                 malm_engram_wait(e->engram);
                 if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
                     (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
@@ -6310,6 +6361,14 @@ uint32_t malm_qwen4_prefill_batch(
             done += chunk;
         }
         malm_engram_wait(e->engram);
+        if (engine_check_engram_io_error(e)) {
+            if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
+                (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
+            }
+            e->live_len = 0u;
+            sync_draft_history_reset(e);
+            return 0xFFFFFFFFu;
+        }
         sync_engram_telemetry_stats(e);
         if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
             (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
@@ -7055,6 +7114,7 @@ uint32_t malm_qwen4_prefill_multimodal(
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         e->last_error_code = MALM_ERR_NONE;
         e->last_cb_error = 0u;
+        e->engram_err_seen = malm_engram_io_errors(e->engram);
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
@@ -7403,7 +7463,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             run_trunk_batch_internal(e, exp_tokens + pos, chunk, pos, logits_mode, 0u, 0u);
             e->df_skip_tap_capture = 0u;
             if (e->last_cb_error) {
-                e->last_error_code     = MALM_ERR_GPU_CB;
+                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
                 e->mrope_active        = 0u;
                 e->img_override_active = 0u;
                 e->live_len            = 0u;
@@ -7508,6 +7568,7 @@ uint32_t malm_qwen4_spec_step(
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         e->last_error_code = MALM_ERR_NONE;
         e->last_cb_error = 0u;
+        e->engram_err_seen = malm_engram_io_errors(e->engram);
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
@@ -7865,7 +7926,7 @@ uint32_t malm_qwen4_spec_step(
             run_trunk_batch_internal(e, tr.tokens, tr.N, pos, 2u, 1u, 0u);
             e->tree_verify_active = 0u;
             if (e->last_cb_error) {
-                e->last_error_code = MALM_ERR_GPU_CB;
+                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
                 e->gdn_tape_pending = 0u;
                 malm_engram_restore_state(e->engram, engram_ckpt);
                 return 0u;
@@ -8122,7 +8183,7 @@ uint32_t malm_qwen4_spec_step(
         uint32_t M = K + 1u;
         run_trunk_batch_internal(e, verify_toks, M, pos, 2u, 1u, engram_prefetched);
         if (e->last_cb_error) {
-            e->last_error_code = MALM_ERR_GPU_CB;
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
             e->gdn_tape_pending = 0u;
             malm_engram_restore_state(e->engram, engram_ckpt);
             return 0u;

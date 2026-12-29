@@ -55,6 +55,7 @@ void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]);
 void malm_engram_wait(MalmEngramPager *p);
 
 void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out);
+uint64_t malm_engram_io_errors(MalmEngramPager *p);
 
 #ifdef __cplusplus
 }

@@ -558,7 +558,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
     provide { MetalSys } {
         let dev = metal_init() catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                std.sys.Stdio.write_out("malm: no Metal device available\n")?
+                std.sys.Stdio.eprintln("malm: no Metal device available")
+                provide { std.os.Libc } {
+                    std.os.exit(1u8)
+                }
                 return
             }
         }
@@ -567,7 +570,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
         let name = metal_device_name(dev)
         let info = metal_device_info(dev) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                std.sys.Stdio.write_out("malm: failed to query Metal device info\n")?
+                std.sys.Stdio.eprintln("malm: failed to query Metal device info")
+                provide { std.os.Libc } {
+                    std.os.exit(1u8)
+                }
                 return
             }
         }
@@ -738,7 +744,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             }
             return
         }
-        if args.len() > 3 && args[0] == "generate" {
+        if args.len() > 0 && args[0] == "generate" {
+            if args.len() <= 3 {
+                std.sys.Stdio.eprintln("Usage: malm generate <shard1.gguf> <shard2.gguf> <prompt> [max_tokens]")
+                provide { std.os.Libc } {
+                    std.os.exit(2u8)
+                }
+                return
+            }
             let gen_rc = provide { IoSys, Qwen4Sys } {
                 run_generate_cmd(dev, args)?
             }
@@ -752,7 +765,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
 
         let gpu_sec = metal_self_check(dev) catch {
             MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                std.sys.Stdio.write_out("malm: Metal compute self-check failed\n")?
+                std.sys.Stdio.eprintln("malm: Metal compute self-check failed")
+                provide { std.os.Libc } {
+                    std.os.exit(1u8)
+                }
                 return
             }
         }
