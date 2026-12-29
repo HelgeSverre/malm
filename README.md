@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/helgesverre/malm.svg)](https://bloodpkg.org/pkg/helgesverre/malm/)
+
 <p align="center">
   <img src="assets/banner.svg" alt="malm — Apple M2 Max Qwen4-35B-A3B Metal 3 LLM inference engine" width="100%" />
 </p>
