@@ -1722,6 +1722,9 @@ pub fn json_escape(s: str) -> str {
 
 pub fn write_http_json_response_ka(mut out: std.bytes.Bytes, status: str, body: str, keep_alive: bool) {
     out.clear()
+    std.bytes.Bytes.with_vec(mut out, { mut v =>
+        v.reserve(body.len() + 192u64)
+    })
     out.push_str("HTTP/1.1 ")
     out.push_str(status)
     out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
@@ -2235,10 +2238,11 @@ priv fn read_http_request_into(
                     sent_continue = true
                     let _ = try_send_str(conn, "HTTP/1.1 100 Continue\r\n\r\n")
                 }
-                if !is_chunked && expected_total > 8192u64 && expected_total > buf.len() {
-                    let grown = std.bytes.Bytes.with_capacity(expected_total)
-                    grown.push_bytes(buf.view_of())
-                    buf = grown
+                if !is_chunked && expected_total > buf.len() {
+                    let spare = expected_total - buf.len()
+                    std.bytes.Bytes.with_vec(mut buf, { mut v =>
+                        v.reserve(spare)
+                    })
                 }
             } else if buf.len() > 3u64 {
                 scan_from = buf.len() - 3u64
