@@ -350,6 +350,18 @@ struct EngineActiveRequest: Codable, Equatable, Sendable {
     }
 }
 
+struct ResidencyResponse: Codable, Sendable {
+    let resident: Bool?
+    let idleUnpinSec: UInt64?
+    let allocatedMib: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case resident
+        case idleUnpinSec = "idle_unpin_sec"
+        case allocatedMib = "allocated_mib"
+    }
+}
+
 struct CacheClearResponse: Codable, Sendable {
     let cleared: Bool?
     let ramCleared: Bool?
@@ -454,6 +466,7 @@ struct EngineStats: Codable, Sendable {
     var maxBufferMib: UInt64
     var allocatedMib: UInt64?
     var resident: Bool?
+    var idleUnpinSec: UInt64?
     var engramCacheMib: UInt64?
     var maxCtx: UInt64?
     var decodeTokS: Double
@@ -490,6 +503,7 @@ struct EngineStats: Codable, Sendable {
         case maxBufferMib = "max_buffer_mib"
         case allocatedMib = "allocated_mib"
         case resident
+        case idleUnpinSec = "idle_unpin_sec"
         case engramCacheMib = "engram_cache_mib"
         case maxCtx = "max_ctx"
         case decodeTokS = "decode_tok_s"
@@ -532,6 +546,7 @@ struct EngineStats: Codable, Sendable {
         maxBufferMib = try c.decode(UInt64.self, forKey: .maxBufferMib)
         allocatedMib = try c.decodeIfPresent(UInt64.self, forKey: .allocatedMib)
         resident = try c.decodeIfPresent(Bool.self, forKey: .resident)
+        idleUnpinSec = try c.decodeIfPresent(UInt64.self, forKey: .idleUnpinSec)
         engramCacheMib = try c.decodeIfPresent(UInt64.self, forKey: .engramCacheMib)
         maxCtx = try c.decodeIfPresent(UInt64.self, forKey: .maxCtx)
         decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
@@ -907,6 +922,7 @@ final class MalmStore {
     var menuBarAnimFrame: Int = 0
     var isManagingDaemon = false
     var isClearingCache = false
+    var isUpdatingResidency = false
     var engineStartedAt: Date?
     var loadingStartedAt: Date?
     var busyStartedAt: Date?
@@ -949,6 +965,9 @@ final class MalmStore {
     var systemPrompt: String {
         didSet { UserDefaults.standard.set(systemPrompt, forKey: "malm.systemPrompt") }
     }
+    var idleUnpinSec: Int {
+        didSet { UserDefaults.standard.set(idleUnpinSec, forKey: "malm.idleUnpinSec") }
+    }
 
     let hostMemoryMib: UInt64 = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
 
@@ -989,6 +1008,8 @@ final class MalmStore {
         if let act = liveActiveRequest {
             let base: String
             switch act.stage {
+            case "waking":
+                base = "Waking GPU…"
             case "vision":
                 base = "Encoding vision…"
             case "prefill":
@@ -1022,6 +1043,8 @@ final class MalmStore {
         if let act = liveActiveRequest {
             let base: String
             switch act.stage {
+            case "waking":
+                base = "Waking…"
             case "vision":
                 base = "Vision…"
             case "prefill":
@@ -1268,6 +1291,13 @@ final class MalmStore {
         }
 
         self.systemPrompt = ud.string(forKey: "malm.systemPrompt") ?? ""
+
+        if ud.object(forKey: "malm.idleUnpinSec") != nil {
+            let savedIdle = ud.integer(forKey: "malm.idleUnpinSec")
+            self.idleUnpinSec = [0, 15, 60, 300].contains(savedIdle) ? savedIdle : 60
+        } else {
+            self.idleUnpinSec = 60
+        }
 
         if ud.object(forKey: "malm.lastColdStartSeconds") != nil {
             let v = ud.double(forKey: "malm.lastColdStartSeconds")
@@ -1593,6 +1623,62 @@ final class MalmStore {
         lastObservedTotalTokens = decoded.totalTokens
     }
 
+    // MARK: - GPU Residency Management
+
+    var activeIdleUnpinSec: Int {
+        if isConnected, let srv = stats?.idleUnpinSec {
+            return Int(srv)
+        }
+        return idleUnpinSec
+    }
+
+    func updateIdleUnpinSec(_ seconds: Int) {
+        let clamped = max(0, min(86400, seconds))
+        idleUnpinSec = clamped
+        guard engineMode.isUp else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let url = self.baseURL.appending(path: "v1/residency")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 15
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["idle_unpin_sec": clamped])
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                    await self.refreshStats()
+                }
+            } catch {}
+        }
+    }
+
+    func unpinGPU() {
+        guard engineMode.isUp, !isUpdatingResidency, !isBusy else { return }
+        isUpdatingResidency = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isUpdatingResidency = false }
+            let url = self.baseURL.appending(path: "v1/residency")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 30
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["resident": false])
+            do {
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    self.showToast("Failed to unpin GPU")
+                    return
+                }
+                self.showToast("GPU unpinned (~20.6 GiB freed)")
+                await self.refreshStats()
+            } catch {
+                self.showToast("Could not unpin GPU")
+            }
+        }
+    }
+
     // MARK: - Prefix Cache Management
 
     func clearPrefixCache(includeDisk: Bool) {
@@ -1658,6 +1744,11 @@ final class MalmStore {
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = ["serve", "--port", "7420"]
+        var env = ProcessInfo.processInfo.environment
+        if env["MALM_IDLE_UNPIN_SEC"] == nil {
+            env["MALM_IDLE_UNPIN_SEC"] = "\(idleUnpinSec)"
+        }
+        proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {

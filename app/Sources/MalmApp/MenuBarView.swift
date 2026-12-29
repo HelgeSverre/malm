@@ -261,6 +261,8 @@ struct MenuBarView: View {
     private func liveActivityCard(act: EngineActiveRequest, queued: Int) -> some View {
         let headline: String = {
             switch act.stage {
+            case "waking":
+                return "Waking GPU…"
             case "vision":
                 return "Encoding vision…"
             case "prefill":

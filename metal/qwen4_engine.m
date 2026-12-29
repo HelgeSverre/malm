@@ -8311,10 +8311,10 @@ uint64_t malm_qwen4_metal_allocated_bytes(uint64_t eng_handle) {
 
 uint32_t malm_qwen4_idle_unpin_sec(void) {
     const char *env = getenv("MALM_IDLE_UNPIN_SEC");
-    if (!env || env[0] == '\0') return 3u;
+    if (!env || env[0] == '\0') return 60u;
     char *endp = NULL;
     long v = strtol(env, &endp, 10);
-    if (endp == env || v < 0) return 3u;
+    if (endp == env || v < 0) return 60u;
     if (v > 86400) return 86400u;
     return (uint32_t)v;
 }

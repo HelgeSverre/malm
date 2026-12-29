@@ -4,7 +4,7 @@
 Zero external dependencies (Python 3 stdlib only). Run via `just visuals`:
   - assets/banner.svg             (Swiss Monolith README header)
   - assets/benchmarks.svg         (Obsidian Hairline benchmark comparison)
-  - assets/memory-residency.svg   (32 GB unified memory & 3 s idle unpin)
+  - assets/memory-residency.svg   (32 GB unified memory & 60 s idle unpin)
   - assets/pipeline.svg           (End-to-end inference pipeline schematic)
 """
 from __future__ import annotations
@@ -292,7 +292,7 @@ def build_memory_residency(data: dict) -> str:
         p.append(f'  <text x="{lx + 13:.1f}" y="190" fill="{TEXT_DIM}" font-family="{MONO}" font-size="9.5">{escape(label_txt)}</text>')
         lx += len(label_txt) * 5.8 + 26
 
-    return svg_wrap(W, H, "\n".join(p), "Malm 32 GB Memory Budget and 3 s Idle Unpin", ember_defs("im"))
+    return svg_wrap(W, H, "\n".join(p), "Malm 32 GB Memory Budget and 60 s Idle Unpin", ember_defs("im"))
 
 
 def build_pipeline(data: dict) -> str:

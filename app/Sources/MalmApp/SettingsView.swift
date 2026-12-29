@@ -73,6 +73,57 @@ struct SettingsView: View {
                 }
             }
 
+            SettingsGroup(title: "GPU Residency") {
+                SettingsRowView(
+                    title: "Idle unpin",
+                    help: idleUnpinHelpText
+                ) {
+                    HStack(spacing: 4) {
+                        ForEach(idleUnpinOptions, id: \.seconds) { opt in
+                            let selected = store.activeIdleUnpinSec == opt.seconds
+                            Button(opt.label) {
+                                store.updateIdleUnpinSec(opt.seconds)
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(MalmTheme.mono(10.5))
+                            .foregroundStyle(selected ? MalmTheme.accentInk : MalmTheme.textControl)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(selected ? MalmTheme.accent : MalmTheme.control)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(selected ? MalmTheme.accent : MalmTheme.controlBorder, lineWidth: 1)
+                            )
+                        }
+                    }
+                }
+
+                SettingsRowDivider()
+
+                SettingsRowView(
+                    title: "GPU memory",
+                    help: gpuMemoryHelpText
+                ) {
+                    Button(store.isUpdatingResidency ? "Unpinning…" : "Unpin now") {
+                        store.unpinGPU()
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .font(MalmTheme.sans(11, .medium))
+                    .foregroundStyle(canUnpinNow ? MalmTheme.textControl : MalmTheme.textFaint)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                    .disabled(!canUnpinNow)
+                    .opacity(canUnpinNow ? 1 : 0.45)
+                }
+            }
+
             SettingsGroup(title: "Storage") {
                 SettingsRowView(
                     title: "Prefix cache",
@@ -135,8 +186,40 @@ struct SettingsView: View {
         }
         .padding(24)
         .background(MalmTheme.background)
-        .frame(width: 500, height: 368)
+        .frame(width: 500, height: 500)
         .preferredColorScheme(.dark)
+    }
+
+    private var idleUnpinOptions: [(label: String, seconds: Int)] {
+        [("15s", 15), ("1m", 60), ("5m", 300), ("Off", 0)]
+    }
+
+    private var canUnpinNow: Bool {
+        store.isConnected && !store.isBusy && !store.isUpdatingResidency && (store.stats?.resident ?? false)
+    }
+
+    private var idleUnpinHelpText: String {
+        let sec = store.activeIdleUnpinSec
+        if sec == 0 {
+            return "Stays pinned in GPU memory until quit or manually unpinned."
+        }
+        if sec < 60 {
+            return "Releases ~20.6 GiB wired GPU RAM after \(sec) s idle."
+        }
+        let mins = sec / 60
+        return "Releases ~20.6 GiB wired GPU RAM after \(mins) min idle."
+    }
+
+    private var gpuMemoryHelpText: String {
+        guard store.isConnected else { return "Engine not running." }
+        if store.stats?.resident == false {
+            return "Unpinned · 0 MiB wired GPU RAM."
+        }
+        let alloc = store.stats?.allocatedMib ?? 0
+        if alloc > 0 {
+            return String(format: "Pinned · %.1f GiB wired in Metal residency.", Double(alloc) / 1024.0)
+        }
+        return "Pinned in Metal residency."
     }
 
     private var prefixCacheHelpText: String {

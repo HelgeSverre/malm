@@ -873,3 +873,25 @@ test "fetch and convert-dflash2 CLI flag parsing" {
     assert o3 == "/tmp/pos.gguf"
     assert f3 == 0u32
 }
+
+test "residency request parsing and clamping" {
+    let b1: [u8] = r#"{"resident":false}"#
+    let (u1, i1) = parse_residency_request_bytes(b1)
+    assert u1
+    assert i1 is .None
+
+    let b2: [u8] = r#"{"idle_unpin_sec":60}"#
+    let (u2, i2) = parse_residency_request_bytes(b2)
+    assert !u2
+    assert i2 is .Some(60u64)
+
+    let b3: [u8] = r#"{"resident":false,"idle_unpin_sec":999999}"#
+    let (u3, i3) = parse_residency_request_bytes(b3)
+    assert u3
+    assert i3 is .Some(86400u64)
+
+    let b4: [u8] = r#"{"idle_unpin_sec":0}"#
+    let (u4, i4) = parse_residency_request_bytes(b4)
+    assert !u4
+    assert i4 is .Some(0u64)
+}

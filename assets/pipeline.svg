@@ -44,7 +44,7 @@
   <rect x="264" y="56" width="206" height="114" rx="9" fill="#0E0E12" stroke="#1C1C22"/>
   <text x="278" y="78" fill="#63636E" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">02</text>
   <text x="278" y="98" fill="#F4F4F5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Serialized GPU Lane</text>
-  <text x="278" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">110 ms boot · 3 s idle unpin</text>
+  <text x="278" y="116" fill="#63636E" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">110 ms boot · 60 s idle unpin</text>
   <line x1="278" y1="134" x2="456" y2="134" stroke="#15151A"/>
   <text x="278" y="154" fill="#A1A1AA" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">0 MiB wired idle · 120 Hz UI</text>
   <line x1="473" y1="113.0" x2="492" y2="113.0" stroke="#E85312" stroke-width="1.4"/>

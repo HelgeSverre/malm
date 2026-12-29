@@ -4,6 +4,14 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-29
+
+### Added
+- **Live GPU Residency API & Settings Controls (`server.blood`, `MalmClient.swift`, `SettingsView.swift`, `MenuBarView.swift`):** Added `POST /v1/residency` (`{"resident": false}` for immediate unpin and/or `{"idle_unpin_sec": N}` to update the idle unpin timeout live without restarting), exposed `idle_unpin_sec` in `/v1/stats`, surfaced `"waking"` in `active_request.stage` (rendered as `"Waking GPU…"` in `Malm.app` Monitor & MenuBar), added a **GPU Residency** section in Settings (`15s` / `1m` / `5m` / `Off` idle unpin selector persisted in `UserDefaults` + one-click **Unpin now** button), and added unit tests (`28` Blood tests total).
+
+### Fixed
+- **Eliminated Per-Turn Idle-Unpin Thrashing (`metal/qwen4_engine.m`, `server.blood`):** Raised default `MALM_IDLE_UNPIN_SEC` from `3 s` to `60 s`. Under concurrent laptop memory pressure, unpinning after just `3 s` caused macOS to evict `mmap` weight pages between normal chat turns, triggering `0.4–4.5 s` residency wake stalls and `1.7×–4.3×` slower first-step decode (`20–28 tok/s` vs `88–182 tok/s` resident). Also included cold wake latency in reported `ttft_ms` (keeping `prefill_tok_s` / `cold_prefill_tok_s` pure prefill) so telemetry matches client-perceived latency.
+
 ## [0.5.5] - 2026-12-29
 
 ### Fixed
@@ -96,6 +104,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Native Metal 3.1 Qwen3-VL Vision encoder (`mmproj-F16.gguf`) + 3D Interleaved M-RoPE (`0 MiB` idle GPU RAM).
   - 6-slot LRU CPU prefix cache with `is_sys_anchor`, OpenAI-compatible HTTP/SSE server (`pi` / OpenCode / Vision / XML tool calls / `<think>` reasoning / `StreamUtf8Decoder`), native SwiftUI `Malm.app` with image attachments, MIT license, GitHub CI & signed/notarized Release workflows, and Homebrew cask (`brew install --cask helgesverre/tap/malm`).
 
+[0.5.6]: https://github.com/HelgeSverre/malm/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/HelgeSverre/malm/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/HelgeSverre/malm/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/HelgeSverre/malm/compare/v0.5.2...v0.5.3

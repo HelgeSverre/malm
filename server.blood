@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.5"
+pub const MALM_VERSION: str = "0.5.6"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -89,6 +89,7 @@ pub struct EngineStats {
     pub max_buffer_mib: u64
     pub allocated_mib: u64
     pub resident: bool = true
+    pub idle_unpin_sec: u64 = 60u64
     pub engram_cache_mib: u64
     pub max_ctx: u64
     pub decode_tok_s: f64
@@ -128,6 +129,13 @@ pub struct CacheClearResponse {
     pub ram_mib_freed: f64
     pub disk_entries_freed: u64
     pub disk_mib_freed: f64
+}
+
+@derive(std.Json, Copy)
+pub struct ResidencyResponse {
+    pub resident: bool
+    pub idle_unpin_sec: u64
+    pub allocated_mib: u64
 }
 
 pub struct HttpRequest {
@@ -175,6 +183,7 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             max_buffer_mib,
             allocated_mib: 0,
             resident: true,
+            idle_unpin_sec: 60u64,
             engram_cache_mib: 0,
             max_ctx: 65536,
             decode_tok_s: 0.0,
@@ -307,6 +316,33 @@ pub fn parse_clear_cache_disk_flag_bytes(query: str, body_bs: [u8]) -> bool {
         }
     }
     false
+}
+
+pub fn parse_residency_request_bytes(body_bs: [u8]) -> (bool, Option<u64>) {
+    if body_bs.len() == 0u64 {
+        return (false, .None)
+    }
+    let c = std.json.Cursor.new(body_bs)
+    try {
+        let want_unpin = false
+        let new_idle: Option<u64> = .None
+        while c.next_field()? is .Some(f) {
+            if bytes_eq_str(f.key_raw, "resident") {
+                if f.value.kind()? is .Bool {
+                    if !f.value.as_bool()? {
+                        want_unpin = true
+                    }
+                }
+            } else if bytes_eq_str(f.key_raw, "idle_unpin_sec") {
+                if f.value.kind()? is .Number {
+                    let v = f.value.as_u64()?
+                    let clamped = if v > 86400u64 { 86400u64 } else { v }
+                    new_idle = .Some(clamped)
+                }
+            }
+        }
+        (want_unpin, new_idle)
+    } catch { std.json.Bad => (false, .None) }
 }
 
 priv fn apply_engine_telemetry_to_state(
@@ -1792,6 +1828,7 @@ pub fn stats_json_fast(mut state: ServerState) -> str {
             max_buffer_mib: s.max_buffer_mib,
             allocated_mib: s.allocated_mib,
             resident: s.resident,
+            idle_unpin_sec: s.idle_unpin_sec,
             engram_cache_mib: s.engram_cache_mib,
             max_ctx: s.max_ctx,
             decode_tok_s: s.decode_tok_s,
@@ -2338,6 +2375,7 @@ priv const MAX_KEEPALIVE_REQS_PER_CONN: u64 = 1000u64
 priv const JOB_KIND_CHAT: u32 = 0u32
 priv const JOB_KIND_CLEAR_CACHE: u32 = 1u32
 priv const JOB_KIND_IDLE_UNPIN: u32 = 2u32
+priv const JOB_KIND_UNPIN_NOW: u32 = 3u32
 
 priv linear struct GpuJob {
     kind: u32
@@ -2427,6 +2465,7 @@ priv fn handle_http_connection(
     state_mu: view std.sync.Mutex<ServerState>,
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>,
+    idle_unpin_sec_atom: std.sync.Atomic<u64>,
     tok: Tokenizer,
     scaffold: PromptScaffold,
     tok_cache_mu: view std.sync.Mutex<PromptTokenCache>,
@@ -2465,7 +2504,7 @@ priv fn handle_http_connection(
         }
 
         // Only grant Keep-Alive on lightweight HTTP-worker routes while below the half-pool guard
-        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -2475,6 +2514,56 @@ priv fn handle_http_connection(
                 frame.chunked_body.view_of()
             } else {
                 req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            if frame.path == "/v1/residency" {
+                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs)
+                if new_idle_opt is .Some(sec) {
+                    idle_unpin_sec_atom.store(sec, std.sync.Ordering.Release)
+                    state_mu.with({ mut st =>
+                        st.stats.idle_unpin_sec = sec
+                        st.stats_rev += 1u64
+                    })
+                }
+                if want_unpin {
+                    let job = GpuJob {
+                        kind: JOB_KIND_UNPIN_NOW,
+                        conn: .Some(move conn),
+                        req: ChatCompletionRequest {},
+                        prompt_ids: [],
+                        sys_prefix_len: 0u32,
+                        tool_hints: [],
+                        clear_disk: false,
+                    }
+                    match std.sync.Channel.send(gpu_ch, move job) {
+                        .Ok(()) => {}
+                        .Err(err) => {
+                            match move err {
+                                .Full { item } | .Closed { item } => {
+                                    let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                    match move c_back_opt {
+                                        .Some(c_back) => {
+                                            let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                            std.sys.Net.close_quiet(move c_back)
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return
+                }
+                let is_res = qwen4_engine_is_resident_raw(eng_raw)
+                let alloc_mib = qwen4_engine_metal_allocated_bytes_raw(eng_raw) / 1048576u64
+                let cur_idle = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+                let body = std.json.encode<ResidencyResponse>(ResidencyResponse {
+                    resident: is_res,
+                    idle_unpin_sec: cur_idle,
+                    allocated_mib: alloc_mib,
+                })
+                let _ = try_send_str(conn, http_json_response("200 OK", body))
+                std.sys.Net.close_quiet(move conn)
+                return
             }
             if frame.path == "/v1/cache/clear" {
                 let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
@@ -2643,7 +2732,7 @@ priv fn handle_http_connection_stub(
             return
         }
 
-        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -2653,6 +2742,26 @@ priv fn handle_http_connection_stub(
                 frame.chunked_body.view_of()
             } else {
                 req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            if frame.path == "/v1/residency" {
+                let (want_unpin, new_idle_opt) = parse_residency_request_bytes(body_bs)
+                let resp = state_mu.with({ mut st =>
+                    if new_idle_opt is .Some(sec) {
+                        st.stats.idle_unpin_sec = sec
+                    }
+                    if want_unpin {
+                        st.stats.resident = false
+                    }
+                    st.stats_rev += 1u64
+                    ResidencyResponse {
+                        resident: st.stats.resident,
+                        idle_unpin_sec: st.stats.idle_unpin_sec,
+                        allocated_mib: st.stats.allocated_mib,
+                    }
+                })
+                let _ = try_send_str(conn, http_json_response("200 OK", std.json.encode<ResidencyResponse>(resp)))
+                std.sys.Net.close_quiet(move conn)
+                return
             }
             if frame.path == "/v1/cache/clear" {
                 let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
@@ -2790,7 +2899,9 @@ priv fn serve_qwen4_chat_concurrent(
     tok: Tokenizer,
     eng_raw: u64,
     state_mu: view std.sync.Mutex<ServerState>,
-    queued: std.sync.Atomic<u64>
+    queued: std.sync.Atomic<u64>,
+    wake_start_ns: u64,
+    wake_ns: u64
 ) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
@@ -2831,7 +2942,7 @@ priv fn serve_qwen4_chat_concurrent(
     }
     let req_image_count: u64 = img_urls.len()
     let init_stage = if req_image_count > 0u64 { "vision" } else { "prefill" }
-    let t_req_start = std.perf.now_ns()
+    let t_req_start = if wake_ns > 0u64 && wake_start_ns > 0u64 { wake_start_ns } else { std.perf.now_ns() }
 
     let req_id: u64 = state_mu.with({ mut st =>
         st.stats.status = "generating"
@@ -2885,7 +2996,7 @@ priv fn serve_qwen4_chat_concurrent(
         let p_tok_c = if prog.prompt_tokens > 0u32 { prog.prompt_tokens.to_u64() } else { prompt_ids.len() }
         let snap_c = qwen4_engine_telemetry_snapshot_raw(eng_raw)
         let q_now = queued.load(std.sync.Ordering.Acquire)
-        let ttft_c = pre_ns.to_f64() / 1000000.0
+        let ttft_c = (wake_ns + pre_ns).to_f64() / 1000000.0
         state_mu.with({ mut st =>
             apply_engine_telemetry_to_state(mut st, snap_c, prog, q_now, t_first, true)
             push_recent_request(
@@ -2930,7 +3041,7 @@ priv fn serve_qwen4_chat_concurrent(
 
     let pos: u32 = final_kv_len
     let prompt_tok_count: u64 = final_kv_len.to_u64()
-    let req_ttft_ms = pre_ns.to_f64() / 1000000.0
+    let req_ttft_ms = (wake_ns + pre_ns).to_f64() / 1000000.0
     let req_prefill_tok_s = if pre_ns > 0u64 {
         (prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
     } else {
@@ -3796,6 +3907,8 @@ pub fn run_server_live(
     state.stats.vision_ready = qwen4_engine_has_vision(eng)
     state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
     state.stats.kv_quant = "Q8_0"
+    let init_idle_unpin_sec = qwen4_engine_idle_unpin_sec()
+    state.stats.idle_unpin_sec = init_idle_unpin_sec
     let init_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
     let init_prog = qwen4_engine_prefill_progress_raw(eng_raw)
     apply_engine_telemetry_to_state(mut state, init_snap, init_prog, 0u64, std.perf.now_ns(), true)
@@ -3811,7 +3924,7 @@ pub fn run_server_live(
     let gpu_busy = std.sync.Atomic.new<bool>(false)
     let unpin_queued = std.sync.Atomic.new<bool>(false)
     let idle_stop = std.sync.Atomic.new<bool>(false)
-    let idle_unpin_sec = qwen4_engine_idle_unpin_sec()
+    let idle_unpin_sec_atom = std.sync.Atomic.new<u64>(init_idle_unpin_sec)
     let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
     let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
 
@@ -3822,10 +3935,11 @@ pub fn run_server_live(
                 let GpuJob { kind, conn, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk } = job
                 if kind == JOB_KIND_IDLE_UNPIN {
                     unpin_queued.store(false, std.sync.Ordering.Release)
-                    if idle_unpin_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
+                    let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+                    if cur_idle_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
                         let now_ns = std.perf.now_ns()
                         let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
-                        if now_ns >= last_ns && (now_ns - last_ns) >= idle_unpin_sec * 1000000000u64 {
+                        if now_ns >= last_ns && (now_ns - last_ns) >= cur_idle_sec * 1000000000u64 {
                             qwen4_engine_set_resident_raw(eng_raw, false)
                             let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                             let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
@@ -3843,6 +3957,39 @@ pub fn run_server_live(
                     }
                     match move conn {
                         .Some(c) => std.sys.Net.close_quiet(move c)
+                        .None => {}
+                    }
+                } else if kind == JOB_KIND_UNPIN_NOW {
+                    unpin_queued.store(false, std.sync.Ordering.Release)
+                    if qwen4_engine_is_resident_raw(eng_raw) {
+                        qwen4_engine_set_resident_raw(eng_raw, false)
+                    }
+                    let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                    let now_ns = std.perf.now_ns()
+                    let q = queued.load(std.sync.Ordering.Acquire)
+                    let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+                    let alloc_mib = alloc_idle / 1048576u64
+                    state_mu.with({ mut st =>
+                        st.stats.resident = false
+                        st.stats.idle_unpin_sec = cur_idle_sec
+                        if alloc_idle > 0u64 {
+                            st.stats.allocated_mib = alloc_mib
+                        }
+                        apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                        st.stats_rev += 1u64
+                    })
+                    let body = std.json.encode<ResidencyResponse>(ResidencyResponse {
+                        resident: false,
+                        idle_unpin_sec: cur_idle_sec,
+                        allocated_mib: alloc_mib,
+                    })
+                    match move conn {
+                        .Some(c) => {
+                            let _ = try_send_str(c, http_json_response("200 OK", body))
+                            std.sys.Net.close_quiet(move c)
+                        }
                         .None => {}
                     }
                 } else if kind == JOB_KIND_CLEAR_CACHE {
@@ -3882,16 +4029,41 @@ pub fn run_server_live(
                         .Some(c) => {
                             let raw_fd = c.borrow().raw_fd()
                             if NetAuxSys.peer_closed(raw_fd) == 0i32 {
-                                qwen4_engine_set_resident_raw(eng_raw, true)
-                                let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                                state_mu.with({ mut st =>
-                                    st.stats.resident = true
-                                    if alloc_b > 0u64 {
-                                        st.stats.allocated_mib = alloc_b / 1048576u64
+                                let t_wake0 = std.perf.now_ns()
+                                let wake_ns: u64 = 0u64
+                                if !qwen4_engine_is_resident_raw(eng_raw) {
+                                    state_mu.with({ mut st =>
+                                        st.stats.status = "waking"
+                                        st.active_started_ns = t_wake0
+                                        st.active_in_prefill_call = false
+                                        st.stats.active_request = ActiveRequestStat {
+                                            active: true,
+                                            stage: "waking",
+                                            prompt_tokens: prompt_ids.len(),
+                                            cached_tokens: 0,
+                                            cache_source: "cold",
+                                            output_tokens: 0,
+                                            live_decode_tok_s: 0.0,
+                                            elapsed_ms: 0.0,
+                                            drafter: "none",
+                                        }
+                                        st.stats_rev += 1u64
+                                    })
+                                    qwen4_engine_set_resident_raw(eng_raw, true)
+                                    let t_wake1 = std.perf.now_ns()
+                                    if t_wake1 > t_wake0 {
+                                        wake_ns = t_wake1 - t_wake0
                                     }
-                                    st.stats_rev += 1u64
-                                })
-                                serve_qwen4_chat_concurrent(c, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued)
+                                    let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                    state_mu.with({ mut st =>
+                                        st.stats.resident = true
+                                        if alloc_b > 0u64 {
+                                            st.stats.allocated_mib = alloc_b / 1048576u64
+                                        }
+                                        st.stats_rev += 1u64
+                                    })
+                                }
+                                serve_qwen4_chat_concurrent(c, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
                                 let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                                 if alloc_after > 0u64 {
                                     state_mu.with({ mut st =>
@@ -3919,7 +4091,8 @@ pub fn run_server_live(
                 if idle_stop.load(std.sync.Ordering.Acquire) {
                     break
                 }
-                if idle_unpin_sec == 0u64 {
+                let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+                if cur_idle_sec == 0u64 {
                     continue
                 }
                 if gpu_busy.load(std.sync.Ordering.Acquire) || queued.load(std.sync.Ordering.Acquire) > 0u64 {
@@ -3930,7 +4103,7 @@ pub fn run_server_live(
                 }
                 let now_ns = std.perf.now_ns()
                 let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
-                if now_ns >= last_ns && (now_ns - last_ns) >= idle_unpin_sec * 1000000000u64 {
+                if now_ns >= last_ns && (now_ns - last_ns) >= cur_idle_sec * 1000000000u64 {
                     unpin_queued.store(true, std.sync.Ordering.Release)
                     let unpin_job = GpuJob {
                         kind: JOB_KIND_IDLE_UNPIN,
@@ -3960,7 +4133,7 @@ pub fn run_server_live(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, tok, scaffold, tok_cache_mu, max_ctx, eng_raw)
+                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw)
                 }
             }
             http_tasks.push(move t)
