@@ -1414,3 +1414,577 @@ test "http server returns 413 on huge Content-Length and 400 on invalid residenc
         std.sync.Shared.release_atomic(move stop_flag)
     }
 }
+
+test "anthropic request parsing handles system, multimodal, tools, tool_use, tool_result, thinking, and validation" {
+    // 1. Full multi-turn request: array system (with cache_control), base64 + URL images,
+    //    assistant thinking + redacted_thinking + tool_use, user mixed tool_result + text + image,
+    //    Anthropic tools -> OpenAI JSON, thinking budget mapping, stop_sequences, sampling params.
+    let rich_body = r#"{
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": [
+            {"type": "text", "text": "You are a coding assistant.", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "Be concise."}
+        ],
+        "tools": [
+            {
+                "name": "read_file",
+                "description": "Read a file from disk",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                    "required": ["path"]
+                },
+                "cache_control": {"type": "ephemeral"}
+            }
+        ],
+        "tool_choice": {"type": "auto"},
+        "thinking": {"type": "enabled", "budget_tokens": 1500},
+        "temperature": 0.4,
+        "top_p": 0.9,
+        "top_k": 32,
+        "stop_sequences": ["END", "STOP"],
+        "stream": true,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect these images"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/pic.png"}}
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Let me read the file first.", "signature": "sig123"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "Reading main.blood."},
+                    {"type": "tool_use", "id": "toolu_01", "name": "read_file", "input": {"path": "main.blood", "limit": 50}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": [{"type": "text", "text": "namespace malm"}], "is_error": false},
+                    {"type": "text", "text": "Now explain it."}
+                ]
+            }
+        ]
+    }"#
+    let req = parse_anthropic_messages_request_bytes(rich_body) catch {
+        AnthropicParseError { message: _ } => {
+            assert false
+            return
+        }
+    }
+    assert req.model == "claude-sonnet-4-5"
+    assert req.max_tokens == 1024u64
+    assert req.stream
+    assert req.reasoning_effort == "low"
+    assert req.reasoning_effort_explicit
+    assert req.temperature > 0.39 && req.temperature < 0.41
+    assert req.top_p > 0.89 && req.top_p < 0.91
+    assert req.top_k == 32u64
+    assert req.stop_sequences.len() == 2 && req.stop_sequences[0] == "END" && req.stop_sequences[1] == "STOP"
+    assert req.total_images == 2u64
+    assert req.tools.len() == 1
+    assert req.tools[0].contains("\"name\":\"read_file\"")
+    assert req.tools[0].contains("\"parameters\":{")
+
+    // Messages order: system -> user(2 imgs) -> assistant(thinking + text + tool_use) -> tool -> user(remaining text)
+    assert req.messages.len() == 5
+    assert req.messages[0].role == "system" && req.messages[0].content == "You are a coding assistant.\n\nBe concise."
+    assert req.messages[1].role == "user" && req.messages[1].content == "Inspect these images"
+    assert req.messages[1].image_count == 2u64
+    assert req.messages[1].image_urls.len() == 2
+    assert req.messages[1].image_urls[0] == "data:image/jpeg;base64,QUJD"
+    assert req.messages[1].image_urls[1] == "https://example.com/pic.png"
+    assert req.messages[2].role == "assistant"
+    assert req.messages[2].reasoning_content == "Let me read the file first."
+    assert req.messages[2].content == "Reading main.blood."
+    assert req.messages[2].tool_calls.len() == 1
+    assert req.messages[2].tool_calls[0].id == "toolu_01"
+    assert req.messages[2].tool_calls[0].name == "read_file"
+    assert req.messages[2].tool_calls[0].arguments.contains("\"path\"")
+    assert req.messages[3].role == "tool" && req.messages[3].tool_call_id == "toolu_01" && req.messages[3].content == "namespace malm"
+    assert req.messages[4].role == "user" && req.messages[4].content == "Now explain it."
+
+    // Verify converted tools work with Qwen4 chat prompt & jump hint packer!
+    let prompt = format_qwen4_chat_prompt_with_tools(req.messages, req.tools, req.reasoning_effort)
+    assert prompt.contains("<tools>\n")
+    assert prompt.contains("<function=read_file>\n<parameter=path>\nmain.blood\n</parameter>")
+    let tok = make_test_qwen4_tokenizer()
+    assert build_qwen4_tool_jump_hints(tok, req.tools).len() > 5
+
+    // 2. String system, tool_choice: none before tools, pure tool_result user turn, default max_tokens=4096
+    let tc_none_body = r#"{
+        "system": "Plain sys",
+        "tool_choice": {"type": "none"},
+        "tools": [{"name": "ping", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_9", "content": "err text", "is_error": true}]}
+        ]
+    }"#
+    let r_none = parse_anthropic_messages_request_bytes(tc_none_body) catch {
+        AnthropicParseError { message: _ } => { assert false; return }
+    }
+    assert r_none.model == "qwen4-35b-a3b"
+    assert r_none.max_tokens == 4096u64
+    assert r_none.tools.is_empty()
+    assert !r_none.reasoning_effort_explicit
+    assert r_none.messages.len() == 2
+    assert r_none.messages[0].role == "system" && r_none.messages[0].content == "Plain sys"
+    assert r_none.messages[1].role == "tool" && r_none.messages[1].tool_call_id == "toolu_9" && r_none.messages[1].content == "err text"
+
+    // 3. Thinking budget mapping across all tiers
+    let r_dis = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_dis.reasoning_effort_explicit && r_dis.reasoning_effort == "off"
+
+    let r_low = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_low.reasoning_effort_explicit && r_low.reasoning_effort == "low"
+
+    let r_high_nb = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_high_nb.reasoning_effort_explicit && r_high_nb.reasoning_effort == "high"
+
+    let r_high_b = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_high_b.reasoning_effort_explicit && r_high_b.reasoning_effort == "high"
+
+    let r_xhigh = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"enabled","budget_tokens":8193},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_xhigh.reasoning_effort_explicit && r_xhigh.reasoning_effort == "xhigh"
+
+    let r_adap = parse_anthropic_messages_request_bytes(r#"{"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}"#) catch { AnthropicParseError { message: _ } => { assert false; return } }
+    assert r_adap.reasoning_effort_explicit && r_adap.reasoning_effort == "high"
+
+    // 4. Invalid Anthropic payloads MUST fail cleanly
+    let bad_payloads: Vec<str> = [
+        "",
+        "{bad json",
+        "[1,2,3]",
+        r#"{"messages":[{"role":"user","content":"ok"}]} trailing"#,
+        r#"{"model":"qwen4-35b-a3b"}"#,
+        r#"{"messages":[]}"#,
+        r#"{"max_tokens":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"max_tokens":-10,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"messages":[{"role":"system","content":"not allowed in messages"}]}"#,
+        r#"{"thinking":{"type":"bogus"},"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"tool_choice":{"type":"bogus"},"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"stop_sequences":[123],"messages":[{"role":"user","content":"hi"}]}"#,
+    ]
+    for bad in bad_payloads {
+        let ok = try {
+            let _ = parse_anthropic_messages_request_bytes(bad)?
+            true
+        } catch { AnthropicParseError { message: _ } => false }
+        assert !ok
+    }
+}
+
+test "anthropic stop sequence holdback, buffered and streaming tool_use, and truncated tool_call rejection" {
+    // 1. StopSequenceBuffer cross-chunk holdback + UTF-8 safety + earliest match
+    let stops: Vec<str> = ["END", "STOP"]
+    let sbuf = stop_seq_buffer_new(stops)
+    let (e1, m1) = stop_seq_buffer_push(mut sbuf, "Hello 👋 E", stops)
+    assert m1 is .None
+    assert !e1.contains("E")
+    let (e2, m2) = stop_seq_buffer_push(mut sbuf, "ND after STOP", stops)
+    assert m2 is .Some("END")
+    assert "$e1$e2" == "Hello 👋 "
+
+    // Normal EOS flushes held-back tail cleanly without losing multi-byte UTF-8 chars
+    let sbuf2 = stop_seq_buffer_new(["STOP"])
+    let (a1, ma1) = stop_seq_buffer_push(mut sbuf2, "Oslo ø", ["STOP"])
+    assert ma1 is .None
+    let a2 = stop_seq_buffer_flush(mut sbuf2)
+    assert "$a1$a2" == "Oslo ø"
+
+    // 2. Buffered decode: thinking + text + complete XML tool_call -> Anthropic JSON with raw input object
+    let tok = make_test_qwen4_tokenizer()
+    let tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"exec","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"}}}}}"#,
+    ]
+    let bst = anthropic_buffered_new(true, [])
+    for id in tokenizer_encode(tok, "plan", false) {
+        let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, id, true)
+    }
+    let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, QWEN4_THINK_END_ID, true)
+    for id in tokenizer_encode(tok, "Running now.", false) {
+        let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, id, true)
+    }
+    let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in tokenizer_encode(tok, "\n<function=exec>\n<parameter=cmd>\nls\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n", false) {
+        let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, id, true)
+    }
+    let _ = anthropic_buffered_push_token(mut bst, tok, tools, [], 7u64, QWEN4_TOOL_CALL_END_ID, true)
+    let (r_txt, c_txt) = anthropic_buffered_finalize(mut bst, [], true)
+    assert r_txt == "plan"
+    assert c_txt == "Running now."
+    assert bst.tool_calls_out.len() == 1
+    assert bst.tool_calls_out[0].id == "toolu_malm_7_0"
+    let msg_json = anthropic_message_json(
+        7u64,
+        "qwen4-35b-a3b",
+        c_txt,
+        r_txt,
+        bst.tool_calls_out,
+        resolve_anthropic_stop_reason(AnthropicStopOutcome {
+            tool_call_count: bst.tool_calls_out.len(),
+            hit_length: false,
+            hit_stop_sequence: false,
+            truncated_mid_tool_call: false,
+        }),
+        .None,
+        AnthropicUsage { prompt_tokens: 200u64, cached_tokens: 150u64, output_tokens: bst.sent }
+    )
+    assert msg_json.contains("\"id\":\"msg_malm_7\"")
+    assert msg_json.contains("\"type\":\"message\"")
+    assert msg_json.contains("\"type\":\"thinking\",\"thinking\":\"plan\"")
+    assert msg_json.contains("\"type\":\"text\",\"text\":\"Running now.\"")
+    assert msg_json.contains("\"type\":\"tool_use\",\"id\":\"toolu_malm_7_0\",\"name\":\"exec\",\"input\":{\"cmd\":\"ls\",\"timeout\":5}")
+    assert msg_json.contains("\"stop_reason\":\"tool_use\"")
+    assert msg_json.contains("\"stop_sequence\":null")
+    assert msg_json.contains("\"input_tokens\":50,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":150")
+
+    // 3. Truncated mid-tool-call when max_tokens expires -> NO tool_use block, stop_reason="max_tokens"!
+    let bst_tr = anthropic_buffered_new(false, [])
+    let _ = anthropic_buffered_push_token(mut bst_tr, tok, tools, [], 8u64, QWEN4_TOOL_CALL_START_ID, false)
+    for id in tokenizer_encode(tok, "\n<function=exec>\n<parameter=cmd>\nls", false) {
+        let _ = anthropic_buffered_push_token(mut bst_tr, tok, tools, [], 8u64, id, true)
+    }
+    assert bst_tr.in_tool_call
+    let (_, tr_txt) = anthropic_buffered_finalize(mut bst_tr, [], false)
+    assert bst_tr.tool_calls_out.is_empty()
+    assert tr_txt == ""
+    let tr_sr = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+        tool_call_count: bst_tr.tool_calls_out.len(),
+        hit_length: true,
+        hit_stop_sequence: false,
+        truncated_mid_tool_call: true,
+    })
+    assert tr_sr == "max_tokens"
+
+    // 4. Streaming decode: thinking (block 0) -> text (block 1) -> tool_use (block 2)
+    let sse_out = std.bytes.Bytes.with_capacity(1024)
+    append_anthropic_sse_message_start(mut sse_out, 9u64, "qwen4-35b-a3b", 120u64, 40u64)
+    let opts = AnthropicStreamOpts { req_id: 9u64, needs_vision_note: false, total_images: 0u64 }
+    let sst = anthropic_stream_new(true, [])
+    for id in tokenizer_encode(tok, "hmm", false) {
+        let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], id, true, mut sse_out)
+    }
+    let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], QWEN4_THINK_END_ID, true, mut sse_out)
+    for id in tokenizer_encode(tok, "ok", false) {
+        let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], id, true, mut sse_out)
+    }
+    let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], QWEN4_TOOL_CALL_START_ID, true, mut sse_out)
+    for id in tokenizer_encode(tok, "\n<function=exec>\n<parameter=cmd>\npwd\n</parameter>\n</function>\n", false) {
+        let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], id, true, mut sse_out)
+    }
+    let _ = anthropic_stream_push_token(mut sst, opts, tok, tools, [], QWEN4_TOOL_CALL_END_ID, true, mut sse_out)
+    let trunc_s = anthropic_stream_finish(mut sst, opts, [], AnthropicStreamEnd { done_gen: true, hit_length: false }, mut sse_out)
+    assert !trunc_s
+    let sse_str = sse_out.to_str() catch { std.Malformed => "ERR:malformed" }
+    assert sse_str.contains("event: message_start\ndata: {\"type\":\"message_start\"")
+    assert sse_str.contains("\"input_tokens\":80,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":40")
+    assert sse_str.contains("\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}")
+    assert sse_str.contains("\"delta\":{\"type\":\"thinking_delta\"")
+    assert sse_str.contains("{\"type\":\"content_block_stop\",\"index\":0}")
+    assert sse_str.contains("\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}")
+    assert sse_str.contains("\"delta\":{\"type\":\"text_delta\"")
+    assert sse_str.contains("{\"type\":\"content_block_stop\",\"index\":1}")
+    assert sse_str.contains("\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_malm_9_0\",\"name\":\"exec\",\"input\":{}}")
+    assert sse_str.contains("\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}")
+    assert sse_str.contains("{\"type\":\"content_block_stop\",\"index\":2}")
+    assert sse_str.contains("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}")
+    assert sse_str.contains("event: message_stop\ndata: {\"type\":\"message_stop\"}")
+}
+
+test "CLI --reasoning, MALM_REASONING_EFFORT, and /v1/config request validation" {
+    assert parse_strict_reasoning_effort("off") is .Some("off")
+    assert parse_strict_reasoning_effort("  LOW ") is .Some("low")
+    assert parse_strict_reasoning_effort("High") is .Some("high")
+    assert parse_strict_reasoning_effort("XHIGH") is .Some("xhigh")
+    assert parse_strict_reasoning_effort("medium") is .None
+    assert parse_strict_reasoning_effort("") is .None
+
+    let (r1, m1) = resolve_serve_reasoning_effort(["serve", "--reasoning", "HIGH"], .Some("low"))
+    assert r1 is .Some("high") && m1.is_empty()
+
+    let (r2, m2) = resolve_serve_reasoning_effort(["serve", "--reasoning=xhigh"], .None)
+    assert r2 is .Some("xhigh") && m2.is_empty()
+
+    let (r3, m3) = resolve_serve_reasoning_effort(["serve", "--reasoning", "bogus"], .None)
+    assert r3 is .None && m3.contains("invalid --reasoning")
+
+    let (r4, m4) = resolve_serve_reasoning_effort(["serve", "--reasoning"], .None)
+    assert r4 is .None && m4.contains("--reasoning requires")
+
+    let (r5, m5) = resolve_serve_reasoning_effort(["serve"], .Some("Low"))
+    assert r5 is .Some("low") && m5.is_empty()
+
+    let (r6, m6) = resolve_serve_reasoning_effort(["serve"], .Some("turbo"))
+    assert r6 is .Some("off") && m6.contains("warning")
+
+    let (r7, m7) = resolve_serve_reasoning_effort(["serve"], .None)
+    assert r7 is .Some("off") && m7.is_empty()
+
+    let c_ok = parse_config_update_request_bytes(r#"{"reasoning_effort_default":"  high  "}"#) catch { std.json.Bad => { assert false; return } }
+    assert c_ok is .Some("high")
+    let c_empty = parse_config_update_request_bytes("{}") catch { std.json.Bad => { assert false; return } }
+    assert c_empty is .None
+    for bad_cfg in [r#"{"reasoning_effort_default":"medium"}"#, r#"{"reasoning_effort_default":123}"#, "{bad", "[1]", r#"{"reasoning_effort_default":"off"} junk"#] {
+        let ok = try {
+            let _ = parse_config_update_request_bytes(bad_cfg)?
+            true
+        } catch { std.json.Bad => false }
+        assert !ok
+    }
+}
+
+priv fn assert_all_sse_data_lines_valid_json(resp: str) {
+    let data_count: u64 = 0u64
+    for line in resp.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("data: ") {
+            let payload = trimmed[6..trimmed.len()]
+            assert is_valid_json_value(payload)
+            data_count += 1u64
+        }
+    }
+    assert data_count >= 4u64
+}
+
+test "loopback HTTP/SSE serves /v1/messages, /v1/messages/count_tokens, and /v1/config end-to-end" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            // 1. GET /v1/config & POST /v1/config (valid + invalid) + /v1/stats sync
+            let cfg0 = http_roundtrip_local(port, "GET /v1/config HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            assert cfg0.contains("200 OK")
+            assert cfg0.contains("\"reasoning_effort_default\":\"off\"")
+            assert cfg0.contains("\"ctx_limit\":65536")
+            assert cfg0.contains("\"idle_unpin_sec\":60")
+
+            let cfg_bad_body = r#"{"reasoning_effort_default":"bogus"}"#
+            let cfg_bad_len = cfg_bad_body.len()
+            let cfg_bad = http_roundtrip_local(port, "POST /v1/config HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $cfg_bad_len\r\n\r\n$cfg_bad_body")
+            assert cfg_bad.contains("400 Bad Request")
+
+            let cfg_hi_body = r#"{"reasoning_effort_default":"HIGH"}"#
+            let cfg_hi_len = cfg_hi_body.len()
+            let cfg_hi = http_roundtrip_local(port, "POST /v1/config HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $cfg_hi_len\r\n\r\n$cfg_hi_body")
+            assert cfg_hi.contains("200 OK")
+            assert cfg_hi.contains("\"reasoning_effort_default\":\"high\"")
+
+            let st_hi = http_roundtrip_local(port, "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            assert st_hi.contains("\"reasoning_effort_default\":\"high\"")
+
+            // 2. Default reasoning_effort_default ("high") applies when thinking/reasoning_effort omitted,
+            //    and explicit override ("disabled" / "off") wins!
+            let anth_def_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hello default"}]}"#
+            let anth_def_len = anth_def_body.len()
+            let anth_def = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $anth_def_len\r\n\r\n$anth_def_body")
+            assert anth_def.contains("200 OK")
+            assert anth_def.contains("\"type\":\"thinking\"")
+            assert anth_def.contains("reasoning_effort=high")
+
+            let anth_off_body = r#"{"model":"qwen4-35b-a3b","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hello explicit off"}]}"#
+            let anth_off_len = anth_off_body.len()
+            let anth_off = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $anth_off_len\r\n\r\n$anth_off_body")
+            assert anth_off.contains("200 OK")
+            assert !anth_off.contains("\"type\":\"thinking\"")
+
+            let oai_def_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"openai default"}]}"#
+            let oai_def_len = oai_def_body.len()
+            let oai_def = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $oai_def_len\r\n\r\n$oai_def_body")
+            assert oai_def.contains("200 OK")
+            assert oai_def.contains("\"reasoning_content\":")
+
+            // Reset default back to "off"
+            let cfg_off_body = r#"{"reasoning_effort_default":"off"}"#
+            let cfg_off_len = cfg_off_body.len()
+            let cfg_off = http_roundtrip_local(port, "POST /v1/config HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $cfg_off_len\r\n\r\n$cfg_off_body")
+            assert cfg_off.contains("200 OK") && cfg_off.contains("\"reasoning_effort_default\":\"off\"")
+
+            // 3. POST /v1/messages buffered JSON
+            let msg_buf_body = r#"{"model":"claude-test","max_tokens":256,"system":"Be helpful","messages":[{"role":"user","content":"ping buffered"}]}"#
+            let msg_buf_len = msg_buf_body.len()
+            let msg_buf = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $msg_buf_len\r\n\r\n$msg_buf_body")
+            assert msg_buf.contains("200 OK")
+            assert msg_buf.contains("\"id\":\"msg_malm_")
+            assert msg_buf.contains("\"type\":\"message\"")
+            assert msg_buf.contains("\"role\":\"assistant\"")
+            assert msg_buf.contains("\"model\":\"claude-test\"")
+            assert msg_buf.contains("\"type\":\"text\"")
+            assert msg_buf.contains("ping buffered")
+            assert msg_buf.contains("\"stop_reason\":\"end_turn\"")
+            assert msg_buf.contains("\"stop_sequence\":null")
+            assert msg_buf.contains("\"cache_creation_input_tokens\":0")
+            assert msg_buf.contains("\"cache_read_input_tokens\":0")
+            assert msg_buf.contains("\"output_tokens\":")
+
+            // 4. POST /v1/messages streaming SSE (with thinking + text)
+            let msg_sse_body = r#"{"model":"claude-stream","max_tokens":256,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"ping stream"}]}"#
+            let msg_sse_len = msg_sse_body.len()
+            let msg_sse = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $msg_sse_len\r\n\r\n$msg_sse_body")
+            assert msg_sse.contains("200 OK")
+            assert msg_sse.contains("Content-Type: text/event-stream")
+            assert msg_sse.contains("event: message_start\n")
+            assert msg_sse.contains("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}")
+            assert msg_sse.contains("\"type\":\"thinking_delta\"")
+            assert msg_sse.contains("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}")
+            assert msg_sse.contains("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+            assert msg_sse.contains("\"type\":\"text_delta\"")
+            assert msg_sse.contains("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}")
+            assert msg_sse.contains("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}")
+            assert msg_sse.contains("event: message_stop\ndata: {\"type\":\"message_stop\"}")
+            assert_all_sse_data_lines_valid_json(msg_sse)
+
+            // 5. POST /v1/messages with cross-chunk stop_sequences (buffered AND streaming) + max_tokens truncation
+            let stop_buf_body = r#"{"model":"qwen4-35b-a3b","max_tokens":256,"stop_sequences":["loaded). Re"],"messages":[{"role":"user","content":"tail text"}]}"#
+            let stop_buf_len = stop_buf_body.len()
+            let stop_buf = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $stop_buf_len\r\n\r\n$stop_buf_body")
+            assert stop_buf.contains("200 OK")
+            assert stop_buf.contains("\"stop_reason\":\"stop_sequence\"")
+            assert stop_buf.contains("\"stop_sequence\":\"loaded). Re\"")
+            assert !stop_buf.contains("tail text")
+
+            let stop_sse_body = r#"{"model":"qwen4-35b-a3b","max_tokens":256,"stream":true,"stop_sequences":["loaded). Re"],"messages":[{"role":"user","content":"tail text"}]}"#
+            let stop_sse_len = stop_sse_body.len()
+            let stop_sse = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $stop_sse_len\r\n\r\n$stop_sse_body")
+            assert stop_sse.contains("200 OK")
+            assert stop_sse.contains("\"stop_reason\":\"stop_sequence\"")
+            assert stop_sse.contains("\"stop_sequence\":\"loaded). Re\"")
+            assert !stop_sse.contains("tail text")
+            assert stop_sse.contains("event: message_stop")
+            assert_all_sse_data_lines_valid_json(stop_sse)
+
+            let mt_body = r#"{"model":"qwen4-35b-a3b","max_tokens":2,"messages":[{"role":"user","content":"truncate me"}]}"#
+            let mt_len = mt_body.len()
+            let mt_resp = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $mt_len\r\n\r\n$mt_body")
+            assert mt_resp.contains("200 OK")
+            assert mt_resp.contains("\"stop_reason\":\"max_tokens\"")
+            assert mt_resp.contains("\"output_tokens\":2")
+
+            // 6. POST /v1/messages/count_tokens (valid without max_tokens + invalid -> 400 Anthropic error)
+            let ct_body = r#"{"model":"qwen4-35b-a3b","system":"sys","tools":[{"name":"ls","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"count me"}]}"#
+            let ct_len = ct_body.len()
+            let ct_resp = http_roundtrip_local(port, "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $ct_len\r\n\r\n$ct_body")
+            assert ct_resp.contains("200 OK")
+            assert ct_resp.contains("{\"input_tokens\":")
+            assert !ct_resp.contains("{\"input_tokens\":0}")
+
+            let ct_bad_body = r#"{"messages":[]}"#
+            let ct_bad_len = ct_bad_body.len()
+            let ct_bad = http_roundtrip_local(port, "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $ct_bad_len\r\n\r\n$ct_bad_body")
+            assert ct_bad.contains("400 Bad Request")
+            assert ct_bad.contains("\"type\":\"error\"")
+            assert ct_bad.contains("\"type\":\"invalid_request_error\"")
+
+            // 7. Anthropic 400 and 413 error envelopes on /v1/messages
+            let bad_msg_body = r#"{"max_tokens":0,"messages":[{"role":"user","content":"nope"}]}"#
+            let bad_msg_len = bad_msg_body.len()
+            let bad_msg = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $bad_msg_len\r\n\r\n$bad_msg_body")
+            assert bad_msg.contains("400 Bad Request")
+            assert bad_msg.contains("\"type\":\"error\"")
+            assert bad_msg.contains("\"type\":\"invalid_request_error\"")
+
+            let huge_msg = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 99999999999999999999\r\n\r\n")
+            assert huge_msg.contains("413 Payload Too Large")
+            assert huge_msg.contains("\"type\":\"error\"")
+            assert huge_msg.contains("\"type\":\"invalid_request_error\"")
+
+            // 8. Telemetry confirms all requests tracked and server is idle
+            let st_end = http_roundtrip_local(port, "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            assert st_end.contains("\"status\":\"ready\"")
+            assert st_end.contains("\"active\":false")
+            assert !st_end.contains("\"total_requests\":0")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "anthropic endpoints emit api_error envelope on 500 and mid-stream SSE error without fake end_turn" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener_with_err(move listener, move state, 0u32, 0u32, MALM_ERR_GPU_CB, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let buf_body = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"fail anth buf"}]}"#
+            let blen = buf_body.len()
+            let buf_resp = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $blen\r\n\r\n$buf_body")
+            assert buf_resp.contains("500 Internal Server Error")
+            assert buf_resp.contains("\"type\":\"error\"")
+            assert buf_resp.contains("\"type\":\"api_error\"")
+            assert !buf_resp.contains("200 OK")
+
+            let sse_body = r#"{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"fail anth stream"}]}"#
+            let slen = sse_body.len()
+            let sse_resp = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $slen\r\n\r\n$sse_body")
+            assert sse_resp.contains("200 OK")
+            assert sse_resp.contains("event: message_start")
+            assert sse_resp.contains("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\"")
+            assert !sse_resp.contains("event: message_delta")
+            assert !sse_resp.contains("event: message_stop")
+            assert !sse_resp.contains("end_turn")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}

@@ -12,5 +12,10 @@ let package = Package(
             name: "MalmApp",
             path: "Sources/MalmApp"
         ),
+        .testTarget(
+            name: "MalmAppTests",
+            dependencies: ["MalmApp"],
+            path: "Tests/MalmAppTests"
+        ),
     ]
 )

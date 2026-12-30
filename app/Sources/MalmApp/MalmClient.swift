@@ -350,7 +350,7 @@ struct EngineActiveRequest: Codable, Equatable, Sendable {
     }
 }
 
-struct ResidencyResponse: Codable, Sendable {
+struct ResidencyResponse: Codable, Equatable, Sendable {
     let resident: Bool?
     let idleUnpinSec: UInt64?
     let allocatedMib: UInt64?
@@ -359,6 +359,44 @@ struct ResidencyResponse: Codable, Sendable {
         case resident
         case idleUnpinSec = "idle_unpin_sec"
         case allocatedMib = "allocated_mib"
+    }
+}
+
+struct EngineConfigResponse: Codable, Equatable, Sendable {
+    let reasoningEffortDefault: String?
+    let ctxLimit: UInt64?
+    let idleUnpinSec: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case reasoningEffortDefault = "reasoning_effort_default"
+        case ctxLimit = "ctx_limit"
+        case idleUnpinSec = "idle_unpin_sec"
+    }
+
+    private enum AliasCodingKeys: String, CodingKey {
+        case maxCtx = "max_ctx"
+    }
+
+    init(
+        reasoningEffortDefault: String? = nil,
+        ctxLimit: UInt64? = nil,
+        idleUnpinSec: UInt64? = nil
+    ) {
+        self.reasoningEffortDefault = reasoningEffortDefault
+        self.ctxLimit = ctxLimit
+        self.idleUnpinSec = idleUnpinSec
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reasoningEffortDefault = try c.decodeIfPresent(String.self, forKey: .reasoningEffortDefault)
+        if let limit = try c.decodeIfPresent(UInt64.self, forKey: .ctxLimit) {
+            ctxLimit = limit
+        } else {
+            let alias = try decoder.container(keyedBy: AliasCodingKeys.self)
+            ctxLimit = try alias.decodeIfPresent(UInt64.self, forKey: .maxCtx)
+        }
+        idleUnpinSec = try c.decodeIfPresent(UInt64.self, forKey: .idleUnpinSec)
     }
 }
 
@@ -534,6 +572,15 @@ struct EngineStats: Codable, Sendable {
         case activeRequest = "active_request"
     }
 
+    private enum AliasCodingKeys: String, CodingKey {
+        case ctxLimit = "ctx_limit"
+    }
+
+    var ctxLimit: Int? {
+        guard let maxCtx, maxCtx > 0 else { return nil }
+        return Int(maxCtx)
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = try c.decode(String.self, forKey: .status)
@@ -548,7 +595,12 @@ struct EngineStats: Codable, Sendable {
         resident = try c.decodeIfPresent(Bool.self, forKey: .resident)
         idleUnpinSec = try c.decodeIfPresent(UInt64.self, forKey: .idleUnpinSec)
         engramCacheMib = try c.decodeIfPresent(UInt64.self, forKey: .engramCacheMib)
-        maxCtx = try c.decodeIfPresent(UInt64.self, forKey: .maxCtx)
+        if let mc = try c.decodeIfPresent(UInt64.self, forKey: .maxCtx) {
+            maxCtx = mc
+        } else {
+            let alias = try decoder.container(keyedBy: AliasCodingKeys.self)
+            maxCtx = try alias.decodeIfPresent(UInt64.self, forKey: .ctxLimit)
+        }
         decodeTokS = try c.decode(Double.self, forKey: .decodeTokS)
         prefillTokS = try c.decode(Double.self, forKey: .prefillTokS)
         ttftMs = try c.decode(Double.self, forKey: .ttftMs)
@@ -842,19 +894,99 @@ struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     var updatedAt: Date
     var turns: [ChatTurn]
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case updatedAt
+        case turns
+    }
+
     init(id: UUID = UUID(), title: String = "New chat", updatedAt: Date = Date(), turns: [ChatTurn] = []) {
         self.id = id
         self.title = title
         self.updatedAt = updatedAt
         self.turns = turns
     }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "New chat"
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date(timeIntervalSince1970: 0)
+        turns = try c.decodeIfPresent([ChatTurn].self, forKey: .turns) ?? []
+    }
+}
+
+enum ChatHistoryLoadResult: Equatable, Sendable {
+    case empty
+    case loaded([ChatSession])
+    case backedUpCorrupt(backupURL: URL, errorDescription: String)
+    case backupFailed(errorDescription: String)
+}
+
+enum ChatHistoryStorage {
+    static func load(
+        from url: URL,
+        fileManager: FileManager = .default,
+        now: Date = Date()
+    ) -> ChatHistoryLoadResult {
+        guard fileManager.fileExists(atPath: url.path) else {
+            return .empty
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode([ChatSession].self, from: data)
+            return .loaded(decoded.sorted { $0.updatedAt > $1.updatedAt })
+        } catch {
+            let decodeError = error.localizedDescription
+            let dir = url.deletingLastPathComponent()
+            let stamp = Int(now.timeIntervalSince1970)
+            var backupURL = dir.appending(path: "chats.backup-\(stamp).json")
+            var suffix = 1
+            while fileManager.fileExists(atPath: backupURL.path) {
+                backupURL = dir.appending(path: "chats.backup-\(stamp)-\(suffix).json")
+                suffix += 1
+            }
+            do {
+                try fileManager.moveItem(at: url, to: backupURL)
+                return .backedUpCorrupt(backupURL: backupURL, errorDescription: decodeError)
+            } catch let moveError {
+                return .backupFailed(errorDescription: moveError.localizedDescription)
+            }
+        }
+    }
+
+    static func save(
+        _ sessions: [ChatSession],
+        to url: URL,
+        persistenceBlocked: Bool,
+        fileManager: FileManager = .default
+    ) throws {
+        guard !persistenceBlocked else { return }
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(sessions)
+        try data.write(to: url, options: .atomic)
+    }
+}
+
+struct DaemonLaunchConfiguration: Equatable, Sendable {
+    let arguments: [String]
+    let envOverrides: [String: String]
+
+    func mergedEnvironment(with base: [String: String]) -> [String: String] {
+        var env = base
+        for (key, value) in envOverrides where env[key] == nil {
+            env[key] = value
+        }
+        return env
+    }
 }
 
 // MARK: - SSE Parsing
 
-private struct StreamChunk: Decodable {
-    struct Choice: Decodable {
-        struct Delta: Decodable {
+struct StreamChunk: Decodable, Equatable, Sendable {
+    struct Choice: Decodable, Equatable, Sendable {
+        struct Delta: Decodable, Equatable, Sendable {
             let content: String?
             let reasoningContent: String?
 
@@ -871,7 +1003,7 @@ private struct StreamChunk: Decodable {
             case finishReason = "finish_reason"
         }
     }
-    struct Usage: Decodable {
+    struct Usage: Decodable, Equatable, Sendable {
         let promptTokens: Int?
         let completionTokens: Int?
 
@@ -880,7 +1012,7 @@ private struct StreamChunk: Decodable {
             case completionTokens = "completion_tokens"
         }
     }
-    struct StreamError: Decodable {
+    struct StreamError: Decodable, Equatable, Sendable {
         let message: String?
         let type: String?
         let code: String?
@@ -891,11 +1023,84 @@ private struct StreamChunk: Decodable {
     let error: StreamError?
 }
 
-private struct ErrorEnvelope: Decodable {
+struct ErrorEnvelope: Decodable, Equatable, Sendable {
     let error: StreamChunk.StreamError?
 }
 
-private struct InlineThinkParser {
+enum SSEEvent: Equatable, Sendable {
+    case done
+    case chunk(StreamChunk)
+    case error(StreamChunk.StreamError, requestID: UInt64?)
+}
+
+struct SSEStreamParser: Sendable {
+    private var buffer = ""
+
+    init() {}
+
+    /// Buffers raw SSE text chunks and emits events for each completed line (`\n` or `\r\n`).
+    mutating func feed(_ text: String) -> [SSEEvent] {
+        buffer += text
+        var events: [SSEEvent] = []
+        while let nl = buffer.unicodeScalars.firstIndex(of: "\n") {
+            let nextStart = buffer.unicodeScalars.index(after: nl)
+            var line = String(buffer.unicodeScalars[..<nl])
+            if line.unicodeScalars.last == "\r" {
+                line.unicodeScalars.removeLast()
+            }
+            buffer = String(buffer.unicodeScalars[nextStart...])
+            if let event = Self.parseLine(line) {
+                events.append(event)
+            }
+        }
+        return events
+    }
+
+    /// Flushes any trailing buffered line on EOF (even without a final newline).
+    mutating func finish() -> [SSEEvent] {
+        guard !buffer.isEmpty else { return [] }
+        var line = buffer
+        buffer = ""
+        if line.unicodeScalars.last == "\r" {
+            line.unicodeScalars.removeLast()
+        }
+        if let event = Self.parseLine(line) {
+            return [event]
+        }
+        return []
+    }
+
+    static func parseLine(_ rawLine: String) -> SSEEvent? {
+        var line = rawLine
+        if line.unicodeScalars.last == "\r" {
+            line.unicodeScalars.removeLast()
+        }
+        guard line.hasPrefix("data:") else { return nil }
+        var payload = line.dropFirst(5)
+        if payload.first == " " {
+            payload = payload.dropFirst()
+        }
+        let trimmed = payload.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "[DONE]" {
+            return .done
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data)
+        else { return nil }
+        if let err = chunk.error {
+            return .error(err, requestID: parseMalmRequestID(chunk.id))
+        }
+        return .chunk(chunk)
+    }
+
+    static func parseMalmRequestID(_ rawID: String?) -> UInt64? {
+        guard let rawID, rawID.hasPrefix("chatcmpl-malm-") else { return nil }
+        return UInt64(rawID.dropFirst("chatcmpl-malm-".count))
+    }
+}
+
+struct InlineThinkParser: Sendable {
     private var inThink = false
     private var pending = ""
     private let openTag = "<think>"
@@ -961,13 +1166,78 @@ private struct InlineThinkParser {
 @Observable
 @MainActor
 final class MalmStore {
+    nonisolated static let contextCapOptions: [(label: String, tokens: Int)] = [
+        ("4K", 4096),
+        ("8K", 8192),
+        ("16K", 16384),
+        ("32K", 32768),
+        ("64K", 65536),
+    ]
+    nonisolated static let defaultConfiguredCtx = 65536
+    nonisolated static let minConfiguredCtx = 1024
+    nonisolated static let maxConfiguredCtx = 65536
+
+    nonisolated static func sanitizeConfiguredCtx(_ value: Int) -> Int {
+        guard value > 0 else { return defaultConfiguredCtx }
+        return min(max(value, minConfiguredCtx), maxConfiguredCtx)
+    }
+
+    nonisolated static func formatContextCapLabel(_ tokens: Int) -> String {
+        if tokens >= 1024 && tokens % 1024 == 0 {
+            return "\(tokens / 1024)K"
+        }
+        return MalmTheme.formatInt(tokens)
+    }
+
+    nonisolated static func daemonLaunchConfiguration(
+        configuredCtx: Int,
+        serverDefaultReasoningEffort: ReasoningEffort,
+        idleUnpinSec: Int,
+        port: Int = 7420
+    ) -> DaemonLaunchConfiguration {
+        let safeCtx = sanitizeConfiguredCtx(configuredCtx)
+        let safeIdle = max(0, min(86400, idleUnpinSec))
+        return DaemonLaunchConfiguration(
+            arguments: ["serve", "--port", "\(port)", "--ctx", "\(safeCtx)"],
+            envOverrides: [
+                "MALM_IDLE_UNPIN_SEC": "\(safeIdle)",
+                "MALM_REASONING_EFFORT": serverDefaultReasoningEffort.rawValue,
+            ]
+        )
+    }
+
+    nonisolated static func needsRestartForContextCap(
+        isConnected: Bool,
+        isManagingDaemon: Bool,
+        activeServerCtx: Int?,
+        configuredCtx: Int
+    ) -> Bool {
+        guard isConnected && isManagingDaemon else { return false }
+        return (activeServerCtx ?? configuredCtx) != configuredCtx
+    }
+
+    nonisolated static func resolveActiveServerDefaultReasoningEffort(
+        isConnected: Bool,
+        isUpdatingServerConfig: Bool,
+        serverReportedRaw: String?,
+        localDefault: ReasoningEffort
+    ) -> ReasoningEffort {
+        if isConnected, !isUpdatingServerConfig,
+           let raw = serverReportedRaw,
+           let parsed = ReasoningEffort(rawValue: raw.lowercased())
+        {
+            return parsed
+        }
+        return localDefault
+    }
+
     let baseURL = URL(string: "http://127.0.0.1:7420")!
     let apiURLString = "http://127.0.0.1:7420/v1"
     var contextLimit: Int {
-        if let ctx = stats?.maxCtx, ctx > 0 {
-            return Int(ctx)
+        if let ctx = stats?.ctxLimit {
+            return ctx
         }
-        return 65536
+        return configuredCtx
     }
 
     // Navigation & toast
@@ -985,6 +1255,8 @@ final class MalmStore {
     var isManagingDaemon = false
     var isClearingCache = false
     var isUpdatingResidency = false
+    var isUpdatingServerConfig = false
+    var isRestartingEngine = false
     var engineStartedAt: Date?
     var loadingStartedAt: Date?
     var busyStartedAt: Date?
@@ -1004,6 +1276,8 @@ final class MalmStore {
     var chatTitle: String = "New chat"
     private var chatPersistenceBlocked = false
     private var pendingStartupToast: String?
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let chatsFileURL: URL
 
     // Live generation state
     var isGenerating = false {
@@ -1015,22 +1289,37 @@ final class MalmStore {
 
     // Generation settings (persisted in UserDefaults)
     var replyLimit: Int {
-        didSet { UserDefaults.standard.set(replyLimit, forKey: "malm.replyLimit") }
+        didSet { userDefaults.set(replyLimit, forKey: "malm.replyLimit") }
     }
     var temperature: Double {
-        didSet { UserDefaults.standard.set(temperature, forKey: "malm.temperature") }
+        didSet { userDefaults.set(temperature, forKey: "malm.temperature") }
     }
     var topP: Double {
-        didSet { UserDefaults.standard.set(topP, forKey: "malm.topP") }
+        didSet { userDefaults.set(topP, forKey: "malm.topP") }
     }
     var reasoningEffort: ReasoningEffort {
-        didSet { UserDefaults.standard.set(reasoningEffort.rawValue, forKey: "malm.reasoningEffort") }
+        didSet { userDefaults.set(reasoningEffort.rawValue, forKey: "malm.reasoningEffort") }
     }
     var systemPrompt: String {
-        didSet { UserDefaults.standard.set(systemPrompt, forKey: "malm.systemPrompt") }
+        didSet { userDefaults.set(systemPrompt, forKey: "malm.systemPrompt") }
     }
     var idleUnpinSec: Int {
-        didSet { UserDefaults.standard.set(idleUnpinSec, forKey: "malm.idleUnpinSec") }
+        didSet { userDefaults.set(idleUnpinSec, forKey: "malm.idleUnpinSec") }
+    }
+    var configuredCtx: Int {
+        didSet {
+            let clamped = Self.sanitizeConfiguredCtx(configuredCtx)
+            if configuredCtx != clamped {
+                configuredCtx = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: "malm.configuredCtx")
+        }
+    }
+    var serverDefaultReasoningEffort: ReasoningEffort {
+        didSet {
+            userDefaults.set(serverDefaultReasoningEffort.rawValue, forKey: "malm.serverDefaultReasoningEffort")
+        }
     }
 
     let hostMemoryMib: UInt64 = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
@@ -1043,7 +1332,10 @@ final class MalmStore {
     private var streamTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var residencyTask: Task<Void, Never>?
+    private var configTask: Task<Void, Never>?
+    private var configUpdateGeneration: UInt64 = 0
     private var stopTask: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
     @ObservationIgnored private var menuBarAnimTask: Task<Void, Never>?
     private var daemonProcess: Process?
     private var stoppingProcess: Process?
@@ -1053,6 +1345,24 @@ final class MalmStore {
 
     var isConnected: Bool {
         engineMode.isUp
+    }
+
+    var needsRestartForContextCap: Bool {
+        Self.needsRestartForContextCap(
+            isConnected: isConnected,
+            isManagingDaemon: isManagingDaemon,
+            activeServerCtx: stats?.ctxLimit,
+            configuredCtx: configuredCtx
+        )
+    }
+
+    var activeServerDefaultReasoningEffort: ReasoningEffort {
+        Self.resolveActiveServerDefaultReasoningEffort(
+            isConnected: isConnected,
+            isUpdatingServerConfig: isUpdatingServerConfig,
+            serverReportedRaw: stats?.reasoningEffortDefault,
+            localDefault: serverDefaultReasoningEffort
+        )
     }
 
     var liveActiveRequest: EngineActiveRequest? {
@@ -1334,8 +1644,15 @@ final class MalmStore {
 
     // MARK: - Init
 
-    init() {
-        let ud = UserDefaults.standard
+    init(
+        userDefaults: UserDefaults = .standard,
+        chatsFileURL: URL? = nil,
+        startBackgroundTasks: Bool = true
+    ) {
+        self.userDefaults = userDefaults
+        self.chatsFileURL = chatsFileURL ?? Self.defaultChatsFileURL
+
+        let ud = userDefaults
         let savedLimit = ud.integer(forKey: "malm.replyLimit")
         self.replyLimit = [256, 512, 1024, 2048, 4096, 8192].contains(savedLimit) ? savedLimit : 2048
 
@@ -1366,6 +1683,20 @@ final class MalmStore {
             self.idleUnpinSec = 60
         }
 
+        if ud.object(forKey: "malm.configuredCtx") != nil {
+            self.configuredCtx = Self.sanitizeConfiguredCtx(ud.integer(forKey: "malm.configuredCtx"))
+        } else {
+            self.configuredCtx = Self.defaultConfiguredCtx
+        }
+
+        if let raw = ud.string(forKey: "malm.serverDefaultReasoningEffort"),
+           let eff = ReasoningEffort(rawValue: raw)
+        {
+            self.serverDefaultReasoningEffort = eff
+        } else {
+            self.serverDefaultReasoningEffort = .off
+        }
+
         if ud.object(forKey: "malm.lastColdStartSeconds") != nil {
             let v = ud.double(forKey: "malm.lastColdStartSeconds")
             self.lastColdStartSeconds = v > 0 ? v : nil
@@ -1374,8 +1705,10 @@ final class MalmStore {
         self.activeChatID = UUID()
         loadSavedChats()
 
-        startPolling(immediate: false)
-        startTicker()
+        if startBackgroundTasks {
+            startPolling(immediate: false)
+            startTicker()
+        }
     }
 
     // MARK: - Toast & Clipboard
@@ -1566,7 +1899,7 @@ final class MalmStore {
                 let elapsed = Date().timeIntervalSince(lStart)
                 if elapsed > 0.1 {
                     lastColdStartSeconds = elapsed
-                    UserDefaults.standard.set(elapsed, forKey: "malm.lastColdStartSeconds")
+                    userDefaults.set(elapsed, forKey: "malm.lastColdStartSeconds")
                 }
                 loadingStartedAt = nil
                 engineStartedAt = Date()
@@ -1914,13 +2247,115 @@ final class MalmStore {
         }
     }
 
+    // MARK: - Server Config Management
+
+    func applyConfigResponse(_ res: EngineConfigResponse) {
+        guard var current = stats else { return }
+        if let eff = res.reasoningEffortDefault, !eff.isEmpty {
+            current.reasoningEffortDefault = eff
+        }
+        if let ctx = res.ctxLimit, ctx > 0 {
+            current.maxCtx = ctx
+        }
+        if let idle = res.idleUnpinSec {
+            current.idleUnpinSec = idle
+        }
+        stats = current
+    }
+
+    func updateServerDefaultReasoningEffort(_ effort: ReasoningEffort) {
+        serverDefaultReasoningEffort = effort
+        configTask?.cancel()
+        configTask = nil
+        configUpdateGeneration &+= 1
+        let generation = configUpdateGeneration
+
+        guard engineMode.isUp else {
+            isUpdatingServerConfig = false
+            return
+        }
+        guard let body = try? JSONSerialization.data(
+            withJSONObject: ["reasoning_effort_default": effort.rawValue]
+        ) else {
+            isUpdatingServerConfig = false
+            return
+        }
+
+        isUpdatingServerConfig = true
+        configTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.configUpdateGeneration == generation {
+                    self.isUpdatingServerConfig = false
+                    self.configTask = nil
+                }
+            }
+            let url = self.baseURL.appending(path: "v1/config")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.timeoutInterval = 15
+            req.httpBody = body
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard !Task.isCancelled, self.configUpdateGeneration == generation else { return }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    // Gracefully tolerate older external servers (e.g. 404) without spamming alerts.
+                    return
+                }
+                if let decoded = try? JSONDecoder().decode(EngineConfigResponse.self, from: data) {
+                    self.applyConfigResponse(decoded)
+                    if self.stats == nil {
+                        await self.refreshStats()
+                    }
+                } else {
+                    await self.refreshStats()
+                }
+            } catch {
+                // Gracefully ignore cancellations or unavailable /v1/config on older servers.
+            }
+        }
+    }
+
     // MARK: - Daemon Lifecycle
 
     func toggleEngine() {
+        guard !isRestartingEngine else { return }
         if engineMode.isUp {
             stopEngine()
         } else if engineMode != .loading && stopTask == nil {
             startEngine()
+        }
+    }
+
+    func restartEngine() {
+        guard !isRestartingEngine, engineMode != .loading else { return }
+        if isConnected && !isManagingDaemon {
+            showToast("External engine must be restarted manually")
+            return
+        }
+        if stopTask == nil && stoppingProcess == nil {
+            if daemonProcess == nil {
+                startEngine()
+                return
+            }
+            stopEngine()
+        }
+        isRestartingEngine = true
+        let pendingStop = stopTask
+        restartTask = Task { [weak self] in
+            defer {
+                if let self {
+                    self.isRestartingEngine = false
+                    self.restartTask = nil
+                }
+            }
+            await pendingStop?.value
+            while let self, self.stoppingProcess != nil, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.startEngine()
         }
     }
 
@@ -1941,14 +2376,15 @@ final class MalmStore {
             engineMode = .failed("malm binary not found. Run just build, then start the engine again.")
             return
         }
+        let launch = Self.daemonLaunchConfiguration(
+            configuredCtx: configuredCtx,
+            serverDefaultReasoningEffort: serverDefaultReasoningEffort,
+            idleUnpinSec: idleUnpinSec
+        )
         let proc = Process()
         proc.executableURL = binary
-        proc.arguments = ["serve", "--port", "7420"]
-        var env = ProcessInfo.processInfo.environment
-        if env["MALM_IDLE_UNPIN_SEC"] == nil {
-            env["MALM_IDLE_UNPIN_SEC"] = "\(idleUnpinSec)"
-        }
-        proc.environment = env
+        proc.arguments = launch.arguments
+        proc.environment = launch.mergedEnvironment(with: ProcessInfo.processInfo.environment)
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         proc.terminationHandler = { [weak self] exitedProc in
@@ -1975,6 +2411,9 @@ final class MalmStore {
     }
 
     func stopEngine() {
+        restartTask?.cancel()
+        restartTask = nil
+        isRestartingEngine = false
         if isGenerating {
             cancelGeneration()
         }
@@ -2078,6 +2517,12 @@ final class MalmStore {
         menuBarAnimTask?.cancel()
         menuBarAnimTask = nil
         menuBarAnimFrame = 0
+        configTask?.cancel()
+        configTask = nil
+        isUpdatingServerConfig = false
+        restartTask?.cancel()
+        restartTask = nil
+        isRestartingEngine = false
         stopTask?.cancel()
         stopTask = nil
         var terminatedPIDs = Set<Int32>()
@@ -2115,7 +2560,7 @@ final class MalmStore {
 
     // MARK: - Chat History Persistence
 
-    private static var chatsFileURL: URL {
+    private static var defaultChatsFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         let dir = appSupport.appending(path: "Malm", directoryHint: .isDirectory)
@@ -2124,48 +2569,30 @@ final class MalmStore {
     }
 
     private func loadSavedChats() {
-        let url = Self.chatsFileURL
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else {
+        switch ChatHistoryStorage.load(from: chatsFileURL) {
+        case .empty:
             chatPersistenceBlocked = false
-            return
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            let decoded = try JSONDecoder().decode([ChatSession].self, from: data)
-            savedChats = decoded.sorted { $0.updatedAt > $1.updatedAt }
+        case .loaded(let decoded):
+            savedChats = decoded
             chatPersistenceBlocked = false
-        } catch {
-            // Never silently overwrite an unreadable or newer-schema chats.json on the next save.
-            // Move it aside into a timestamped backup first; if moving fails, block overwrites.
-            let dir = url.deletingLastPathComponent()
-            let stamp = Int(Date().timeIntervalSince1970)
-            var backupURL = dir.appending(path: "chats.backup-\(stamp).json")
-            var suffix = 1
-            while fm.fileExists(atPath: backupURL.path) {
-                backupURL = dir.appending(path: "chats.backup-\(stamp)-\(suffix).json")
-                suffix += 1
+        case .backedUpCorrupt(let backupURL, let errorDescription):
+            chatPersistenceBlocked = false
+            let msg = "Unreadable chat history backed up to \(backupURL.lastPathComponent)"
+            if isMainWindowVisible {
+                showToast(msg)
+            } else {
+                pendingStartupToast = msg
             }
-            do {
-                try fm.moveItem(at: url, to: backupURL)
-                chatPersistenceBlocked = false
-                let msg = "Unreadable chat history backed up to \(backupURL.lastPathComponent)"
-                if isMainWindowVisible {
-                    showToast(msg)
-                } else {
-                    pendingStartupToast = msg
-                }
-                fputs("Malm: unreadable chats.json backed up to \(backupURL.lastPathComponent) (\(error.localizedDescription))\n", stderr)
-            } catch {
-                chatPersistenceBlocked = true
-                let msg = "Chat history unreadable; saving paused to avoid overwriting"
-                if isMainWindowVisible {
-                    showToast(msg)
-                } else {
-                    pendingStartupToast = msg
-                }
-                fputs("Malm: unreadable chats.json could not be backed up; disabling chat overwrite (\(error.localizedDescription))\n", stderr)
+            fputs("Malm: unreadable chats.json backed up to \(backupURL.lastPathComponent) (\(errorDescription))\n", stderr)
+        case .backupFailed(let errorDescription):
+            chatPersistenceBlocked = true
+            let msg = "Chat history unreadable; saving paused to avoid overwriting"
+            if isMainWindowVisible {
+                showToast(msg)
+            } else {
+                pendingStartupToast = msg
             }
+            fputs("Malm: unreadable chats.json could not be backed up; disabling chat overwrite (\(errorDescription))\n", stderr)
         }
     }
 
@@ -2186,12 +2613,8 @@ final class MalmStore {
         if savedChats.count > 30 {
             savedChats = Array(savedChats.prefix(30))
         }
-        guard !chatPersistenceBlocked else { return }
         do {
-            let url = Self.chatsFileURL
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(savedChats)
-            try data.write(to: url, options: .atomic)
+            try ChatHistoryStorage.save(savedChats, to: chatsFileURL, persistenceBlocked: chatPersistenceBlocked)
         } catch {
             fputs("Malm: failed to persist chats.json (\(error.localizedDescription))\n", stderr)
             showToast("Could not save chat history")
@@ -2227,7 +2650,7 @@ final class MalmStore {
         turns = []
         chatTitle = "New chat"
         if !chatPersistenceBlocked {
-            try? FileManager.default.removeItem(at: Self.chatsFileURL)
+            try? FileManager.default.removeItem(at: chatsFileURL)
         }
     }
 
@@ -2240,9 +2663,8 @@ final class MalmStore {
         return draftTok + fileTok + sysTok
     }
 
-    private static func parseMalmRequestID(_ rawID: String?) -> UInt64? {
-        guard let rawID, rawID.hasPrefix("chatcmpl-malm-") else { return nil }
-        return UInt64(rawID.dropFirst("chatcmpl-malm-".count))
+    nonisolated static func parseMalmRequestID(_ rawID: String?) -> UInt64? {
+        SSEStreamParser.parseMalmRequestID(rawID)
     }
 
     func cancelGeneration() {
@@ -2507,17 +2929,24 @@ final class MalmStore {
                     return
                 }
 
-                for try await line in bytes.lines {
+                sseLoop: for try await line in bytes.lines {
                     if Task.isCancelled { break }
-                    guard line.hasPrefix("data: ") else { continue }
-                    let jsonStr = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-                    if jsonStr == "[DONE]" {
+                    guard let event = SSEStreamParser.parseLine(line) else { continue }
+                    let chunk: StreamChunk
+                    switch event {
+                    case .done:
                         sawDone = true
-                        break
+                        break sseLoop
+                    case .error(let err, let reqID):
+                        if parsedReqID == nil, let reqID {
+                            parsedReqID = reqID
+                        }
+                        streamErrorMessage = err.message ?? "Engine inference failed"
+                        streamFinishReason = "error"
+                        break sseLoop
+                    case .chunk(let parsedChunk):
+                        chunk = parsedChunk
                     }
-                    guard let data = jsonStr.data(using: .utf8),
-                          let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data)
-                    else { continue }
 
                     if parsedReqID == nil, let reqID = Self.parseMalmRequestID(chunk.id) {
                         parsedReqID = reqID
@@ -2525,11 +2954,6 @@ final class MalmStore {
                     if let usage = chunk.usage {
                         if let pt = usage.promptTokens, pt > 0 { streamUsagePromptTokens = pt }
                         if let ct = usage.completionTokens, ct > 0 { streamUsageCompletionTokens = ct }
-                    }
-                    if let err = chunk.error {
-                        streamErrorMessage = err.message ?? "Engine inference failed"
-                        streamFinishReason = "error"
-                        break
                     }
                     guard let choice = chunk.choices?.first else { continue }
                     if let fr = choice.finishReason, !fr.isEmpty {

@@ -508,6 +508,8 @@ static int cmp_score_desc(const void *a, const void *b) {
     uint32_t       df_ring_len;
     uint32_t       df_pend_pos0;
     uint32_t       df_pend_count;
+    float          df_alpha_ema;
+    float          df_last_pred_accept;
     uint32_t       df_tap_cap;
     uint32_t       df2_shed;
     uint32_t       df_skip_tap_capture;
@@ -6946,6 +6948,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             reset_live_state(e);
             e->last_error_code = MALM_ERR_NONE;
         }
+        dflash2_reset_alpha(e);
         uint32_t start_pos = 0u;
         set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, 0.0);
 
@@ -7225,6 +7228,7 @@ uint32_t malm_qwen4_prefill_multimodal(
             return vis_cancelled ? 0xFFFFFFFEu : 0xFFFFFFFFu;
         }
         set_prefill_progress(e, 2u, 0u, (uint32_t)n_tokens, 0u, vis_ms);
+        dflash2_reset_alpha(e);
 
         // 2. Compute expanded token length & check context budget
         const uint32_t kImagePadTok = 248056u; // <|image_pad|>
@@ -8182,6 +8186,7 @@ uint32_t malm_qwen4_spec_step(
             e->mtp_accepted += (uint64_t)m;
             if (used_fast_draft == 4u) {
                 e->df2_rounds += 1u;
+                dflash2_observe_round(e, m);
             } else {
                 e->mtp_rounds += 1u;
             }
@@ -8284,6 +8289,7 @@ uint32_t malm_qwen4_spec_step(
         e->mtp_accepted += (uint64_t)m;
         if (used_fast_draft == 4u) {
             e->df2_rounds += 1u;
+            dflash2_observe_round(e, m);
         } else if (used_fast_draft == 0u) {
             e->mtp_rounds += 1u;
         }

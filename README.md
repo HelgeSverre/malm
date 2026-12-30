@@ -14,7 +14,7 @@
 
 Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard GGUF), built for the unified memory, NVMe SSD, and 38-core GPU of an **Apple M2 Max (32 GB LPDDR5 @ 400 GB/s)**.
 
-- **Stack:** [Blood](https://github.com/anomalyco/blood) host and concurrent OpenAI HTTP/SSE server, thin ObjC/C Metal bridge, **165 hand-written Metal 3.1 compute shaders** across 9 modules, and a native SwiftUI menubar & chat app (`Malm.app`).
+- **Stack:** [Blood](https://github.com/anomalyco/blood) host and concurrent OpenAI + Anthropic HTTP/SSE server, thin ObjC/C Metal bridge, **165 hand-written Metal 3.1 compute shaders** across 9 modules, and a native SwiftUI menubar & chat app (`Malm.app`).
 - **Model support:** Full Qwen4-35B-A3B architecture — 40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention (64K `Q8_0_v2` KV + Lightning Indexer), 256-expert MoE (8+1 active), 4-stream Hyper-Connections, NVMe-paged 20.5B Engram PLE table, hybrid `DFlash2` + branching `blk.40` MTP tree speculation, and Qwen3-VL ViT + 3D Interleaved M-RoPE vision.
 - **Zero-flag defaults:** `Malm.app` and `malm serve` auto-discover weights, `mmproj-F16.gguf`, and `dflash2-q4_k.gguf`, start unpinned with 0 MiB wired GPU RAM, release `~20.6 GiB` back to macOS after `60 s` idle, and serve a 64K context over `http://127.0.0.1:7420`.
 
@@ -40,7 +40,7 @@ Or run headless from the terminal and verify readiness:
 ```sh
 malm serve --port 7420
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.6","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.11","gpu":"Apple M2 Max"}
 ```
 
 `malm fetch` streams directly into `~/Library/Application Support/Malm/models/` using macOS's built-in `curl` with resumable atomic downloads and zero duplicate disk cache (set `MALM_FETCH_BACKEND=hf` to use `hf` instead), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 decode from **177** to **204 tok/s** mean / **326 tok/s** peak), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
@@ -136,7 +136,7 @@ Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.6","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.11","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
@@ -214,18 +214,37 @@ curl -N http://127.0.0.1:7420/v1/chat/completions \
 
 Point any OpenAI-compatible client (Cursor, Continue, Aider, Python `openai` SDK) at `base_url="http://127.0.0.1:7420/v1"`, `model="qwen4-35b-a3b"`, and any non-empty API key.
 
+### Anthropic SDKs & Clients (`POST /v1/messages`)
+
+Malm natively serves Anthropic's Messages API (`POST /v1/messages` and `POST /v1/messages/count_tokens`) with buffered JSON and Anthropic SSE (`message_start`, `content_block_start`/`delta`/`stop`, `message_delta`, `message_stop`), `thinking` budgets, `tools` / `tool_use` / `tool_result`, base64/URL `image` blocks, and `stop_sequences`:
+
+```sh
+curl -N http://127.0.0.1:7420/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "max_tokens": 512,
+    "thinking": {"type": "enabled", "budget_tokens": 2048},
+    "stream": true,
+    "messages": [{"role": "user", "content": "Write a Python ring buffer class."}]
+  }'
+```
+
+Point Anthropic SDKs or Anthropic-compatible agents at `ANTHROPIC_BASE_URL=http://127.0.0.1:7420`, `ANTHROPIC_API_KEY=malm`, and `model="qwen4-35b-a3b"`.
+
 ---
 
 ## Features
 
 - **Concurrent Multi-Client Server:** 32 HTTP workers (zero-alloc byte header parser, HTTP/1.1 `Keep-Alive` capped at 16 idle sockets, `Transfer-Encoding: chunked`, zero-copy `[u8]` single-pass JSON parsing, cached `/v1/stats`, and lock-free `PromptScaffold` + single-lock batched `PromptTokenCache`) feed a single serialized Metal GPU lane with FIFO queueing, coalesced pre-formatted per-step SSE writes, `<0.3 ms` telemetry during 268 tok/s inference, and instant abort on client disconnect (`finish_reason: "cancelled"`).
-- **Vision & Tool Calling:** Accepts OpenAI `image_url`, Responses `input_image`, and Anthropic `image.source` (`data:` URIs or `file://` paths) with dynamic resizing and cached image follow-ups; formats OpenAI `tools` into Qwen4 XML and streams `delta.tool_calls` with `finish_reason: "tool_calls"`.
-- **Reasoning Controls:** Maps `reasoning_effort` (`off`, `minimal`, `low`, `medium`, `high`, `max`) and separates `<think>...</think>` into `reasoning_content`.
+- **Vision & Tool Calling:** Accepts OpenAI `image_url`, Responses `input_image`, and Anthropic `image.source` (`data:` URIs, base64, or `file://` paths) with dynamic resizing and cached image follow-ups; formats OpenAI and Anthropic `tools` into Qwen4 XML and streams `delta.tool_calls` (OpenAI) or `tool_use` / `input_json_delta` blocks (Anthropic) with truncated-call rejection.
+- **Reasoning Controls:** Maps OpenAI `reasoning_effort` (`off`, `minimal`, `low`, `medium`, `high`, `max`) and Anthropic `thinking` (`disabled`, `adaptive`, `enabled` with `budget_tokens`) to Qwen4's reasoning tiers, separating `<think>...</think>` into `reasoning_content` or `thinking` blocks, with a live server default configurable via `--reasoning`, `MALM_REASONING_EFFORT`, `POST /v1/config`, or `Malm.app`.
 - **Multi-Session Prefix Cache:** Alternates cleanly across `pi`, `opencode`, and `Malm.app` via a 6-slot RAM LRU and persistent NVMe `.mpfx` cache without re-prefilling 18K system prompts.
 - **Desktop Responsiveness on 32 GB Macs:** Unpinned startup, `60 s` idle residency release (configurable in Settings or via `POST /v1/residency` + one-click **Unpin now**), `4K↔64K` lazy KV growth/shrink, yielding 4-layer prefill command buffers, stock GPU priority, and `QOS_CLASS_USER_INITIATED` Engram workers keep WindowServer at 120 Hz with zero Metal OOMs.
 - **Native `Malm.app`:**
   - *Chat:* Free sticky-bottom scroll, jitter-free streaming markdown and syntax highlighting, up to `8,192`-token replies, image attach/drop/paste, and shortcuts (`⌘1` Monitor, `⌘2` Chat, `⌘N` New Chat, `⌘.` Stop, `⇧⌘C` Copy API URL).
-  - *Monitor & MenuBar:* Icon-only menubar mark with animated busy equalizer dots (`0%` idle CPU, respects Reduce Motion), live external-client activity and queue depth, unpinned residency status, Engram hit rate, Prefix RAM/NVMe bars with one-click Clear popover, speculative `×/step` gain, Metal memory gauge, and per-request breakdowns.
+  - *Monitor, MenuBar & Settings:* Icon-only menubar mark with animated busy equalizer dots (`0%` idle CPU, respects Reduce Motion), live external-client activity and queue depth, unpinned residency status, live **Default reasoning** (`Off`/`Low`/`High`/`Max`) and **Context cap** (`4K`–`64K`) controls, Engram hit rate, Prefix RAM/NVMe bars with one-click Clear popover, speculative `×/step` gain, Metal memory gauge, and per-request breakdowns.
 
 ---
 
@@ -238,8 +257,8 @@ malm                                           # Metal device info + compute sel
 malm --help                                    # usage & model search paths
 malm fetch [--dir <dir>] [--quant UD-IQ4_XS]   # download model shards, vision mmproj, & natively convert DFlash2 (--no-dflash/--no-vision/--keep-safetensors/--dry-run)
 malm convert-dflash2 <in_dir> [out.gguf]       # convert DFlash2 safetensors -> GGUF v3 natively (zero Python; --no-verify)
-malm serve --port 7420                         # OpenAI HTTP/SSE server (--ctx 65536, auto-DFlash2, auto-Vision)
-malm serve --model-dir /path/to/models         # explicit model directory (--shard1/--shard2/--mmproj/--no-vision/--dflash/--no-dflash/--stub)
+malm serve --port 7420                         # OpenAI & Anthropic HTTP/SSE server (--ctx 65536, --reasoning off, auto-DFlash2, auto-Vision)
+malm serve --model-dir /path/to/models         # explicit model directory (--shard1/--shard2/--mmproj/--no-vision/--dflash/--no-dflash/--reasoning/--stub)
 malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [path]] [--no-dflash]
 malm inspect <gguf...>                         # inspect GGUF headers & slab layout
 malm load-check <shard1>                       # measure zero-copy mmap + residency load time
@@ -256,6 +275,9 @@ Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/
 | `GET /v1/models` | OpenAI model listing (`qwen4-35b-a3b`) |
 | `GET /v1/stats` | Non-blocking telemetry: residency, active stage/speed, queue depth, tok/s, TTFT, `tokens_per_step`, Engram hits, RAM/NVMe prefix usage, Metal MiB, vision readiness, and per-request history |
 | `POST /v1/chat/completions` | OpenAI chat completions (SSE streaming & buffered, vision, tools, `reasoning_effort`) with FIFO multi-client queueing and instant disconnect cancellation |
+| `POST /v1/messages` | Anthropic Messages API (SSE streaming & buffered, `system`, `thinking`, `tools`/`tool_use`/`tool_result`, base64/URL `image`, `stop_sequences`) sharing the same GPU lane, prefix cache, and telemetry |
+| `POST /v1/messages/count_tokens` | Fast non-GPU prompt token counting for Anthropic Messages payloads (`{"input_tokens": N}`) |
+| `GET /v1/config`, `POST /v1/config` | Read or live-update server default reasoning effort (`{"reasoning_effort_default": "off"\|"low"\|"high"\|"xhigh"}`) without restarting |
 | `POST /v1/cache/clear` | Clear live KV + RAM prefix cache slots (pass `?disk=true` or `{"disk":true}` to also purge NVMe `.mpfx` snapshots) |
 | `POST /v1/residency` | Release wired GPU memory immediately (`{"resident":false}`) and/or update the idle unpin timeout live (`{"idle_unpin_sec":60}`) |
 
@@ -274,6 +296,7 @@ Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/
 | `MALM_NO_DFLASH` | unset (`0`) | Set `1` to disable `DFlash2` and use `blk.40` MTP only |
 | `MALM_MTP_K` | `6` | Speculative draft horizon (`0` disables speculation) |
 | `MALM_MTP_TREE` | `1` | Adaptive branching `blk.40` MTP tree (`0` forces linear MTP chain) |
+| `MALM_REASONING_EFFORT` | `off` | Default reasoning effort (`off`, `low`, `high`, `xhigh`) when requests omit reasoning/thinking fields (`--reasoning` overrides) |
 
 #### Memory, Cache & Scheduling
 
@@ -311,14 +334,14 @@ Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/
 | **Memory & Startup** | `113 MiB` `MTLHeapTypePlacement` disjoint scratch aliasing, granular `4K↔64K` lazy KV + immediate shrink-back, proportional DFlash2 (`>8K`) / CertLM (`>24K`) shedding, and direct MoE/CertLM dispatches | `metal/qwen4_engine.m`, `metal/dflash2_driver.h` | Cuts `-363 MiB` scratch (`B=1024` intact), eliminates AGX indirect-compute pools (`0` `dispatchThreadgroupsWithIndirectBuffer`), and holds 4K–64K at `20,292–20,589 MiB` |
 | **Memory & Startup** | Persistent `MTLBinaryArchive` PSO disk cache + parallel build + 512-slot `b_idx_k_raw_cache` ring | `metal/qwen4_engine.m`, `metal/kernels.metal` | Caches all 165 Metal PSOs in `~/Library/Caches/malm/` (`~9 ms` warm load, auto-recovers corrupt caches); frees `173.25 MiB` GPU RAM |
 | **Scheduling & CPU** | Normal macOS GPU priority default, per-4-layer yielding prefill CBs, zero-copy `mode=2` async `pending_post_cb`, resident-only HTTP DVFS warm-up kick, `__unsafe_unretained` ARC elimination, `threadGroupSizeIsMultipleOfThreadExecutionWidth`, and ARM64 asm sampler | `metal/bridge.m`, `metal/qwen4_engine.m`, `server.blood` | Smooth 120 Hz WindowServer interleaving; `-3.10 MiB` wired RAM (no checkpoint copies); `<0.03 ms` post-verify GPU gap avoids M2 DVFS droop; `8.1×–29.7×` faster CPU sampling |
-| **Dense & MoE Decode (`B=2..8`)** | Register-direct Strided K-Split Apple8 `sgmatrix` decode kernels with FP16 magic-bias nibble unpack + expert-deduplicated `B=4..8` MoE (`moe_dedup_b8`, `*_b8_c12`, `*_b8_sgmat`) | `metal/gemm_decode.metal`, `metal/qwen4_engine.m`, `metal/dflash2_driver.h` | Zero `smW`, 0 inner barriers, 0 indirect dispatches; `1.13×–1.39×` magic-bias dense/LM wins & `1.25×–1.50×` `B=8` MoE dedup → **`203.5–204.3 tok/s`** Gorilla-6 mean (`0 MiB` extra RAM) |
+| **Dense & MoE Decode (`B=2..8`)** | Register-direct Strided K-Split Apple8 `sgmatrix` decode kernels with FP16 magic-bias nibble unpack + expert-deduplicated `B=4..8` MoE (`moe_dedup_b8`, TG-SRAM `*_b8_c12` at `maxTPTG=640`, `*_b8_sgmat`) | `metal/gemm_decode.metal`, `metal/qwen4_engine.m`, `metal/dflash2_driver.h` | Zero `smW`, 0 inner barriers, 0 indirect dispatches; `1.13×–1.39×` magic-bias dense/LM wins, `+6.7%–13.4%` bit-exact `c12` (`382.6 GB/s`), & `1.25×–1.50×` `B=8` MoE dedup → **`203.5–204.3 tok/s`** Gorilla-6 mean (`0 MiB` extra RAM) |
 | **Dense Prefill** | Apple7/8 `sgmatrix::mma_acc` `BM=32, BN=64` zero-repack prefill GEMMs (`Q5_K`/`Q8_0`/`Q6_K`/`BF16`/`F32`) with coalesced `float4` epilogue, magic-bias `Q5_K`/`Q6_K`, `packed_char4` `Q8_0`, & `M<512` `swap_xy` | `metal/gemm_prefill.metal`, `metal/qwen4_engine.m` | Bit-exact FP32-acc (`-24.6 ms / 40L`, `+7.18%` dense Splash), 6 TGs/core, `0 MiB` repack RAM |
 | **MoE Prefill** | 3-stage parallel order-preserving grouping + 4-bucket Dynamic Tile-Worklist MoE (`BN=64/32/16/8` `IQ4_XS` Gate+Up & `Q4_K` Down) | `metal/moe_prefill.metal`, `metal/qwen4_engine.m` | `44×` faster grouping (`-32 ms`) and eliminates Zipf stragglers (`-194 ms`/chunk, `56.1 KiB` scratch) → **`1,260–1,275 tok/s`** cold prefill |
 | **GDN & HC Prefill** | Chunkwise WY-32 BF16 GDN recurrence (`gdn_wy32_prep_hk` + `gdn_recurrence_chunk_wy_bf16`), fused `Q6_K` `hc_up_collapse_q6_k_prefill_bm32`, and `gemm_q8_0_bm32_bn64_smallm` | `metal/gdn_prefill.metal`, `metal/qwen4_engine.m` | Reuses dead `b_hc_g` (`0 MiB` extra RAM); `2.18×` GDN prefill, `1.36×` bit-exact HC up+collapse, `2.73×` `ssm_beta_alpha` (`-43 ms`/chunk) |
 | **Quantized `B=1` & Router** | FMA-rearranged `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ4_XS` GEMV/MoE kernels + 64-TG cooperative single-dispatch MoE router + Top-8 softmax | `metal/kernels.metal`, `metal/qwen4_engine.m` | Shiftless `0xF0` nibbles, `uint2`/`uint4` loads, hoisted `-32·Σx`; removes 41 router dispatches and barriers per pass |
 | **LM Head** | GPU-resident Certified Two-Stage Exact 248K LM Head | `metal/kernels.metal`, `metal/qwen4_engine.m` | Mid-riser `Q4_0` SoA sketch + Cauchy–Schwarz pruning + exact `Q6_K` (`1.62×–2.34×`, 0-mismatch greedy, shared by `blk.40` & `DFlash2`) |
 | **GDN Mixer** | Unconditional BF16 GDN recurrent state + lazy deferred tape folding + TG-SRAM tree snapshots (`3×8 KiB`) | `metal/kernels.metal`, `metal/spec_verify.metal` | Cuts `b_gdn_S` `60 → 30 MiB`, `0 DRAM` branching-tree rollback, `0.00 ms` post on full accept |
-| **Speculative Decode** | Auto-detected `DFlash2` `B≤8` branching tree drafter (`Q4_K`/`Q8_0`, `201 MiB`) + Split-K MMA attention + hybrid long-context `DFlash2 ↔ blk.40` MTP scheduler | `metal/dflash2_kernels.metal`, `metal/dflash2_driver.h`, `metal/hybrid_spec.h`, `metal/qwen4_engine.m` | 1-CB 7-token draft, `0 MiB` extra LM head RAM, `5.96×` DF2 attn at 2K ring (`1.13 → 0.19 ms`), automatic `pos > 2048` MTP handoff |
+| **Speculative Decode** | Auto-detected `DFlash2` `B≤8` cost-optimal branching tree drafter (`Q4_K`/`Q8_0`, `201 MiB`) with EWMA `s_alpha`, adaptive stochastic `K`, Split-K MMA attention, & hybrid long-context `DFlash2 ↔ blk.40` MTP scheduler | `metal/dflash2_kernels.metal`, `metal/dflash2_driver.h`, `metal/hybrid_spec.h`, `metal/qwen4_engine.m` | 1-CB 7-token draft, `0 MiB` extra LM head RAM, `5.96×` DF2 attn at 2K ring (`1.13 → 0.19 ms`), `+4.6%` greedy & `+13.9%` `temp=0.6` decode, automatic `pos > 2048` MTP handoff |
 | **Speculative Decode** | Embedded `blk.40` adaptive wavefront branching MTP tree (`B≤8`, `B_wave=1..3`, calibrated cost/margin gate) + $O(1)$ `SAM-Decoding` suffix automaton + Bigram Token Recycling + 14-state `<tool_call>` XML jump-forward drafter | `metal/mtp_tree.h`, `metal/sam_draft.h`, `metal/qwen4_engine.m`, `server.blood` | Lossless greedy & without-replacement stochastic tree rejection (`temp > 0`), `133–138 tok/s` @ 18K & `+5.5%` @ 36K, `11.6 ns` suffix lookup, `49 ns` tool jumps |
 | **Long Context (QSA)** | 128K GPU-resident adaptive-radix Top-512 (`qsa_indexer_topk512_v2`) + unconditional `Q8_0_v2` FP16-ALU KV + exact GQA-8 MMA sparse prefill + adaptive Split-K policy | `metal/qsa_attention.metal`, `metal/qsa_splitk.h`, `metal/qwen4_engine.m` | Eliminates 32K GPU→CPU cliff up to 128K (`0 B` extra scratch, bit-exact ties), saves `248–660 MiB` RAM, `2.58×–2.74×` faster sparse prefill attn |
 | **Long Context Verify** | 2-way D-split MMA Shared-KV verify (`B=4..8` in 1 KV pass) + GQA-8 Split-K `Q8_0_v2` tree sparse attention + state compaction | `metal/spec_verify.metal`, `metal/qwen4_engine.m` | Exact per-row union (lossless, `0 B` extra RAM) cuts sparse verify KV DRAM reads `4×–8×` |
@@ -366,7 +389,8 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 | Command | Description |
 | --- | --- |
 | `just check` / `just lint` | Run `blood check` and `blood lint` |
-| `just test` | Run the Blood unit test suite (`28` tests: `VERSION` sync, model path discovery, `fetch`/`convert-dflash2` CLI flags, `/v1/residency`, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
+| `just test` | Run the Blood unit test suite (`46` tests: `VERSION` sync, model discovery, `fetch`/`convert-dflash2`, OpenAI + Anthropic `/v1/messages` & `/v1/config`, `/v1/residency`, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
+| `just app-test` | Run the native `Malm.app` Swift unit test suite (`25` tests: SSE parsing, `StreamChunk`, backward-compatible chat storage + corruption backup, config/stats decoding, and daemon lifecycle) |
 | `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
 | `just bench` | Run Blood microbenchmarks (`BLOOD_CPU=native blood bench`) |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |

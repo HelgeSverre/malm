@@ -6459,6 +6459,30 @@ int main(void) {
         test_sprint_u_agx_micro_opts(e);
         test_sprint_u_mtp_tree(e, k_q8, v_q8, k_sc, v_sc);
 
+        // Verify moe_down_q4_k_b8_c12 stays off the <512 occupancy cliff & DFlash2 EWMA alpha converges/clamps
+        {
+            id<MTLComputePipelineState> p_c12 = make_pso(e->device, e->lib, @"moe_down_q4_k_b8_c12");
+            assert(p_c12 != nil);
+            assert(p_c12.maxTotalThreadsPerThreadgroup >= 640u);
+
+            MalmQwen4Engine *de = [MalmQwen4Engine new];
+            de->has_dflash2 = 1u;
+            dflash2_reset_alpha(de);
+            assert(fabsf(de->df_alpha_ema - 0.88f) < 1e-5f);
+            // Repeated low acceptance vs high prediction -> converges down and clamps >= 0.45
+            for (int r = 0; r < 64; ++r) {
+                de->df_last_pred_accept = 4.0f;
+                dflash2_observe_round(de, 0u);
+            }
+            assert(de->df_alpha_ema >= 0.45f - 1e-5f && de->df_alpha_ema <= 0.50f);
+            // Repeated high acceptance vs low prediction -> recovers up and clamps <= 0.96
+            for (int r = 0; r < 128; ++r) {
+                de->df_last_pred_accept = 1.0f;
+                dflash2_observe_round(de, 6u);
+            }
+            assert(de->df_alpha_ema <= 0.96f + 1e-5f && de->df_alpha_ema >= 0.90f);
+        }
+
         puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
     }
     return 0;

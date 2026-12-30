@@ -7,191 +7,280 @@ struct SettingsView: View {
     @State private var copiedEndpoint = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            SettingsGroup(title: "Local Server") {
-                SettingsRowView(
-                    title: "Engine",
-                    help: engineHelpText
-                ) {
-                    HStack(spacing: 10) {
-                        StatusDot(kind: store.footerDotKind, size: 6)
-                        Text(store.footerStatusText)
-                            .font(MalmTheme.mono(11.5))
-                            .foregroundStyle(MalmTheme.textBody)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 20) {
+                SettingsGroup(title: "Local Server") {
+                    SettingsRowView(
+                        title: "Engine",
+                        help: engineHelpText
+                    ) {
+                        HStack(spacing: 10) {
+                            StatusDot(kind: store.footerDotKind, size: 6)
+                            Text(store.footerStatusText)
+                                .font(MalmTheme.mono(11.5))
+                                .foregroundStyle(MalmTheme.textBody)
 
-                        Button(engineButtonTitle) {
-                            store.toggleEngine()
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(MalmTheme.sans(11, .medium))
-                        .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.accentInk)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(store.isConnected ? MalmTheme.control : MalmTheme.accent)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(store.isConnected ? MalmTheme.controlBorder : MalmTheme.accent, lineWidth: 1)
-                        )
-                        .disabled((store.isConnected && !store.isManagingDaemon) || store.engineMode.isLoading)
-                        .opacity(((store.isConnected && !store.isManagingDaemon) || store.engineMode.isLoading) ? 0.45 : 1)
-                    }
-                }
-
-                SettingsRowDivider()
-
-                SettingsRowView(
-                    title: "API endpoint",
-                    help: "OpenAI-compatible HTTP server."
-                ) {
-                    HStack(spacing: 8) {
-                        Text(verbatim: store.apiURLString)
-                            .font(MalmTheme.mono(11))
-                            .foregroundStyle(MalmTheme.textBody)
-                            .textSelection(.enabled)
-
-                        Button(copiedEndpoint ? "Copied" : "Copy") {
-                            store.copyAPIURL()
-                            copiedEndpoint = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.2))
-                                copiedEndpoint = false
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(MalmTheme.sans(11, .medium))
-                        .foregroundStyle(copiedEndpoint ? MalmTheme.ready : MalmTheme.textControl)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
-                    }
-                }
-            }
-
-            SettingsGroup(title: "GPU Residency") {
-                SettingsRowView(
-                    title: "Idle unpin",
-                    help: idleUnpinHelpText
-                ) {
-                    HStack(spacing: 4) {
-                        ForEach(idleUnpinOptions, id: \.seconds) { opt in
-                            let selected = store.activeIdleUnpinSec == opt.seconds
-                            Button(opt.label) {
-                                store.updateIdleUnpinSec(opt.seconds)
+                            Button(engineButtonTitle) {
+                                store.toggleEngine()
                             }
                             .buttonStyle(.plain)
                             .focusEffectDisabled()
-                            .font(MalmTheme.mono(10.5))
-                            .foregroundStyle(selected ? MalmTheme.accentInk : MalmTheme.textControl)
-                            .padding(.horizontal, 8)
+                            .font(MalmTheme.sans(11, .medium))
+                            .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.accentInk)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(selected ? MalmTheme.accent : MalmTheme.control)
+                                    .fill(store.isConnected ? MalmTheme.control : MalmTheme.accent)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .strokeBorder(selected ? MalmTheme.accent : MalmTheme.controlBorder, lineWidth: 1)
+                                    .strokeBorder(store.isConnected ? MalmTheme.controlBorder : MalmTheme.accent, lineWidth: 1)
                             )
+                            .disabled(isEngineActionDisabled)
+                            .opacity(isEngineActionDisabled ? 0.45 : 1)
                         }
                     }
-                }
 
-                SettingsRowDivider()
+                    SettingsRowDivider()
 
-                SettingsRowView(
-                    title: "GPU memory",
-                    help: gpuMemoryHelpText
-                ) {
-                    Button(store.isUpdatingResidency ? "Unpinning…" : "Unpin now") {
-                        store.unpinGPU()
+                    SettingsRowView(
+                        title: "API endpoint",
+                        help: "OpenAI-compatible HTTP server."
+                    ) {
+                        HStack(spacing: 8) {
+                            Text(verbatim: store.apiURLString)
+                                .font(MalmTheme.mono(11))
+                                .foregroundStyle(MalmTheme.textBody)
+                                .textSelection(.enabled)
+
+                            Button(copiedEndpoint ? "Copied" : "Copy") {
+                                store.copyAPIURL()
+                                copiedEndpoint = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(1.2))
+                                    copiedEndpoint = false
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(MalmTheme.sans(11, .medium))
+                            .foregroundStyle(copiedEndpoint ? MalmTheme.ready : MalmTheme.textControl)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(MalmTheme.sans(11, .medium))
-                    .foregroundStyle(canUnpinNow ? MalmTheme.textControl : MalmTheme.textFaint)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
-                    .disabled(!canUnpinNow)
-                    .opacity(canUnpinNow ? 1 : 0.45)
-                }
-            }
 
-            SettingsGroup(title: "Storage") {
-                SettingsRowView(
-                    title: "Prefix cache",
-                    help: prefixCacheHelpText
-                ) {
-                    HStack(spacing: 8) {
-                        Button("Clear RAM") {
-                            store.clearPrefixCache(includeDisk: false)
+                    SettingsRowDivider()
+
+                    SettingsRowView(
+                        title: "Default reasoning",
+                        help: "Applied to API clients (OpenCode, Pi, Claude) that omit reasoning_effort."
+                    ) {
+                        HStack(spacing: 4) {
+                            ForEach(ReasoningEffort.allCases) { effort in
+                                SettingsPillButton(
+                                    label: effort.label,
+                                    selected: store.activeServerDefaultReasoningEffort == effort
+                                ) {
+                                    store.updateServerDefaultReasoningEffort(effort)
+                                }
+                            }
+                        }
+                    }
+
+                    SettingsRowDivider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Context cap")
+                                    .font(MalmTheme.sans(12.5, .semibold))
+                                    .foregroundStyle(MalmTheme.text)
+                                if !showContextRestartRow {
+                                    Text(contextCapHelpText)
+                                        .font(MalmTheme.sans(11))
+                                        .foregroundStyle(MalmTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 10)
+                            HStack(spacing: 4) {
+                                ForEach(MalmStore.contextCapOptions, id: \.tokens) { opt in
+                                    SettingsPillButton(
+                                        label: opt.label,
+                                        selected: store.configuredCtx == opt.tokens
+                                    ) {
+                                        store.configuredCtx = opt.tokens
+                                    }
+                                }
+                            }
+                        }
+
+                        if showContextRestartRow {
+                            HStack(spacing: 10) {
+                                Text(contextCapHelpText)
+                                    .font(MalmTheme.sans(11))
+                                    .foregroundStyle(MalmTheme.accentSoft)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                Button(store.isRestartingEngine ? "Restarting…" : "Restart") {
+                                    store.restartEngine()
+                                }
+                                .buttonStyle(.plain)
+                                .focusEffectDisabled()
+                                .font(MalmTheme.sans(11, .medium))
+                                .foregroundStyle(MalmTheme.accentText)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(MalmTheme.amberBadgeBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                )
+                                .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                                .opacity((store.isRestartingEngine || store.engineMode.isLoading) ? 0.5 : 1)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 54)
+                }
+
+                SettingsGroup(title: "GPU Residency") {
+                    SettingsRowView(
+                        title: "Idle unpin",
+                        help: idleUnpinHelpText
+                    ) {
+                        HStack(spacing: 4) {
+                            ForEach(idleUnpinOptions, id: \.seconds) { opt in
+                                SettingsPillButton(
+                                    label: opt.label,
+                                    selected: store.activeIdleUnpinSec == opt.seconds
+                                ) {
+                                    store.updateIdleUnpinSec(opt.seconds)
+                                }
+                            }
+                        }
+                    }
+
+                    SettingsRowDivider()
+
+                    SettingsRowView(
+                        title: "GPU memory",
+                        help: gpuMemoryHelpText
+                    ) {
+                        Button(store.isUpdatingResidency ? "Unpinning…" : "Unpin now") {
+                            store.unpinGPU()
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
                         .font(MalmTheme.sans(11, .medium))
-                        .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.textFaint)
-                        .padding(.horizontal, 9)
+                        .foregroundStyle(canUnpinNow ? MalmTheme.textControl : MalmTheme.textFaint)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
-                        .disabled(!store.isConnected || store.isClearingCache)
-                        .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                        .disabled(!canUnpinNow)
+                        .opacity(canUnpinNow ? 1 : 0.45)
+                    }
+                }
 
+                SettingsGroup(title: "Storage") {
+                    SettingsRowView(
+                        title: "Prefix cache",
+                        help: prefixCacheHelpText
+                    ) {
+                        HStack(spacing: 8) {
+                            Button("Clear RAM") {
+                                store.clearPrefixCache(includeDisk: false)
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(MalmTheme.sans(11, .medium))
+                            .foregroundStyle(store.isConnected ? MalmTheme.textControl : MalmTheme.textFaint)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .disabled(!store.isConnected || store.isClearingCache)
+                            .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+
+                            Button("Clear all") {
+                                store.clearPrefixCache(includeDisk: true)
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(MalmTheme.sans(11, .medium))
+                            .foregroundStyle(store.isConnected ? MalmTheme.accentMenuPower : MalmTheme.textFaint)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .disabled(!store.isConnected || store.isClearingCache)
+                            .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                        }
+                    }
+
+                    SettingsRowDivider()
+
+                    SettingsRowView(
+                        title: "Saved chats",
+                        help: "\(store.savedChats.count) conversation\(store.savedChats.count == 1 ? "" : "s") stored locally."
+                    ) {
                         Button("Clear all") {
-                            store.clearPrefixCache(includeDisk: true)
+                            store.clearAllSavedChats()
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
                         .font(MalmTheme.sans(11, .medium))
-                        .foregroundStyle(store.isConnected ? MalmTheme.accentMenuPower : MalmTheme.textFaint)
-                        .padding(.horizontal, 9)
+                        .foregroundStyle(store.savedChats.isEmpty ? MalmTheme.textFaint : MalmTheme.failedText)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
-                        .disabled(!store.isConnected || store.isClearingCache)
-                        .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                        .disabled(store.savedChats.isEmpty)
+                        .opacity(store.savedChats.isEmpty ? 0.45 : 1)
                     }
-                }
-
-                SettingsRowDivider()
-
-                SettingsRowView(
-                    title: "Saved chats",
-                    help: "\(store.savedChats.count) conversation\(store.savedChats.count == 1 ? "" : "s") stored locally."
-                ) {
-                    Button("Clear all") {
-                        store.clearAllSavedChats()
-                    }
-                    .buttonStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(MalmTheme.sans(11, .medium))
-                    .foregroundStyle(store.savedChats.isEmpty ? MalmTheme.textFaint : MalmTheme.failedText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
-                    .disabled(store.savedChats.isEmpty)
-                    .opacity(store.savedChats.isEmpty ? 0.45 : 1)
                 }
             }
-
-            Spacer(minLength: 0)
+            .padding(24)
         }
-        .padding(24)
+        .scrollBounceBehavior(.basedOnSize)
         .background(MalmTheme.background)
-        .frame(width: 500, height: 500)
+        .frame(width: 500, height: 640)
         .preferredColorScheme(.dark)
     }
 
     private var idleUnpinOptions: [(label: String, seconds: Int)] {
         [("15s", 15), ("1m", 60), ("5m", 300), ("Off", 0)]
+    }
+
+    private var showContextRestartRow: Bool {
+        store.needsRestartForContextCap || store.isRestartingEngine
+    }
+
+    private var isEngineActionDisabled: Bool {
+        (store.isConnected && !store.isManagingDaemon) || store.engineMode.isLoading || store.isRestartingEngine
+    }
+
+    private var contextCapHelpText: String {
+        if store.isRestartingEngine {
+            return "Restarting server with \(MalmStore.formatContextCapLabel(store.configuredCtx)) context…"
+        }
+        if store.needsRestartForContextCap {
+            return "Active server uses \(MalmStore.formatContextCapLabel(store.contextLimit)) — restart to apply."
+        }
+        if store.isConnected && !store.isManagingDaemon && store.contextLimit != store.configuredCtx {
+            return "Active external server uses \(MalmStore.formatContextCapLabel(store.contextLimit))."
+        }
+        return "Max KV context per request. Applies on server start."
     }
 
     private var canUnpinNow: Bool {
@@ -247,10 +336,35 @@ struct SettingsView: View {
     }
 
     private var engineButtonTitle: String {
+        if store.isRestartingEngine { return "Restarting" }
         if store.engineMode.isLoading { return "Starting" }
         if store.isManagingDaemon && store.isConnected { return "Stop" }
         if store.isConnected { return "External" }
         return "Start"
+    }
+}
+
+private struct SettingsPillButton: View {
+    let label: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(label, action: action)
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .font(MalmTheme.mono(10.5))
+            .foregroundStyle(selected ? MalmTheme.accentInk : MalmTheme.textControl)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(selected ? MalmTheme.accent : MalmTheme.control)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(selected ? MalmTheme.accent : MalmTheme.controlBorder, lineWidth: 1)
+            )
     }
 }
 

@@ -1263,7 +1263,7 @@ kernel void moe_gate_up_swiglu_iq4_xs_b8_sgmat(
     }
 }
 
-// Bucket A (cnt == 1 or 2): Q4_K Down (BM=32, tg=64, 0 B TG SRAM, FP32 acc).
+// Bucket A (cnt == 1 or 2): Q4_K Down (BM=32, tg=64, 4 KiB FP32 TG SRAM for shared x, bit-exact FP32 acc).
 // Launch: gridTG = (64, 8 * B, 1), tg = (64, 1, 1)
 kernel void moe_down_q4_k_b8_c12(
     device const block_q4_K         *W_down   [[buffer(0)]],
@@ -1282,13 +1282,28 @@ kernel void moe_down_q4_k_b8_c12(
     uint eid = raw.x & 0xFFFFu;
     uint cnt = (raw.x >> 24) & 0xFFu;
     uint p0  = raw.y & 0xFFu;
+    uint p1  = (raw.y >> 8) & 0xFFu;
+
+    // Cooperative load of h_in[p0] (and h_in[p1] if cnt==2) into TG SRAM:
+    // 8x fewer h_in loads and prevents LLVM LICM from hoisting 32 float4s into registers!
+    threadgroup float4 sh_y[2][128];
+    uint tid = uint(simd_gid) * 32u + uint(lane);
+    device const float4 *src0 = (device const float4 *)(h_in + ulong(p0) * 512ul);
+    sh_y[0][tid]       = src0[tid];
+    sh_y[0][tid + 64u] = src0[tid + 64u];
+    if (cnt >= 2u) {
+        device const float4 *src1 = (device const float4 *)(h_in + ulong(p1) * 512ul);
+        sh_y[1][tid]       = src1[tid];
+        sh_y[1][tid + 64u] = src1[tid + 64u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     constexpr ushort kmask1 = 0x3f3fu, kmask2 = 0x0f0fu, kmask3 = 0xc0c0u;
     uint ib = lane & 1u, iq = (lane >> 1) & 1u, ir = (lane >> 2) & 1u;
     uint l0 = 16u * ir, q_offset = 32u * iq + l0, y_offset = 64u * iq + l0;
     uint sh_iq = iq << 4;
-    uint y_base = ib * 256u + y_offset;
-    device const float4 *ya = (device const float4 *)(h_in + ulong(p0) * 512ul + y_base);
+    uint y_base4 = (ib * 256u + y_offset) >> 2;
+    threadgroup const float4 *ya = &sh_y[0][y_base4];
     uint base_row = tg_id.x * 32u + uint(simd_gid) * 16u + (uint(lane) >> 3);
 
     #define B8_Q4K_DOT(YP, YOFF, Q, SC, MC, VOUT) { \
@@ -1305,6 +1320,7 @@ kernel void moe_down_q4_k_b8_c12(
     }
 
     if (cnt == 1u) {
+        #pragma clang loop unroll(disable)
         for (uint rr = 0u; rr < 4u; ++rr) {
             uint row = base_row + rr * 4u;
             device const block_q4_K &b = W_down[ulong(eid) * 4096ul + ulong(row) * 2ul + ib];
@@ -1326,8 +1342,32 @@ kernel void moe_down_q4_k_b8_c12(
         return;
     }
 
-    uint p1 = (raw.y >> 8) & 0xFFu;
-    device const float4 *yb = (device const float4 *)(h_in + ulong(p1) * 512ul + y_base);
+    threadgroup const float4 *yb = &sh_y[1][y_base4];
+    #define B8_Q4K_DOT2(YOFF, Q, SC, MC) { \
+        float4 w = float4(as_type<uchar4>((Q).x & 0x0F0F0F0Fu)); \
+        float4 y0 = ya[(YOFF)+0], y1 = yb[(YOFF)+0]; float4 s0 = y0, a0 = y0 * w, s1 = y1, a1 = y1 * w; \
+        w = float4(as_type<uchar4>((Q).y & 0x0F0F0F0Fu)); \
+        y0 = ya[(YOFF)+1]; y1 = yb[(YOFF)+1]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        w = float4(as_type<uchar4>((Q).z & 0x0F0F0F0Fu)); \
+        y0 = ya[(YOFF)+2]; y1 = yb[(YOFF)+2]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        w = float4(as_type<uchar4>((Q).w & 0x0F0F0F0Fu)); \
+        y0 = ya[(YOFF)+3]; y1 = yb[(YOFF)+3]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        float ds = d * float((SC) & 0xFFu), dm_ = ndm * float((MC) & 0xFFu); \
+        v0 = fma(ds, (a0.x+a0.y)+(a0.z+a0.w), fma(dm_, (s0.x+s0.y)+(s0.z+s0.w), v0)); \
+        v1 = fma(ds, (a1.x+a1.y)+(a1.z+a1.w), fma(dm_, (s1.x+s1.y)+(s1.z+s1.w), v1)); \
+        w = float4(as_type<uchar4>((Q).x & 0xF0F0F0F0u)); \
+        y0 = ya[(YOFF)+8]; y1 = yb[(YOFF)+8]; s0 = y0; a0 = y0 * w; s1 = y1; a1 = y1 * w; \
+        w = float4(as_type<uchar4>((Q).y & 0xF0F0F0F0u)); \
+        y0 = ya[(YOFF)+9]; y1 = yb[(YOFF)+9]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        w = float4(as_type<uchar4>((Q).z & 0xF0F0F0F0u)); \
+        y0 = ya[(YOFF)+10]; y1 = yb[(YOFF)+10]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        w = float4(as_type<uchar4>((Q).w & 0xF0F0F0F0u)); \
+        y0 = ya[(YOFF)+11]; y1 = yb[(YOFF)+11]; s0 += y0; a0 = fma(y0, w, a0); s1 += y1; a1 = fma(y1, w, a1); \
+        ds = d * 0.0625f * float((SC) >> 8); dm_ = ndm * float((MC) >> 8); \
+        v0 = fma(ds, (a0.x+a0.y)+(a0.z+a0.w), fma(dm_, (s0.x+s0.y)+(s0.z+s0.w), v0)); \
+        v1 = fma(ds, (a1.x+a1.y)+(a1.z+a1.w), fma(dm_, (s1.x+s1.y)+(s1.z+s1.w), v1)); \
+    }
+    #pragma clang loop unroll(disable)
     for (uint rr = 0u; rr < 4u; ++rr) {
         uint row = base_row + rr * 4u;
         device const block_q4_K &b = W_down[ulong(eid) * 4096ul + ulong(row) * 2ul + ib];
@@ -1339,8 +1379,8 @@ kernel void moe_down_q4_k_b8_c12(
         ushort sc2 = (a4_s & kmask2) | ((a0_s & kmask3) >> 2);
         ushort sc3 = ((a4_s >> 4) & kmask2) | ((a2_s & kmask3) >> 2);
         float v0 = 0.0f, v1 = 0.0f;
-        { uint4 q1 = *(device const uint4 *)(b.qs + q_offset);       B8_Q4K_DOT(ya,  0u, q1, sc0, sc1, v0) B8_Q4K_DOT(yb,  0u, q1, sc0, sc1, v1) }
-        { uint4 q2 = *(device const uint4 *)(b.qs + q_offset + 64u); B8_Q4K_DOT(ya, 32u, q2, sc2, sc3, v0) B8_Q4K_DOT(yb, 32u, q2, sc2, sc3, v1) }
+        { uint4 q1 = *(device const uint4 *)(b.qs + q_offset);       B8_Q4K_DOT2( 0u, q1, sc0, sc1) }
+        { uint4 q2 = *(device const uint4 *)(b.qs + q_offset + 64u); B8_Q4K_DOT2(32u, q2, sc2, sc3) }
         float2 v = float2(v0, v1);
         v += simd_shuffle_xor(v, 1);
         v += simd_shuffle_xor(v, 2);
@@ -1350,6 +1390,7 @@ kernel void moe_down_q4_k_b8_c12(
             h_down[ulong(p1) * 2048ul + row] = v.y;
         }
     }
+    #undef B8_Q4K_DOT2
     #undef B8_Q4K_DOT
 }
 

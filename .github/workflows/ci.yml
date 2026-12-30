@@ -74,6 +74,9 @@ jobs:
             -o target/test-qsa
           ./target/test-qsa
 
+      - name: Run Malm.app Swift unit tests
+        run: swift test --package-path app
+
       - name: Build release engine and Malm.app bundle
         run: |
           BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm

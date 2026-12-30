@@ -16,11 +16,35 @@ static inline size_t dflash2_ring_bytes(void) {
     return (size_t)MALM_DF2_LAYERS * (size_t)MALM_DF2_RING_SIZE * 2ULL * 128ULL * sizeof(uint16_t);
 }
 
+static inline void dflash2_reset_alpha(MalmQwen4Engine *e) {
+    if (!e) return;
+    e->df_alpha_ema = 0.88f;
+    e->df_last_pred_accept = 0.0f;
+}
+
+static inline void dflash2_observe_round(MalmQwen4Engine *e, uint32_t accepted) {
+    if (!e || !e->has_dflash2) return;
+    float cur = e->df_alpha_ema;
+    if (cur < 0.45f || cur > 0.96f) cur = 0.88f;
+    float pred = e->df_last_pred_accept;
+    if (pred < 0.15f) return;
+    float ratio = ((float)accepted + 0.35f) / (pred + 0.35f);
+    if (ratio < 0.55f) ratio = 0.55f;
+    if (ratio > 1.30f) ratio = 1.30f;
+    // Damped multiplier: tree expected accepted tokens scale super-linearly (~alpha^1.5..2)
+    float implied = cur * (0.5f + 0.5f * ratio);
+    float next_a = 0.80f * cur + 0.20f * implied;
+    if (next_a < 0.45f) next_a = 0.45f;
+    if (next_a > 0.96f) next_a = 0.96f;
+    e->df_alpha_ema = next_a;
+}
+
 static void dflash2_reset_live(MalmQwen4Engine *e) {
     if (!e || !e->has_dflash2) return;
     e->df_ring_len   = 0u;
     e->df_pend_count = 0u;
     e->df_pend_pos0  = 0u;
+    dflash2_reset_alpha(e);
 }
 
 static int dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows) {
@@ -385,6 +409,7 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         [e->b_df_K_ring setPurgeableState:MTLPurgeableStateEmpty];
         [e->b_df_V_ring setPurgeableState:MTLPurgeableStateEmpty];
     }
+    dflash2_reset_alpha(e);
     return 1;
 }
 
@@ -668,11 +693,14 @@ static int encode_dflash2_draft_round(
     e->spec_tree.N = 0u;
     e->spec_tree.is_branched = 0u;
 
+    // Calibrated to empirical M2 Max Sprint U 40L verify & 5L DFlash2 draft timings:
+    // verify(B=1..8) = 14.2..22.3 ms (matching mtp_tree.h), t_draft = 2.6 ms.
+    static const float kVerifyMs[8] = { 14.2f, 15.4f, 16.9f, 18.3f, 19.4f, 20.4f, 21.4f, 22.3f };
+    const float t_draft = 2.6f;
+    const float s_alpha = (e->df_alpha_ema >= 0.45f && e->df_alpha_ema <= 0.96f) ? e->df_alpha_ema : 0.88f;
+
     if (!do_sample) {
         // Cost-Optimal Best-First Speculative Tree Builder (N <= 8, max 3 branch points -> fits 24 KiB TG SRAM!)
-        // Calibrated to M2 Max latencies: t_draft = 4.3 ms, verify(B=2..8) = 18.4..33.6 ms.
-        static const float kVerifyMs[8] = { 0.0f, 18.4f, 21.8f, 24.8f, 27.5f, 29.8f, 31.8f, 33.6f };
-        const float s_alpha = 0.90f;
         const uint32_t *tc = (const uint32_t *)e->b_df_tree_cand.contents;
         uint32_t max_nodes = (K + 1u < 8u) ? (K + 1u) : 8u;
 
@@ -702,8 +730,8 @@ static int encode_dflash2_draft_round(
         uint32_t n_branch_pts = 0u;
         float exp_toks = 1.0f;
         float best_tps = 0.0f;
+        float best_exp_toks = 1.0f;
         uint32_t best_n = 2u;
-        float t_draft = 4.3f;
 
         while (n_raw < max_nodes) {
             int best_par = -1;
@@ -776,11 +804,13 @@ static int encode_dflash2_draft_round(
             float tps = exp_toks / (t_draft + kVerifyMs[n_raw - 1u]);
             if (tps > best_tps) {
                 best_tps = tps;
+                best_exp_toks = exp_toks;
                 best_n = n_raw;
             }
         }
         if (best_n > n_raw) best_n = n_raw;
         if (best_n < 2u) best_n = n_raw;
+        e->df_last_pred_accept = (best_exp_toks > 1.0f) ? (best_exp_toks - 1.0f) : 0.0f;
 
         uint32_t dfs_raw[8];
         int32_t  raw_to_dfs[8];
@@ -866,8 +896,13 @@ static int encode_dflash2_draft_round(
         K = (tr->N > 1u) ? (tr->N - 1u) : 1u;
         for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = tr->tokens[i + 1u];
     } else {
-        // Exact lossless speculative sampling from narrow 96K draft logits!
+        // Exact lossless speculative sampling from narrow 96K draft logits with cost-optimal adaptive K!
         const float *all_l = (const float *)e->b_df_logits.contents;
+        float reach = 1.0f;
+        float exp_toks = 1.0f;
+        float best_tps = 0.0f;
+        float best_exp_toks = 1.0f;
+        uint32_t best_k = 1u;
         for (uint32_t i = 0u; i < K; ++i) {
             draft_q_keep[i] = build_narrow_truncated_dist(
                 e, all_l + (size_t)i * (size_t)MALM_DF2_NARROW_VOCAB,
@@ -876,7 +911,26 @@ static int encode_dflash2_draft_round(
             float qp = 0.0f;
             out_draft_toks[i] = draw_from_dist(e, draft_q_ids[i], draft_q_probs[i], draft_q_keep[i], &qp);
             draft_q_chosen_p[i] = qp;
+
+            float p_top1 = (draft_q_keep[i] > 0u) ? draft_q_probs[i][0] : qp;
+            float step_p = (0.35f + 0.65f * p_top1) * s_alpha;
+            if (step_p > 0.96f) step_p = 0.96f;
+            if (step_p < 0.05f) step_p = 0.05f;
+            reach *= step_p;
+            exp_toks += reach;
+            uint32_t n_nodes = i + 2u;
+            float tps = exp_toks / (t_draft + kVerifyMs[n_nodes - 1u]);
+            if (i == 0u || tps > best_tps) {
+                best_tps = tps;
+                best_exp_toks = exp_toks;
+                best_k = i + 1u;
+            }
+            if (out_draft_toks[i] == 248046u || out_draft_toks[i] == 248044u || reach < 0.05f) {
+                break;
+            }
         }
+        K = best_k;
+        e->df_last_pred_accept = (best_exp_toks > 1.0f) ? (best_exp_toks - 1.0f) : 0.0f;
     }
     *out_k = K;
     return 1;

@@ -24,6 +24,45 @@ priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
     65536u32
 }
 
+pub fn parse_reasoning_arg(args: Vec<str>) -> (bool, Option<str>) {
+    for i in 0..args.len() {
+        if args[i] == "--reasoning" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                return (true, .Some(args[i + 1].clone()))
+            }
+            return (true, .None)
+        }
+        if args[i].starts_with("--reasoning=") {
+            let raw = args[i][12..args[i].len()].clone()
+            if raw.is_empty() {
+                return (true, .None)
+            }
+            return (true, .Some(raw))
+        }
+    }
+    (false, .None)
+}
+
+pub fn resolve_serve_reasoning_effort(args: Vec<str>, env_val: Option<str>) -> (Option<str>, str) {
+    let (has_cli, cli_opt) = parse_reasoning_arg(args)
+    if has_cli {
+        let .Some(raw) = cli_opt else {
+            return (.None, "malm serve: --reasoning requires one of: off, low, high, xhigh")
+        }
+        if parse_strict_reasoning_effort(raw) is .Some(norm) {
+            return (.Some(norm), "")
+        }
+        return (.None, "malm serve: invalid --reasoning value '$raw' (expected off, low, high, or xhigh)")
+    }
+    if env_val is .Some(raw_env) {
+        if parse_strict_reasoning_effort(raw_env) is .Some(norm) {
+            return (.Some(norm), "")
+        }
+        return (.Some("off"), "malm serve: warning: ignoring invalid MALM_REASONING_EFFORT='$raw_env' (expected off, low, high, or xhigh); defaulting to off")
+    }
+    (.Some("off"), "")
+}
+
 priv const SHARD1_FILENAME: str = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 priv const SHARD2_FILENAME: str = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 priv const MMPROJ_FILENAME: str = "mmproj-F16.gguf"
@@ -265,7 +304,7 @@ priv fn resolve_dflash2_path(args: Vec<str>) -> (Option<str>, bool) needs { IoSy
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B (UD-IQ4_XS), vision mmproj, and convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local OpenAI-compatible HTTP/SSE server\n             [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
+        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B (UD-IQ4_XS), vision mmproj, and convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local HTTP/SSE server (OpenAI /v1/chat/completions & Anthropic /v1/messages)\n             [--reasoning <off|low|high|xhigh>] [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
     )?
 }
 
@@ -594,8 +633,17 @@ priv fn run_serve_cmd(
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Env, MetalSys, IoSys, Qwen4Sys, NetAuxSys, std.tasks.Tasks } fails { std.sys.IoError } {
     let port = parse_port_arg(args)
     let ctx_len = parse_ctx_arg(args)
+    let env_reasoning = std.sys.Env.var_non_empty("MALM_REASONING_EFFORT")
+    let (reasoning_opt, reasoning_msg) = resolve_serve_reasoning_effort(args, env_reasoning)
+    let .Some(default_reasoning) = reasoning_opt else {
+        std.sys.Stdio.eprintln(reasoning_msg)
+        return 2u8
+    }
+    if !reasoning_msg.is_empty() {
+        std.sys.Stdio.eprintln(reasoning_msg)
+    }
     if has_flag(args, "--stub") {
-        run_server_stub(port, name, ws_mb, max_buf_mb)?
+        run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
         return 0u8
     }
 
@@ -612,7 +660,7 @@ priv fn run_serve_cmd(
         GgufLoadError.OpenFailed => {
             if !explicit_model {
                 std.sys.Stdio.write_out("malm: Qwen4-35B-A3B shard 1 not found ($s1)\nmalm: download models into ~/Library/Application Support/Malm/models/Qwen4-35B-A3B or pass --model-dir <dir>; starting in stub mode\n")?
-                run_server_stub(port, name, ws_mb, max_buf_mb)?
+                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
                 return 0u8
             }
             std.sys.Stdio.eprintln("malm serve: shard 1 not found ($s1)")
@@ -627,7 +675,7 @@ priv fn run_serve_cmd(
         GgufLoadError.OpenFailed => {
             if !explicit_model {
                 std.sys.Stdio.write_out("malm: Qwen4-35B-A3B shard 2 not found ($s2)\nmalm: download models into ~/Library/Application Support/Malm/models/Qwen4-35B-A3B or pass --model-dir <dir>; starting in stub mode\n")?
-                run_server_stub(port, name, ws_mb, max_buf_mb)?
+                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
                 return 0u8
             }
             std.sys.Stdio.eprintln("malm serve: shard 2 not found ($s2)")
@@ -700,7 +748,7 @@ priv fn run_serve_cmd(
         s1_hdr = []
         let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
         let cache_mib = cache_bytes / (1024u64 * 1024u64)
-        run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), tok, eng)?
+        run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), default_reasoning, tok, eng)?
     }
     0u8
 }

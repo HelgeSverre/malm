@@ -116,6 +116,11 @@ clean:
 @test *args:
     blood test "$@"
 
+# Run the native Malm.app Swift unit test suite.
+[group('test')]
+@app-test *args:
+    swift test --package-path app "$@"
+
 # Compare Metal QSA paths with the per-head reference using synthetic weights.
 [group('test')]
 @test-qsa: metal

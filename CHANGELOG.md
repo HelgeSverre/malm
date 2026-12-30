@@ -4,6 +4,20 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.11] - 2026-12-30
+
+### Added
+- **Native Anthropic Messages API (`server.blood`, `server_tests.blood`):** Implemented `POST /v1/messages` (buffered JSON and Anthropic SSE: `message_start`, `content_block_start`/`delta`/`stop` for `thinking`, `text`, and `tool_use` with `input_json_delta`, `message_delta`, `message_stop`, and mid-stream `event: error`) and non-GPU `POST /v1/messages/count_tokens` across both live Metal and `--stub` modes. Supports string/block-array `system` (ignoring `cache_control`), `text`, base64/URL `image` (routed into Vision), `thinking` (`disabled`/`adaptive`/`enabled` with `budget_tokens` tiers), `tools` / `tool_choice` / `tool_use` / `tool_result` (with clean `tool`-before-`user` splitting and truncated tool-call rejection), UTF-8-safe cross-chunk `stop_sequences`, uncached `input_tokens` + `cache_read_input_tokens`, Anthropic error envelopes, and shared GPU queue / prefix cache / `/v1/stats` telemetry.
+- **Live Server Config & Default Reasoning CLI (`server.blood`, `main.blood`):** Added instant non-GPU `GET /v1/config` and `POST /v1/config` (`{"reasoning_effort_default":"off"|"low"|"high"|"xhigh"}`) plus `--reasoning <level>` / `MALM_REASONING_EFFORT` startup defaults inherited by both OpenAI and Anthropic requests when reasoning/thinking is omitted.
+- **`Malm.app` Controls & Native Swift Unit Test Suite (`app/`, `justfile`, `.github/workflows/ci.yml`):** Added **Default reasoning** (`Off`/`Low`/`High`/`Max`, live-synced via `POST /v1/config` and `MALM_REASONING_EFFORT`) and **Context cap** (`4K`/`8K`/`16K`/`32K`/`64K`, passed via `--ctx <N>` with inline restart indicator & safe `restartEngine()`) in Settings and the MenuBar popover; added `MalmAppTests` (`25` Swift tests, wired into `just app-test` and GitHub Actions CI) covering `StreamChunk`, split-CRLF/EOF SSE parsing (fixing a Swift grapheme-cluster CRLF split bug), backward-compatible chat storage + corruption backup, config/stats decoding, and daemon lifecycle transitions.
+
+### Performance
+- **`moe_down_q4_k_b8_c12` TG-SRAM Occupancy Lift (`metal/gemm_decode.metal`):** Cooperatively staged `h_in[p0]`/`h_in[p1]` into `4 KiB` FP32 threadgroup memory (`sh_y[2][128]`), disabled outer `rr` unrolling to prevent LLVM LICM register hoisting, and shared `uchar4` weight unpack across both tokens in `cnt == 2`. Lifts `maxTotalThreadsPerThreadgroup` from `448` (`CRITICAL <512`) to `640`, preserves `0.00e+00` bit-exact FP32 output with `0 B` extra RAM, and speeds up Bucket-A MoE down by **`+6.7%`** on `B=8` mix, **`+6.8%`** on `cnt=1` (`382.6 GB/s`, 95.6% of M2 Max DRAM roofline), and **`+13.4%`** on `cnt=2`.
+- **DFlash2 Sprint-U Cost Calibration, EWMA `s_alpha`, & Adaptive Stochastic `K` (`metal/dflash2_driver.h`, `metal/qwen4_engine.m`):** Replaced stale pre-Sprint-T verify/draft timings (`18.4..33.6 ms` / `4.3 ms`) with empirical Sprint-U latencies (`14.2..22.3 ms` / `2.6 ms`), added closed-loop per-request EWMA `s_alpha` calibration (`0.45..0.96`), and added cost-optimal adaptive `K` truncation (with early EOS/reach cutoff skipping unneeded 96K logit scans) when `temperature > 0`. Interleaved `A/B/A/B` benchmarks measure **`+4.64%`** on Gorilla-6 greedy (`182.0 → 190.4 tok/s`, `math +12.0%`, `sql +4.6%`) and **`+13.89%`** on `temperature=0.6` sampled decode (`103.3 → 117.6 tok/s`, `s_prose +14.7%`, `s_code +13.4%`).
+
+### Testing
+- Expanded Blood test suite to **46 tests** (`server_tests.blood`), added **25 Swift tests** (`app/Tests/MalmAppTests/`), and added `moe_down_q4_k_b8_c12` `maxTotalThreadsPerThreadgroup >= 640` + DFlash2 EWMA convergence/clamping assertions to `tests/qsa_test.m`.
+
 ## [0.5.10] - 2026-12-29
 
 ### Fixed

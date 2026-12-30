@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.10"
+pub const MALM_VERSION: str = "0.5.11"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -23,6 +23,7 @@ pub struct ChatMessage {
     pub image_count: u64 = 0
     pub image_urls: Vec<str> = []
     pub tool_calls: Vec<ToolCall> = []
+    pub tool_call_id: str = ""
 }
 
 pub struct ChatCompletionRequest {
@@ -32,6 +33,8 @@ pub struct ChatCompletionRequest {
     pub stream: bool = false
     pub max_tokens: u64 = 512
     pub reasoning_effort: str = "off"
+    pub reasoning_effort_explicit: bool = false
+    pub stop_sequences: Vec<str> = []
     pub total_images: u64 = 0
     pub temperature: f64 = 0.0
     pub top_p: f64 = 1.0
@@ -136,6 +139,13 @@ pub struct ResidencyResponse {
     pub resident: bool
     pub idle_unpin_sec: u64
     pub allocated_mib: u64
+}
+
+@derive(std.Json)
+pub struct ServerConfigResponse {
+    pub reasoning_effort_default: str
+    pub ctx_limit: u32
+    pub idle_unpin_sec: u32
 }
 
 pub struct HttpRequest {
@@ -433,6 +443,89 @@ priv fn push_recent_request(mut state: ServerState, move rec: RequestStat) {
     }
     state.cached_recent_json = std.json.encode<Vec<RequestStat>>(state.stats.recent_requests)
     state.stats_rev += 1u64
+}
+
+pub fn parse_strict_reasoning_effort(raw: str) -> Option<str> {
+    let lower = ascii_lower(raw.trim())
+    if lower == "off" {
+        return .Some("off")
+    }
+    if lower == "low" {
+        return .Some("low")
+    }
+    if lower == "high" {
+        return .Some("high")
+    }
+    if lower == "xhigh" {
+        return .Some("xhigh")
+    }
+    .None
+}
+
+pub fn parse_config_update_request_bytes(body_bs: [u8]) -> Option<str> fails { std.json.Bad } {
+    let trimmed = trim_ascii_ws_bytes(body_bs)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let raw = c.raw()?
+    if raw.len() != trimmed.len() {
+        fail std.json.Bad {
+            at: raw.len(),
+            field: .None,
+            expected: "end of input",
+            found: std.json.Token.Other,
+        }
+    }
+    match c.kind()? {
+        .Object => {}
+        .Null | .Bool | .Number | .Str | .Array => {
+            fail std.json.Bad {
+                at: 0u64,
+                field: .None,
+                expected: "object",
+                found: std.json.Token.Other,
+            }
+        }
+    }
+    let new_effort: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        if bytes_eq_str(f.key_raw, "reasoning_effort_default") {
+            let raw_val = f.value.as_str()?
+            let .Some(norm) = parse_strict_reasoning_effort(raw_val) else {
+                fail std.json.Bad {
+                    at: 0u64,
+                    field: .Some("reasoning_effort_default"),
+                    expected: "off|low|high|xhigh",
+                    found: std.json.Token.Other,
+                }
+            }
+            new_effort = .Some(norm)
+        }
+    }
+    new_effort
+}
+
+pub fn config_response_from_state(state: ServerState) -> ServerConfigResponse {
+    let ctx_u32 = if state.stats.max_ctx > 4294967295u64 {
+        4294967295u32
+    } else {
+        state.stats.max_ctx.to_u32()
+    }
+    let idle_u32 = if state.stats.idle_unpin_sec > 4294967295u64 {
+        4294967295u32
+    } else {
+        state.stats.idle_unpin_sec.to_u32()
+    }
+    ServerConfigResponse {
+        reasoning_effort_default: state.stats.reasoning_effort_default.clone(),
+        ctx_limit: ctx_u32,
+        idle_unpin_sec: idle_u32,
+    }
+}
+
+pub fn config_json(state: ServerState) -> str {
+    std.json.encode<ServerConfigResponse>(config_response_from_state(state))
 }
 
 pub fn normalize_reasoning_effort(raw: str) -> str {
@@ -743,8 +836,8 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
                 seed = f.value.as_u64()?
             }
         } else if bytes_eq_str(f.key_raw, "reasoning_effort") {
-            has_reasoning_effort = true
             if f.value.kind()? is .Str {
+                has_reasoning_effort = true
                 reasoning_effort = normalize_reasoning_effort(f.value.as_str()?)
             }
         } else if bytes_eq_str(f.key_raw, "enable_thinking") {
@@ -759,6 +852,7 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
     if !has_reasoning_effort && has_enable_thinking {
         reasoning_effort = if enable_thinking_val { "high" } else { "off" }
     }
+    let reasoning_effort_explicit = has_reasoning_effort || has_enable_thinking
 
     ChatCompletionRequest {
         model,
@@ -767,11 +861,611 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
         stream,
         max_tokens,
         reasoning_effort,
+        reasoning_effort_explicit,
+        stop_sequences: [],
         total_images,
         temperature,
         top_p,
         top_k,
         seed,
+    }
+}
+
+pub struct AnthropicParseError {
+    pub message: str
+}
+
+pub fn anthropic_error_json(err_type: str, msg: str) -> str {
+    let et = json_escape(err_type)
+    let em = json_escape(msg)
+    "{\"type\":\"error\",\"error\":{\"type\":\"$et\",\"message\":\"$em\"}}"
+}
+
+pub fn anthropic_engine_error_json(err_code: u32) -> str {
+    let (msg, _) = engine_error_details(err_code)
+    let err_type = if err_code == MALM_ERR_CTX_EXHAUSTED { "invalid_request_error" } else { "api_error" }
+    anthropic_error_json(err_type, msg)
+}
+
+priv fn parse_anthropic_image_source(src_c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let stype = ""
+    let media_type = "image/png"
+    let data = ""
+    let url = ""
+    let s = src_c
+    while s.next_field()? is .Some(sf) {
+        if bytes_eq_str(sf.key_raw, "type") {
+            if sf.value.kind()? is .Str {
+                stype = sf.value.as_str()?
+            }
+        } else if bytes_eq_str(sf.key_raw, "media_type") {
+            if sf.value.kind()? is .Str {
+                let mt = sf.value.as_str()?
+                if !mt.is_empty() {
+                    media_type = mt
+                }
+            }
+        } else if bytes_eq_str(sf.key_raw, "data") {
+            if sf.value.kind()? is .Str {
+                data = sf.value.as_str()?
+            }
+        } else if bytes_eq_str(sf.key_raw, "url") {
+            if sf.value.kind()? is .Str {
+                url = sf.value.as_str()?
+            }
+        }
+    }
+    if stype == "url" {
+        if !url.is_empty() {
+            return .Some(url)
+        }
+        return .None
+    }
+    if !data.is_empty() {
+        return .Some("data:$media_type;base64,$data")
+    }
+    if !url.is_empty() {
+        return .Some(url)
+    }
+    .None
+}
+
+priv fn parse_anthropic_tool_def(tool_c: std.json.Cursor) -> str fails { std.json.Bad, AnthropicParseError } {
+    match tool_c.kind()? {
+        .Object => {}
+        .Null | .Bool | .Number | .Str | .Array => {
+            fail AnthropicParseError { message: "each tool definition must be an object" }
+        }
+    }
+    let name = ""
+    let desc = ""
+    let schema_raw = "{}"
+    let t = tool_c
+    while t.next_field()? is .Some(f) {
+        if bytes_eq_str(f.key_raw, "name") {
+            if f.value.kind()? is .Str {
+                name = f.value.as_str()?
+            } else {
+                fail AnthropicParseError { message: "tool name must be a string" }
+            }
+        } else if bytes_eq_str(f.key_raw, "description") {
+            if f.value.kind()? is .Str {
+                desc = f.value.as_str()?
+            } else if !(f.value.kind()? is .Null) {
+                fail AnthropicParseError { message: "tool description must be a string" }
+            }
+        } else if bytes_eq_str(f.key_raw, "input_schema") {
+            if f.value.kind()? is .Object {
+                if slice_to_str(f.value.raw()?) is .Some(raw_s) {
+                    schema_raw = raw_s
+                }
+            } else if !(f.value.kind()? is .Null) {
+                fail AnthropicParseError { message: "tool input_schema must be an object" }
+            }
+        }
+    }
+    if name.is_empty() {
+        fail AnthropicParseError { message: "tool definition missing non-empty name" }
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() + desc.len() + schema_raw.len() + 64u64)
+    out.push_str("{\"type\":\"function\",\"function\":{\"name\":\"")
+    push_json_escaped(mut out, name)
+    out.push_str("\"")
+    if !desc.is_empty() {
+        out.push_str(",\"description\":\"")
+        push_json_escaped(mut out, desc)
+        out.push_str("\"")
+    }
+    out.push_str(",\"parameters\":")
+    out.push_str(schema_raw)
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed => "{\"type\":\"function\",\"function\":{\"name\":\"invalid\",\"parameters\":{}}}" }
+}
+
+priv fn parse_anthropic_tool_result_content(val_c: std.json.Cursor, mut extra_img_urls: Vec<str>) -> str fails { std.json.Bad, AnthropicParseError } {
+    let v = val_c
+    match v.kind()? {
+        .Str => v.as_str()?
+        .Null => ""
+        .Array => {
+            let parts: Vec<str> = []
+            while v.next_elem()? is .Some(elem) {
+                if !(elem.kind()? is .Object) {
+                    fail AnthropicParseError { message: "tool_result content block must be an object" }
+                }
+                let btype = ""
+                let txt = ""
+                let img_opt: Option<str> = .None
+                let e = elem
+                while e.next_field()? is .Some(ef) {
+                    if bytes_eq_str(ef.key_raw, "type") && ef.value.kind()? is .Str {
+                        btype = ef.value.as_str()?
+                    } else if bytes_eq_str(ef.key_raw, "text") && ef.value.kind()? is .Str {
+                        txt = ef.value.as_str()?
+                    } else if bytes_eq_str(ef.key_raw, "source") && ef.value.kind()? is .Object {
+                        img_opt = parse_anthropic_image_source(ef.value)?
+                    }
+                }
+                if btype == "text" && !txt.is_empty() {
+                    parts.push(txt)
+                } else if btype == "image" {
+                    if img_opt is .Some(u) {
+                        extra_img_urls.push(u)
+                    }
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        .Bool | .Number | .Object => {
+            fail AnthropicParseError { message: "tool_result content must be a string or array of content blocks" }
+        }
+    }
+}
+
+priv fn parse_anthropic_message(msg_c: std.json.Cursor, mut out_msgs: Vec<ChatMessage>) -> u64 fails { std.json.Bad, AnthropicParseError } {
+    match msg_c.kind()? {
+        .Object => {}
+        .Null | .Bool | .Number | .Str | .Array => {
+            fail AnthropicParseError { message: "each message must be an object" }
+        }
+    }
+    let role = ""
+    let has_content = false
+    let content_str = ""
+    let content_is_array = false
+    let text_parts: Vec<str> = []
+    let thinking_parts: Vec<str> = []
+    let image_count: u64 = 0u64
+    let image_urls: Vec<str> = []
+    let msg_tool_calls: Vec<ToolCall> = []
+    let tool_result_msgs: Vec<ChatMessage> = []
+
+    let m = msg_c
+    while m.next_field()? is .Some(f) {
+        if bytes_eq_str(f.key_raw, "role") {
+            if f.value.kind()? is .Str {
+                role = f.value.as_str()?
+            } else {
+                fail AnthropicParseError { message: "message role must be a string" }
+            }
+        } else if bytes_eq_str(f.key_raw, "content") {
+            has_content = true
+            let cv = f.value
+            match cv.kind()? {
+                .Str => {
+                    content_str = cv.as_str()?
+                }
+                .Array => {
+                    content_is_array = true
+                    while cv.next_elem()? is .Some(blk) {
+                        if !(blk.kind()? is .Object) {
+                            fail AnthropicParseError { message: "content block must be an object" }
+                        }
+                        let btype = ""
+                        let txt = ""
+                        let think_txt = ""
+                        let img_opt: Option<str> = .None
+                        let tu_id = ""
+                        let tu_name = ""
+                        let tu_input = "{}"
+                        let tr_id = ""
+                        let tr_content = ""
+                        let tr_extra_imgs: Vec<str> = []
+                        let b = blk
+                        while b.next_field()? is .Some(bf) {
+                            if bytes_eq_str(bf.key_raw, "type") {
+                                if bf.value.kind()? is .Str {
+                                    btype = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "text") {
+                                if bf.value.kind()? is .Str {
+                                    txt = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "thinking") {
+                                if bf.value.kind()? is .Str {
+                                    think_txt = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "source") {
+                                if bf.value.kind()? is .Object {
+                                    img_opt = parse_anthropic_image_source(bf.value)?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "id") {
+                                if bf.value.kind()? is .Str {
+                                    tu_id = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "name") {
+                                if bf.value.kind()? is .Str {
+                                    tu_name = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "input") {
+                                if bf.value.kind()? is .Str {
+                                    tu_input = bf.value.as_str()?
+                                } else if !(bf.value.kind()? is .Null) {
+                                    if slice_to_str(bf.value.raw()?) is .Some(raw_i) {
+                                        tu_input = raw_i
+                                    }
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "tool_use_id") {
+                                if bf.value.kind()? is .Str {
+                                    tr_id = bf.value.as_str()?
+                                }
+                            } else if bytes_eq_str(bf.key_raw, "content") {
+                                tr_content = parse_anthropic_tool_result_content(bf.value, mut tr_extra_imgs)?
+                            }
+                        }
+                        if btype == "text" {
+                            if !txt.is_empty() {
+                                text_parts.push(txt)
+                            }
+                        } else if btype == "image" {
+                            image_count += 1u64
+                            if img_opt is .Some(u) {
+                                image_urls.push(u)
+                            }
+                        } else if btype == "thinking" {
+                            if !think_txt.is_empty() {
+                                thinking_parts.push(think_txt)
+                            }
+                        } else if btype == "redacted_thinking" {
+                            // Ignore opaque redacted_thinking blocks cleanly
+                        } else if btype == "tool_use" {
+                            if tu_name.is_empty() {
+                                fail AnthropicParseError { message: "tool_use block missing name" }
+                            }
+                            msg_tool_calls.push(ToolCall {
+                                id: tu_id,
+                                name: tu_name,
+                                arguments: tu_input,
+                            })
+                        } else if btype == "tool_result" {
+                            for extra_u in move tr_extra_imgs {
+                                image_count += 1u64
+                                image_urls.push(move extra_u)
+                            }
+                            tool_result_msgs.push(ChatMessage {
+                                role: "tool",
+                                content: tr_content,
+                                tool_call_id: tr_id,
+                            })
+                        }
+                    }
+                }
+                .Null | .Bool | .Number | .Object => {
+                    fail AnthropicParseError { message: "message content must be a string or array of content blocks" }
+                }
+            }
+        }
+    }
+
+    if role != "user" && role != "assistant" {
+        fail AnthropicParseError { message: "message role must be 'user' or 'assistant'" }
+    }
+    if !has_content {
+        fail AnthropicParseError { message: "message missing required 'content' field" }
+    }
+
+    if !content_is_array {
+        out_msgs.push(ChatMessage {
+            role,
+            content: content_str,
+        })
+        return 0u64
+    }
+
+    if role == "user" && !tool_result_msgs.is_empty() {
+        for tr_m in move tool_result_msgs {
+            out_msgs.push(move tr_m)
+        }
+        if !text_parts.is_empty() || image_count > 0u64 {
+            out_msgs.push(ChatMessage {
+                role: "user",
+                content: std.text.join(text_parts, "\n"),
+                image_count,
+                image_urls,
+            })
+        }
+        return image_count
+    }
+
+    out_msgs.push(ChatMessage {
+        role,
+        content: std.text.join(text_parts, "\n"),
+        reasoning_content: std.text.join(thinking_parts, "\n"),
+        image_count,
+        image_urls,
+        tool_calls: msg_tool_calls,
+    })
+    image_count
+}
+
+priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails { std.json.Bad, AnthropicParseError } {
+    let trimmed = trim_ascii_ws_bytes(bs)
+    if trimmed.len() == 0u64 {
+        fail AnthropicParseError { message: "request body must be a JSON object" }
+    }
+    let c = std.json.Cursor.new(trimmed)
+    let raw = c.raw()?
+    if raw.len() != trimmed.len() {
+        fail AnthropicParseError { message: "trailing characters after JSON object" }
+    }
+    match c.kind()? {
+        .Object => {}
+        .Null | .Bool | .Number | .Str | .Array => {
+            fail AnthropicParseError { message: "request body must be a JSON object" }
+        }
+    }
+
+    let model = "qwen4-35b-a3b"
+    let system_text = ""
+    let has_messages = false
+    let parsed_msgs: Vec<ChatMessage> = []
+    let tools: Vec<str> = []
+    let tool_choice_none = false
+    let stream = false
+    let max_tokens: u64 = 4096u64
+    let reasoning_effort = "off"
+    let reasoning_effort_explicit = false
+    let stop_sequences: Vec<str> = []
+    let total_images: u64 = 0u64
+    let temperature: f64 = 0.0
+    let top_p: f64 = 1.0
+    let top_k: u64 = 40u64
+
+    while c.next_field()? is .Some(f) {
+        if bytes_eq_str(f.key_raw, "model") {
+            match f.value.kind()? {
+                .Str => {
+                    let m = f.value.as_str()?
+                    if !m.is_empty() {
+                        model = m
+                    }
+                }
+                .Null => {}
+                .Bool | .Number | .Object | .Array => {
+                    fail AnthropicParseError { message: "model must be a string" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "max_tokens") {
+            if !(f.value.kind()? is .Null) {
+                let mt = f.value.as_u64() catch {
+                    std.json.Bad => fail AnthropicParseError { message: "max_tokens must be a positive integer" }
+                }
+                if mt == 0u64 {
+                    fail AnthropicParseError { message: "max_tokens must be a positive integer" }
+                }
+                max_tokens = mt
+            }
+        } else if bytes_eq_str(f.key_raw, "system") {
+            let sv = f.value
+            match sv.kind()? {
+                .Str => {
+                    system_text = sv.as_str()?
+                }
+                .Array => {
+                    let sys_parts: Vec<str> = []
+                    while sv.next_elem()? is .Some(sb) {
+                        if !(sb.kind()? is .Object) {
+                            fail AnthropicParseError { message: "system block must be an object" }
+                        }
+                        let btype = ""
+                        let txt = ""
+                        let sbo = sb
+                        while sbo.next_field()? is .Some(sf) {
+                            if bytes_eq_str(sf.key_raw, "type") && sf.value.kind()? is .Str {
+                                btype = sf.value.as_str()?
+                            } else if bytes_eq_str(sf.key_raw, "text") && sf.value.kind()? is .Str {
+                                txt = sf.value.as_str()?
+                            }
+                        }
+                        if btype == "text" && !txt.is_empty() {
+                            sys_parts.push(txt)
+                        }
+                    }
+                    system_text = std.text.join(sys_parts, "\n\n")
+                }
+                .Null => {}
+                .Bool | .Number | .Object => {
+                    fail AnthropicParseError { message: "system must be a string or array of text blocks" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "messages") {
+            let arr = f.value
+            if !(arr.kind()? is .Array) {
+                fail AnthropicParseError { message: "messages must be a non-empty array" }
+            }
+            has_messages = true
+            while arr.next_elem()? is .Some(m) {
+                total_images += parse_anthropic_message(m, mut parsed_msgs)?
+            }
+        } else if bytes_eq_str(f.key_raw, "tools") {
+            let tarr = f.value
+            match tarr.kind()? {
+                .Array => {
+                    while tarr.next_elem()? is .Some(ti) {
+                        tools.push(parse_anthropic_tool_def(ti)?)
+                    }
+                }
+                .Null => {}
+                .Bool | .Number | .Str | .Object => {
+                    fail AnthropicParseError { message: "tools must be an array" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "tool_choice") {
+            let tc = f.value
+            match tc.kind()? {
+                .Object => {
+                    let tctype = ""
+                    let tcname = ""
+                    while tc.next_field()? is .Some(tcf) {
+                        if bytes_eq_str(tcf.key_raw, "type") && tcf.value.kind()? is .Str {
+                            tctype = tcf.value.as_str()?
+                        } else if bytes_eq_str(tcf.key_raw, "name") && tcf.value.kind()? is .Str {
+                            tcname = tcf.value.as_str()?
+                        }
+                    }
+                    if tctype == "none" {
+                        tool_choice_none = true
+                    } else if tctype == "tool" {
+                        if tcname.is_empty() {
+                            fail AnthropicParseError { message: "tool_choice with type 'tool' requires a tool name" }
+                        }
+                    } else if tctype != "auto" && tctype != "any" {
+                        fail AnthropicParseError { message: "tool_choice.type must be 'auto', 'any', 'none', or 'tool'" }
+                    }
+                }
+                .Null => {}
+                .Bool | .Number | .Str | .Array => {
+                    fail AnthropicParseError { message: "tool_choice must be an object" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "thinking") {
+            let th = f.value
+            match th.kind()? {
+                .Object => {
+                    let th_type = ""
+                    let has_budget = false
+                    let budget_tokens: u64 = 0u64
+                    while th.next_field()? is .Some(thf) {
+                        if bytes_eq_str(thf.key_raw, "type") && thf.value.kind()? is .Str {
+                            th_type = thf.value.as_str()?
+                        } else if bytes_eq_str(thf.key_raw, "budget_tokens") {
+                            if !(thf.value.kind()? is .Null) {
+                                budget_tokens = thf.value.as_u64() catch {
+                                    std.json.Bad => fail AnthropicParseError { message: "thinking.budget_tokens must be a non-negative integer" }
+                                }
+                                has_budget = true
+                            }
+                        }
+                    }
+                    if th_type == "disabled" {
+                        reasoning_effort = "off"
+                        reasoning_effort_explicit = true
+                    } else if th_type == "adaptive" {
+                        reasoning_effort = "high"
+                        reasoning_effort_explicit = true
+                    } else if th_type == "enabled" {
+                        reasoning_effort_explicit = true
+                        if !has_budget {
+                            reasoning_effort = "high"
+                        } else if budget_tokens <= 2048u64 {
+                            reasoning_effort = "low"
+                        } else if budget_tokens <= 8192u64 {
+                            reasoning_effort = "high"
+                        } else {
+                            reasoning_effort = "xhigh"
+                        }
+                    } else {
+                        fail AnthropicParseError { message: "thinking.type must be 'disabled', 'enabled', or 'adaptive'" }
+                    }
+                }
+                .Null => {}
+                .Bool | .Number | .Str | .Array => {
+                    fail AnthropicParseError { message: "thinking must be an object" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "stream") {
+            match f.value.kind()? {
+                .Bool => {
+                    stream = f.value.as_bool()?
+                }
+                .Null => {}
+                .Number | .Str | .Object | .Array => {
+                    fail AnthropicParseError { message: "stream must be a boolean" }
+                }
+            }
+        } else if bytes_eq_str(f.key_raw, "temperature") {
+            if f.value.kind()? is .Number {
+                temperature = f.value.as_f64()?
+            }
+        } else if bytes_eq_str(f.key_raw, "top_p") {
+            if f.value.kind()? is .Number {
+                top_p = f.value.as_f64()?
+            }
+        } else if bytes_eq_str(f.key_raw, "top_k") {
+            if f.value.kind()? is .Number {
+                top_k = f.value.as_u64()?
+            }
+        } else if bytes_eq_str(f.key_raw, "stop_sequences") {
+            let sarr = f.value
+            match sarr.kind()? {
+                .Array => {
+                    while sarr.next_elem()? is .Some(se) {
+                        if !(se.kind()? is .Str) {
+                            fail AnthropicParseError { message: "stop_sequences elements must be strings" }
+                        }
+                        let s = se.as_str()?
+                        if !s.is_empty() {
+                            stop_sequences.push(s)
+                        }
+                    }
+                }
+                .Null => {}
+                .Bool | .Number | .Str | .Object => {
+                    fail AnthropicParseError { message: "stop_sequences must be an array of strings" }
+                }
+            }
+        }
+    }
+
+    if !has_messages || parsed_msgs.is_empty() {
+        fail AnthropicParseError { message: "messages must be a non-empty array" }
+    }
+    if tool_choice_none {
+        tools = []
+    }
+
+    let final_messages: Vec<ChatMessage> = []
+    if !system_text.is_empty() {
+        final_messages.push(ChatMessage {
+            role: "system",
+            content: system_text,
+        })
+    }
+    for pm in move parsed_msgs {
+        final_messages.push(move pm)
+    }
+
+    ChatCompletionRequest {
+        model,
+        messages: final_messages,
+        tools,
+        stream,
+        max_tokens,
+        reasoning_effort,
+        reasoning_effort_explicit,
+        stop_sequences,
+        total_images,
+        temperature,
+        top_p,
+        top_k,
+        seed: 0u64,
+    }
+}
+
+pub fn parse_anthropic_messages_request_bytes(bs: [u8]) -> ChatCompletionRequest fails { AnthropicParseError } {
+    parse_anthropic_messages_inner(bs) catch {
+        std.json.Bad => fail AnthropicParseError { message: "invalid JSON request body" }
+        AnthropicParseError { message } => fail AnthropicParseError { message }
     }
 }
 
@@ -1914,9 +2608,9 @@ pub fn http_json_response(status: str, body: str) -> str {
 pub fn write_http_cors_preflight_ka(mut out: std.bytes.Bytes, keep_alive: bool) {
     out.clear()
     if keep_alive {
-        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n")
+        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\nContent-Length: 0\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=1000\r\n\r\n")
     } else {
-        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        out.push_str("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
     }
 }
 
@@ -2321,6 +3015,381 @@ pub fn completion_json(req_id: u64, model: str, full_text: str, prompt_tokens: u
     completion_json_with_reasoning(req_id, model, full_text, "", prompt_tokens, completion_tokens)
 }
 
+pub fn find_earliest_stop_sequence(text: str, stop_sequences: Vec<str>) -> Option<(u64, str)> {
+    if text.is_empty() || stop_sequences.is_empty() {
+        return .None
+    }
+    let found = false
+    let best_pos: u64 = 0u64
+    let best_seq = ""
+    for seq in stop_sequences {
+        if seq.is_empty() {
+            continue
+        }
+        let pos_opt: Option<u64> = try {
+            .Some(text.find(seq)?)
+        } catch { NotFound => .None }
+        if pos_opt is .Some(p) {
+            if !found || p < best_pos {
+                found = true
+                best_pos = p
+                best_seq = seq.clone()
+            }
+        }
+    }
+    if found {
+        .Some((best_pos, best_seq))
+    } else {
+        .None
+    }
+}
+
+pub struct StopSequenceBuffer {
+    pub pending: str
+    pub max_stop_len: u64
+    pub matched: Option<str>
+}
+
+pub fn stop_seq_buffer_new(stop_sequences: Vec<str>) -> StopSequenceBuffer {
+    let max_len: u64 = 0u64
+    for s in stop_sequences {
+        if s.len() > max_len {
+            max_len = s.len()
+        }
+    }
+    StopSequenceBuffer {
+        pending: "",
+        max_stop_len: max_len,
+        matched: .None,
+    }
+}
+
+pub fn stop_seq_buffer_push(
+    mut buf: StopSequenceBuffer,
+    chunk: str,
+    stop_sequences: Vec<str>
+) -> (str, Option<str>) {
+    if buf.matched is .Some(m) {
+        return ("", .Some(m.clone()))
+    }
+    if buf.max_stop_len == 0u64 {
+        return (chunk.clone(), .None)
+    }
+    if !chunk.is_empty() {
+        if buf.pending.is_empty() {
+            buf.pending = chunk.clone()
+        } else {
+            buf.pending = "${buf.pending}$chunk"
+        }
+    }
+    if find_earliest_stop_sequence(buf.pending, stop_sequences) is .Some((pos, seq)) {
+        let emit = if pos > 0u64 { buf.pending[0..pos].clone() } else { "" }
+        buf.pending = ""
+        buf.matched = .Some(seq.clone())
+        return (emit, .Some(seq))
+    }
+    if buf.max_stop_len <= 1u64 {
+        let emit = buf.pending.clone()
+        buf.pending = ""
+        return (emit, .None)
+    }
+    let hold = buf.max_stop_len - 1u64
+    if buf.pending.len() > hold {
+        let raw_cut = buf.pending.len() - hold
+        let cut = buf.pending.floor_char_boundary(raw_cut)
+        if cut > 0u64 {
+            let emit = buf.pending[0..cut].clone()
+            buf.pending = buf.pending[cut..buf.pending.len()].clone()
+            return (emit, .None)
+        }
+    }
+    ("", .None)
+}
+
+pub fn stop_seq_buffer_flush(mut buf: StopSequenceBuffer) -> str {
+    let out = buf.pending.clone()
+    buf.pending = ""
+    out
+}
+
+pub fn sanitize_tool_input_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let bs: [u8] = trimmed
+    let c = std.json.Cursor.new(bs)
+    let ok = try {
+        let raw_slice = c.raw()?
+        if raw_slice.len() != bs.len() {
+            false
+        } else {
+            c.kind()? is .Object
+        }
+    } catch { std.json.Bad => false }
+    if ok { trimmed.clone() } else { "{}" }
+}
+
+@derive(Copy)
+pub struct AnthropicStopOutcome {
+    pub tool_call_count: u64
+    pub hit_length: bool
+    pub hit_stop_sequence: bool
+    pub truncated_mid_tool_call: bool
+}
+
+pub fn resolve_anthropic_stop_reason(o: AnthropicStopOutcome) -> str {
+    if o.truncated_mid_tool_call {
+        "max_tokens"
+    } else if o.tool_call_count > 0u64 {
+        "tool_use"
+    } else if o.hit_stop_sequence {
+        "stop_sequence"
+    } else if o.hit_length {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+@derive(Copy)
+pub struct AnthropicUsage {
+    pub prompt_tokens: u64
+    pub cached_tokens: u64
+    pub output_tokens: u64
+}
+
+pub fn anthropic_uncached_input_tokens(prompt_tokens: u64, cached_tokens: u64) -> u64 {
+    if prompt_tokens >= cached_tokens {
+        prompt_tokens - cached_tokens
+    } else {
+        0u64
+    }
+}
+
+pub fn anthropic_message_json(
+    req_id: u64,
+    model: str,
+    full_text: str,
+    reasoning_text: str,
+    tool_calls: Vec<ToolCall>,
+    stop_reason: str,
+    stop_sequence: Option<str>,
+    usage: AnthropicUsage
+) -> str {
+    let uncached = anthropic_uncached_input_tokens(usage.prompt_tokens, usage.cached_tokens)
+    let out = std.bytes.Bytes.with_capacity(512u64 + full_text.len() + reasoning_text.len())
+    out.push_str("{\"id\":\"msg_malm_")
+    out.push_u64(req_id)
+    out.push_str("\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"")
+    push_json_escaped(mut out, model)
+    out.push_str("\",\"content\":[")
+    let n_blocks: u64 = 0u64
+    if !reasoning_text.is_empty() {
+        out.push_str("{\"type\":\"thinking\",\"thinking\":\"")
+        push_json_escaped(mut out, reasoning_text)
+        out.push_str("\"}")
+        n_blocks += 1u64
+    }
+    if !full_text.is_empty() || (reasoning_text.is_empty() && tool_calls.is_empty()) {
+        if n_blocks > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("{\"type\":\"text\",\"text\":\"")
+        push_json_escaped(mut out, full_text)
+        out.push_str("\"}")
+        n_blocks += 1u64
+    }
+    for i in 0..tool_calls.len() {
+        if n_blocks > 0u64 {
+            out.push_str(",")
+        }
+        let tc = tool_calls[i]
+        let tid = if tc.id.starts_with("toolu_") { tc.id.clone() } else { "toolu_malm_${req_id}_$i" }
+        let input_raw = sanitize_tool_input_json(tc.arguments)
+        out.push_str("{\"type\":\"tool_use\",\"id\":\"")
+        push_json_escaped(mut out, tid)
+        out.push_str("\",\"name\":\"")
+        push_json_escaped(mut out, tc.name)
+        out.push_str("\",\"input\":")
+        out.push_str(input_raw)
+        out.push_str("}")
+        n_blocks += 1u64
+    }
+    out.push_str("],\"stop_reason\":\"")
+    push_json_escaped(mut out, stop_reason)
+    out.push_str("\",\"stop_sequence\":")
+    if stop_reason == "stop_sequence" {
+        if stop_sequence is .Some(seq) {
+            out.push_str("\"")
+            push_json_escaped(mut out, seq)
+            out.push_str("\"")
+        } else {
+            out.push_str("null")
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"usage\":{\"input_tokens\":")
+    out.push_u64(uncached)
+    out.push_str(",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":")
+    out.push_u64(usage.cached_tokens)
+    out.push_str(",\"output_tokens\":")
+    out.push_u64(usage.output_tokens)
+    out.push_str("}}")
+    out.to_str() catch { std.Malformed => "{}" }
+}
+
+priv const ANTHROPIC_BLOCK_NONE: u32 = 0u32
+priv const ANTHROPIC_BLOCK_THINKING: u32 = 1u32
+priv const ANTHROPIC_BLOCK_TEXT: u32 = 2u32
+
+@derive(Copy)
+pub struct AnthropicSseState {
+    pub block_kind: u32
+    pub cur_block_index: u32
+    pub next_block_index: u32
+}
+
+pub fn anthropic_sse_new() -> AnthropicSseState {
+    AnthropicSseState {
+        block_kind: ANTHROPIC_BLOCK_NONE,
+        cur_block_index: 0u32,
+        next_block_index: 0u32,
+    }
+}
+
+pub fn append_anthropic_sse_message_start(
+    mut out: std.bytes.Bytes,
+    req_id: u64,
+    model: str,
+    prompt_tokens: u64,
+    cached_tokens: u64
+) {
+    let uncached = anthropic_uncached_input_tokens(prompt_tokens, cached_tokens)
+    out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_malm_")
+    out.push_u64(req_id)
+    out.push_str("\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"")
+    push_json_escaped(mut out, model)
+    out.push_str("\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+    out.push_u64(uncached)
+    out.push_str(",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":")
+    out.push_u64(cached_tokens)
+    out.push_str(",\"output_tokens\":0}}}\n\n")
+}
+
+pub fn anthropic_sse_close_block(mut ast: AnthropicSseState, mut out: std.bytes.Bytes) {
+    if ast.block_kind != ANTHROPIC_BLOCK_NONE {
+        out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+        out.push_u64(ast.cur_block_index.to_u64())
+        out.push_str("}\n\n")
+        ast.block_kind = ANTHROPIC_BLOCK_NONE
+    }
+}
+
+pub fn anthropic_sse_emit_thinking_delta(mut ast: AnthropicSseState, delta: str, mut out: std.bytes.Bytes) {
+    if delta.is_empty() {
+        return
+    }
+    if ast.block_kind != ANTHROPIC_BLOCK_THINKING {
+        anthropic_sse_close_block(mut ast, mut out)
+        ast.cur_block_index = ast.next_block_index
+        ast.next_block_index += 1u32
+        ast.block_kind = ANTHROPIC_BLOCK_THINKING
+        out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+        out.push_u64(ast.cur_block_index.to_u64())
+        out.push_str(",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+    }
+    out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(ast.cur_block_index.to_u64())
+    out.push_str(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"")
+    push_json_escaped(mut out, delta)
+    out.push_str("\"}}\n\n")
+}
+
+pub fn anthropic_sse_emit_text_delta(mut ast: AnthropicSseState, delta: str, mut out: std.bytes.Bytes) {
+    if delta.is_empty() {
+        return
+    }
+    if ast.block_kind != ANTHROPIC_BLOCK_TEXT {
+        anthropic_sse_close_block(mut ast, mut out)
+        ast.cur_block_index = ast.next_block_index
+        ast.next_block_index += 1u32
+        ast.block_kind = ANTHROPIC_BLOCK_TEXT
+        out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+        out.push_u64(ast.cur_block_index.to_u64())
+        out.push_str(",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    }
+    out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(ast.cur_block_index.to_u64())
+    out.push_str(",\"delta\":{\"type\":\"text_delta\",\"text\":\"")
+    push_json_escaped(mut out, delta)
+    out.push_str("\"}}\n\n")
+}
+
+pub fn anthropic_sse_emit_tool_use(
+    mut ast: AnthropicSseState,
+    tool_id: str,
+    name: str,
+    arguments_json: str,
+    mut out: std.bytes.Bytes
+) {
+    anthropic_sse_close_block(mut ast, mut out)
+    let idx = ast.next_block_index
+    ast.next_block_index += 1u32
+    let clean_args = sanitize_tool_input_json(arguments_json)
+    out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+    out.push_u64(idx.to_u64())
+    out.push_str(",\"content_block\":{\"type\":\"tool_use\",\"id\":\"")
+    push_json_escaped(mut out, tool_id)
+    out.push_str("\",\"name\":\"")
+    push_json_escaped(mut out, name)
+    out.push_str("\",\"input\":{}}}\n\n")
+    out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    out.push_u64(idx.to_u64())
+    out.push_str(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"")
+    push_json_escaped(mut out, clean_args)
+    out.push_str("\"}}\n\n")
+    out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+    out.push_u64(idx.to_u64())
+    out.push_str("}\n\n")
+}
+
+pub fn append_anthropic_sse_message_delta(
+    mut out: std.bytes.Bytes,
+    stop_reason: str,
+    stop_sequence: Option<str>,
+    output_tokens: u64
+) {
+    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"")
+    push_json_escaped(mut out, stop_reason)
+    out.push_str("\",\"stop_sequence\":")
+    if stop_reason == "stop_sequence" {
+        if stop_sequence is .Some(seq) {
+            out.push_str("\"")
+            push_json_escaped(mut out, seq)
+            out.push_str("\"")
+        } else {
+            out.push_str("null")
+        }
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("},\"usage\":{\"output_tokens\":")
+    out.push_u64(output_tokens)
+    out.push_str("}}\n\n")
+}
+
+pub fn append_anthropic_sse_message_stop(mut out: std.bytes.Bytes) {
+    out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+}
+
+pub fn append_anthropic_sse_error(mut out: std.bytes.Bytes, err_type: str, msg: str) {
+    out.push_str("event: error\ndata: ")
+    out.push_str(anthropic_error_json(err_type, msg))
+    out.push_str("\n\n")
+}
+
 priv fn find_crlfcrlf_from(bs: [u8], start: u64) -> Option<u64> {
     if bs.len() < 4u64 || start > bs.len() - 4u64 {
         return .None
@@ -2421,6 +3490,7 @@ pub fn parse_http_head_bytes(bs: [u8]) -> Option<(str, str, str, bool, bool, u64
 @derive(Copy)
 pub enum HttpReadError {
     TooLarge
+    TooLargeAnthropic
 }
 
 priv struct ParsedHttpFrame {
@@ -2479,11 +3549,17 @@ priv fn read_http_request_into(
                 is_chunked = ch
                 if !is_chunked {
                     if cl > max_req_bytes || body_start > max_req_bytes - cl {
+                        if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+                            fail HttpReadError.TooLargeAnthropic
+                        }
                         fail HttpReadError.TooLarge
                     }
                     expected_total = body_start + cl
                 } else {
                     if body_start > max_req_bytes {
+                        if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+                            fail HttpReadError.TooLargeAnthropic
+                        }
                         fail HttpReadError.TooLarge
                     }
                     expected_total = body_start
@@ -2547,6 +3623,9 @@ priv fn read_http_request_into(
         }
 
         if buf.len() >= max_req_bytes {
+            if headers_parsed && (path == "/v1/messages" || path == "/v1/messages/count_tokens") {
+                fail HttpReadError.TooLargeAnthropic
+            }
             fail HttpReadError.TooLarge
         }
         if iters > 4096u64 {
@@ -2600,9 +3679,12 @@ priv const JOB_KIND_CHAT: u32 = 0u32
 priv const JOB_KIND_CLEAR_CACHE: u32 = 1u32
 priv const JOB_KIND_IDLE_UNPIN: u32 = 2u32
 priv const JOB_KIND_UNPIN_NOW: u32 = 3u32
+priv const PROTO_OPENAI: u32 = 0u32
+priv const PROTO_ANTHROPIC: u32 = 1u32
 
 priv linear struct GpuJob {
     kind: u32
+    protocol: u32
     conn: Option<std.os.Fd>
     req: ChatCompletionRequest
     prompt_ids: Vec<u32>
@@ -2612,7 +3694,7 @@ priv linear struct GpuJob {
 }
 
 priv fn drop_gpu_job(move job: GpuJob) needs { std.sys.Net } {
-    let GpuJob { kind: _, conn, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+    let GpuJob { kind: _, protocol: _, conn, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
     match move conn {
         .Some(c) => std.sys.Net.close_quiet(move c)
         .None => {}
@@ -2761,6 +3843,14 @@ priv fn handle_http_connection(
                 std.sys.Net.close_quiet(move conn)
                 return
             }
+            HttpReadError.TooLargeAnthropic => {
+                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit")))
+                if holding_ka {
+                    let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                }
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
         }
         let .Some(frame) = frame_opt else {
             if holding_ka {
@@ -2771,7 +3861,7 @@ priv fn handle_http_connection(
         }
 
         // Only grant Keep-Alive on lightweight HTTP-worker routes while below the half-pool guard
-        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/messages" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -2801,6 +3891,7 @@ priv fn handle_http_connection(
                 if want_unpin {
                     let job = GpuJob {
                         kind: JOB_KIND_UNPIN_NOW,
+                        protocol: PROTO_OPENAI,
                         conn: .Some(move conn),
                         req: ChatCompletionRequest {},
                         prompt_ids: [],
@@ -2813,7 +3904,7 @@ priv fn handle_http_connection(
                         .Err(err) => {
                             match move err {
                                 .Full { item } | .Closed { item } => {
-                                    let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                    let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
                                     match move c_back_opt {
                                         .Some(c_back) => {
                                             let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
@@ -2843,6 +3934,7 @@ priv fn handle_http_connection(
                 let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
                 let job = GpuJob {
                     kind: JOB_KIND_CLEAR_CACHE,
+                    protocol: PROTO_OPENAI,
                     conn: .Some(move conn),
                     req: ChatCompletionRequest {},
                     prompt_ids: [],
@@ -2855,10 +3947,72 @@ priv fn handle_http_connection(
                     .Err(err) => {
                         match move err {
                             .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
                                 match move c_back_opt {
                                     .Some(c_back) => {
                                         let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                        std.sys.Net.close_quiet(move c_back)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            if frame.path == "/v1/messages" {
+                let parsed = parse_anthropic_messages_request_bytes(body_bs) catch {
+                    AnthropicParseError { message } => {
+                        let err_resp = http_json_response("400 Bad Request", anthropic_error_json("invalid_request_error", message))
+                        let _ = try_send_str(conn, err_resp)
+                        std.sys.Net.close_quiet(move conn)
+                        return
+                    }
+                }
+                if !parsed.reasoning_effort_explicit {
+                    parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
+                }
+                let effort = normalize_reasoning_effort(parsed.reasoning_effort)
+                let (prompt_ids, sys_prefix_len, tool_hints) = encode_qwen4_chat_prompt_cached(
+                    tok,
+                    scaffold,
+                    tok_cache_mu,
+                    parsed.messages,
+                    parsed.tools,
+                    effort,
+                    vision_ready
+                )
+                let ctx_cap = if max_ctx > 0u64 { max_ctx } else { 65536u64 }
+                if prompt_ids.len() >= ctx_cap {
+                    let err_resp = http_json_response("400 Bad Request", anthropic_error_json("invalid_request_error", "prompt exceeds $ctx_cap token context window"))
+                    let _ = try_send_str(conn, err_resp)
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
+
+                let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                let job = GpuJob {
+                    kind: JOB_KIND_CHAT,
+                    protocol: PROTO_ANTHROPIC,
+                    conn: .Some(move conn),
+                    req: parsed,
+                    prompt_ids,
+                    sys_prefix_len,
+                    tool_hints,
+                    clear_disk: false,
+                }
+                match std.sync.Channel.send(gpu_ch, move job) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        match move err {
+                            .Full { item } | .Closed { item } => {
+                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                match move c_back_opt {
+                                    .Some(c_back) => {
+                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", anthropic_error_json("overloaded_error", "server is overloaded or shutting down")))
                                         std.sys.Net.close_quiet(move c_back)
                                     }
                                     .None => {}
@@ -2878,6 +4032,9 @@ priv fn handle_http_connection(
                     std.sys.Net.close_quiet(move conn)
                     return
                 }
+            }
+            if !parsed.reasoning_effort_explicit {
+                parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
             }
             let effort = normalize_reasoning_effort(parsed.reasoning_effort)
             let (prompt_ids, sys_prefix_len, tool_hints) = encode_qwen4_chat_prompt_cached(
@@ -2900,6 +4057,7 @@ priv fn handle_http_connection(
             let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
             let job = GpuJob {
                 kind: JOB_KIND_CHAT,
+                protocol: PROTO_OPENAI,
                 conn: .Some(move conn),
                 req: parsed,
                 prompt_ids,
@@ -2913,7 +4071,7 @@ priv fn handle_http_connection(
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     match move err {
                         .Full { item } | .Closed { item } => {
-                            let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                            let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
                             match move c_back_opt {
                                 .Some(c_back) => {
                                     let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
@@ -2953,6 +4111,70 @@ priv fn handle_http_connection(
         } else if frame.method == "GET" && frame.path == "/v1/stats" {
             let body = build_live_stats_json(state_mu, queued, eng_raw)
             write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/config" {
+            let body = state_mu.with({ st => config_json(st) })
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "POST" && frame.path == "/v1/config" {
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            let cfg_ok = true
+            let new_eff_opt = parse_config_update_request_bytes(body_bs) catch {
+                std.json.Bad => {
+                    cfg_ok = false
+                    .None
+                }
+            }
+            if !cfg_ok {
+                write_http_json_response_ka(mut resp_buf, "400 Bad Request", r#"{"error":{"message":"invalid JSON config request (reasoning_effort_default must be off, low, high, or xhigh)","type":"invalid_request_error"}}"#, grant_ka)
+            } else {
+                let body = state_mu.with({ mut st =>
+                    if new_eff_opt is .Some(eff) {
+                        st.stats.reasoning_effort_default = eff
+                        st.stats_rev += 1u64
+                    }
+                    config_json(st)
+                })
+                write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+            }
+        } else if frame.method == "POST" && frame.path == "/v1/messages/count_tokens" {
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            let ct_err_msg = ""
+            let ct_req_opt: Option<ChatCompletionRequest> = try {
+                .Some(parse_anthropic_messages_request_bytes(body_bs)?)
+            } catch {
+                AnthropicParseError { message } => {
+                    ct_err_msg = message
+                    .None
+                }
+            }
+            if ct_req_opt is .Some(parsed_ct) {
+                let eff = if parsed_ct.reasoning_effort_explicit {
+                    normalize_reasoning_effort(parsed_ct.reasoning_effort)
+                } else {
+                    state_mu.with({ st => normalize_reasoning_effort(st.stats.reasoning_effort_default) })
+                }
+                let (pids, _, _) = encode_qwen4_chat_prompt_cached(
+                    tok,
+                    scaffold,
+                    tok_cache_mu,
+                    parsed_ct.messages,
+                    parsed_ct.tools,
+                    eff,
+                    vision_ready
+                )
+                write_http_json_response_ka(mut resp_buf, "200 OK", "{\"input_tokens\":${pids.len()}}", grant_ka)
+            } else {
+                write_http_json_response_ka(mut resp_buf, "400 Bad Request", anthropic_error_json("invalid_request_error", ct_err_msg), grant_ka)
+            }
+        } else if frame.path == "/v1/messages" || frame.path == "/v1/messages/count_tokens" {
+            write_http_json_response_ka(mut resp_buf, "405 Method Not Allowed", anthropic_error_json("invalid_request_error", "method not allowed"), grant_ka)
         } else {
             write_http_json_response_ka(mut resp_buf, "404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
         }
@@ -3006,6 +4228,14 @@ priv fn handle_http_connection_stub(
                 std.sys.Net.close_quiet(move conn)
                 return
             }
+            HttpReadError.TooLargeAnthropic => {
+                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit")))
+                if holding_ka {
+                    let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                }
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
         }
         let .Some(frame) = frame_opt else {
             if holding_ka {
@@ -3015,7 +4245,7 @@ priv fn handle_http_connection_stub(
             return
         }
 
-        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
+        let is_gpu_route = (frame.method == "POST" && (frame.path == "/v1/chat/completions" || frame.path == "/v1/messages" || frame.path == "/v1/cache/clear" || frame.path == "/v1/residency"))
         if is_gpu_route {
             if holding_ka {
                 let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -3057,6 +4287,7 @@ priv fn handle_http_connection_stub(
                 let clear_disk = parse_clear_cache_disk_flag_bytes(frame.query, body_bs)
                 let job = GpuJob {
                     kind: JOB_KIND_CLEAR_CACHE,
+                    protocol: PROTO_OPENAI,
                     conn: .Some(move conn),
                     req: ChatCompletionRequest {},
                     prompt_ids: [],
@@ -3069,10 +4300,54 @@ priv fn handle_http_connection_stub(
                     .Err(err) => {
                         match move err {
                             .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
                                 match move c_back_opt {
                                     .Some(c_back) => {
                                         let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
+                                        std.sys.Net.close_quiet(move c_back)
+                                    }
+                                    .None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            if frame.path == "/v1/messages" {
+                let parsed = parse_anthropic_messages_request_bytes(body_bs) catch {
+                    AnthropicParseError { message } => {
+                        let err_resp = http_json_response("400 Bad Request", anthropic_error_json("invalid_request_error", message))
+                        let _ = try_send_str(conn, err_resp)
+                        std.sys.Net.close_quiet(move conn)
+                        return
+                    }
+                }
+                if !parsed.reasoning_effort_explicit {
+                    parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
+                }
+                let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                let job = GpuJob {
+                    kind: JOB_KIND_CHAT,
+                    protocol: PROTO_ANTHROPIC,
+                    conn: .Some(move conn),
+                    req: parsed,
+                    prompt_ids: [],
+                    sys_prefix_len: 0u32,
+                    tool_hints: [],
+                    clear_disk: false,
+                }
+                match std.sync.Channel.send(gpu_ch, move job) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        match move err {
+                            .Full { item } | .Closed { item } => {
+                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                                match move c_back_opt {
+                                    .Some(c_back) => {
+                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", anthropic_error_json("overloaded_error", "server is overloaded or shutting down")))
                                         std.sys.Net.close_quiet(move c_back)
                                     }
                                     .None => {}
@@ -3092,9 +4367,13 @@ priv fn handle_http_connection_stub(
                     return
                 }
             }
+            if !parsed.reasoning_effort_explicit {
+                parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
+            }
             let _ = queued.fetch_add(1u64, std.sync.Ordering.AcqRel)
             let job = GpuJob {
                 kind: JOB_KIND_CHAT,
+                protocol: PROTO_OPENAI,
                 conn: .Some(move conn),
                 req: parsed,
                 prompt_ids: [],
@@ -3108,7 +4387,7 @@ priv fn handle_http_connection_stub(
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     match move err {
                         .Full { item } | .Closed { item } => {
-                            let GpuJob { kind: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                            let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
                             match move c_back_opt {
                                 .Some(c_back) => {
                                     let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
@@ -3164,6 +4443,63 @@ priv fn handle_http_connection_stub(
                 stats_json_fast(mut st)
             })
             write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "GET" && frame.path == "/v1/config" {
+            let body = state_mu.with({ st => config_json(st) })
+            write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+        } else if frame.method == "POST" && frame.path == "/v1/config" {
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            let cfg_ok = true
+            let new_eff_opt = parse_config_update_request_bytes(body_bs) catch {
+                std.json.Bad => {
+                    cfg_ok = false
+                    .None
+                }
+            }
+            if !cfg_ok {
+                write_http_json_response_ka(mut resp_buf, "400 Bad Request", r#"{"error":{"message":"invalid JSON config request (reasoning_effort_default must be off, low, high, or xhigh)","type":"invalid_request_error"}}"#, grant_ka)
+            } else {
+                let body = state_mu.with({ mut st =>
+                    if new_eff_opt is .Some(eff) {
+                        st.stats.reasoning_effort_default = eff
+                        st.stats_rev += 1u64
+                    }
+                    config_json(st)
+                })
+                write_http_json_response_ka(mut resp_buf, "200 OK", body, grant_ka)
+            }
+        } else if frame.method == "POST" && frame.path == "/v1/messages/count_tokens" {
+            let body_bs = if frame.is_chunked {
+                frame.chunked_body.view_of()
+            } else {
+                req_buf.view_of()[frame.body_start..frame.body_end]
+            }
+            let ct_err_msg = ""
+            let ct_req_opt: Option<ChatCompletionRequest> = try {
+                .Some(parse_anthropic_messages_request_bytes(body_bs)?)
+            } catch {
+                AnthropicParseError { message } => {
+                    ct_err_msg = message
+                    .None
+                }
+            }
+            if ct_req_opt is .Some(parsed_ct) {
+                let eff = if parsed_ct.reasoning_effort_explicit {
+                    normalize_reasoning_effort(parsed_ct.reasoning_effort)
+                } else {
+                    state_mu.with({ st => normalize_reasoning_effort(st.stats.reasoning_effort_default) })
+                }
+                let formatted = format_qwen4_chat_prompt_with_tools(parsed_ct.messages, parsed_ct.tools, eff)
+                let est_tokens: u64 = (formatted.len() / 4u64) + 1u64
+                write_http_json_response_ka(mut resp_buf, "200 OK", "{\"input_tokens\":$est_tokens}", grant_ka)
+            } else {
+                write_http_json_response_ka(mut resp_buf, "400 Bad Request", anthropic_error_json("invalid_request_error", ct_err_msg), grant_ka)
+            }
+        } else if frame.path == "/v1/messages" || frame.path == "/v1/messages/count_tokens" {
+            write_http_json_response_ka(mut resp_buf, "405 Method Not Allowed", anthropic_error_json("invalid_request_error", "method not allowed"), grant_ka)
         } else {
             write_http_json_response_ka(mut resp_buf, "404 Not Found", r#"{"error":{"message":"not found","type":"invalid_request_error"}}"#, grant_ka)
         }
@@ -3287,6 +4623,391 @@ pub fn buffered_decode_finish_eos(mut st: BufferedDecodeState) {
         push_str_to_utf8_pending(mut st.content_dec, "<tool_call>$end_tc")
         st.in_tool_call = false
     }
+}
+
+pub struct AnthropicBufferedState {
+    pub in_think: bool
+    pub in_tool_call: bool
+    pub hit_stop_sequence: bool
+    pub sent: u64
+    pub thinking_tokens: u64
+    pub reply_tokens: u64
+    pub decoded_toks: u64
+    pub reasoning_dec: StreamUtf8Decoder
+    pub content_dec: StreamUtf8Decoder
+    pub tool_call_dec: StreamUtf8Decoder
+    pub stop_buf: StopSequenceBuffer
+    pub text_parts: Vec<str>
+    pub tool_calls_out: Vec<ToolCall>
+}
+
+pub fn anthropic_buffered_new(in_think: bool, stop_sequences: Vec<str>) -> AnthropicBufferedState {
+    AnthropicBufferedState {
+        in_think,
+        in_tool_call: false,
+        hit_stop_sequence: false,
+        sent: 0u64,
+        thinking_tokens: 0u64,
+        reply_tokens: 0u64,
+        decoded_toks: 0u64,
+        reasoning_dec: stream_utf8_new(),
+        content_dec: stream_utf8_new(),
+        tool_call_dec: stream_utf8_new(),
+        stop_buf: stop_seq_buffer_new(stop_sequences),
+        text_parts: [],
+        tool_calls_out: [],
+    }
+}
+
+priv fn anthropic_buffered_push_text(
+    mut st: AnthropicBufferedState,
+    chunk: str,
+    stop_sequences: Vec<str>
+) {
+    if chunk.is_empty() || st.hit_stop_sequence {
+        return
+    }
+    let (emit_s, matched_opt) = stop_seq_buffer_push(mut st.stop_buf, chunk, stop_sequences)
+    if !emit_s.is_empty() {
+        st.text_parts.push(emit_s)
+    }
+    if matched_opt is .Some(_) {
+        st.hit_stop_sequence = true
+    }
+}
+
+priv fn flush_tool_call_anthropic_buffered(
+    mut st: AnthropicBufferedState,
+    tools: Vec<str>,
+    stop_sequences: Vec<str>,
+    req_id: u64,
+    has_close_tag: bool
+) {
+    let xml_s = stream_utf8_flush(mut st.tool_call_dec)
+    st.tool_call_dec = stream_utf8_new()
+    let cid = "toolu_malm_${req_id}_${st.tool_calls_out.len()}"
+    if parse_qwen4_tool_call(xml_s, tools, cid) is .Some(tc) {
+        st.tool_calls_out.push(tc)
+    } else {
+        let fallback = if has_close_tag {
+            "<tool_call>$xml_s</tool_call>"
+        } else {
+            "<tool_call>$xml_s"
+        }
+        anthropic_buffered_push_text(mut st, fallback, stop_sequences)
+    }
+}
+
+pub fn anthropic_buffered_push_token(
+    mut st: AnthropicBufferedState,
+    tok: Tokenizer,
+    tools: Vec<str>,
+    stop_sequences: Vec<str>,
+    req_id: u64,
+    t_out: u32,
+    is_decode_step: bool
+) -> bool {
+    if st.in_think {
+        if t_out == QWEN4_THINK_END_ID {
+            st.in_think = false
+        } else if t_out != QWEN4_THINK_START_ID {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
+    } else if st.in_tool_call {
+        if t_out == QWEN4_TOOL_CALL_END_ID {
+            st.in_tool_call = false
+            flush_tool_call_anthropic_buffered(mut st, tools, stop_sequences, req_id, true)
+        } else if t_out == QWEN4_TOOL_CALL_START_ID {
+            flush_tool_call_anthropic_buffered(mut st, tools, stop_sequences, req_id, false)
+        } else {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.tool_call_dec.pending)
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            anthropic_buffered_push_text(mut st, tail_c, stop_sequences)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                st.text_parts.push(rem)
+            }
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else {
+        if t_out != QWEN4_THINK_END_ID {
+            let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
+            if !piece.is_empty() {
+                anthropic_buffered_push_text(mut st, piece, stop_sequences)
+            }
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    }
+    if is_decode_step {
+        st.decoded_toks += 1u64
+    }
+    st.hit_stop_sequence
+}
+
+pub fn anthropic_buffered_finalize(
+    mut st: AnthropicBufferedState,
+    stop_sequences: Vec<str>,
+    done_gen: bool
+) -> (str, str) {
+    if st.in_tool_call && done_gen {
+        let end_tc = stream_utf8_flush(mut st.tool_call_dec)
+        st.tool_call_dec = stream_utf8_new()
+        st.in_tool_call = false
+        if !st.hit_stop_sequence {
+            anthropic_buffered_push_text(mut st, "<tool_call>$end_tc", stop_sequences)
+        }
+    }
+    if !st.hit_stop_sequence {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            anthropic_buffered_push_text(mut st, tail_c, stop_sequences)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                st.text_parts.push(rem)
+            }
+        }
+    }
+    let full_reasoning = stream_utf8_flush(mut st.reasoning_dec)
+    let full_text = std.text.join(st.text_parts, "")
+    (full_reasoning, full_text)
+}
+
+@derive(Copy)
+pub struct AnthropicStreamOpts {
+    pub req_id: u64
+    pub needs_vision_note: bool
+    pub total_images: u64
+}
+
+pub struct AnthropicStreamState {
+    pub in_think: bool
+    pub in_tool_call: bool
+    pub vision_note_sent: bool
+    pub hit_stop_sequence: bool
+    pub sent: u64
+    pub thinking_tokens: u64
+    pub reply_tokens: u64
+    pub tool_call_count: u64
+    pub decoded_toks: u64
+    pub sse: AnthropicSseState
+    pub stop_buf: StopSequenceBuffer
+    pub reason_dec: StreamUtf8Decoder
+    pub content_dec: StreamUtf8Decoder
+    pub tool_call_dec: StreamUtf8Decoder
+}
+
+pub fn anthropic_stream_new(in_think: bool, stop_sequences: Vec<str>) -> AnthropicStreamState {
+    AnthropicStreamState {
+        in_think,
+        in_tool_call: false,
+        vision_note_sent: false,
+        hit_stop_sequence: false,
+        sent: 0u64,
+        thinking_tokens: 0u64,
+        reply_tokens: 0u64,
+        tool_call_count: 0u64,
+        decoded_toks: 0u64,
+        sse: anthropic_sse_new(),
+        stop_buf: stop_seq_buffer_new(stop_sequences),
+        reason_dec: stream_utf8_new(),
+        content_dec: stream_utf8_new(),
+        tool_call_dec: stream_utf8_new(),
+    }
+}
+
+priv fn anthropic_stream_emit_text(
+    mut st: AnthropicStreamState,
+    opts: AnthropicStreamOpts,
+    text: str,
+    stop_sequences: Vec<str>,
+    mut sse_buf: std.bytes.Bytes
+) {
+    if opts.needs_vision_note && !st.vision_note_sent {
+        st.vision_note_sent = true
+        anthropic_sse_emit_text_delta(mut st.sse, vision_unavailable_note(opts.total_images), mut sse_buf)
+    }
+    if text.is_empty() || st.hit_stop_sequence {
+        return
+    }
+    let (emit_s, matched_opt) = stop_seq_buffer_push(mut st.stop_buf, text, stop_sequences)
+    if !emit_s.is_empty() {
+        anthropic_sse_emit_text_delta(mut st.sse, emit_s, mut sse_buf)
+    }
+    if matched_opt is .Some(_) {
+        st.hit_stop_sequence = true
+    }
+}
+
+priv fn flush_tool_call_anthropic_sse(
+    mut st: AnthropicStreamState,
+    opts: AnthropicStreamOpts,
+    tools: Vec<str>,
+    stop_sequences: Vec<str>,
+    has_close_tag: bool,
+    mut sse_buf: std.bytes.Bytes
+) {
+    let xml_s = stream_utf8_flush(mut st.tool_call_dec)
+    st.tool_call_dec = stream_utf8_new()
+    let cid = "toolu_malm_${opts.req_id}_${st.tool_call_count}"
+    if parse_qwen4_tool_call(xml_s, tools, cid) is .Some(tc) {
+        anthropic_sse_emit_tool_use(mut st.sse, tc.id, tc.name, tc.arguments, mut sse_buf)
+        st.tool_call_count += 1u64
+    } else {
+        let fallback = if has_close_tag {
+            "<tool_call>$xml_s</tool_call>"
+        } else {
+            "<tool_call>$xml_s"
+        }
+        anthropic_stream_emit_text(mut st, opts, fallback, stop_sequences, mut sse_buf)
+    }
+}
+
+pub fn anthropic_stream_push_token(
+    mut st: AnthropicStreamState,
+    opts: AnthropicStreamOpts,
+    tok: Tokenizer,
+    tools: Vec<str>,
+    stop_sequences: Vec<str>,
+    t_out: u32,
+    is_decode_step: bool,
+    mut sse_buf: std.bytes.Bytes
+) -> bool {
+    if st.in_think {
+        if t_out == QWEN4_THINK_END_ID {
+            let tail_r = stream_utf8_flush(mut st.reason_dec)
+            if !tail_r.is_empty() {
+                anthropic_sse_emit_thinking_delta(mut st.sse, tail_r, mut sse_buf)
+            }
+            anthropic_sse_close_block(mut st.sse, mut sse_buf)
+            st.in_think = false
+        } else if t_out != QWEN4_THINK_START_ID {
+            let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
+            if !piece.is_empty() {
+                anthropic_sse_emit_thinking_delta(mut st.sse, piece, mut sse_buf)
+            }
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
+    } else if st.in_tool_call {
+        if t_out == QWEN4_TOOL_CALL_END_ID {
+            st.in_tool_call = false
+            flush_tool_call_anthropic_sse(mut st, opts, tools, stop_sequences, true, mut sse_buf)
+        } else if t_out == QWEN4_TOOL_CALL_START_ID {
+            flush_tool_call_anthropic_sse(mut st, opts, tools, stop_sequences, false, mut sse_buf)
+        } else {
+            tokenizer_decode_token_bytes(tok, t_out, mut st.tool_call_dec.pending)
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            anthropic_stream_emit_text(mut st, opts, tail_c, stop_sequences, mut sse_buf)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                anthropic_sse_emit_text_delta(mut st.sse, rem, mut sse_buf)
+            }
+            anthropic_sse_close_block(mut st.sse, mut sse_buf)
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    } else {
+        if t_out != QWEN4_THINK_END_ID {
+            let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
+            if !piece.is_empty() {
+                anthropic_stream_emit_text(mut st, opts, piece, stop_sequences, mut sse_buf)
+            } else if opts.needs_vision_note && !st.vision_note_sent {
+                anthropic_stream_emit_text(mut st, opts, "", stop_sequences, mut sse_buf)
+            }
+        }
+        st.sent += 1u64
+        st.reply_tokens += 1u64
+    }
+    if is_decode_step {
+        st.decoded_toks += 1u64
+    }
+    st.hit_stop_sequence
+}
+
+@derive(Copy)
+pub struct AnthropicStreamEnd {
+    pub done_gen: bool
+    pub hit_length: bool
+}
+
+pub fn anthropic_stream_finish(
+    mut st: AnthropicStreamState,
+    opts: AnthropicStreamOpts,
+    stop_sequences: Vec<str>,
+    end_state: AnthropicStreamEnd,
+    mut sse_buf: std.bytes.Bytes
+) -> bool {
+    let end_r = stream_utf8_flush(mut st.reason_dec)
+    if !end_r.is_empty() {
+        anthropic_sse_emit_thinking_delta(mut st.sse, end_r, mut sse_buf)
+    }
+    let truncated_mid_tc = st.in_tool_call && end_state.hit_length
+    if !st.hit_stop_sequence {
+        let end_c = stream_utf8_flush(mut st.content_dec)
+        if !end_c.is_empty() {
+            anthropic_stream_emit_text(mut st, opts, end_c, stop_sequences, mut sse_buf)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                anthropic_sse_emit_text_delta(mut st.sse, rem, mut sse_buf)
+            }
+            if st.in_tool_call && end_state.done_gen {
+                let end_tc = stream_utf8_flush(mut st.tool_call_dec)
+                st.tool_call_dec = stream_utf8_new()
+                st.in_tool_call = false
+                anthropic_stream_emit_text(mut st, opts, "<tool_call>$end_tc", stop_sequences, mut sse_buf)
+                if !st.hit_stop_sequence {
+                    let rem2 = stop_seq_buffer_flush(mut st.stop_buf)
+                    if !rem2.is_empty() {
+                        anthropic_sse_emit_text_delta(mut st.sse, rem2, mut sse_buf)
+                    }
+                }
+            }
+            if opts.needs_vision_note && !st.vision_note_sent {
+                anthropic_stream_emit_text(mut st, opts, "", stop_sequences, mut sse_buf)
+            }
+        }
+    }
+    anthropic_sse_close_block(mut st.sse, mut sse_buf)
+    let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+        tool_call_count: st.tool_call_count,
+        hit_length: end_state.hit_length,
+        hit_stop_sequence: st.hit_stop_sequence,
+        truncated_mid_tool_call: truncated_mid_tc,
+    })
+    let stop_seq_opt: Option<str> = if stop_reason == "stop_sequence" {
+        st.stop_buf.matched.clone()
+    } else {
+        .None
+    }
+    append_anthropic_sse_message_delta(mut sse_buf, stop_reason, stop_seq_opt, st.sent)
+    append_anthropic_sse_message_stop(mut sse_buf)
+    truncated_mid_tc
 }
 
 priv struct StreamDecodeState {
@@ -3429,6 +5150,7 @@ priv fn stream_decode_push_token(
 
 priv fn serve_qwen4_chat_concurrent(
     conn: std.os.Fd,
+    protocol: u32,
     parsed: ChatCompletionRequest,
     prompt_ids: Vec<u32>,
     sys_prefix_len: u32,
@@ -3440,15 +5162,28 @@ priv fn serve_qwen4_chat_concurrent(
     wake_start_ns: u64,
     wake_ns: u64
 ) needs { std.sys.Net, Qwen4Sys, NetAuxSys } {
+    let is_anthropic = protocol == PROTO_ANTHROPIC
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
         reset_active_state_idle(state_mu)
         return
     }
 
-    let max_new = if parsed.max_tokens == 0 {
+    let (ctx_cap, vision_ready) = state_mu.with({ mut st =>
+        let cap = if st.stats.max_ctx > 0u64 { st.stats.max_ctx } else { 65536u64 }
+        (cap, st.stats.vision_ready)
+    })
+    let max_new = if is_anthropic {
+        if parsed.max_tokens == 0u64 {
+            4096u64
+        } else if parsed.max_tokens > ctx_cap {
+            ctx_cap
+        } else {
+            parsed.max_tokens
+        }
+    } else if parsed.max_tokens == 0u64 {
         2048u64
-    } else if parsed.max_tokens > 8192 {
+    } else if parsed.max_tokens > 8192u64 {
         8192u64
     } else {
         parsed.max_tokens
@@ -3456,13 +5191,14 @@ priv fn serve_qwen4_chat_concurrent(
     let effort = normalize_reasoning_effort(parsed.reasoning_effort)
     let in_think = effort != "off"
 
-    let (ctx_cap, vision_ready) = state_mu.with({ mut st =>
-        let cap = if st.stats.max_ctx > 0u64 { st.stats.max_ctx } else { 65536u64 }
-        (cap, st.stats.vision_ready)
-    })
     let needs_vision_note = parsed.total_images > 0 && !vision_ready
     if prompt_ids.len() >= ctx_cap {
-        let err_resp = http_json_response("400 Bad Request", "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}")
+        let err_body = if is_anthropic {
+            anthropic_error_json("invalid_request_error", "prompt exceeds $ctx_cap token context window")
+        } else {
+            "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}"
+        }
+        let err_resp = http_json_response("400 Bad Request", err_body)
         let _ = try_send_str(conn, err_resp)
         reset_active_state_idle(state_mu)
         return
@@ -3574,7 +5310,8 @@ priv fn serve_qwen4_chat_concurrent(
     if next_tok == 0xFFFFFFFFu32 {
         let err_code = qwen4_engine_last_error_raw(eng_raw)
         if err_code == MALM_ERR_GPU_CB || err_code == MALM_ERR_KV_ALLOC || err_code == MALM_ERR_INVALID_STATE {
-            let err_resp = http_json_response("500 Internal Server Error", engine_error_json(err_code))
+            let err_body = if is_anthropic { anthropic_engine_error_json(err_code) } else { engine_error_json(err_code) }
+            let err_resp = http_json_response("500 Internal Server Error", err_body)
             let _ = try_send_str(conn, err_resp)
             let p_tok_e = if prog.prompt_tokens > 0u32 { prog.prompt_tokens.to_u64() } else { prompt_ids.len() }
             let snap_e = qwen4_engine_telemetry_snapshot_raw(eng_raw)
@@ -3615,11 +5352,17 @@ priv fn serve_qwen4_chat_concurrent(
                 st.stats_rev += 1u64
             })
         } else if err_code == MALM_ERR_CTX_EXHAUSTED {
-            let err_resp = http_json_response("400 Bad Request", engine_error_json(err_code))
+            let err_body = if is_anthropic { anthropic_engine_error_json(err_code) } else { engine_error_json(err_code) }
+            let err_resp = http_json_response("400 Bad Request", err_body)
             let _ = try_send_str(conn, err_resp)
             reset_active_state_idle(state_mu)
         } else {
-            let err_resp = http_json_response("400 Bad Request", r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#)
+            let err_body = if is_anthropic {
+                anthropic_error_json("invalid_request_error", "prefill failed (invalid image or prompt exceeds context window)")
+            } else {
+                r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#
+            }
+            let err_resp = http_json_response("400 Bad Request", err_body)
             let _ = try_send_str(conn, err_resp)
             reset_active_state_idle(state_mu)
         }
@@ -3663,12 +5406,327 @@ priv fn serve_qwen4_chat_concurrent(
     let req_decode_tok_s: f64 = 0.0
     let client_cancelled = false
     let done_gen = false
+    let hit_stop_sequence = false
     let hit_context_limit = false
     let engine_error = false
     let engine_error_code: u32 = MALM_ERR_NONE
     let truncated_mid_tool_call = false
 
-    if parsed.stream {
+    if is_anthropic && parsed.stream {
+        let a_opts = AnthropicStreamOpts {
+            req_id,
+            needs_vision_note,
+            total_images: parsed.total_images,
+        }
+        let sse_buf = std.bytes.Bytes.with_capacity(2048)
+        sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+        append_anthropic_sse_message_start(mut sse_buf, req_id, parsed.model, prompt_tok_count, cached_tokens)
+        let headers_sent = false
+        let ast = anthropic_stream_new(in_think, parsed.stop_sequences)
+        let pending_tok = next_tok
+        let have_pending = true
+        let last_stat_update_ns: u64 = 0u64
+
+        while !client_cancelled && !done_gen && !hit_stop_sequence && !engine_error && ast.sent < max_new {
+            if have_pending {
+                have_pending = false
+                let t_out = pending_tok
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
+                    done_gen = true
+                    break
+                }
+                if anthropic_stream_push_token(mut ast, a_opts, tok, parsed.tools, parsed.stop_sequences, t_out, false, mut sse_buf) {
+                    hit_stop_sequence = true
+                }
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => {
+                        client_cancelled = true
+                        break
+                    }
+                }
+                headers_sent = true
+                sse_buf.clear()
+                next_tok = t_out
+                last_stat_update_ns = std.perf.now_ns()
+                state_mu.with({ mut st =>
+                    st.stats.active_request.output_tokens = ast.sent
+                })
+                continue
+            }
+            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
+            }
+            let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
+                ast.sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+            )
+            if !can_step {
+                if ctx_full {
+                    hit_context_limit = true
+                }
+                break
+            }
+            if !decode_started {
+                decode_started = true
+                t_dec = std.perf.now_ns()
+            }
+            let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
+            if n_emit == 0u32 {
+                let ec = qwen4_engine_last_error_raw(eng_raw)
+                if ec == MALM_ERR_CTX_EXHAUSTED {
+                    hit_context_limit = true
+                } else {
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                }
+                break
+            }
+            decode_rounds += 1
+            decode_emitted_raw += n_emit.to_u64()
+            pos += n_emit
+            sse_buf.clear()
+            for k in 0..n_emit.to_u64() {
+                let t_out = spec_buf[k]
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
+                    done_gen = true
+                    break
+                }
+                if ast.sent >= max_new {
+                    break
+                }
+                next_tok = t_out
+                if anthropic_stream_push_token(mut ast, a_opts, tok, parsed.tools, parsed.stop_sequences, t_out, true, mut sse_buf) {
+                    hit_stop_sequence = true
+                    break
+                }
+            }
+            if !sse_buf.is_empty() {
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => {
+                        client_cancelled = true
+                        break
+                    }
+                }
+                headers_sent = true
+                sse_buf.clear()
+            }
+            if !client_cancelled {
+                let now_step = std.perf.now_ns()
+                if done_gen || hit_stop_sequence || engine_error || now_step < last_stat_update_ns || (now_step - last_stat_update_ns) >= 25000000u64 {
+                    last_stat_update_ns = now_step
+                    let live_tps = if now_step > t_dec { compute_decode_tok_s(ast.decoded_toks, now_step - t_dec) } else { 0.0 }
+                    let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                    let cur_dr = resolve_drafter_used(
+                        step_snap.df2_rounds - df2_r0,
+                        step_snap.mtp_rounds - mtp_r0,
+                        step_snap.mtp_drafted - mdraft0,
+                        has_df2
+                    )
+                    let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+                    state_mu.with({ mut st =>
+                        st.stats.active_request.output_tokens = ast.sent
+                        st.stats.active_request.live_decode_tok_s = live_tps
+                        st.stats.active_request.drafter = cur_dr.clone()
+                        st.stats.active_request.elapsed_ms = el_ms
+                    })
+                }
+            }
+        }
+        sent = ast.sent
+        thinking_tokens = ast.thinking_tokens
+        reply_tokens = ast.reply_tokens
+        tool_call_count = ast.tool_call_count
+        decoded_toks = ast.decoded_toks
+        let t_dec_end = std.perf.now_ns()
+        if decode_started && t_dec_end > t_dec {
+            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
+        }
+        let hit_length_now = !done_gen && !hit_stop_sequence && !engine_error && (sent >= max_new || hit_context_limit)
+        if !client_cancelled {
+            if engine_error {
+                if !headers_sent {
+                    let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(engine_error_code)))
+                } else {
+                    let (emsg, _) = engine_error_details(engine_error_code)
+                    sse_buf.clear()
+                    append_anthropic_sse_error(mut sse_buf, "api_error", emsg)
+                    std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                        std.sys.IoError => { client_cancelled = true }
+                    }
+                }
+            } else {
+                truncated_mid_tool_call = anthropic_stream_finish(
+                    mut ast,
+                    a_opts,
+                    parsed.stop_sequences,
+                    AnthropicStreamEnd { done_gen, hit_length: hit_length_now },
+                    mut sse_buf
+                )
+                hit_stop_sequence = ast.hit_stop_sequence
+                tool_call_count = ast.tool_call_count
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        }
+    } else if is_anthropic {
+        let bst = anthropic_buffered_new(in_think, parsed.stop_sequences)
+        if needs_vision_note {
+            bst.text_parts.push(vision_unavailable_note(parsed.total_images))
+        }
+        let have_first = true
+        while !client_cancelled && !done_gen && !hit_stop_sequence && !engine_error && bst.sent < max_new {
+            if have_first {
+                have_first = false
+                if next_tok == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if next_tok == tok.eos_id || next_tok == tok.pad_id {
+                    done_gen = true
+                    break
+                }
+                if anthropic_buffered_push_token(mut bst, tok, parsed.tools, parsed.stop_sequences, req_id, next_tok, false) {
+                    hit_stop_sequence = true
+                }
+                state_mu.with({ mut st =>
+                    st.stats.active_request.output_tokens = bst.sent
+                })
+                continue
+            }
+            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
+            }
+            let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
+                bst.sent, max_new, pos.to_u64(), ctx_cap, max_draft_cap
+            )
+            if !can_step {
+                if ctx_full {
+                    hit_context_limit = true
+                }
+                break
+            }
+            if !decode_started {
+                decode_started = true
+                t_dec = std.perf.now_ns()
+            }
+            let n_emit = qwen4_engine_spec_step_raw(eng_raw, next_tok, pos, want_draft, mut spec_buf)
+            if n_emit == 0u32 {
+                let ec = qwen4_engine_last_error_raw(eng_raw)
+                if ec == MALM_ERR_CTX_EXHAUSTED {
+                    hit_context_limit = true
+                } else {
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                }
+                break
+            }
+            decode_rounds += 1
+            decode_emitted_raw += n_emit.to_u64()
+            pos += n_emit
+            for k in 0..n_emit.to_u64() {
+                let t_out = spec_buf[k]
+                if t_out == 0xFFFFFFFFu32 {
+                    let ec = qwen4_engine_last_error_raw(eng_raw)
+                    engine_error = true
+                    engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                    break
+                }
+                if t_out == tok.eos_id || t_out == tok.pad_id {
+                    done_gen = true
+                    break
+                }
+                if bst.sent >= max_new {
+                    break
+                }
+                next_tok = t_out
+                if anthropic_buffered_push_token(mut bst, tok, parsed.tools, parsed.stop_sequences, req_id, t_out, true) {
+                    hit_stop_sequence = true
+                    break
+                }
+            }
+            let now_step = std.perf.now_ns()
+            let live_tps = if now_step > t_dec { compute_decode_tok_s(bst.decoded_toks, now_step - t_dec) } else { 0.0 }
+            let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+            let cur_dr = resolve_drafter_used(
+                step_snap.df2_rounds - df2_r0,
+                step_snap.mtp_rounds - mtp_r0,
+                step_snap.mtp_drafted - mdraft0,
+                has_df2
+            )
+            let el_ms = if now_step > t_req_start { (now_step - t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = bst.sent
+                st.stats.active_request.live_decode_tok_s = live_tps
+                st.stats.active_request.drafter = cur_dr.clone()
+                st.stats.active_request.elapsed_ms = el_ms
+            })
+        }
+        sent = bst.sent
+        thinking_tokens = bst.thinking_tokens
+        reply_tokens = bst.reply_tokens
+        decoded_toks = bst.decoded_toks
+        let t_dec_end = std.perf.now_ns()
+        if decode_started && t_dec_end > t_dec {
+            req_decode_tok_s = compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
+        }
+        let hit_length_now = !done_gen && !hit_stop_sequence && !engine_error && (sent >= max_new || hit_context_limit)
+        if bst.in_tool_call && hit_length_now {
+            truncated_mid_tool_call = true
+        }
+        let (full_reasoning, full_text) = anthropic_buffered_finalize(mut bst, parsed.stop_sequences, done_gen)
+        hit_stop_sequence = bst.hit_stop_sequence
+        tool_call_count = bst.tool_calls_out.len()
+        if !client_cancelled {
+            if engine_error {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(engine_error_code)))
+            } else {
+                let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    hit_stop_sequence,
+                    truncated_mid_tool_call,
+                })
+                let stop_seq_opt: Option<str> = if stop_reason == "stop_sequence" {
+                    bst.stop_buf.matched.clone()
+                } else {
+                    .None
+                }
+                let body = anthropic_message_json(
+                    req_id,
+                    parsed.model,
+                    full_text,
+                    full_reasoning,
+                    bst.tool_calls_out,
+                    stop_reason,
+                    stop_seq_opt,
+                    AnthropicUsage {
+                        prompt_tokens: prompt_tok_count,
+                        cached_tokens,
+                        output_tokens: sent,
+                    }
+                )
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        }
+    } else if parsed.stream {
         let escaped_model = json_escape(parsed.model)
         let sse_ctx = StreamSseCtx {
             req_id,
@@ -3984,7 +6042,7 @@ priv fn serve_qwen4_chat_concurrent(
     let final_finish_reason = if client_cancelled {
         "cancelled"
     } else {
-        let hit_length_final = !done_gen && !engine_error && (sent >= max_new || hit_context_limit)
+        let hit_length_final = !done_gen && !hit_stop_sequence && !engine_error && (sent >= max_new || hit_context_limit)
         resolve_finish_reason_for(FinishOutcome {
             tool_call_count,
             hit_length: hit_length_final,
@@ -4059,11 +6117,13 @@ priv fn serve_qwen4_chat_concurrent(
 
 priv fn serve_stub_chat_concurrent_ex(
     conn: std.os.Fd,
+    protocol: u32,
     parsed: ChatCompletionRequest,
     state_mu: view std.sync.Mutex<ServerState>,
     delay_ms: u32,
     inject_error_code: u32
 ) needs { std.sys.Net, NetAuxSys } {
+    let is_anthropic = protocol == PROTO_ANTHROPIC
     let raw_fd = conn.borrow().raw_fd()
     if NetAuxSys.peer_closed(raw_fd) != 0i32 {
         reset_active_state_idle(state_mu)
@@ -4071,9 +6131,21 @@ priv fn serve_stub_chat_concurrent_ex(
     }
     let t0 = std.perf.now_ns()
     let prompt = extract_last_user_prompt(parsed)
-    let formatted_prompt = format_qwen4_chat_prompt(parsed.messages, parsed.reasoning_effort)
+    let formatted_prompt = if parsed.tools.is_empty() {
+        format_qwen4_chat_prompt(parsed.messages, parsed.reasoning_effort)
+    } else {
+        format_qwen4_chat_prompt_with_tools(parsed.messages, parsed.tools, parsed.reasoning_effort)
+    }
     let p_tok: u64 = (formatted_prompt.len() / 4) + 1
-    let max_new = if parsed.max_tokens == 0u64 { 2048u64 } else if parsed.max_tokens > 8192u64 { 8192u64 } else { parsed.max_tokens }
+    let max_new = if is_anthropic {
+        if parsed.max_tokens == 0u64 { 4096u64 } else { parsed.max_tokens }
+    } else if parsed.max_tokens == 0u64 {
+        2048u64
+    } else if parsed.max_tokens > 8192u64 {
+        8192u64
+    } else {
+        parsed.max_tokens
+    }
     let r_tokens = build_stub_reasoning_tokens(parsed.reasoning_effort)
 
     let (req_id, tokens) = state_mu.with({ mut st =>
@@ -4157,8 +6229,204 @@ priv fn serve_stub_chat_concurrent_ex(
     let n_think: u64 = 0
     let n_reply: u64 = 0
     let sent: u64 = 0
+    let hit_length = false
+    let hit_stop_sequence = false
     let injected_err = inject_error_code != MALM_ERR_NONE
-    if parsed.stream {
+    if is_anthropic && parsed.stream {
+        let sse_buf = std.bytes.Bytes.with_capacity(2048)
+        sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+        append_anthropic_sse_message_start(mut sse_buf, req_id, parsed.model, p_tok, 0u64)
+        std.sys.Net.send(conn, sse_buf.view_of()) catch {
+            std.sys.IoError => { client_cancelled = true }
+        }
+        sse_buf.clear()
+        let ast = anthropic_sse_new()
+        let stop_buf = stop_seq_buffer_new(parsed.stop_sequences)
+        for rtok in r_tokens {
+            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                client_cancelled = true
+                break
+            }
+            if sent >= max_new {
+                hit_length = true
+                break
+            }
+            if delay_ms > 0u32 {
+                NetAuxSys.sleep_ms(5u32)
+            }
+            sse_buf.clear()
+            anthropic_sse_emit_thinking_delta(mut ast, rtok, mut sse_buf)
+            if !sse_buf.is_empty() {
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => {
+                        client_cancelled = true
+                        break
+                    }
+                }
+            }
+            n_think += 1
+            sent += 1
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = sent
+            })
+        }
+        for ctok in tokens {
+            if client_cancelled || hit_length || hit_stop_sequence || NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                if !hit_length && !hit_stop_sequence {
+                    client_cancelled = true
+                }
+                break
+            }
+            if sent >= max_new {
+                hit_length = true
+                break
+            }
+            if delay_ms > 0u32 {
+                NetAuxSys.sleep_ms(5u32)
+            }
+            let (emit_s, matched_opt) = stop_seq_buffer_push(mut stop_buf, ctok, parsed.stop_sequences)
+            sse_buf.clear()
+            if !emit_s.is_empty() {
+                anthropic_sse_emit_text_delta(mut ast, emit_s, mut sse_buf)
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => {
+                        client_cancelled = true
+                        break
+                    }
+                }
+            }
+            n_reply += 1
+            sent += 1
+            state_mu.with({ mut st =>
+                st.stats.active_request.output_tokens = sent
+            })
+            if matched_opt is .Some(_) {
+                hit_stop_sequence = true
+                break
+            }
+            if injected_err {
+                break
+            }
+        }
+        if !client_cancelled {
+            sse_buf.clear()
+            if injected_err {
+                let (emsg, _) = engine_error_details(inject_error_code)
+                append_anthropic_sse_error(mut sse_buf, "api_error", emsg)
+                let _ = try_send_bytes(conn, sse_buf.view_of())
+            } else {
+                if !hit_stop_sequence {
+                    let rem_s = stop_seq_buffer_flush(mut stop_buf)
+                    if !rem_s.is_empty() {
+                        anthropic_sse_emit_text_delta(mut ast, rem_s, mut sse_buf)
+                    }
+                }
+                anthropic_sse_close_block(mut ast, mut sse_buf)
+                let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+                    tool_call_count: 0u64,
+                    hit_length,
+                    hit_stop_sequence,
+                    truncated_mid_tool_call: false,
+                })
+                let stop_seq_opt: Option<str> = if stop_reason == "stop_sequence" {
+                    stop_buf.matched.clone()
+                } else {
+                    .None
+                }
+                append_anthropic_sse_message_delta(mut sse_buf, stop_reason, stop_seq_opt, sent)
+                append_anthropic_sse_message_stop(mut sse_buf)
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        }
+    } else if is_anthropic {
+        if delay_ms > 0u32 {
+            let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
+            let step_ms: u32 = delay_ms / steps
+            for _ in 0..steps.to_u64() {
+                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                    client_cancelled = true
+                    break
+                }
+                NetAuxSys.sleep_ms(step_ms)
+            }
+        }
+        if injected_err {
+            if !client_cancelled {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(inject_error_code)))
+            }
+        } else {
+            let r_parts: Vec<str> = []
+            for rtok in r_tokens {
+                if sent >= max_new {
+                    hit_length = true
+                    break
+                }
+                r_parts.push(rtok.clone())
+                n_think += 1
+                sent += 1
+            }
+            let stop_buf = stop_seq_buffer_new(parsed.stop_sequences)
+            let c_parts: Vec<str> = []
+            if !hit_length {
+                for ctok in tokens {
+                    if sent >= max_new {
+                        hit_length = true
+                        break
+                    }
+                    let (emit_s, matched_opt) = stop_seq_buffer_push(mut stop_buf, ctok, parsed.stop_sequences)
+                    if !emit_s.is_empty() {
+                        c_parts.push(emit_s)
+                    }
+                    n_reply += 1
+                    sent += 1
+                    if matched_opt is .Some(_) {
+                        hit_stop_sequence = true
+                        break
+                    }
+                }
+            }
+            if !hit_stop_sequence {
+                let rem_s = stop_seq_buffer_flush(mut stop_buf)
+                if !rem_s.is_empty() {
+                    c_parts.push(rem_s)
+                }
+            }
+            if !client_cancelled {
+                let reasoning_full = std.text.join(r_parts, "")
+                let text_full = std.text.join(c_parts, "")
+                let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+                    tool_call_count: 0u64,
+                    hit_length,
+                    hit_stop_sequence,
+                    truncated_mid_tool_call: false,
+                })
+                let stop_seq_opt: Option<str> = if stop_reason == "stop_sequence" {
+                    stop_buf.matched.clone()
+                } else {
+                    .None
+                }
+                let body = anthropic_message_json(
+                    req_id,
+                    parsed.model,
+                    text_full,
+                    reasoning_full,
+                    [],
+                    stop_reason,
+                    stop_seq_opt,
+                    AnthropicUsage {
+                        prompt_tokens: p_tok,
+                        cached_tokens: 0u64,
+                        output_tokens: sent,
+                    }
+                )
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        }
+    } else if parsed.stream {
         let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
         send_str(conn, sse_head) catch {
             std.sys.IoError => { client_cancelled = true }
@@ -4256,7 +6524,7 @@ priv fn serve_stub_chat_concurrent_ex(
     let t_end = std.perf.now_ns()
     let dec_ns = if t_end > t_dec { t_end - t_dec } else { 100000u64 }
     let req_decode_tok_s = compute_decode_tok_s(sent, dec_ns)
-    let fr = if client_cancelled { "cancelled" } else if injected_err { "error" } else { "stop" }
+    let fr = if client_cancelled { "cancelled" } else if injected_err { "error" } else if hit_length { "length" } else { "stop" }
 
     state_mu.with({ mut st =>
         st.stats.total_tokens += sent
@@ -4317,7 +6585,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
         let gpu_task = fork {
             loop {
                 let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                let GpuJob { kind, conn, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk } = job
+                let GpuJob { kind, protocol, conn, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk } = job
                 if kind == JOB_KIND_CLEAR_CACHE {
                     let body = state_mu.with({ mut st =>
                         let resp = CacheClearResponse {
@@ -4363,7 +6631,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                                         st.stats_rev += 1u64
                                     })
                                 }
-                                serve_stub_chat_concurrent_ex(c, req, state_mu, delay_ms, inject_error_code)
+                                serve_stub_chat_concurrent_ex(c, protocol, req, state_mu, delay_ms, inject_error_code)
                                 ensure_active_state_idle(state_mu)
                             }
                             std.sys.Net.close_quiet(move c)
@@ -4437,12 +6705,21 @@ pub fn serve_concurrent_stub_on_listener(
     serve_concurrent_stub_on_listener_ex(move listener, move state, delay_ms, 0u32, stop_flag)
 }
 
-pub fn run_server_stub(port: u16, gpu_name: str, working_set_mib: u64, max_buffer_mib: u64) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, NetAuxSys } fails { std.sys.IoError } {
+pub fn run_server_stub(
+    port: u16,
+    gpu_name: str,
+    working_set_mib: u64,
+    max_buffer_mib: u64,
+    max_ctx: u64,
+    default_reasoning: str
+) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, NetAuxSys } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.localhost(port)
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?
     errdefer std.sys.Net.close_quiet(move listener)
 
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
+    state.stats.max_ctx = max_ctx
+    state.stats.reasoning_effort_default = default_reasoning.clone()
     std.sys.Stdio.write_out("malm server (stub) listening on http://127.0.0.1:$port\n")?
 
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
@@ -4458,6 +6735,7 @@ pub fn run_server_live(
     allocated_mib: u64,
     engram_cache_mib: u64,
     max_ctx: u64,
+    default_reasoning: str,
     tok: Tokenizer,
     eng: Qwen4EngineHandle
 ) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Qwen4Sys, NetAuxSys } fails { std.sys.IoError } {
@@ -4473,6 +6751,7 @@ pub fn run_server_live(
     state.stats.resident = qwen4_engine_is_resident_raw(eng_raw)
     state.stats.engram_cache_mib = engram_cache_mib
     state.stats.max_ctx = max_ctx
+    state.stats.reasoning_effort_default = default_reasoning.clone()
     let vision_ready = qwen4_engine_has_vision(eng)
     state.stats.vision_ready = vision_ready
     state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
@@ -4502,7 +6781,7 @@ pub fn run_server_live(
         let gpu_task = fork {
             loop {
                 let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                let GpuJob { kind, conn, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk } = job
+                let GpuJob { kind, protocol, conn, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk } = job
                 if kind == JOB_KIND_IDLE_UNPIN {
                     unpin_queued.store(false, std.sync.Ordering.Release)
                     let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
@@ -4617,7 +6896,7 @@ pub fn run_server_live(
                                         st.stats_rev += 1u64
                                     })
                                 }
-                                serve_qwen4_chat_concurrent(c, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
+                                serve_qwen4_chat_concurrent(c, protocol, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
                                 ensure_active_state_idle(state_mu)
                                 let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
                                 if alloc_after > 0u64 {
@@ -4662,6 +6941,7 @@ pub fn run_server_live(
                     unpin_queued.store(true, std.sync.Ordering.Release)
                     let unpin_job = GpuJob {
                         kind: JOB_KIND_IDLE_UNPIN,
+                        protocol: PROTO_OPENAI,
                         conn: .None,
                         req: ChatCompletionRequest {},
                         prompt_ids: [],

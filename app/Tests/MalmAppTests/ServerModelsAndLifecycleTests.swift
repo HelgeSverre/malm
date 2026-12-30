@@ -1,0 +1,463 @@
+import XCTest
+@testable import MalmApp
+
+final class ServerModelsAndLifecycleTests: XCTestCase {
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suite = "malm.lifecycle.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        return (ud, suite)
+    }
+
+    private func makeTempChatsURL() throws -> (URL, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "malm-store-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (dir, dir.appending(path: "chats.json"))
+    }
+
+    // MARK: - Server Response Decoding
+
+    func testResidencyResponseDecodingFullAndPartial() throws {
+        let fullJSON = """
+        {
+          "resident": false,
+          "idle_unpin_sec": 300,
+          "allocated_mib": 0
+        }
+        """
+        let full = try JSONDecoder().decode(ResidencyResponse.self, from: Data(fullJSON.utf8))
+        XCTAssertEqual(full.resident, false)
+        XCTAssertEqual(full.idleUnpinSec, 300)
+        XCTAssertEqual(full.allocatedMib, 0)
+
+        let partial = try JSONDecoder().decode(ResidencyResponse.self, from: Data("{\"resident\": true}".utf8))
+        XCTAssertEqual(partial.resident, true)
+        XCTAssertNil(partial.idleUnpinSec)
+        XCTAssertNil(partial.allocatedMib)
+    }
+
+    func testEngineConfigResponseDecodingFullAliasAndPartial() throws {
+        let fullJSON = """
+        {
+          "reasoning_effort_default": "high",
+          "ctx_limit": 32768,
+          "idle_unpin_sec": 60
+        }
+        """
+        let full = try JSONDecoder().decode(EngineConfigResponse.self, from: Data(fullJSON.utf8))
+        XCTAssertEqual(full.reasoningEffortDefault, "high")
+        XCTAssertEqual(full.ctxLimit, 32768)
+        XCTAssertEqual(full.idleUnpinSec, 60)
+
+        let aliasJSON = """
+        {
+          "reasoning_effort_default": "xhigh",
+          "max_ctx": 16384
+        }
+        """
+        let alias = try JSONDecoder().decode(EngineConfigResponse.self, from: Data(aliasJSON.utf8))
+        XCTAssertEqual(alias.reasoningEffortDefault, "xhigh")
+        XCTAssertEqual(alias.ctxLimit, 16384)
+        XCTAssertNil(alias.idleUnpinSec)
+
+        let empty = try JSONDecoder().decode(EngineConfigResponse.self, from: Data("{}".utf8))
+        XCTAssertNil(empty.reasoningEffortDefault)
+        XCTAssertNil(empty.ctxLimit)
+        XCTAssertNil(empty.idleUnpinSec)
+    }
+
+    func testEngineStatsDecodingModernAndLegacyPayloads() throws {
+        let modernJSON = """
+        {
+          "status": "ready",
+          "engine": "malm",
+          "version": "0.9.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "allocated_mib": 21094,
+          "resident": true,
+          "idle_unpin_sec": 60,
+          "max_ctx": 32768,
+          "decode_tok_s": 175.4,
+          "prefill_tok_s": 420.1,
+          "ttft_ms": 310.0,
+          "engram_hit_rate": 0.12,
+          "mtp_accept_rate": 0.74,
+          "total_requests": 5,
+          "total_tokens": 1200,
+          "vision_ready": true,
+          "drafter": "dflash2+hybrid",
+          "kv_quant": "q8_0",
+          "reasoning_effort_default": "low",
+          "queued_requests": 1,
+          "active_request": {
+            "active": true,
+            "stage": "decoding",
+            "prompt_tokens": 256,
+            "cached_tokens": 128,
+            "cache_source": "ram",
+            "output_tokens": 42,
+            "live_decode_tok_s": 180.0,
+            "elapsed_ms": 620.0,
+            "drafter": "dflash2+hybrid"
+          }
+        }
+        """
+        let modern = try JSONDecoder().decode(EngineStats.self, from: Data(modernJSON.utf8))
+        XCTAssertEqual(modern.maxCtx, 32768)
+        XCTAssertEqual(modern.ctxLimit, 32768)
+        XCTAssertEqual(modern.reasoningEffortDefault, "low")
+        XCTAssertTrue(modern.visionReady)
+        XCTAssertEqual(modern.activeRequest?.stage, "decoding")
+        XCTAssertEqual(modern.queuedRequests, 1)
+
+        // Supports ctx_limit alias if server returns ctx_limit instead of max_ctx
+        let ctxLimitAliasJSON = """
+        {
+          "status": "ready",
+          "engine": "malm",
+          "version": "0.9.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "ctx_limit": 16384,
+          "decode_tok_s": 0.0,
+          "prefill_tok_s": 0.0,
+          "ttft_ms": 0.0,
+          "engram_hit_rate": 0.0,
+          "mtp_accept_rate": 0.0,
+          "total_requests": 0,
+          "total_tokens": 0
+        }
+        """
+        let aliased = try JSONDecoder().decode(EngineStats.self, from: Data(ctxLimitAliasJSON.utf8))
+        XCTAssertEqual(aliased.ctxLimit, 16384)
+        XCTAssertEqual(aliased.maxCtx, 16384)
+
+        // Older server payload missing all optional newer fields
+        let legacyJSON = """
+        {
+          "status": "ready",
+          "engine": "malm",
+          "version": "0.1.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "decode_tok_s": 95.0,
+          "prefill_tok_s": 280.0,
+          "ttft_ms": 500.0,
+          "engram_hit_rate": 0.0,
+          "mtp_accept_rate": 0.5,
+          "total_requests": 1,
+          "total_tokens": 100
+        }
+        """
+        let legacy = try JSONDecoder().decode(EngineStats.self, from: Data(legacyJSON.utf8))
+        XCTAssertFalse(legacy.visionReady)
+        XCTAssertEqual(legacy.reasoningEffortDefault, "off")
+        XCTAssertNil(legacy.maxCtx)
+        XCTAssertNil(legacy.ctxLimit)
+        XCTAssertNil(legacy.resident)
+        XCTAssertNil(legacy.idleUnpinSec)
+        XCTAssertNil(legacy.recentRequests)
+        XCTAssertNil(legacy.activeRequest)
+    }
+
+    // MARK: - Daemon Launch Arguments & Environment
+
+    func testDaemonLaunchConfigurationArgumentsAndEnvironment() {
+        let spec = MalmStore.daemonLaunchConfiguration(
+            configuredCtx: 16384,
+            serverDefaultReasoningEffort: .high,
+            idleUnpinSec: 300
+        )
+        XCTAssertEqual(spec.arguments, ["serve", "--port", "7420", "--ctx", "16384"])
+        XCTAssertEqual(
+            spec.envOverrides,
+            [
+                "MALM_IDLE_UNPIN_SEC": "300",
+                "MALM_REASONING_EFFORT": "high",
+            ]
+        )
+
+        // Merges into base environment without clobbering explicit user env vars
+        let merged = spec.mergedEnvironment(with: [
+            "PATH": "/usr/bin",
+            "MALM_REASONING_EFFORT": "xhigh",
+        ])
+        XCTAssertEqual(merged["PATH"], "/usr/bin")
+        XCTAssertEqual(merged["MALM_IDLE_UNPIN_SEC"], "300")
+        XCTAssertEqual(merged["MALM_REASONING_EFFORT"], "xhigh")
+
+        // Clamps out-of-bounds context & idle values safely
+        let clampedLow = MalmStore.daemonLaunchConfiguration(
+            configuredCtx: 256,
+            serverDefaultReasoningEffort: .off,
+            idleUnpinSec: -10
+        )
+        XCTAssertEqual(clampedLow.arguments, ["serve", "--port", "7420", "--ctx", "1024"])
+        XCTAssertEqual(clampedLow.envOverrides["MALM_IDLE_UNPIN_SEC"], "0")
+        XCTAssertEqual(clampedLow.envOverrides["MALM_REASONING_EFFORT"], "off")
+
+        let clampedZeroAndHigh = MalmStore.daemonLaunchConfiguration(
+            configuredCtx: 0,
+            serverDefaultReasoningEffort: .xhigh,
+            idleUnpinSec: 999_999
+        )
+        XCTAssertEqual(clampedZeroAndHigh.arguments, ["serve", "--port", "7420", "--ctx", "65536"])
+        XCTAssertEqual(clampedZeroAndHigh.envOverrides["MALM_IDLE_UNPIN_SEC"], "86400")
+        XCTAssertEqual(clampedZeroAndHigh.envOverrides["MALM_REASONING_EFFORT"], "xhigh")
+    }
+
+    // MARK: - Daemon Lifecycle & State Helpers
+
+    func testEngineStatusModeProperties() {
+        XCTAssertTrue(EngineStatusMode.ready.isUp)
+        XCTAssertFalse(EngineStatusMode.ready.isLoading)
+        XCTAssertEqual(EngineStatusMode.ready.dotKind, .ready)
+
+        XCTAssertTrue(EngineStatusMode.answering.isUp)
+        XCTAssertFalse(EngineStatusMode.answering.isLoading)
+        XCTAssertEqual(EngineStatusMode.answering.dotKind, .busy)
+
+        XCTAssertFalse(EngineStatusMode.loading.isUp)
+        XCTAssertTrue(EngineStatusMode.loading.isLoading)
+        XCTAssertEqual(EngineStatusMode.loading.dotKind, .busy)
+
+        XCTAssertFalse(EngineStatusMode.stopped.isUp)
+        XCTAssertFalse(EngineStatusMode.stopped.isLoading)
+        XCTAssertEqual(EngineStatusMode.stopped.dotKind, .stopped)
+
+        XCTAssertFalse(EngineStatusMode.failed("boom").isUp)
+        XCTAssertFalse(EngineStatusMode.failed("boom").isLoading)
+        XCTAssertEqual(EngineStatusMode.failed("boom").dotKind, .failed)
+    }
+
+    func testContextCapRestartDetectionPureHelper() {
+        XCTAssertFalse(
+            MalmStore.needsRestartForContextCap(
+                isConnected: false,
+                isManagingDaemon: true,
+                activeServerCtx: 65536,
+                configuredCtx: 32768
+            )
+        )
+        XCTAssertFalse(
+            MalmStore.needsRestartForContextCap(
+                isConnected: true,
+                isManagingDaemon: false,
+                activeServerCtx: 65536,
+                configuredCtx: 32768
+            )
+        )
+        XCTAssertFalse(
+            MalmStore.needsRestartForContextCap(
+                isConnected: true,
+                isManagingDaemon: true,
+                activeServerCtx: 65536,
+                configuredCtx: 65536
+            )
+        )
+        XCTAssertFalse(
+            MalmStore.needsRestartForContextCap(
+                isConnected: true,
+                isManagingDaemon: true,
+                activeServerCtx: nil,
+                configuredCtx: 32768
+            )
+        )
+        XCTAssertTrue(
+            MalmStore.needsRestartForContextCap(
+                isConnected: true,
+                isManagingDaemon: true,
+                activeServerCtx: 65536,
+                configuredCtx: 32768
+            )
+        )
+    }
+
+    func testFormatContextCapLabel() {
+        XCTAssertEqual(MalmStore.formatContextCapLabel(4096), "4K")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(8192), "8K")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(16384), "16K")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(32768), "32K")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(65536), "64K")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(12000), "12,000")
+    }
+
+    func testActiveServerDefaultReasoningResolution() {
+        XCTAssertEqual(
+            MalmStore.resolveActiveServerDefaultReasoningEffort(
+                isConnected: false,
+                isUpdatingServerConfig: false,
+                serverReportedRaw: "high",
+                localDefault: .low
+            ),
+            .low
+        )
+        XCTAssertEqual(
+            MalmStore.resolveActiveServerDefaultReasoningEffort(
+                isConnected: true,
+                isUpdatingServerConfig: false,
+                serverReportedRaw: "xhigh",
+                localDefault: .off
+            ),
+            .xhigh
+        )
+        XCTAssertEqual(
+            MalmStore.resolveActiveServerDefaultReasoningEffort(
+                isConnected: true,
+                isUpdatingServerConfig: true,
+                serverReportedRaw: "off",
+                localDefault: .high
+            ),
+            .high
+        )
+        XCTAssertEqual(
+            MalmStore.resolveActiveServerDefaultReasoningEffort(
+                isConnected: true,
+                isUpdatingServerConfig: false,
+                serverReportedRaw: "unknown_value",
+                localDefault: .low
+            ),
+            .low
+        )
+    }
+
+    @MainActor
+    func testMalmStoreContextCapAndDefaultReasoningLifecycleAndPersistence() throws {
+        let (ud, suite) = makeIsolatedDefaults()
+        defer { ud.removePersistentDomain(forName: suite) }
+        let (dir, chatsURL) = try makeTempChatsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MalmStore(
+            userDefaults: ud,
+            chatsFileURL: chatsURL,
+            startBackgroundTasks: false
+        )
+
+        // Defaults match server defaults
+        XCTAssertEqual(store.configuredCtx, 65536)
+        XCTAssertEqual(store.contextLimit, 65536)
+        XCTAssertEqual(store.serverDefaultReasoningEffort, .off)
+        XCTAssertEqual(store.activeServerDefaultReasoningEffort, .off)
+        XCTAssertEqual(store.reasoningEffort, .high) // per-chat reasoning default remains independent
+        XCTAssertFalse(store.needsRestartForContextCap)
+
+        // Simulate connected managed daemon with 64K ctx and "off" default reasoning
+        let statsJSON = """
+        {
+          "status": "ready",
+          "engine": "malm",
+          "version": "0.9.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "max_ctx": 65536,
+          "decode_tok_s": 160.0,
+          "prefill_tok_s": 390.0,
+          "ttft_ms": 250.0,
+          "engram_hit_rate": 0.0,
+          "mtp_accept_rate": 0.7,
+          "total_requests": 1,
+          "total_tokens": 50,
+          "reasoning_effort_default": "low"
+        }
+        """
+        store.stats = try JSONDecoder().decode(EngineStats.self, from: Data(statsJSON.utf8))
+        store.engineMode = .ready
+        store.isManagingDaemon = true
+
+        XCTAssertEqual(store.activeServerDefaultReasoningEffort, .low)
+        XCTAssertFalse(store.needsRestartForContextCap)
+
+        // Change configured context cap to 32K -> triggers restart hint
+        store.configuredCtx = 32768
+        XCTAssertTrue(store.needsRestartForContextCap)
+        XCTAssertEqual(store.contextLimit, 65536) // active server still at 64K
+
+        // Switching to external server hides restart-needed flag
+        store.isManagingDaemon = false
+        XCTAssertFalse(store.needsRestartForContextCap)
+
+        // Update server default reasoning while disconnected persists without altering per-chat reasoning
+        store.engineMode = .stopped
+        store.updateServerDefaultReasoningEffort(.xhigh)
+        XCTAssertEqual(store.serverDefaultReasoningEffort, .xhigh)
+        XCTAssertEqual(store.activeServerDefaultReasoningEffort, .xhigh)
+        XCTAssertEqual(store.reasoningEffort, .high)
+
+        // Reloading store from same UserDefaults restores both preferences
+        let reloaded = MalmStore(
+            userDefaults: ud,
+            chatsFileURL: chatsURL,
+            startBackgroundTasks: false
+        )
+        XCTAssertEqual(reloaded.configuredCtx, 32768)
+        XCTAssertEqual(reloaded.serverDefaultReasoningEffort, .xhigh)
+        XCTAssertEqual(reloaded.contextLimit, 32768)
+    }
+
+    @MainActor
+    func testApplyConfigResponseUpdatesLiveStatsAndClearsRestartHint() throws {
+        let (ud, suite) = makeIsolatedDefaults()
+        defer { ud.removePersistentDomain(forName: suite) }
+        let (dir, chatsURL) = try makeTempChatsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MalmStore(
+            userDefaults: ud,
+            chatsFileURL: chatsURL,
+            startBackgroundTasks: false
+        )
+        let statsJSON = """
+        {
+          "status": "ready",
+          "engine": "malm",
+          "version": "0.9.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "idle_unpin_sec": 60,
+          "max_ctx": 65536,
+          "decode_tok_s": 160.0,
+          "prefill_tok_s": 390.0,
+          "ttft_ms": 250.0,
+          "engram_hit_rate": 0.0,
+          "mtp_accept_rate": 0.7,
+          "total_requests": 1,
+          "total_tokens": 50,
+          "reasoning_effort_default": "off"
+        }
+        """
+        store.stats = try JSONDecoder().decode(EngineStats.self, from: Data(statsJSON.utf8))
+        store.engineMode = .ready
+        store.isManagingDaemon = true
+        store.configuredCtx = 32768
+        XCTAssertTrue(store.needsRestartForContextCap)
+
+        store.applyConfigResponse(
+            EngineConfigResponse(
+                reasoningEffortDefault: "high",
+                ctxLimit: 32768,
+                idleUnpinSec: 300
+            )
+        )
+        XCTAssertEqual(store.activeServerDefaultReasoningEffort, .high)
+        XCTAssertEqual(store.contextLimit, 32768)
+        XCTAssertEqual(store.activeIdleUnpinSec, 300)
+        XCTAssertFalse(store.needsRestartForContextCap)
+    }
+}

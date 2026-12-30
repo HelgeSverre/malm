@@ -114,19 +114,19 @@ struct MenuBarView: View {
 
             if store.engineMode.isUp {
                 PopoverPowerButton(
-                    title: store.isManagingDaemon ? "Stop engine" : "External",
+                    title: store.isRestartingEngine ? "Restarting" : (store.isManagingDaemon ? "Stop engine" : "External"),
                     icon: .stop,
                     primary: false,
-                    disabled: !store.isManagingDaemon
+                    disabled: !store.isManagingDaemon || store.isRestartingEngine
                 ) {
                     store.stopEngine()
                 }
             } else {
                 PopoverPowerButton(
-                    title: store.engineMode.isLoading ? "Starting" : "Start engine",
+                    title: store.isRestartingEngine ? "Restarting" : (store.engineMode.isLoading ? "Starting" : "Start engine"),
                     icon: .play,
                     primary: true,
-                    disabled: store.engineMode.isLoading
+                    disabled: store.engineMode.isLoading || store.isRestartingEngine
                 ) {
                     store.startEngine()
                 }
@@ -247,15 +247,60 @@ struct MenuBarView: View {
                 )
                 PopoverPairRow(label: "Drafts accepted", value: acceptStr)
                 PopoverPairRow(label: "Drafter", value: store.drafterLabel)
+                popoverContextRow
                 PopoverPairRow(label: "Metal memory", value: memText)
             }
             .padding(.top, 14)
 
             MeterBar(fraction: memFrac, height: 4, gradient: true, popGradient: true)
                 .padding(.top, 9)
+
+            HStack(spacing: 6) {
+                Text("API reasoning")
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textPairLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                PopoverReasoningSegment(
+                    selection: store.activeServerDefaultReasoningEffort
+                ) { effort in
+                    store.updateServerDefaultReasoningEffort(effort)
+                }
+            }
+            .padding(.top, 11)
         }
         .padding(.horizontal, 13)
         .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private var popoverContextRow: some View {
+        if store.needsRestartForContextCap {
+            HStack(spacing: 6) {
+                Text("Context")
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textPairLabel)
+                Spacer(minLength: 6)
+                Button {
+                    store.restartEngine()
+                } label: {
+                    Text("\(MalmStore.formatContextCapLabel(store.configuredCtx)) · restart")
+                        .font(MalmTheme.mono(11))
+                        .monospacedDigit()
+                        .foregroundStyle(MalmTheme.accentText)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                .help("Restart engine to apply \(MalmStore.formatContextCapLabel(store.configuredCtx)) context cap")
+            }
+        } else {
+            PopoverPairRow(
+                label: "Context",
+                value: MalmStore.formatContextCapLabel(store.contextLimit)
+            )
+        }
     }
 
     private func liveActivityCard(act: EngineActiveRequest, queued: Int) -> some View {
@@ -459,6 +504,44 @@ private struct PopoverPairRow: View {
                 .monospacedDigit()
                 .foregroundStyle(MalmTheme.textPopoverValue)
         }
+    }
+}
+
+private struct PopoverReasoningSegment: View {
+    let selection: ReasoningEffort
+    let onSelect: (ReasoningEffort) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ReasoningEffort.allCases) { effort in
+                let active = selection == effort
+                Button {
+                    onSelect(effort)
+                } label: {
+                    Text(effort.label)
+                        .font(MalmTheme.sans(10, active ? .medium : .regular))
+                        .foregroundStyle(active ? MalmTheme.thinkingSelectedText : MalmTheme.textMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                .fill(active ? MalmTheme.thinkingSelectedBg : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(MalmTheme.popoverChip)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(MalmTheme.popoverChipBorder, lineWidth: 1)
+        )
     }
 }
 
