@@ -289,7 +289,7 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertEqual(MalmStore.formatContextCapLabel(16384), "16K")
         XCTAssertEqual(MalmStore.formatContextCapLabel(32768), "32K")
         XCTAssertEqual(MalmStore.formatContextCapLabel(65536), "64K")
-        XCTAssertEqual(MalmStore.formatContextCapLabel(12000), "12,000")
+        XCTAssertEqual(MalmStore.formatContextCapLabel(12000), "12 000")
     }
 
     func testActiveServerDefaultReasoningResolution() {
@@ -459,5 +459,16 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertEqual(store.contextLimit, 32768)
         XCTAssertEqual(store.activeIdleUnpinSec, 300)
         XCTAssertFalse(store.needsRestartForContextCap)
+    }
+
+    func testSpaceThousandsSeparatorFormatting() {
+        XCTAssertEqual(MalmTheme.formatInt(0), "0")
+        XCTAssertEqual(MalmTheme.formatInt(999), "999")
+        XCTAssertEqual(MalmTheme.formatInt(1024), "1 024")
+        XCTAssertEqual(MalmTheme.formatInt(65536), "65 536")
+        XCTAssertEqual(MalmTheme.formatUInt64(4096), "4 096")
+        XCTAssertEqual(MalmTheme.formatUInt64(1_234_567), "1 234 567")
+        XCTAssertEqual(MalmTheme.formatMiBNumber(1024), "1 024")
+        XCTAssertEqual(MalmTheme.formatMiBNumber(4.5), "4.5")
     }
 }

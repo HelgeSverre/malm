@@ -40,7 +40,7 @@ Or run headless from the terminal and verify readiness:
 ```sh
 malm serve --port 7420
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.11","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.12","gpu":"Apple M2 Max"}
 ```
 
 `malm fetch` streams directly into `~/Library/Application Support/Malm/models/` using macOS's built-in `curl` with resumable atomic downloads and zero duplicate disk cache (set `MALM_FETCH_BACKEND=hf` to use `hf` instead), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 decode from **177** to **204 tok/s** mean / **326 tok/s** peak), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
@@ -136,7 +136,7 @@ Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.5.11","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.5.12","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
@@ -390,7 +390,7 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 | --- | --- |
 | `just check` / `just lint` | Run `blood check` and `blood lint` |
 | `just test` | Run the Blood unit test suite (`46` tests: `VERSION` sync, model discovery, `fetch`/`convert-dflash2`, OpenAI + Anthropic `/v1/messages` & `/v1/config`, `/v1/residency`, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
-| `just app-test` | Run the native `Malm.app` Swift unit test suite (`25` tests: SSE parsing, `StreamChunk`, backward-compatible chat storage + corruption backup, config/stats decoding, and daemon lifecycle) |
+| `just app-test` | Run the native `Malm.app` Swift unit test suite (`26` tests: SSE parsing, `StreamChunk`, backward-compatible chat storage + corruption backup, config/stats/number formatting, and daemon lifecycle) |
 | `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
 | `just bench` | Run Blood microbenchmarks (`BLOOD_CPU=native blood bench`) |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |

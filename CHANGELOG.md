@@ -4,6 +4,16 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.12] - 2026-12-30
+
+### Fixed
+- **Space Thousands Separators (`app/Sources/MalmApp/Theme.swift`, `ChatView.swift`):** Switched `MalmTheme` integer/MiB number formatting and chat reply-limit labels from commas (`65,536`, `1,024 MiB`) to spaces (`65 536`, `1 024 MiB`, `4 096 MiB`) across Monitor, Chat, MenuBar, and Settings.
+- **Monitor Inspector & Settings Layout (`app/Sources/MalmApp/MonitorView.swift`, `ChatView.swift`, `SettingsView.swift`):** Widened the Monitor/Chat inspector sidebar (`245 → 264pt`, `215 → 228pt` narrow) and gave `RightPairRow` values layout priority so `Metal memory` (`19.9 / 21.3 GiB`) and `Context` (`65 536`) never truncate mid-string; widened Settings (`540×660`) so `http://127.0.0.1:7420/v1`, `Copy`, and `Saved chats` fit cleanly without wrapping or clipping.
+- **Pointing-Hand Hover Cursors (`app/Sources/MalmApp/`):** Added native macOS 15 `.pointerStyle(.link)` hover cursors (`pointingHandCursor`) across header `Monitor`/`Chat` tabs, header controls, footer copy link, Monitor cards/rows, Settings buttons/pills, MenuBar actions, Chat controls, and dropdown menus.
+
+### Testing
+- Added space-separator unit coverage in `app/Tests/MalmAppTests/ServerModelsAndLifecycleTests.swift` (**26** Swift tests).
+
 ## [0.5.11] - 2026-12-30
 
 ### Added

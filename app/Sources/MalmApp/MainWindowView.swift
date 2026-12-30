@@ -315,6 +315,7 @@ private struct HeaderTabButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -339,6 +340,7 @@ private struct HeaderControlButton<Label: View>: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -454,6 +456,7 @@ private struct EngineMenuRow: View {
         .focusEffectDisabled()
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
+        .pointingHandCursor(!disabled)
         .onHover { hovering = $0 }
     }
 }
@@ -488,6 +491,7 @@ private struct FooterStatusLine: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
+            .pointingHandCursor()
             .onHover { hoveringAddr = $0 }
 
             Spacer()

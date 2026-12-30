@@ -293,6 +293,7 @@ struct MenuBarView: View {
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
                 .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
                 .help("Restart engine to apply \(MalmStore.formatContextCapLabel(store.configuredCtx)) context cap")
             }
         } else {
@@ -531,6 +532,7 @@ private struct PopoverReasoningSegment: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .pointingHandCursor()
             }
         }
         .padding(2)
@@ -584,6 +586,7 @@ private struct PopoverPowerButton: View {
         .focusEffectDisabled()
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
+        .pointingHandCursor(!disabled)
         .onHover { hovering = $0 }
     }
 }
@@ -619,6 +622,7 @@ private struct PopoverCommandRow: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }

@@ -811,7 +811,7 @@ private struct ChatRightColumn: View {
 
     var body: some View {
         let pad: CGFloat = isNarrow ? 13 : 18
-        let colW: CGFloat = isNarrow ? 215 : 245
+        let colW: CGFloat = isNarrow ? 228 : 264
 
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -961,7 +961,8 @@ private struct ChatRightColumn: View {
 
             RightPairRow(
                 label: "Tokens used",
-                value: "\(MalmTheme.formatInt(used)) / \(MalmTheme.formatInt(store.contextLimit))"
+                value: "\(MalmTheme.formatInt(used)) / \(MalmTheme.formatInt(store.contextLimit))",
+                compactScale: true
             )
 
             MeterBar(fraction: Double(used) / Double(store.contextLimit), height: 5)
@@ -997,10 +998,10 @@ private struct ChatRightColumn: View {
                         options: [
                             .init(value: 256, label: "256 tokens"),
                             .init(value: 512, label: "512 tokens"),
-                            .init(value: 1024, label: "1,024 tokens"),
-                            .init(value: 2048, label: "2,048 tokens"),
-                            .init(value: 4096, label: "4,096 tokens"),
-                            .init(value: 8192, label: "8,192 tokens"),
+                            .init(value: 1024, label: "1 024 tokens"),
+                            .init(value: 2048, label: "2 048 tokens"),
+                            .init(value: 4096, label: "4 096 tokens"),
+                            .init(value: 8192, label: "8 192 tokens"),
                         ],
                         width: dropWidth
                     )
@@ -1043,7 +1044,7 @@ private struct ChatRightColumn: View {
             }
 
             if showRaise {
-                Button("Thinking uses reply budget · Raise to 2,048") {
+                Button("Thinking uses reply budget · Raise to 2 048") {
                     store.replyLimit = 2048
                 }
                 .buttonStyle(.plain)
@@ -1181,6 +1182,7 @@ private struct HistoryRowButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -1211,6 +1213,7 @@ private struct NewChatButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -1258,6 +1261,7 @@ private struct AttachmentChip: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
+            .pointingHandCursor()
             .onHover { hoveringRemove = $0 }
             .help("Remove \(file.filename)")
         }
@@ -1302,6 +1306,7 @@ private struct ComposerControlButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -1331,6 +1336,7 @@ private struct ThinkingEffortSegment: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .pointingHandCursor()
             }
         }
         .padding(2)
@@ -1376,6 +1382,7 @@ private struct SendActionButton: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .disabled(!enabled)
+        .pointingHandCursor(enabled)
         .onHover { hovering = $0 }
     }
 }

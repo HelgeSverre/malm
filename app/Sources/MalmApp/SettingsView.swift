@@ -39,6 +39,7 @@ struct SettingsView: View {
                             )
                             .disabled(isEngineActionDisabled)
                             .opacity(isEngineActionDisabled ? 0.45 : 1)
+                            .pointingHandCursor(!isEngineActionDisabled)
                         }
                     }
 
@@ -46,12 +47,14 @@ struct SettingsView: View {
 
                     SettingsRowView(
                         title: "API endpoint",
-                        help: "OpenAI-compatible HTTP server."
+                        help: "OpenAI & Anthropic server."
                     ) {
                         HStack(spacing: 8) {
                             Text(verbatim: store.apiURLString)
-                                .font(MalmTheme.mono(11))
+                                .font(MalmTheme.mono(10.5))
                                 .foregroundStyle(MalmTheme.textBody)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .textSelection(.enabled)
 
                             Button(copiedEndpoint ? "Copied" : "Copy") {
@@ -66,10 +69,13 @@ struct SettingsView: View {
                             .focusEffectDisabled()
                             .font(MalmTheme.sans(11, .medium))
                             .foregroundStyle(copiedEndpoint ? MalmTheme.ready : MalmTheme.textControl)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
                             .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .pointingHandCursor()
                         }
                     }
 
@@ -145,6 +151,7 @@ struct SettingsView: View {
                                 )
                                 .disabled(store.isRestartingEngine || store.engineMode.isLoading)
                                 .opacity((store.isRestartingEngine || store.engineMode.isLoading) ? 0.5 : 1)
+                                .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
                             }
                         }
                     }
@@ -189,6 +196,7 @@ struct SettingsView: View {
                         .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
                         .disabled(!canUnpinNow)
                         .opacity(canUnpinNow ? 1 : 0.45)
+                        .pointingHandCursor(canUnpinNow)
                     }
                 }
 
@@ -209,8 +217,10 @@ struct SettingsView: View {
                             .padding(.vertical, 5)
                             .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .pointingHandCursor()
                             .disabled(!store.isConnected || store.isClearingCache)
                             .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                            .pointingHandCursor(store.isConnected && !store.isClearingCache)
 
                             Button("Clear all") {
                                 store.clearPrefixCache(includeDisk: true)
@@ -223,8 +233,10 @@ struct SettingsView: View {
                             .padding(.vertical, 5)
                             .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .pointingHandCursor()
                             .disabled(!store.isConnected || store.isClearingCache)
                             .opacity((!store.isConnected || store.isClearingCache) ? 0.45 : 1)
+                            .pointingHandCursor(store.isConnected && !store.isClearingCache)
                         }
                     }
 
@@ -247,6 +259,7 @@ struct SettingsView: View {
                         .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
                         .disabled(store.savedChats.isEmpty)
                         .opacity(store.savedChats.isEmpty ? 0.45 : 1)
+                        .pointingHandCursor(!store.savedChats.isEmpty)
                     }
                 }
             }
@@ -254,7 +267,7 @@ struct SettingsView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .background(MalmTheme.background)
-        .frame(width: 500, height: 640)
+        .frame(width: 540, height: 660)
         .preferredColorScheme(.dark)
     }
 
@@ -365,6 +378,7 @@ private struct SettingsPillButton: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .strokeBorder(selected ? MalmTheme.accent : MalmTheme.controlBorder, lineWidth: 1)
             )
+            .pointingHandCursor()
     }
 }
 

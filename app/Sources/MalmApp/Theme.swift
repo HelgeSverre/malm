@@ -196,7 +196,8 @@ enum MalmTheme {
     private static let decimalFormatter: NumberFormatter = {
         let fmt = NumberFormatter()
         fmt.numberStyle = .decimal
-        fmt.locale = Locale(identifier: "en_US")
+        fmt.groupingSeparator = " "
+        fmt.decimalSeparator = "."
         return fmt
     }()
 
@@ -269,5 +270,12 @@ extension Color {
             blue: Double(hex & 0xFF) / 255.0,
             opacity: alpha
         )
+    }
+}
+
+extension View {
+    /// Native macOS 15 pointing-hand cursor on hover when interactive.
+    func pointingHandCursor(_ enabled: Bool = true) -> some View {
+        pointerStyle(enabled ? .link : nil)
     }
 }

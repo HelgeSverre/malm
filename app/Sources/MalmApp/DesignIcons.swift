@@ -361,6 +361,7 @@ struct MalmDropdown<Value: Hashable>: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
         .popover(isPresented: $isOpen, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 2) {
@@ -406,6 +407,7 @@ private struct DropdownMenuOptionRow: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }

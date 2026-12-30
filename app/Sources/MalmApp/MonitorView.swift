@@ -316,6 +316,7 @@ struct MonitorView: View {
                         }
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
+                        .pointingHandCursor()
                     }
                 }
                 .padding(2)
@@ -555,6 +556,7 @@ private struct MetricCardButton: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 }
@@ -715,6 +717,7 @@ private struct RequestTableRow: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .pointingHandCursor()
         .onHover { hovering = $0 }
     }
 
@@ -784,7 +787,7 @@ private struct MonitorRightColumn: View {
 
     var body: some View {
         let pad: CGFloat = isNarrow ? 13 : 18
-        let colW: CGFloat = isNarrow ? 215 : 245
+        let colW: CGFloat = isNarrow ? 228 : 264
 
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
@@ -1039,6 +1042,7 @@ private struct MonitorRightColumn: View {
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .disabled(store.isClearingCache)
+                    .pointingHandCursor(!store.isClearingCache)
                     .onHover { hoveringClear = $0 }
                     .help("Clear prefix KV cache")
                     .popover(isPresented: $showClearCacheMenu, arrowEdge: .bottom) {
@@ -1061,13 +1065,14 @@ private struct MonitorRightColumn: View {
 
             RightPairRow(
                 label: "Context",
-                value: "\(MalmTheme.formatInt(ctxUsed)) / \(MalmTheme.formatInt(store.contextLimit))"
+                value: "\(MalmTheme.formatInt(ctxUsed)) / \(MalmTheme.formatInt(store.contextLimit))",
+                compactScale: true
             )
 
             MeterBar(fraction: ctxFrac, height: 5)
                 .padding(.top, 10)
 
-            RightPairRow(label: "Metal memory", value: memLabel)
+            RightPairRow(label: "Metal memory", value: memLabel, compactScale: true)
                 .padding(.top, 16)
 
             MeterBar(fraction: memFrac, height: 5, gradient: true)
@@ -1265,6 +1270,7 @@ private struct ClearCacheOptionRow: View {
         .focusEffectDisabled()
         .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
+        .pointingHandCursor(!disabled)
         .onHover { hovering = $0 }
     }
 }
@@ -1281,15 +1287,14 @@ struct RightPairRow: View {
                 .font(MalmTheme.sans(11.5))
                 .foregroundStyle(MalmTheme.textPairLabel)
                 .lineLimit(1)
-                .layoutPriority(1)
             Spacer(minLength: 6)
             Text(value)
                 .font(MalmTheme.mono(compactScale ? 10.5 : 11))
                 .monospacedDigit()
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
-                .minimumScaleFactor(compactScale ? 0.8 : 1.0)
-                .truncationMode(.middle)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
     }
 }
