@@ -5539,3 +5539,4 @@ kernel void cert_lm_final_argmax(
 #include "qsa_attention.metal"
 #include "spec_verify.metal"
 #include "vision_kernels.metal"
+#include "multislot.metal"

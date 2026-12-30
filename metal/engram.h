@@ -47,6 +47,27 @@ void malm_engram_fetch_tree_async(
     void *on_done_ctx
 );
 
+// Multi-slot coalesced async Engram fetch for S = 1..4 independent sequences packed into B = 1..8 rows!
+// Each active slot s = 0..n_slots-1 owns rows [slot_row0[s] .. slot_row0[s] + slot_cnt[s] - 1]
+// and maintains its own independent 2-token history `slot_prev[s][2]`.
+// When update_prev != 0, updates slot_prev[s] in-place across that slot's rows;
+// when update_prev == 0 (speculative verify), leaves slot_prev[s] untouched so caller advances
+// only accepted tokens post-verify.
+// Signals optional MTLSharedEvent once all B rows are written to out_ple_batch (before cache_insert!).
+void malm_engram_fetch_multislot_async(
+    MalmEngramPager *p,
+    uint32_t n_slots,
+    const uint32_t *slot_row0,
+    const uint32_t *slot_cnt,
+    int32_t (*slot_prev)[2],
+    const uint32_t *tokens,
+    uint32_t B,
+    uint32_t update_prev,
+    float *out_ple_batch,
+    void *shared_event,
+    uint64_t signal_value
+);
+
 // Snapshot / restore 2-token n-gram window (for speculative rollback!)
 void malm_engram_save_state(MalmEngramPager *p, int32_t prev_out[2]);
 void malm_engram_restore_state(MalmEngramPager *p, const int32_t prev_in[2]);

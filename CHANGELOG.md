@@ -4,6 +4,20 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- **Mode C1 Continuous Batching & Unified Paged KV (`S = 1..4`) (`metal/multislot.metal`, `metal/multislot_meta.h`, `metal/paged_kv.h`, `metal/multislot_driver.h`, `metal/qwen4_engine.{h,m}`, `metal/engram.{h,c}`, `engine.blood`, `server.blood`):**
+  - Added **11 hand-written Metal 3.1 multislot & paged-KV compute shaders** (**177** shaders total across 10 modules): per-slot PLE dilated conv, GDN Conv1D & BF16 recurrence with deferred tapes, paged `Q8_0_v2` QSA KV store and indexer pooling/scoring/Top-512 physical translation, post-verify history/cstate advances, and `qsa_indexer_union_topk512_multislot` feeding the zero-spill Multi-Row Shared-KV MMA kernel (`flags = 5`, `0 B` extra Metal RAM).
+  - Implemented `MalmPagedKVPool` (256-token pages, overflow-safe atomic-rollback allocator, copy-on-write prefix page sharing across active sibling slots, refcount reclaim) and coalesced multi-slot async Engram paging (`malm_engram_fetch_multislot_async`).
+  - Added 13 C FFI entry points (`MALM_MAX_SLOTS`, default `4`) with a **zero-overhead solo `S = 1` fast path** (untouched `DFlash2`, `0 MiB` extra RAM), seamless zero-copy live promotion (`malm_qwen4_slot_promote_live`, `884/884` bit-identical chars vs solo greedy reference), lazy `132.85 MiB` 4-slot buffers allocated only after DFlash2 shed (`-224 MiB`), batched `blk.40` MTP drafting (`S=2: K={3,3}`, `S=3: K={2,2,1}`, `S=4: K={1,1,1,1}`) verified in a single `B ≤ 8` trunk pass, and clean `exit_to_solo` teardown back to solo `4K` KV + DFlash2 + idle unpin.
+  - Upgraded the Blood GPU scheduler to tick-driven continuous batching supporting simultaneous mixed OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) streams, `C = 256` chunked prefill interleaving (up to 4 decode ticks per multi-chunk prefill, returning immediately to `C = 1024` when solo), independent per-slot disconnect cancellation, and safe control-queue draining for `/v1/cache/clear` & `/v1/residency`.
+- **Multi-Slot Telemetry & `Malm.app` Live Pill (`server.blood`, `app/Sources/MalmApp/MalmClient.swift`):** Exposed additive `active_slots` and `aggregate_decode_tok_s` in `GET /v1/stats` and rendered live multi-slot activity (`N slots · agg tok/s`) in `Malm.app`'s header activity pill while remaining fully backward-compatible with older servers.
+- **Benchmark Report (`docs/benchmarks/2026-12-30-continuous-batching.md`):** Recorded live `UD-IQ4_XS` `S = 1 / 2 / 4` stress and throughput numbers on Apple M2 Max 32 GB (`236–266 tok/s` `S=2` & `253 tok/s` `S=4` mixed OpenAI+Anthropic peak aggregate, `128–151 tok/s` aggregate + `346–525 ms` C2 TTFT on shared 18K CoW prefixes, `318–516 ms` max inter-chunk gap during cold 18K arrival vs `15.8 s` freeze, and `20,597–20,761 MiB` peak Metal allocation).
+
+### Testing
+- Added 3 concurrent continuous-batching loopback tests in `server_tests.blood` (**49** Blood tests), white-box paged-KV CoW / lifecycle / `promote_live` / `B = 8` Shared-KV MMA tail-boundary / admission-control / EOS / solo-prefill-guard suites in `tests/qsa_test.m`, and multi-slot stats/pill/busy-state tests in `app/Tests/MalmAppTests/ServerModelsAndLifecycleTests.swift` (**28** Swift tests).
+
 ## [0.5.12] - 2026-12-30
 
 ### Fixed

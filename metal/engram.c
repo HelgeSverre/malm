@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 
 #define ENGRAM_THREADS 8
 #define ENGRAM_ROW_BYTES 72ULL   // 4 IQ4_NL blocks * 18 bytes
@@ -123,6 +127,11 @@ typedef struct {
     int      count;
 } EngramUniqJob;
 
+typedef struct {
+    void    *shared_event;
+    uint64_t signal_value;
+} EngramSignalCtx;
+
 struct MalmEngramPager {
     int fd;
     uint64_t data_offset;
@@ -160,11 +169,61 @@ struct MalmEngramPager {
     int job_complete;
     void (*on_done)(void *);
     void *on_done_ctx;
+    EngramSignalCtx signal_ctx;
 
     uint64_t hits;
     uint64_t misses;
     _Atomic uint64_t io_errors;
 };
+
+static _Atomic uintptr_t g_sel_set_signaled_value = 0;
+
+static void engram_signal_shared_event(void *event_ptr, uint64_t value) {
+    if (!event_ptr) return;
+#ifdef __APPLE__
+    uintptr_t raw = atomic_load_explicit(&g_sel_set_signaled_value, memory_order_relaxed);
+    SEL sel = (SEL)raw;
+    if (!sel) {
+        sel = sel_registerName("setSignaledValue:");
+        atomic_store_explicit(&g_sel_set_signaled_value, (uintptr_t)sel, memory_order_relaxed);
+    }
+    typedef void (*SetSignaledValueFn)(id, SEL, uint64_t);
+    ((SetSignaledValueFn)objc_msgSend)((id)event_ptr, sel, value);
+#else
+    (void)value;
+#endif
+}
+
+static void engram_signal_ctx_cb(void *ctx) {
+    const EngramSignalCtx *sc = (const EngramSignalCtx *)ctx;
+    if (sc && sc->shared_event) {
+        engram_signal_shared_event(sc->shared_event, sc->signal_value);
+    }
+}
+
+static inline void engram_hash_ngram_rows(
+    uint32_t token_id,
+    int32_t pred1,
+    int32_t pred2,
+    uint32_t rows[ENGRAM_HEADS]
+) {
+    uint64_t ctx[3];
+    ctx[0] = (uint64_t)token_id;
+    int cut = 0;
+    int32_t preds[2] = { pred1, pred2 };
+    for (int s = 0; s < 2; ++s) {
+        if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
+            cut = 1;
+        }
+        ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
+    }
+    uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
+    uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
+    for (int g = 0; g < 8; ++g) {
+        rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
+        rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
+    }
+}
 
 static int cmp_miss_item(const void *a, const void *b) {
     uint32_t ra = ((const EngramMissItem *)a)->row_id;
@@ -573,27 +632,10 @@ void malm_engram_fetch_batch_async(
     int mcount = 0;
     for (uint32_t t = 0; t < count; ++t) {
         uint32_t token_id = token_ids[t];
-        uint64_t ctx[3];
-        ctx[0] = (uint64_t)token_id;
-        int cut = 0;
-        int32_t preds[2] = { p->prev_tok[1], p->prev_tok[0] };
-        for (int s = 0; s < 2; ++s) {
-            if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
-                cut = 1;
-            }
-            ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
-        }
+        uint32_t rows[ENGRAM_HEADS];
+        engram_hash_ngram_rows(token_id, p->prev_tok[1], p->prev_tok[0], rows);
         p->prev_tok[0] = p->prev_tok[1];
         p->prev_tok[1] = (int32_t)token_id;
-
-        uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
-        uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
-
-        uint32_t rows[ENGRAM_HEADS];
-        for (int g = 0; g < 8; ++g) {
-            rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
-            rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
-        }
 
         int base_off = (int)(t * 2048u);
         for (int h = 0; h < ENGRAM_HEADS; ++h) {
@@ -654,24 +696,8 @@ void malm_engram_fetch_tree_async(
             preds[1] = (p2_idx < 0) ? hist1 : (int32_t)token_ids[p2_idx];
         }
 
-        uint64_t ctx[3];
-        ctx[0] = (uint64_t)token_id;
-        int cut = 0;
-        for (int s = 0; s < 2; ++s) {
-            if (cut || preds[s] < 0 || (uint32_t)preds[s] == ENGRAM_PLE_EOS) {
-                cut = 1;
-            }
-            ctx[s + 1] = cut ? (uint64_t)ENGRAM_PLE_EOS : (uint64_t)preds[s];
-        }
-
-        uint64_t mixed2 = (ctx[0] * kMultipliers[0]) ^ (ctx[1] * kMultipliers[1]);
-        uint64_t mixed3 = mixed2 ^ (ctx[2] * kMultipliers[2]);
-
         uint32_t rows[ENGRAM_HEADS];
-        for (int g = 0; g < 8; ++g) {
-            rows[g]     = (uint32_t)((mixed2 % kHeadVocab[g])     + kHeadOffsets[g]);
-            rows[8 + g] = (uint32_t)((mixed3 % kHeadVocab[8 + g]) + kHeadOffsets[8 + g]);
-        }
+        engram_hash_ngram_rows(token_id, preds[0], preds[1], rows);
 
         int base_off = (int)(t * 2048u);
         for (int h = 0; h < ENGRAM_HEADS; ++h) {
@@ -687,6 +713,79 @@ void malm_engram_fetch_tree_async(
     }
 
     engram_dispatch_misses(p, mcount, dst_f32, on_done, on_done_ctx);
+}
+
+void malm_engram_fetch_multislot_async(
+    MalmEngramPager *p,
+    uint32_t n_slots,
+    const uint32_t *slot_row0,
+    const uint32_t *slot_cnt,
+    int32_t (*slot_prev)[2],
+    const uint32_t *tokens,
+    uint32_t B,
+    uint32_t update_prev,
+    float * __restrict out_ple_batch,
+    void *shared_event,
+    uint64_t signal_value
+) {
+    if (!p) {
+        if (shared_event) engram_signal_shared_event(shared_event, signal_value);
+        return;
+    }
+    malm_engram_wait(p);
+    if (B == 0u || n_slots == 0u || !slot_row0 || !slot_cnt || !slot_prev || !tokens || !out_ple_batch) {
+        if (shared_event) engram_signal_shared_event(shared_event, signal_value);
+        return;
+    }
+    if (B > ENGRAM_MAX_BATCH) B = ENGRAM_MAX_BATCH;
+
+    int mcount = 0;
+    for (uint32_t s = 0u; s < n_slots; ++s) {
+        uint32_t row0 = slot_row0[s];
+        uint32_t cnt  = slot_cnt[s];
+        if (cnt == 0u || row0 >= B) continue;
+        if (cnt > B - row0) cnt = B - row0;
+
+        int32_t cur_prev[2] = { slot_prev[s][0], slot_prev[s][1] };
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            uint32_t row = row0 + k;
+            uint32_t token_id = tokens[row];
+            uint32_t rows[ENGRAM_HEADS];
+            engram_hash_ngram_rows(token_id, cur_prev[1], cur_prev[0], rows);
+            cur_prev[0] = cur_prev[1];
+            cur_prev[1] = (int32_t)token_id;
+
+            int base_off = (int)(row * 2048u);
+            for (int h = 0; h < ENGRAM_HEADS; ++h) {
+                if (cache_lookup(p, rows[h], out_ple_batch + base_off + h * 128)) {
+                    p->hits++;
+                } else {
+                    p->misses++;
+                    if (mcount < ENGRAM_MAX_MISSES) {
+                        p->miss_items[mcount].row_id  = rows[h];
+                        p->miss_items[mcount].dst_off = base_off + h * 128;
+                        mcount++;
+                    } else {
+                        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+                    }
+                }
+            }
+        }
+        if (update_prev) {
+            slot_prev[s][0] = cur_prev[0];
+            slot_prev[s][1] = cur_prev[1];
+        }
+    }
+
+    void (*cb)(void *) = NULL;
+    void *cb_ctx = NULL;
+    if (shared_event) {
+        p->signal_ctx.shared_event = shared_event;
+        p->signal_ctx.signal_value = signal_value;
+        cb     = engram_signal_ctx_cb;
+        cb_ctx = &p->signal_ctx;
+    }
+    engram_dispatch_misses(p, mcount, out_ple_batch, cb, cb_ctx);
 }
 
 void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_out) {

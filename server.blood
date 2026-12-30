@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.5.12"
+pub const MALM_VERSION: str = "0.6.0"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -119,6 +119,8 @@ pub struct EngineStats {
     pub tool_jump_accepted: u64
     pub sam_hits: u64
     pub queued_requests: u64
+    pub active_slots: u64
+    pub aggregate_decode_tok_s: f64
     pub active_request: ActiveRequestStat
     pub recent_requests: Vec<RequestStat>
 }
@@ -222,6 +224,8 @@ pub fn make_initial_state(gpu_name: str, working_set_mib: u64, max_buffer_mib: u
             tool_jump_accepted: 0,
             sam_hits: 0,
             queued_requests: 0,
+            active_slots: 0u64,
+            aggregate_decode_tok_s: 0.0,
             active_request: make_idle_active_request(),
             recent_requests: [],
         },
@@ -2629,7 +2633,7 @@ pub fn stats_json(state: ServerState) -> str {
 }
 
 pub fn stats_json_fast(mut state: ServerState) -> str {
-    let is_idle = !state.stats.active_request.active && state.stats.queued_requests == 0u64
+    let is_idle = !state.stats.active_request.active && state.stats.queued_requests == 0u64 && state.stats.active_slots == 0u64
     if is_idle && state.cached_stats_rev == state.stats_rev && !state.cached_stats_json.is_empty() {
         return state.cached_stats_json.clone()
     }
@@ -2676,6 +2680,8 @@ pub fn stats_json_fast(mut state: ServerState) -> str {
             tool_jump_accepted: s.tool_jump_accepted,
             sam_hits: s.sam_hits,
             queued_requests: s.queued_requests,
+            active_slots: s.active_slots,
+            aggregate_decode_tok_s: s.aggregate_decode_tok_s,
             active_request: s.active_request.clone(),
             recent_requests: [],
         }
@@ -3708,6 +3714,8 @@ priv fn atomic_bool_load(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
 priv fn reset_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
     state_mu.with({ mut st =>
         st.stats.status = "ready"
+        st.stats.active_slots = 0u64
+        st.stats.aggregate_decode_tok_s = 0.0
         st.stats.active_request = make_idle_active_request()
         st.active_started_ns = 0u64
         st.active_in_prefill_call = false
@@ -3717,8 +3725,10 @@ priv fn reset_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
 
 priv fn ensure_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
     state_mu.with({ mut st =>
-        if st.stats.active_request.active || st.stats.status != "ready" || st.active_started_ns != 0u64 {
+        if st.stats.active_request.active || st.stats.status != "ready" || st.active_started_ns != 0u64 || st.stats.active_slots != 0u64 {
             st.stats.status = "ready"
+            st.stats.active_slots = 0u64
+            st.stats.aggregate_decode_tok_s = 0.0
             st.stats.active_request = make_idle_active_request()
             st.active_started_ns = 0u64
             st.active_in_prefill_call = false
@@ -3730,6 +3740,8 @@ priv fn ensure_active_state_idle(state_mu: view std.sync.Mutex<ServerState>) {
 priv fn begin_waking_state(state_mu: view std.sync.Mutex<ServerState>, prompt_tokens: u64, t_wake0: u64) {
     state_mu.with({ mut st =>
         st.stats.status = "waking"
+        st.stats.active_slots = 1u64
+        st.stats.aggregate_decode_tok_s = 0.0
         st.active_started_ns = t_wake0
         st.active_in_prefill_call = false
         st.stats.active_request = ActiveRequestStat {
@@ -3745,6 +3757,34 @@ priv fn begin_waking_state(state_mu: view std.sync.Mutex<ServerState>, prompt_to
         }
         st.stats_rev += 1u64
     })
+}
+
+priv fn enqueue_gpu_job_http(
+    gpu_ch: std.sync.Channel<GpuJob>,
+    pending_jobs: std.sync.Atomic<u64>,
+    move job: GpuJob,
+    err_body: str
+) -> bool needs { std.sys.Net } {
+    let _ = pending_jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    match std.sync.Channel.send(gpu_ch, move job) {
+        .Ok(()) => true
+        .Err(err) => {
+            let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+            match move err {
+                .Full { item } | .Closed { item } => {
+                    let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
+                    match move c_back_opt {
+                        .Some(c_back) => {
+                            let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", err_body))
+                            std.sys.Net.close_quiet(move c_back)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 priv fn build_live_stats_json(
@@ -3802,6 +3842,7 @@ priv fn try_send_bytes(conn: std.os.Fd, bs: [u8]) -> bool needs { std.sys.Net } 
 priv fn handle_http_connection(
     move conn: std.os.Fd,
     gpu_ch: std.sync.Channel<GpuJob>,
+    pending_jobs: std.sync.Atomic<u64>,
     state_mu: view std.sync.Mutex<ServerState>,
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>,
@@ -3899,23 +3940,7 @@ priv fn handle_http_connection(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    match std.sync.Channel.send(gpu_ch, move job) {
-                        .Ok(()) => {}
-                        .Err(err) => {
-                            match move err {
-                                .Full { item } | .Closed { item } => {
-                                    let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                                    match move c_back_opt {
-                                        .Some(c_back) => {
-                                            let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                                            std.sys.Net.close_quiet(move c_back)
-                                        }
-                                        .None => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
                     return
                 }
                 let is_res = qwen4_engine_is_resident_raw(eng_raw)
@@ -3942,23 +3967,7 @@ priv fn handle_http_connection(
                     tool_hints: [],
                     clear_disk,
                 }
-                match std.sync.Channel.send(gpu_ch, move job) {
-                    .Ok(()) => {}
-                    .Err(err) => {
-                        match move err {
-                            .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                                match move c_back_opt {
-                                    .Some(c_back) => {
-                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                                        std.sys.Net.close_quiet(move c_back)
-                                    }
-                                    .None => {}
-                                }
-                            }
-                        }
-                    }
-                }
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -4003,23 +4012,8 @@ priv fn handle_http_connection(
                     tool_hints,
                     clear_disk: false,
                 }
-                match std.sync.Channel.send(gpu_ch, move job) {
-                    .Ok(()) => {}
-                    .Err(err) => {
-                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                        match move err {
-                            .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                                match move c_back_opt {
-                                    .Some(c_back) => {
-                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", anthropic_error_json("overloaded_error", "server is overloaded or shutting down")))
-                                        std.sys.Net.close_quiet(move c_back)
-                                    }
-                                    .None => {}
-                                }
-                            }
-                        }
-                    }
+                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
+                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
                 return
             }
@@ -4065,23 +4059,8 @@ priv fn handle_http_connection(
                 tool_hints,
                 clear_disk: false,
             }
-            match std.sync.Channel.send(gpu_ch, move job) {
-                .Ok(()) => {}
-                .Err(err) => {
-                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    match move err {
-                        .Full { item } | .Closed { item } => {
-                            let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                            match move c_back_opt {
-                                .Some(c_back) => {
-                                    let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                                    std.sys.Net.close_quiet(move c_back)
-                                }
-                                .None => {}
-                            }
-                        }
-                    }
-                }
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#) {
+                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
         }
@@ -4194,6 +4173,7 @@ priv fn handle_http_connection(
 priv fn handle_http_connection_stub(
     move conn: std.os.Fd,
     gpu_ch: std.sync.Channel<GpuJob>,
+    pending_jobs: std.sync.Atomic<u64>,
     state_mu: view std.sync.Mutex<ServerState>,
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>
@@ -4265,14 +4245,27 @@ priv fn handle_http_connection_stub(
                         return
                     }
                 }
-                let resp = state_mu.with({ mut st =>
-                    if new_idle_opt is .Some(sec) {
+                if new_idle_opt is .Some(sec) {
+                    state_mu.with({ mut st =>
                         st.stats.idle_unpin_sec = sec
+                        st.stats_rev += 1u64
+                    })
+                }
+                if want_unpin {
+                    let job = GpuJob {
+                        kind: JOB_KIND_UNPIN_NOW,
+                        protocol: PROTO_OPENAI,
+                        conn: .Some(move conn),
+                        req: ChatCompletionRequest {},
+                        prompt_ids: [],
+                        sys_prefix_len: 0u32,
+                        tool_hints: [],
+                        clear_disk: false,
                     }
-                    if want_unpin {
-                        st.stats.resident = false
-                    }
-                    st.stats_rev += 1u64
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
+                    return
+                }
+                let resp = state_mu.with({ st =>
                     ResidencyResponse {
                         resident: st.stats.resident,
                         idle_unpin_sec: st.stats.idle_unpin_sec,
@@ -4295,23 +4288,7 @@ priv fn handle_http_connection_stub(
                     tool_hints: [],
                     clear_disk,
                 }
-                match std.sync.Channel.send(gpu_ch, move job) {
-                    .Ok(()) => {}
-                    .Err(err) => {
-                        match move err {
-                            .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                                match move c_back_opt {
-                                    .Some(c_back) => {
-                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                                        std.sys.Net.close_quiet(move c_back)
-                                    }
-                                    .None => {}
-                                }
-                            }
-                        }
-                    }
-                }
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -4338,23 +4315,8 @@ priv fn handle_http_connection_stub(
                     tool_hints: [],
                     clear_disk: false,
                 }
-                match std.sync.Channel.send(gpu_ch, move job) {
-                    .Ok(()) => {}
-                    .Err(err) => {
-                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                        match move err {
-                            .Full { item } | .Closed { item } => {
-                                let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                                match move c_back_opt {
-                                    .Some(c_back) => {
-                                        let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", anthropic_error_json("overloaded_error", "server is overloaded or shutting down")))
-                                        std.sys.Net.close_quiet(move c_back)
-                                    }
-                                    .None => {}
-                                }
-                            }
-                        }
-                    }
+                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
+                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
                 return
             }
@@ -4381,23 +4343,8 @@ priv fn handle_http_connection_stub(
                 tool_hints: [],
                 clear_disk: false,
             }
-            match std.sync.Channel.send(gpu_ch, move job) {
-                .Ok(()) => {}
-                .Err(err) => {
-                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    match move err {
-                        .Full { item } | .Closed { item } => {
-                            let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                            match move c_back_opt {
-                                .Some(c_back) => {
-                                    let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server shutting down","type":"server_error"}}"#))
-                                    std.sys.Net.close_quiet(move c_back)
-                                }
-                                .None => {}
-                            }
-                        }
-                    }
-                }
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#) {
+                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
         }
@@ -5221,6 +5168,8 @@ priv fn serve_qwen4_chat_concurrent(
 
     let req_id: u64 = state_mu.with({ mut st =>
         st.stats.status = "generating"
+        st.stats.active_slots = 1u64
+        st.stats.aggregate_decode_tok_s = 0.0
         st.stats.total_requests += 1
         st.active_started_ns = t_req_start
         st.active_in_prefill_call = false
@@ -5301,6 +5250,8 @@ priv fn serve_qwen4_chat_concurrent(
                 }
             )
             st.stats.status = "ready"
+            st.stats.active_slots = 0u64
+            st.stats.aggregate_decode_tok_s = 0.0
             st.stats.active_request = make_idle_active_request()
             st.active_started_ns = 0u64
             st.active_in_prefill_call = false
@@ -5346,6 +5297,8 @@ priv fn serve_qwen4_chat_concurrent(
                     }
                 )
                 st.stats.status = "ready"
+                st.stats.active_slots = 0u64
+                st.stats.aggregate_decode_tok_s = 0.0
                 st.stats.active_request = make_idle_active_request()
                 st.active_started_ns = 0u64
                 st.active_in_prefill_call = false
@@ -5538,6 +5491,7 @@ priv fn serve_qwen4_chat_concurrent(
                     state_mu.with({ mut st =>
                         st.stats.active_request.output_tokens = ast.sent
                         st.stats.active_request.live_decode_tok_s = live_tps
+                        st.stats.aggregate_decode_tok_s = live_tps
                         st.stats.active_request.drafter = cur_dr.clone()
                         st.stats.active_request.elapsed_ms = el_ms
                     })
@@ -5673,6 +5627,7 @@ priv fn serve_qwen4_chat_concurrent(
             state_mu.with({ mut st =>
                 st.stats.active_request.output_tokens = bst.sent
                 st.stats.active_request.live_decode_tok_s = live_tps
+                st.stats.aggregate_decode_tok_s = live_tps
                 st.stats.active_request.drafter = cur_dr.clone()
                 st.stats.active_request.elapsed_ms = el_ms
             })
@@ -5851,6 +5806,7 @@ priv fn serve_qwen4_chat_concurrent(
                     state_mu.with({ mut st =>
                         st.stats.active_request.output_tokens = sst.sent
                         st.stats.active_request.live_decode_tok_s = live_tps
+                        st.stats.aggregate_decode_tok_s = live_tps
                         st.stats.active_request.drafter = cur_dr.clone()
                         st.stats.active_request.elapsed_ms = el_ms
                     })
@@ -5999,6 +5955,7 @@ priv fn serve_qwen4_chat_concurrent(
             state_mu.with({ mut st =>
                 st.stats.active_request.output_tokens = bst.sent
                 st.stats.active_request.live_decode_tok_s = live_tps
+                st.stats.aggregate_decode_tok_s = live_tps
                 st.stats.active_request.drafter = cur_dr.clone()
                 st.stats.active_request.elapsed_ms = el_ms
             })
@@ -6109,26 +6066,344 @@ priv fn serve_qwen4_chat_concurrent(
             }
         )
         st.stats.status = "ready"
+        st.stats.active_slots = 0u64
+        st.stats.aggregate_decode_tok_s = 0.0
         st.stats.active_request = make_idle_active_request()
         st.active_started_ns = 0u64
         st.active_in_prefill_call = false
     })
 }
 
-priv fn serve_stub_chat_concurrent_ex(
-    conn: std.os.Fd,
-    protocol: u32,
-    parsed: ChatCompletionRequest,
-    state_mu: view std.sync.Mutex<ServerState>,
-    delay_ms: u32,
-    inject_error_code: u32
-) needs { std.sys.Net, NetAuxSys } {
-    let is_anthropic = protocol == PROTO_ANTHROPIC
-    let raw_fd = conn.borrow().raw_fd()
-    if NetAuxSys.peer_closed(raw_fd) != 0i32 {
-        reset_active_state_idle(state_mu)
+priv const SLOT_PHASE_PREFILL: u32 = 0u32
+priv const SLOT_PHASE_DECODE: u32 = 1u32
+priv const SLOT_PHASE_DONE: u32 = 2u32
+priv const STUB_MAX_SLOTS: u64 = 4u64
+
+@derive(Copy)
+priv enum TokenSource {
+    PrefillFirst
+    DecodeStep
+}
+
+@derive(Copy)
+priv enum StatSyncMode {
+    Throttled
+    Immediate
+}
+
+priv fn req_has_image_urls(req: ChatCompletionRequest) -> bool {
+    for m in req.messages {
+        if m.role == "user" && !m.image_urls.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_req_max_new(protocol: u32, requested: u64, ctx_cap: u64) -> u64 {
+    if protocol == PROTO_ANTHROPIC {
+        if requested == 0u64 {
+            4096u64
+        } else if requested > ctx_cap {
+            ctx_cap
+        } else {
+            requested
+        }
+    } else if requested == 0u64 {
+        2048u64
+    } else if requested > 8192u64 {
+        8192u64
+    } else {
+        requested
+    }
+}
+
+priv fn job_peer_closed(job: GpuJob) -> bool needs { NetAuxSys } {
+    if job.conn is .Some(c) {
+        NetAuxSys.peer_closed(c.borrow().raw_fd()) != 0i32
+    } else {
+        true
+    }
+}
+
+priv fn u64_sub_sat(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+// Amortized O(1) linear FIFO queue for GpuJob (uses only push_linear/pop_linear, zero O(n) front shifts).
+priv linear struct JobQueue {
+    inbox: Vec<GpuJob>
+    outbox: Vec<GpuJob>
+}
+
+priv fn job_queue_new() -> JobQueue {
+    JobQueue {
+        inbox: Vec.new_linear<GpuJob>(),
+        outbox: Vec.new_linear<GpuJob>(),
+    }
+}
+
+priv fn job_queue_len(q: JobQueue) -> u64 {
+    q.inbox.len() + q.outbox.len()
+}
+
+priv fn job_queue_is_empty(q: JobQueue) -> bool {
+    q.inbox.is_empty() && q.outbox.is_empty()
+}
+
+priv fn job_queue_push(mut q: JobQueue, move job: GpuJob) {
+    Vec.push_linear(mut q.inbox, move job)
+}
+
+priv fn job_queue_prepare_front(mut q: JobQueue) {
+    if q.outbox.is_empty() {
+        while !q.inbox.is_empty() {
+            let item = Vec.pop_linear(mut q.inbox) catch { std.NotFound => break }
+            Vec.push_linear(mut q.outbox, move item)
+        }
+    }
+}
+
+priv fn job_queue_pop(mut q: JobQueue) -> Option<GpuJob> {
+    job_queue_prepare_front(mut q)
+    let item = Vec.pop_linear(mut q.outbox) catch { std.NotFound => return .None }
+    .Some(move item)
+}
+
+priv fn job_queue_front_peer_closed(mut q: JobQueue) -> bool needs { NetAuxSys } {
+    job_queue_prepare_front(mut q)
+    if q.outbox.is_empty() {
+        return false
+    }
+    job_peer_closed(q.outbox[q.outbox.len() - 1u64])
+}
+
+priv fn job_queue_front_is_mm(mut q: JobQueue, vision_ready: bool) -> bool {
+    if !vision_ready {
+        return false
+    }
+    job_queue_prepare_front(mut q)
+    if q.outbox.is_empty() {
+        return false
+    }
+    req_has_image_urls(q.outbox[q.outbox.len() - 1u64].req)
+}
+
+priv fn job_queue_second_is_mm(mut q: JobQueue, vision_ready: bool) -> bool {
+    if !vision_ready {
+        return false
+    }
+    job_queue_prepare_front(mut q)
+    if q.outbox.len() >= 2u64 {
+        req_has_image_urls(q.outbox[q.outbox.len() - 2u64].req)
+    } else if !q.inbox.is_empty() {
+        req_has_image_urls(q.inbox[0].req)
+    } else {
+        false
+    }
+}
+
+priv fn job_queue_front_prompt_len(mut q: JobQueue) -> u64 {
+    job_queue_prepare_front(mut q)
+    if q.outbox.is_empty() {
+        0u64
+    } else {
+        q.outbox[q.outbox.len() - 1u64].prompt_ids.len()
+    }
+}
+
+priv fn job_queue_second_prompt_len(mut q: JobQueue) -> u64 {
+    job_queue_prepare_front(mut q)
+    if q.outbox.len() >= 2u64 {
+        q.outbox[q.outbox.len() - 2u64].prompt_ids.len()
+    } else if !q.inbox.is_empty() {
+        q.inbox[0].prompt_ids.len()
+    } else {
+        0u64
+    }
+}
+
+priv fn ms_max_paged_ctx(ctx_cap: u64) -> u64 {
+    let capped = if ctx_cap > 65536u64 { 65536u64 } else { ctx_cap }
+    (capped / 256u64) * 256u64
+}
+
+priv fn ms_pages_for_tokens(n: u64) -> u64 {
+    if n == 0u64 {
+        0u64
+    } else {
+        (n + 255u64) / 256u64
+    }
+}
+
+priv fn ms_slot_budget_tokens(prompt_len: u64, max_new: u64, ms_ctx_cap: u64) -> u64 {
+    if prompt_len >= ms_ctx_cap {
+        ms_ctx_cap
+    } else {
+        let room = ms_ctx_cap - prompt_len
+        if max_new >= room {
+            ms_ctx_cap
+        } else {
+            prompt_len + max_new
+        }
+    }
+}
+
+priv fn common_prefix_len_u32(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let lim = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < lim && a[i] == b[i] {
+        i += 1u64
+    }
+    i
+}
+
+priv fn job_queue_front_budget_pages(mut q: JobQueue, ctx_cap: u64, ms_ctx_cap: u64) -> u64 {
+    job_queue_prepare_front(mut q)
+    if q.outbox.is_empty() {
+        return 0u64
+    }
+    let idx = q.outbox.len() - 1u64
+    let max_new = compute_req_max_new(q.outbox[idx].protocol, q.outbox[idx].req.max_tokens, ctx_cap)
+    ms_pages_for_tokens(ms_slot_budget_tokens(q.outbox[idx].prompt_ids.len(), max_new, ms_ctx_cap))
+}
+
+priv fn job_queue_second_budget_pages(mut q: JobQueue, ctx_cap: u64, ms_ctx_cap: u64) -> u64 {
+    job_queue_prepare_front(mut q)
+    if q.outbox.len() >= 2u64 {
+        let idx = q.outbox.len() - 2u64
+        let max_new = compute_req_max_new(q.outbox[idx].protocol, q.outbox[idx].req.max_tokens, ctx_cap)
+        ms_pages_for_tokens(ms_slot_budget_tokens(q.outbox[idx].prompt_ids.len(), max_new, ms_ctx_cap))
+    } else if !q.inbox.is_empty() {
+        let max_new = compute_req_max_new(q.inbox[0].protocol, q.inbox[0].req.max_tokens, ctx_cap)
+        ms_pages_for_tokens(ms_slot_budget_tokens(q.inbox[0].prompt_ids.len(), max_new, ms_ctx_cap))
+    } else {
+        0u64
+    }
+}
+
+priv fn job_queue_front_cow_pages_with(mut q: JobQueue, active_prompt: Vec<u32>, active_pos: u32) -> u64 {
+    job_queue_prepare_front(mut q)
+    if q.outbox.is_empty() {
+        return 0u64
+    }
+    let idx = q.outbox.len() - 1u64
+    let next_len = q.outbox[idx].prompt_ids.len()
+    if next_len <= 1u64 {
+        return 0u64
+    }
+    let shared = common_prefix_len_u32(active_prompt, q.outbox[idx].prompt_ids)
+    let cap_pos = active_pos.to_u64()
+    let capped1 = if shared > cap_pos { cap_pos } else { shared }
+    let max_match = next_len - 1u64
+    let eff = if capped1 > max_match { max_match } else { capped1 }
+    eff / 256u64
+}
+
+priv fn job_queue_drain(move q: JobQueue) needs { std.sys.Net } {
+    let JobQueue { inbox, outbox } = q
+    Vec.drain_with(move outbox, drop_gpu_job)
+    Vec.drain_with(move inbox, drop_gpu_job)
+}
+
+priv fn reverse_stub_slots(move src: Vec<StubSlot>) -> Vec<StubSlot> needs { std.sys.Net } {
+    let dst = Vec.new_linear<StubSlot>()
+    while !src.is_empty() {
+        let item = Vec.pop_linear(mut src) catch { std.NotFound => break }
+        Vec.push_linear(mut dst, move item)
+    }
+    Vec.drain_with(move src, drop_stub_slot_quiet)
+    dst
+}
+
+// ============================================================================
+// Stub Continuous Batching Scheduler (S_max = 4, full protocol & cancel parity)
+// ============================================================================
+
+priv linear struct StubSlot {
+    conn: std.os.Fd
+    raw_fd: i32
+    protocol: u32
+    req: ChatCompletionRequest
+    req_id: u64
+    p_tok: u64
+    max_new: u64
+    r_tokens: Vec<str>
+    c_tokens: Vec<str>
+    r_idx: u64
+    c_idx: u64
+    n_think: u64
+    n_reply: u64
+    sent: u64
+    decoded_toks: u64
+    phase: u32
+    prefill_chunks_left: u32
+    is_solo: bool
+    t_start: u64
+    t_dec: u64
+    decode_started: bool
+    req_ttft_ms: f64
+    req_prefill_tok_s: f64
+    headers_sent: bool
+    client_cancelled: bool
+    hit_length: bool
+    hit_stop_sequence: bool
+    injected_err_triggered: bool
+    ast: AnthropicSseState
+    stop_buf: StopSequenceBuffer
+    r_parts: Vec<str>
+    c_parts: Vec<str>
+    sse_buf: std.bytes.Bytes
+}
+
+priv fn drop_stub_slot_quiet(move slot: StubSlot) needs { std.sys.Net } {
+    let StubSlot {
+        conn,
+        raw_fd: _, protocol: _, req: _, req_id: _, p_tok: _, max_new: _,
+        r_tokens: _, c_tokens: _, r_idx: _, c_idx: _, n_think: _, n_reply: _,
+        sent: _, decoded_toks: _, phase: _, prefill_chunks_left: _, is_solo: _,
+        t_start: _, t_dec: _, decode_started: _, req_ttft_ms: _, req_prefill_tok_s: _,
+        headers_sent: _, client_cancelled: _, hit_length: _, hit_stop_sequence: _,
+        injected_err_triggered: _, ast: _, stop_buf: _, r_parts: _, c_parts: _, sse_buf: _
+    } = slot
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn stub_slot_init_sse_headers(mut slot: StubSlot) {
+    slot.sse_buf.clear()
+    if slot.protocol == PROTO_ANTHROPIC && slot.req.stream {
+        slot.sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+        append_anthropic_sse_message_start(mut slot.sse_buf, slot.req_id, slot.req.model, slot.p_tok, 0u64)
+    } else if slot.req.stream {
+        slot.sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    }
+}
+
+priv fn stub_slot_complete_prefill(mut slot: StubSlot, inject_error_code: u32) {
+    let t_first = std.perf.now_ns()
+    let pre_ns = if t_first > slot.t_start { t_first - slot.t_start } else { 100000u64 }
+    slot.req_ttft_ms = pre_ns.to_f64() / 1000000.0
+    slot.req_prefill_tok_s = (slot.p_tok.to_f64() * 1000000000.0) / pre_ns.to_f64()
+    if !slot.req.stream && inject_error_code != MALM_ERR_NONE {
+        slot.injected_err_triggered = true
+        slot.phase = SLOT_PHASE_DONE
         return
     }
+    if slot.req.stream {
+        stub_slot_init_sse_headers(mut slot)
+    }
+    slot.phase = SLOT_PHASE_DECODE
+}
+
+priv fn stub_slot_create(
+    move conn: std.os.Fd,
+    protocol: u32,
+    move parsed: ChatCompletionRequest,
+    state_mu: view std.sync.Mutex<ServerState>,
+    prefill_chunks: u32,
+    solo_mode: bool
+) -> StubSlot {
+    let raw_fd = conn.borrow().raw_fd()
     let t0 = std.perf.now_ns()
     let prompt = extract_last_user_prompt(parsed)
     let formatted_prompt = if parsed.tools.is_empty() {
@@ -6136,181 +6411,189 @@ priv fn serve_stub_chat_concurrent_ex(
     } else {
         format_qwen4_chat_prompt_with_tools(parsed.messages, parsed.tools, parsed.reasoning_effort)
     }
-    let p_tok: u64 = (formatted_prompt.len() / 4) + 1
-    let max_new = if is_anthropic {
-        if parsed.max_tokens == 0u64 { 4096u64 } else { parsed.max_tokens }
-    } else if parsed.max_tokens == 0u64 {
-        2048u64
-    } else if parsed.max_tokens > 8192u64 {
-        8192u64
-    } else {
-        parsed.max_tokens
-    }
+    let p_tok: u64 = (formatted_prompt.len() / 4u64) + 1u64
+    let max_new = compute_req_max_new(protocol, parsed.max_tokens, 65536u64)
     let r_tokens = build_stub_reasoning_tokens(parsed.reasoning_effort)
-
-    let (req_id, tokens) = state_mu.with({ mut st =>
-        st.stats.status = "generating"
-        st.stats.total_requests += 1
-        st.active_started_ns = t0
-        st.active_in_prefill_call = false
-        st.stats.active_request = ActiveRequestStat {
-            active: true,
-            stage: "prefill",
-            prompt_tokens: p_tok,
-            cached_tokens: 0,
-            cache_source: "cold",
-            output_tokens: 0,
-            live_decode_tok_s: 0.0,
-            elapsed_ms: 0.0,
-            drafter: "none",
-        }
+    let (req_id, c_tokens) = state_mu.with({ mut st =>
+        st.stats.total_requests += 1u64
         let toks = build_stub_tokens(prompt, parsed.total_images, st)
         (st.stats.total_requests, toks)
     })
-
-    let client_cancelled = false
-    if delay_ms > 0u32 {
-        let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
-        let step_ms: u32 = delay_ms / steps
-        for _ in 0..steps.to_u64() {
-            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                client_cancelled = true
-                break
-            }
-            NetAuxSys.sleep_ms(step_ms)
-        }
+    let stop_buf = stop_seq_buffer_new(parsed.stop_sequences)
+    StubSlot {
+        conn: move conn,
+        raw_fd,
+        protocol,
+        req: parsed,
+        req_id,
+        p_tok,
+        max_new,
+        r_tokens,
+        c_tokens,
+        r_idx: 0u64,
+        c_idx: 0u64,
+        n_think: 0u64,
+        n_reply: 0u64,
+        sent: 0u64,
+        decoded_toks: 0u64,
+        phase: SLOT_PHASE_PREFILL,
+        prefill_chunks_left: prefill_chunks,
+        is_solo: solo_mode,
+        t_start: t0,
+        t_dec: 0u64,
+        decode_started: false,
+        req_ttft_ms: 0.0,
+        req_prefill_tok_s: 0.0,
+        headers_sent: false,
+        client_cancelled: false,
+        hit_length: false,
+        hit_stop_sequence: false,
+        injected_err_triggered: false,
+        ast: anthropic_sse_new(),
+        stop_buf,
+        r_parts: [],
+        c_parts: [],
+        sse_buf: std.bytes.Bytes.with_capacity(2048u64),
     }
+}
 
-    let t_first = std.perf.now_ns()
-    let pre_ns = if t_first > t0 { t_first - t0 } else { 100000u64 }
-    let req_ttft_ms = pre_ns.to_f64() / 1000000.0
-    let req_prefill_tok_s = (p_tok.to_f64() * 1000000000.0) / pre_ns.to_f64()
-
-    if client_cancelled {
-        state_mu.with({ mut st =>
-            push_recent_request(
-                mut st,
-                RequestStat {
-                    id: req_id,
-                    prompt_tokens: p_tok,
-                    output_tokens: 0u64,
-                    ttft_ms: req_ttft_ms,
-                    prefill_tok_s: 0.0,
-                    decode_tok_s: 0.0,
-                    mtp_accept_rate: st.stats.mtp_accept_rate,
-                    engram_hit_rate: st.stats.engram_hit_rate,
-                    drafting_enabled: false,
-                    cached_tokens: 0u64,
-                    cache_source: "cold",
-                    cold_prefill_tok_s: 0.0,
-                    tokens_per_step: 0.0,
-                    drafter_used: "none",
-                    finish_reason: "cancelled",
-                    requested_max_tokens: max_new,
-                    thinking_tokens: 0u64,
-                    reply_tokens: 0u64,
-                    tool_call_count: 0u64,
-                    image_count: parsed.total_images,
-                    vision_ms: 0.0,
-                }
-            )
-            st.stats.status = "ready"
-            st.stats.active_request = make_idle_active_request()
-            st.active_started_ns = 0u64
-        })
+priv fn stub_slot_step_decode(mut slot: StubSlot, inject_error_code: u32) needs { std.sys.Net } {
+    let is_anthropic = slot.protocol == PROTO_ANTHROPIC
+    if slot.sent >= slot.max_new {
+        slot.hit_length = true
+        slot.phase = SLOT_PHASE_DONE
         return
     }
-
-    state_mu.with({ mut st =>
-        st.stats.active_request.stage = "decoding"
-    })
-
-    let t_dec = std.perf.now_ns()
-    let n_think: u64 = 0
-    let n_reply: u64 = 0
-    let sent: u64 = 0
-    let hit_length = false
-    let hit_stop_sequence = false
-    let injected_err = inject_error_code != MALM_ERR_NONE
-    if is_anthropic && parsed.stream {
-        let sse_buf = std.bytes.Bytes.with_capacity(2048)
-        sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
-        append_anthropic_sse_message_start(mut sse_buf, req_id, parsed.model, p_tok, 0u64)
-        std.sys.Net.send(conn, sse_buf.view_of()) catch {
-            std.sys.IoError => { client_cancelled = true }
+    if slot.r_idx >= slot.r_tokens.len() && slot.c_idx >= slot.c_tokens.len() {
+        slot.phase = SLOT_PHASE_DONE
+        return
+    }
+    if !slot.decode_started {
+        slot.decode_started = true
+        slot.t_dec = std.perf.now_ns()
+    }
+    if slot.r_idx < slot.r_tokens.len() {
+        let rtok = slot.r_tokens[slot.r_idx].clone()
+        slot.r_idx += 1u64
+        slot.n_think += 1u64
+        slot.sent += 1u64
+        slot.decoded_toks += 1u64
+        if is_anthropic && slot.req.stream {
+            anthropic_sse_emit_thinking_delta(mut slot.ast, rtok, mut slot.sse_buf)
+        } else if slot.req.stream {
+            slot.sse_buf.push_str(sse_reasoning_chunk_line(slot.req_id, slot.req.model, rtok))
+        } else {
+            slot.r_parts.push(rtok)
         }
-        sse_buf.clear()
-        let ast = anthropic_sse_new()
-        let stop_buf = stop_seq_buffer_new(parsed.stop_sequences)
-        for rtok in r_tokens {
-            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                client_cancelled = true
-                break
-            }
-            if sent >= max_new {
-                hit_length = true
-                break
-            }
-            if delay_ms > 0u32 {
-                NetAuxSys.sleep_ms(5u32)
-            }
-            sse_buf.clear()
-            anthropic_sse_emit_thinking_delta(mut ast, rtok, mut sse_buf)
-            if !sse_buf.is_empty() {
-                std.sys.Net.send(conn, sse_buf.view_of()) catch {
-                    std.sys.IoError => {
-                        client_cancelled = true
-                        break
-                    }
+    } else {
+        let ctok = slot.c_tokens[slot.c_idx].clone()
+        slot.c_idx += 1u64
+        slot.n_reply += 1u64
+        slot.sent += 1u64
+        slot.decoded_toks += 1u64
+        if is_anthropic {
+            let (emit_s, matched_opt) = stop_seq_buffer_push(mut slot.stop_buf, ctok, slot.req.stop_sequences)
+            if slot.req.stream {
+                if !emit_s.is_empty() {
+                    anthropic_sse_emit_text_delta(mut slot.ast, emit_s, mut slot.sse_buf)
                 }
+            } else if !emit_s.is_empty() {
+                slot.c_parts.push(emit_s)
             }
-            n_think += 1
-            sent += 1
-            state_mu.with({ mut st =>
-                st.stats.active_request.output_tokens = sent
-            })
-        }
-        for ctok in tokens {
-            if client_cancelled || hit_length || hit_stop_sequence || NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                if !hit_length && !hit_stop_sequence {
-                    client_cancelled = true
-                }
-                break
-            }
-            if sent >= max_new {
-                hit_length = true
-                break
-            }
-            if delay_ms > 0u32 {
-                NetAuxSys.sleep_ms(5u32)
-            }
-            let (emit_s, matched_opt) = stop_seq_buffer_push(mut stop_buf, ctok, parsed.stop_sequences)
-            sse_buf.clear()
-            if !emit_s.is_empty() {
-                anthropic_sse_emit_text_delta(mut ast, emit_s, mut sse_buf)
-                std.sys.Net.send(conn, sse_buf.view_of()) catch {
-                    std.sys.IoError => {
-                        client_cancelled = true
-                        break
-                    }
-                }
-            }
-            n_reply += 1
-            sent += 1
-            state_mu.with({ mut st =>
-                st.stats.active_request.output_tokens = sent
-            })
             if matched_opt is .Some(_) {
-                hit_stop_sequence = true
-                break
+                slot.hit_stop_sequence = true
+                slot.phase = SLOT_PHASE_DONE
             }
-            if injected_err {
-                break
+        } else if slot.req.stream {
+            slot.sse_buf.push_str(sse_chunk_line(slot.req_id, slot.req.model, ctok))
+        } else {
+            slot.c_parts.push(ctok)
+        }
+        if inject_error_code != MALM_ERR_NONE {
+            slot.injected_err_triggered = true
+            slot.phase = SLOT_PHASE_DONE
+        }
+    }
+
+    if slot.req.stream && !slot.sse_buf.is_empty() {
+        std.sys.Net.send(slot.conn, slot.sse_buf.view_of()) catch {
+            std.sys.IoError => {
+                slot.client_cancelled = true
+                slot.phase = SLOT_PHASE_DONE
+                return
             }
         }
-        if !client_cancelled {
-            sse_buf.clear()
-            if injected_err {
+        slot.headers_sent = true
+        slot.sse_buf.clear()
+    }
+    if slot.r_idx >= slot.r_tokens.len() && slot.c_idx >= slot.c_tokens.len() {
+        slot.phase = SLOT_PHASE_DONE
+    } else if slot.sent >= slot.max_new {
+        slot.hit_length = true
+        slot.phase = SLOT_PHASE_DONE
+    }
+}
+
+priv fn finish_and_drop_stub_slot(
+    move slot: StubSlot,
+    state_mu: view std.sync.Mutex<ServerState>,
+    inject_error_code: u32
+) needs { std.sys.Net } {
+    let StubSlot {
+        conn,
+        raw_fd: _,
+        protocol,
+        req,
+        req_id,
+        p_tok,
+        max_new,
+        r_tokens: _,
+        c_tokens: _,
+        r_idx: _,
+        c_idx: _,
+        n_think,
+        n_reply,
+        sent,
+        decoded_toks,
+        phase: _,
+        prefill_chunks_left: _,
+        is_solo: _,
+        t_start,
+        t_dec,
+        decode_started,
+        req_ttft_ms,
+        req_prefill_tok_s,
+        headers_sent: _,
+        client_cancelled,
+        hit_length,
+        hit_stop_sequence,
+        injected_err_triggered,
+        ast,
+        stop_buf,
+        r_parts,
+        c_parts,
+        sse_buf,
+    } = slot
+    defer std.sys.Net.close_quiet(move conn)
+
+    let is_anthropic = protocol == PROTO_ANTHROPIC
+    let t_end = std.perf.now_ns()
+    let ttft_ms = if req_ttft_ms > 0.0 {
+        req_ttft_ms
+    } else if t_end > t_start {
+        (t_end - t_start).to_f64() / 1000000.0
+    } else {
+        0.1
+    }
+    let req_decode_tok_s = if decode_started && t_end > t_dec {
+        compute_decode_tok_s(decoded_toks, t_end - t_dec)
+    } else {
+        0.0
+    }
+
+    if !client_cancelled {
+        if is_anthropic && req.stream {
+            if injected_err_triggered {
                 let (emsg, _) = engine_error_details(inject_error_code)
                 append_anthropic_sse_error(mut sse_buf, "api_error", emsg)
                 let _ = try_send_bytes(conn, sse_buf.view_of())
@@ -6339,61 +6622,16 @@ priv fn serve_stub_chat_concurrent_ex(
                     std.sys.IoError => { client_cancelled = true }
                 }
             }
-        }
-    } else if is_anthropic {
-        if delay_ms > 0u32 {
-            let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
-            let step_ms: u32 = delay_ms / steps
-            for _ in 0..steps.to_u64() {
-                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                    client_cancelled = true
-                    break
-                }
-                NetAuxSys.sleep_ms(step_ms)
-            }
-        }
-        if injected_err {
-            if !client_cancelled {
+        } else if is_anthropic {
+            if injected_err_triggered {
                 let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(inject_error_code)))
-            }
-        } else {
-            let r_parts: Vec<str> = []
-            for rtok in r_tokens {
-                if sent >= max_new {
-                    hit_length = true
-                    break
-                }
-                r_parts.push(rtok.clone())
-                n_think += 1
-                sent += 1
-            }
-            let stop_buf = stop_seq_buffer_new(parsed.stop_sequences)
-            let c_parts: Vec<str> = []
-            if !hit_length {
-                for ctok in tokens {
-                    if sent >= max_new {
-                        hit_length = true
-                        break
-                    }
-                    let (emit_s, matched_opt) = stop_seq_buffer_push(mut stop_buf, ctok, parsed.stop_sequences)
-                    if !emit_s.is_empty() {
-                        c_parts.push(emit_s)
-                    }
-                    n_reply += 1
-                    sent += 1
-                    if matched_opt is .Some(_) {
-                        hit_stop_sequence = true
-                        break
+            } else {
+                if !hit_stop_sequence {
+                    let rem_s = stop_seq_buffer_flush(mut stop_buf)
+                    if !rem_s.is_empty() {
+                        c_parts.push(rem_s)
                     }
                 }
-            }
-            if !hit_stop_sequence {
-                let rem_s = stop_seq_buffer_flush(mut stop_buf)
-                if !rem_s.is_empty() {
-                    c_parts.push(rem_s)
-                }
-            }
-            if !client_cancelled {
                 let reasoning_full = std.text.join(r_parts, "")
                 let text_full = std.text.join(c_parts, "")
                 let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
@@ -6409,7 +6647,7 @@ priv fn serve_stub_chat_concurrent_ex(
                 }
                 let body = anthropic_message_json(
                     req_id,
-                    parsed.model,
+                    req.model,
                     text_full,
                     reasoning_full,
                     [],
@@ -6425,111 +6663,54 @@ priv fn serve_stub_chat_concurrent_ex(
                     std.sys.IoError => { client_cancelled = true }
                 }
             }
-        }
-    } else if parsed.stream {
-        let sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-        send_str(conn, sse_head) catch {
-            std.sys.IoError => { client_cancelled = true }
-        }
-        for rtok in r_tokens {
-            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                client_cancelled = true
-                break
-            }
-            if delay_ms > 0u32 {
-                NetAuxSys.sleep_ms(5u32)
-            }
-            send_str(conn, sse_reasoning_chunk_line(req_id, parsed.model, rtok)) catch {
-                std.sys.IoError => {
-                    client_cancelled = true
-                    break
-                }
-            }
-            n_think += 1
-            sent += 1
-            state_mu.with({ mut st =>
-                st.stats.active_request.output_tokens = sent
-            })
-        }
-        for ctok in tokens {
-            if client_cancelled || NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                client_cancelled = true
-                break
-            }
-            if delay_ms > 0u32 {
-                NetAuxSys.sleep_ms(5u32)
-            }
-            send_str(conn, sse_chunk_line(req_id, parsed.model, ctok)) catch {
-                std.sys.IoError => {
-                    client_cancelled = true
-                    break
-                }
-            }
-            n_reply += 1
-            sent += 1
-            state_mu.with({ mut st =>
-                st.stats.active_request.output_tokens = sent
-            })
-            if injected_err {
-                break
-            }
-        }
-        if !client_cancelled {
-            if injected_err {
-                let err_sse = std.bytes.Bytes.with_capacity(256)
-                append_sse_error_chunk(mut err_sse, req_id, json_escape(parsed.model), inject_error_code, p_tok, sent)
-                let _ = try_send_bytes(conn, err_sse.view_of())
+        } else if req.stream {
+            if injected_err_triggered {
+                append_sse_error_chunk(mut sse_buf, req_id, json_escape(req.model), inject_error_code, p_tok, sent)
+                let _ = try_send_bytes(conn, sse_buf.view_of())
             } else {
+                let fr_sse = resolve_finish_reason(0u64, hit_length)
                 let stop_s = if p_tok > 0u64 {
-                    sse_stop_line_with_reason_and_usage(req_id, parsed.model, "stop", p_tok, sent)
+                    sse_stop_line_with_reason_and_usage(req_id, req.model, fr_sse, p_tok, sent)
                 } else {
-                    sse_stop_line(req_id, parsed.model)
+                    sse_stop_line(req_id, req.model)
                 }
-                send_str(conn, stop_s) catch {
+                sse_buf.push_str(stop_s)
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
                     std.sys.IoError => { client_cancelled = true }
                 }
             }
-        }
-    } else {
-        if delay_ms > 0u32 {
-            let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
-            let step_ms: u32 = delay_ms / steps
-            for _ in 0..steps.to_u64() {
-                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
-                    client_cancelled = true
-                    break
-                }
-                NetAuxSys.sleep_ms(step_ms)
-            }
-        }
-        if injected_err {
-            if !client_cancelled {
-                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(inject_error_code)))
-            }
+        } else if injected_err_triggered {
+            let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(inject_error_code)))
         } else {
-            n_think = r_tokens.len()
-            n_reply = tokens.len()
-            sent = n_think + n_reply
-            if !client_cancelled {
-                let reasoning_full = std.text.join(r_tokens, "")
-                let full = std.text.join(tokens, "")
-                let body = completion_json_with_reasoning(req_id, parsed.model, full, reasoning_full, p_tok, sent)
-                send_str(conn, http_json_response("200 OK", body)) catch {
-                    std.sys.IoError => { client_cancelled = true }
-                }
+            let reasoning_full = std.text.join(r_parts, "")
+            let full = std.text.join(c_parts, "")
+            let body = if hit_length {
+                completion_json_with_finish_reason(req_id, req.model, full, reasoning_full, [], "length", p_tok, sent)
+            } else {
+                completion_json_with_reasoning(req_id, req.model, full, reasoning_full, p_tok, sent)
+            }
+            send_str(conn, http_json_response("200 OK", body)) catch {
+                std.sys.IoError => { client_cancelled = true }
             }
         }
     }
 
-    let t_end = std.perf.now_ns()
-    let dec_ns = if t_end > t_dec { t_end - t_dec } else { 100000u64 }
-    let req_decode_tok_s = compute_decode_tok_s(sent, dec_ns)
-    let fr = if client_cancelled { "cancelled" } else if injected_err { "error" } else if hit_length { "length" } else { "stop" }
+    let fr = if client_cancelled {
+        "cancelled"
+    } else if injected_err_triggered {
+        "error"
+    } else if hit_length {
+        "length"
+    } else {
+        "stop"
+    }
 
     state_mu.with({ mut st =>
         st.stats.total_tokens += sent
-        st.stats.ttft_ms = req_ttft_ms
-        st.stats.prefill_tok_s = req_prefill_tok_s
+        st.stats.ttft_ms = ttft_ms
+        if req_prefill_tok_s > 0.0 {
+            st.stats.prefill_tok_s = req_prefill_tok_s
+        }
         if req_decode_tok_s > 0.0 {
             st.stats.decode_tok_s = req_decode_tok_s
         }
@@ -6539,15 +6720,15 @@ priv fn serve_stub_chat_concurrent_ex(
                 id: req_id,
                 prompt_tokens: p_tok,
                 output_tokens: sent,
-                ttft_ms: req_ttft_ms,
-                prefill_tok_s: req_prefill_tok_s,
+                ttft_ms,
+                prefill_tok_s: if client_cancelled { 0.0 } else { req_prefill_tok_s },
                 decode_tok_s: req_decode_tok_s,
                 mtp_accept_rate: st.stats.mtp_accept_rate,
                 engram_hit_rate: st.stats.engram_hit_rate,
-                drafting_enabled: parsed.temperature == 0.0,
+                drafting_enabled: !client_cancelled && req.temperature == 0.0,
                 cached_tokens: 0u64,
                 cache_source: "cold",
-                cold_prefill_tok_s: req_prefill_tok_s,
+                cold_prefill_tok_s: if client_cancelled { 0.0 } else { req_prefill_tok_s },
                 tokens_per_step: 0.0,
                 drafter_used: "none",
                 finish_reason: fr,
@@ -6555,14 +6736,114 @@ priv fn serve_stub_chat_concurrent_ex(
                 thinking_tokens: n_think,
                 reply_tokens: n_reply,
                 tool_call_count: 0u64,
-                image_count: parsed.total_images,
+                image_count: req.total_images,
                 vision_ms: 0.0,
             }
         )
-        st.stats.status = "ready"
-        st.stats.active_request = make_idle_active_request()
-        st.active_started_ns = 0u64
     })
+}
+
+priv fn sync_stub_active_stats(
+    active: Vec<StubSlot>,
+    state_mu: view std.sync.Mutex<ServerState>
+) {
+    if active.is_empty() {
+        reset_active_state_idle(state_mu)
+        return
+    }
+    let now_ns = std.perf.now_ns()
+    let agg_tps = 0.0
+    for i in 0..active.len() {
+        if active[i].phase == SLOT_PHASE_DECODE && active[i].decode_started && now_ns > active[i].t_dec {
+            agg_tps += compute_decode_tok_s(active[i].decoded_toks, now_ns - active[i].t_dec)
+        }
+    }
+    let oldest_stage = if active[0].phase == SLOT_PHASE_DECODE { "decoding" } else { "prefill" }
+    let oldest_tps = if active[0].phase == SLOT_PHASE_DECODE && active[0].decode_started && now_ns > active[0].t_dec {
+        compute_decode_tok_s(active[0].decoded_toks, now_ns - active[0].t_dec)
+    } else {
+        0.0
+    }
+    let oldest_el = if now_ns > active[0].t_start { (now_ns - active[0].t_start).to_f64() / 1000000.0 } else { 0.0 }
+    let n_slots = active.len()
+    let p_tok0 = active[0].p_tok
+    let sent0 = active[0].sent
+    let t0 = active[0].t_start
+    state_mu.with({ mut st =>
+        st.stats.status = "generating"
+        st.stats.active_slots = n_slots
+        st.stats.aggregate_decode_tok_s = agg_tps
+        st.active_started_ns = t0
+        st.active_in_prefill_call = false
+        st.stats.active_request = ActiveRequestStat {
+            active: true,
+            stage: oldest_stage,
+            prompt_tokens: p_tok0,
+            cached_tokens: 0u64,
+            cache_source: "cold",
+            output_tokens: sent0,
+            live_decode_tok_s: oldest_tps,
+            elapsed_ms: oldest_el,
+            drafter: "none",
+        }
+    })
+}
+
+priv fn execute_stub_ctrl_job(
+    move job: GpuJob,
+    state_mu: view std.sync.Mutex<ServerState>
+) needs { std.sys.Net } {
+    let GpuJob { kind, protocol: _, conn, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk } = job
+    if kind == JOB_KIND_CLEAR_CACHE {
+        let body = state_mu.with({ mut st =>
+            let resp = CacheClearResponse {
+                cleared: true,
+                ram_cleared: true,
+                disk_cleared: clear_disk,
+                ram_slots_freed: st.stats.prefix_ram_slots,
+                ram_mib_freed: st.stats.prefix_ram_mib,
+                disk_entries_freed: if clear_disk { st.stats.prefix_disk_entries } else { 0u64 },
+                disk_mib_freed: if clear_disk { st.stats.prefix_disk_mib } else { 0.0 },
+            }
+            st.stats.prefix_ram_slots = 0u64
+            st.stats.prefix_ram_mib = 0.0
+            if clear_disk {
+                st.stats.prefix_disk_entries = 0u64
+                st.stats.prefix_disk_mib = 0.0
+            }
+            st.stats_rev += 1u64
+            std.json.encode<CacheClearResponse>(resp)
+        })
+        match move conn {
+            .Some(c) => {
+                let _ = try_send_str(c, http_json_response("200 OK", body))
+                std.sys.Net.close_quiet(move c)
+            }
+            .None => {}
+        }
+    } else if kind == JOB_KIND_UNPIN_NOW {
+        let body = state_mu.with({ mut st =>
+            st.stats.resident = false
+            st.stats_rev += 1u64
+            std.json.encode<ResidencyResponse>(ResidencyResponse {
+                resident: false,
+                idle_unpin_sec: st.stats.idle_unpin_sec,
+                allocated_mib: st.stats.allocated_mib,
+            })
+        })
+        match move conn {
+            .Some(c) => {
+                let _ = try_send_str(c, http_json_response("200 OK", body))
+                std.sys.Net.close_quiet(move c)
+            }
+            .None => {}
+        }
+    } else {
+        match move conn {
+            .Some(c) => std.sys.Net.close_quiet(move c)
+            .None => {}
+        }
+    }
 }
 
 pub fn serve_concurrent_stub_on_listener_with_err(
@@ -6577,69 +6858,260 @@ pub fn serve_concurrent_stub_on_listener_with_err(
     NetAuxSys.ignore_sigpipe()
     let state_mu = std.sync.Mutex.new<ServerState>(move state)
     let queued = std.sync.Atomic.new<u64>(0u64)
+    let pending_jobs = std.sync.Atomic.new<u64>(0u64)
     let ka_active = std.sync.Atomic.new<u64>(0u64)
     let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
     let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
 
     scope {
         let gpu_task = fork {
+            let active = Vec.new_linear<StubSlot>()
+            let wait_q = job_queue_new()
+            let ctrl_q = job_queue_new()
+            let in_multislot = false
+
             loop {
-                let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                let GpuJob { kind, protocol, conn, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk } = job
-                if kind == JOB_KIND_CLEAR_CACHE {
-                    let body = state_mu.with({ mut st =>
-                        let resp = CacheClearResponse {
-                            cleared: true,
-                            ram_cleared: true,
-                            disk_cleared: clear_disk,
-                            ram_slots_freed: st.stats.prefix_ram_slots,
-                            ram_mib_freed: st.stats.prefix_ram_mib,
-                            disk_entries_freed: if clear_disk { st.stats.prefix_disk_entries } else { 0u64 },
-                            disk_mib_freed: if clear_disk { st.stats.prefix_disk_mib } else { 0.0 },
-                        }
-                        st.stats.prefix_ram_slots = 0u64
-                        st.stats.prefix_ram_mib = 0.0
-                        if clear_disk {
-                            st.stats.prefix_disk_entries = 0u64
-                            st.stats.prefix_disk_mib = 0.0
-                        }
-                        st.stats_rev += 1u64
-                        std.json.encode<CacheClearResponse>(resp)
-                    })
-                    match move conn {
-                        .Some(c) => {
-                            let _ = try_send_str(c, http_json_response("200 OK", body))
-                            std.sys.Net.close_quiet(move c)
-                        }
-                        .None => {}
-                    }
-                } else {
-                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    match move conn {
-                        .Some(c) => {
-                            let raw_fd = c.borrow().raw_fd()
-                            if NetAuxSys.peer_closed(raw_fd) == 0i32 {
-                                let was_unpinned = state_mu.with({ st => !st.stats.resident })
-                                if was_unpinned {
-                                    let t_wake0 = std.perf.now_ns()
-                                    begin_waking_state(state_mu, 1u64, t_wake0)
-                                    if wake_delay_ms > 0u32 {
-                                        NetAuxSys.sleep_ms(wake_delay_ms)
-                                    }
-                                    state_mu.with({ mut st =>
-                                        st.stats.resident = true
-                                        st.stats_rev += 1u64
-                                    })
-                                }
-                                serve_stub_chat_concurrent_ex(c, protocol, req, state_mu, delay_ms, inject_error_code)
-                                ensure_active_state_idle(state_mu)
-                            }
-                            std.sys.Net.close_quiet(move c)
-                        }
-                        .None => {}
+                if active.is_empty() && job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    in_multislot = false
+                    ensure_active_state_idle(state_mu)
+                    let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
+                        job_queue_push(mut ctrl_q, move job)
+                    } else if job.kind == JOB_KIND_IDLE_UNPIN {
+                        drop_gpu_job(move job)
+                    } else {
+                        job_queue_push(mut wait_q, move job)
                     }
                 }
+
+                if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                    loop {
+                        match std.sync.Channel.try_recv(gpu_ch) {
+                            .Ok(job) => {
+                                let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
+                                    job_queue_push(mut ctrl_q, move job)
+                                } else if job.kind == JOB_KIND_IDLE_UNPIN {
+                                    drop_gpu_job(move job)
+                                } else {
+                                    job_queue_push(mut wait_q, move job)
+                                }
+                            }
+                            .Err(e) => {
+                                match e {
+                                    .Empty | .Closed => break
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if active.is_empty() && !job_queue_is_empty(ctrl_q) {
+                    in_multislot = false
+                    if job_queue_pop(mut ctrl_q) is .Some(cjob) {
+                        execute_stub_ctrl_job(move cjob, state_mu)
+                    }
+                    continue
+                }
+
+                // Check peer disconnects across active slots before stepping
+                let si = active.len()
+                let cancelled_any = false
+                while si > 0u64 {
+                    si -= 1u64
+                    if NetAuxSys.peer_closed(active[si].raw_fd) != 0i32 {
+                        let slot = Vec.remove(mut active, si) catch { std.NotFound => break }
+                        slot.client_cancelled = true
+                        finish_and_drop_stub_slot(move slot, state_mu, inject_error_code)
+                        cancelled_any = true
+                    }
+                }
+                if cancelled_any {
+                    sync_stub_active_stats(active, state_mu)
+                }
+
+                // Drop disconnected jobs at the head of wait_q
+                while !job_queue_is_empty(wait_q) && job_queue_front_peer_closed(mut wait_q) {
+                    if job_queue_pop(mut wait_q) is .Some(dead) {
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        drop_gpu_job(move dead)
+                    }
+                }
+
+                if active.is_empty() && (job_queue_is_empty(wait_q) || !job_queue_is_empty(ctrl_q)) {
+                    in_multislot = false
+                    continue
+                }
+
+                // Solo fast path when starting from idle with no queued control commands
+                if active.is_empty() && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    in_multislot = false
+                    let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+                    match move conn_opt {
+                        .Some(c) => {
+                            let raw_fd = c.borrow().raw_fd()
+                            if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                                std.sys.Net.close_quiet(move c)
+                                continue
+                            }
+                            let was_unpinned = state_mu.with({ st => !st.stats.resident })
+                            if was_unpinned {
+                                let t_wake0 = std.perf.now_ns()
+                                begin_waking_state(state_mu, 1u64, t_wake0)
+                                if wake_delay_ms > 0u32 {
+                                    NetAuxSys.sleep_ms(wake_delay_ms)
+                                }
+                                state_mu.with({ mut st =>
+                                    st.stats.resident = true
+                                    st.stats_rev += 1u64
+                                })
+                                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                                    ensure_active_state_idle(state_mu)
+                                    std.sys.Net.close_quiet(move c)
+                                    continue
+                                }
+                            }
+                            let slot = stub_slot_create(move c, protocol, move req, state_mu, 0u32, true)
+                            Vec.push_linear(mut active, move slot)
+                            sync_stub_active_stats(active, state_mu)
+
+                            // Solo prefill (checks peer_closed every 10ms)
+                            let solo_cancelled = false
+                            if delay_ms > 0u32 {
+                                let steps: u32 = if delay_ms >= 20u32 { delay_ms / 10u32 } else { 1u32 }
+                                let step_ms: u32 = delay_ms / steps
+                                for _ in 0..steps.to_u64() {
+                                    if NetAuxSys.peer_closed(active[0].raw_fd) != 0i32 {
+                                        solo_cancelled = true
+                                        break
+                                    }
+                                    NetAuxSys.sleep_ms(step_ms)
+                                }
+                            }
+                            let s0 = Vec.pop_linear(mut active) catch { std.NotFound => continue }
+                            if solo_cancelled {
+                                s0.client_cancelled = true
+                                finish_and_drop_stub_slot(move s0, state_mu, inject_error_code)
+                            } else {
+                                stub_slot_complete_prefill(mut s0, inject_error_code)
+                                if s0.phase == SLOT_PHASE_DONE {
+                                    finish_and_drop_stub_slot(move s0, state_mu, inject_error_code)
+                                } else {
+                                    Vec.push_linear(mut active, move s0)
+                                }
+                            }
+                            sync_stub_active_stats(active, state_mu)
+                        }
+                        .None => {}
+                    }
+                    continue
+                }
+
+                // Promote solo -> multislot when a 2nd request arrives while active
+                if !in_multislot && active.len() == 1u64 && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    in_multislot = true
+                    active[0].is_solo = false
+                }
+
+                // Admit waiting requests up to STUB_MAX_SLOTS while no ctrl command is pending
+                if in_multislot && active.len() < STUB_MAX_SLOTS && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    let chunks: u32 = if delay_ms >= 20u32 { 2u32 } else if delay_ms > 0u32 { 1u32 } else { 0u32 }
+                    let admitted = false
+                    while active.len() < STUB_MAX_SLOTS && !job_queue_is_empty(wait_q) {
+                        let .Some(job) = job_queue_pop(mut wait_q) else { break }
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+                        match move conn_opt {
+                            .Some(c) => {
+                                if NetAuxSys.peer_closed(c.borrow().raw_fd()) != 0i32 {
+                                    std.sys.Net.close_quiet(move c)
+                                } else {
+                                    let slot = stub_slot_create(move c, protocol, move req, state_mu, chunks, false)
+                                    Vec.push_linear(mut active, move slot)
+                                    admitted = true
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    if admitted {
+                        sync_stub_active_stats(active, state_mu)
+                    }
+                }
+
+                // Step 1: One chunked prefill step for oldest prefilling slot (interleaved with decode)
+                let pre_idx_opt: Option<u64> = .None
+                for i in 0..active.len() {
+                    if active[i].phase == SLOT_PHASE_PREFILL {
+                        pre_idx_opt = .Some(i)
+                        break
+                    }
+                }
+                if pre_idx_opt is .Some(pi) {
+                    if active[pi].prefill_chunks_left > 0u32 {
+                        active[pi].prefill_chunks_left -= 1u32
+                        if delay_ms > 0u32 {
+                            NetAuxSys.sleep_ms(10u32)
+                        }
+                    }
+                    if active[pi].prefill_chunks_left == 0u32 {
+                        if NetAuxSys.peer_closed(active[pi].raw_fd) != 0i32 {
+                            let pslot = Vec.remove(mut active, pi) catch { std.NotFound => continue }
+                            pslot.client_cancelled = true
+                            finish_and_drop_stub_slot(move pslot, state_mu, inject_error_code)
+                        } else {
+                            stub_slot_complete_prefill(mut active[pi], inject_error_code)
+                            if active[pi].phase == SLOT_PHASE_DONE {
+                                let pslot = Vec.remove(mut active, pi) catch { std.NotFound => continue }
+                                finish_and_drop_stub_slot(move pslot, state_mu, inject_error_code)
+                            }
+                        }
+                        sync_stub_active_stats(active, state_mu)
+                    }
+                }
+
+                // Step 2: Batched decode tick across ALL active decoding slots (interleaved 1 token/slot/tick!)
+                let did_decode = false
+                let rev_active = reverse_stub_slots(move active)
+                let next_active = Vec.new_linear<StubSlot>()
+                while !rev_active.is_empty() {
+                    let s = Vec.pop_linear(mut rev_active) catch { std.NotFound => break }
+                    if s.phase == SLOT_PHASE_DECODE {
+                        if NetAuxSys.peer_closed(s.raw_fd) != 0i32 {
+                            s.client_cancelled = true
+                            finish_and_drop_stub_slot(move s, state_mu, inject_error_code)
+                        } else {
+                            did_decode = true
+                            stub_slot_step_decode(mut s, inject_error_code)
+                            if s.phase == SLOT_PHASE_DONE {
+                                finish_and_drop_stub_slot(move s, state_mu, inject_error_code)
+                            } else {
+                                Vec.push_linear(mut next_active, move s)
+                            }
+                        }
+                    } else {
+                        Vec.push_linear(mut next_active, move s)
+                    }
+                }
+                Vec.drain_with(move rev_active, drop_stub_slot_quiet)
+                active = move next_active
+
+                if did_decode && delay_ms > 0u32 && !active.is_empty() {
+                    NetAuxSys.sleep_ms(8u32)
+                }
+                sync_stub_active_stats(active, state_mu)
+                if active.is_empty() {
+                    in_multislot = false
+                }
             }
+
+            Vec.drain_with(move active, drop_stub_slot_quiet)
+            job_queue_drain(move wait_q)
+            job_queue_drain(move ctrl_q)
+            ensure_active_state_idle(state_mu)
         }
 
         let http_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -6647,7 +7119,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection_stub(move conn, gpu_ch, state_mu, queued, ka_active)
+                    handle_http_connection_stub(move conn, gpu_ch, pending_jobs, state_mu, queued, ka_active)
                 }
             }
             http_tasks.push(move t)
@@ -6727,6 +7199,886 @@ pub fn run_server_stub(
     std.sync.Shared.release_atomic(move stop_flag)
 }
 
+// ============================================================================
+// Live Mode C1 Continuous Batching Scheduler (S = 1..4, zero solo regression)
+// ============================================================================
+
+priv linear struct LiveSlot {
+    conn: std.os.Fd
+    raw_fd: i32
+    protocol: u32
+    req: ChatCompletionRequest
+    prompt_ids: Vec<u32>
+    req_id: u64
+    max_new: u64
+    slot_id: u32
+    is_solo: bool
+    has_gpu_slot: bool
+    promote_failed: bool
+    phase: u32
+    prefill_pos: u32
+    pos: u32
+    last_tok: u32
+    prompt_tok_count: u64
+    cached_tokens: u64
+    cache_source: str
+    t_req_start: u64
+    t_prefill_start: u64
+    wake_ns: u64
+    req_ttft_ms: f64
+    req_prefill_tok_s: f64
+    req_cold_prefill_tok_s: f64
+    decode_started: bool
+    t_dec: u64
+    decode_rounds: u64
+    decode_emitted_raw: u64
+    sent: u64
+    thinking_tokens: u64
+    reply_tokens: u64
+    tool_call_count: u64
+    decoded_toks: u64
+    mdraft0: u64
+    macc0: u64
+    df2_r0: u64
+    mtp_r0: u64
+    headers_sent: bool
+    client_cancelled: bool
+    done_gen: bool
+    hit_stop_sequence: bool
+    hit_context_limit: bool
+    engine_error: bool
+    engine_error_code: u32
+    prefill_failed: bool
+    prefill_record_stat: bool
+    sse_buf: std.bytes.Bytes
+    oai_stream: StreamDecodeState
+    oai_ctx: StreamSseCtx
+    oai_buf: BufferedDecodeState
+    anth_stream: AnthropicStreamState
+    anth_opts: AnthropicStreamOpts
+    anth_buf: AnthropicBufferedState
+}
+
+priv fn drop_live_slot_quiet(move slot: LiveSlot, eng_raw: u64) needs { std.sys.Net, Qwen4Sys } {
+    let LiveSlot {
+        conn,
+        raw_fd: _, protocol: _, req: _, prompt_ids: _, req_id: _, max_new: _,
+        slot_id, is_solo, has_gpu_slot, promote_failed: _, phase: _, prefill_pos: _,
+        pos: _, last_tok: _, prompt_tok_count: _, cached_tokens: _, cache_source: _,
+        t_req_start: _, t_prefill_start: _, wake_ns: _, req_ttft_ms: _, req_prefill_tok_s: _,
+        req_cold_prefill_tok_s: _, decode_started: _, t_dec: _, decode_rounds: _,
+        decode_emitted_raw: _, sent: _, thinking_tokens: _, reply_tokens: _,
+        tool_call_count: _, decoded_toks: _, mdraft0: _, macc0: _, df2_r0: _, mtp_r0: _,
+        headers_sent: _, client_cancelled: _, done_gen: _, hit_stop_sequence: _,
+        hit_context_limit: _, engine_error: _, engine_error_code: _, prefill_failed: _,
+        prefill_record_stat: _, sse_buf: _, oai_stream: _, oai_ctx: _, oai_buf: _,
+        anth_stream: _, anth_opts: _, anth_buf: _
+    } = slot
+    if !is_solo && has_gpu_slot {
+        qwen4_engine_slot_release_raw(eng_raw, slot_id, SLOT_RELEASE_DISCARD)
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv struct LiveSlotInitMeta {
+    protocol: u32
+    req_id: u64
+    max_new: u64
+    slot_id: u32
+    is_solo: bool
+    has_gpu_slot: bool
+    prefill_pos: u32
+    cached_tokens: u64
+    t_req_start: u64
+    t_prefill_start: u64
+    wake_ns: u64
+    vision_ready: bool
+    mdraft0: u64
+    macc0: u64
+    df2_r0: u64
+    mtp_r0: u64
+}
+
+priv fn reverse_live_slots(move src: Vec<LiveSlot>, eng_raw: u64) -> Vec<LiveSlot> needs { std.sys.Net, Qwen4Sys } {
+    let dst = Vec.new_linear<LiveSlot>()
+    while !src.is_empty() {
+        let item = Vec.pop_linear(mut src) catch { std.NotFound => break }
+        Vec.push_linear(mut dst, move item)
+    }
+    Vec.drain_with(move src, { move s => drop_live_slot_quiet(move s, eng_raw) })
+    dst
+}
+
+priv fn live_slot_create(
+    move conn: std.os.Fd,
+    move parsed: ChatCompletionRequest,
+    move prompt_ids: Vec<u32>,
+    move cache_source: str,
+    meta: LiveSlotInitMeta
+) -> LiveSlot {
+    let raw_fd = conn.borrow().raw_fd()
+    let effort = normalize_reasoning_effort(parsed.reasoning_effort)
+    let in_think = effort != "off"
+    let needs_vision_note = parsed.total_images > 0u64 && !meta.vision_ready
+    let escaped_model = json_escape(parsed.model)
+    let req_id = meta.req_id
+    let oai_ctx = StreamSseCtx {
+        req_id,
+        escaped_model: escaped_model.clone(),
+        sse_content_pre: "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"",
+        sse_reason_pre: "data: {\"id\":\"chatcmpl-malm-$req_id\",\"object\":\"chat.completion.chunk\",\"created\":1766865600,\"model\":\"$escaped_model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"",
+        needs_vision_note,
+        total_images: parsed.total_images,
+    }
+    let oai_buf = buffered_decode_new(in_think)
+    if meta.protocol == PROTO_OPENAI && !parsed.stream && needs_vision_note {
+        push_str_to_utf8_pending(mut oai_buf.content_dec, vision_unavailable_note(parsed.total_images))
+    }
+    let anth_buf = anthropic_buffered_new(in_think, parsed.stop_sequences)
+    if meta.protocol == PROTO_ANTHROPIC && !parsed.stream && needs_vision_note {
+        anth_buf.text_parts.push(vision_unavailable_note(parsed.total_images))
+    }
+    let anth_opts = AnthropicStreamOpts {
+        req_id,
+        needs_vision_note,
+        total_images: parsed.total_images,
+    }
+    let anth_stream = anthropic_stream_new(in_think, parsed.stop_sequences)
+    let p_len = prompt_ids.len()
+    LiveSlot {
+        conn: move conn,
+        raw_fd,
+        protocol: meta.protocol,
+        req: parsed,
+        prompt_ids,
+        req_id,
+        max_new: meta.max_new,
+        slot_id: meta.slot_id,
+        is_solo: meta.is_solo,
+        has_gpu_slot: meta.has_gpu_slot,
+        promote_failed: false,
+        phase: SLOT_PHASE_PREFILL,
+        prefill_pos: meta.prefill_pos,
+        pos: meta.prefill_pos,
+        last_tok: 0u32,
+        prompt_tok_count: p_len,
+        cached_tokens: meta.cached_tokens,
+        cache_source,
+        t_req_start: meta.t_req_start,
+        t_prefill_start: meta.t_prefill_start,
+        wake_ns: meta.wake_ns,
+        req_ttft_ms: 0.0,
+        req_prefill_tok_s: 0.0,
+        req_cold_prefill_tok_s: 0.0,
+        decode_started: false,
+        t_dec: 0u64,
+        decode_rounds: 0u64,
+        decode_emitted_raw: 0u64,
+        sent: 0u64,
+        thinking_tokens: 0u64,
+        reply_tokens: 0u64,
+        tool_call_count: 0u64,
+        decoded_toks: 0u64,
+        mdraft0: meta.mdraft0,
+        macc0: meta.macc0,
+        df2_r0: meta.df2_r0,
+        mtp_r0: meta.mtp_r0,
+        headers_sent: false,
+        client_cancelled: false,
+        done_gen: false,
+        hit_stop_sequence: false,
+        hit_context_limit: false,
+        engine_error: false,
+        engine_error_code: MALM_ERR_NONE,
+        prefill_failed: false,
+        prefill_record_stat: false,
+        sse_buf: std.bytes.Bytes.with_capacity(2048u64),
+        oai_stream: stream_decode_new(in_think),
+        oai_ctx,
+        oai_buf,
+        anth_stream,
+        anth_opts,
+        anth_buf,
+    }
+}
+
+priv fn live_slot_init_sse_headers(mut slot: LiveSlot) {
+    slot.sse_buf.clear()
+    if slot.protocol == PROTO_ANTHROPIC && slot.req.stream {
+        slot.sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+        append_anthropic_sse_message_start(mut slot.sse_buf, slot.req_id, slot.req.model, slot.prompt_tok_count, slot.cached_tokens)
+    } else if slot.req.stream {
+        slot.sse_buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    }
+}
+
+priv fn live_slot_push_token(
+    mut slot: LiveSlot,
+    tok: Tokenizer,
+    eng_raw: u64,
+    t_out: u32,
+    src: TokenSource
+) needs { Qwen4Sys } {
+    if t_out == 0xFFFFFFFFu32 {
+        let ec = qwen4_engine_last_error_raw(eng_raw)
+        slot.engine_error = true
+        slot.engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+        return
+    }
+    if t_out == tok.eos_id || t_out == tok.pad_id {
+        slot.done_gen = true
+        return
+    }
+    if slot.sent >= slot.max_new {
+        return
+    }
+    let is_dec = match src {
+        .PrefillFirst => false
+        .DecodeStep => true
+    }
+    slot.last_tok = t_out
+    if slot.protocol == PROTO_ANTHROPIC && slot.req.stream {
+        if anthropic_stream_push_token(mut slot.anth_stream, slot.anth_opts, tok, slot.req.tools, slot.req.stop_sequences, t_out, is_dec, mut slot.sse_buf) {
+            slot.hit_stop_sequence = true
+        }
+        slot.sent = slot.anth_stream.sent
+        slot.thinking_tokens = slot.anth_stream.thinking_tokens
+        slot.reply_tokens = slot.anth_stream.reply_tokens
+        slot.tool_call_count = slot.anth_stream.tool_call_count
+        slot.decoded_toks = slot.anth_stream.decoded_toks
+    } else if slot.protocol == PROTO_ANTHROPIC {
+        if anthropic_buffered_push_token(mut slot.anth_buf, tok, slot.req.tools, slot.req.stop_sequences, slot.req_id, t_out, is_dec) {
+            slot.hit_stop_sequence = true
+        }
+        slot.sent = slot.anth_buf.sent
+        slot.thinking_tokens = slot.anth_buf.thinking_tokens
+        slot.reply_tokens = slot.anth_buf.reply_tokens
+        slot.tool_call_count = slot.anth_buf.tool_calls_out.len()
+        slot.decoded_toks = slot.anth_buf.decoded_toks
+    } else if slot.req.stream {
+        stream_decode_push_token(mut slot.oai_stream, slot.oai_ctx, tok, slot.req.tools, t_out, is_dec, mut slot.sse_buf)
+        slot.sent = slot.oai_stream.sent
+        slot.thinking_tokens = slot.oai_stream.thinking_tokens
+        slot.reply_tokens = slot.oai_stream.reply_tokens
+        slot.tool_call_count = slot.oai_stream.tool_call_count
+        slot.decoded_toks = slot.oai_stream.decoded_toks
+    } else {
+        buffered_decode_push_token(mut slot.oai_buf, tok, slot.req.tools, slot.req_id, t_out, is_dec)
+        slot.sent = slot.oai_buf.sent
+        slot.thinking_tokens = slot.oai_buf.thinking_tokens
+        slot.reply_tokens = slot.oai_buf.reply_tokens
+        slot.tool_call_count = slot.oai_buf.tool_calls_out.len()
+        slot.decoded_toks = slot.oai_buf.decoded_toks
+    }
+}
+
+priv fn live_slot_flush_sse(mut slot: LiveSlot) needs { std.sys.Net } {
+    if !slot.req.stream || slot.client_cancelled || slot.sse_buf.is_empty() {
+        return
+    }
+    std.sys.Net.send(slot.conn, slot.sse_buf.view_of()) catch {
+        std.sys.IoError => {
+            slot.client_cancelled = true
+            return
+        }
+    }
+    slot.headers_sent = true
+    slot.sse_buf.clear()
+}
+
+priv fn live_slot_handle_prefill_result(
+    mut slot: LiveSlot,
+    first_tok: u32,
+    new_pos: u32,
+    tok: Tokenizer,
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    ctx_cap: u64
+) needs { std.sys.Net, Qwen4Sys } {
+    let t_first = std.perf.now_ns()
+    let pre_ns = u64_sub_sat(t_first, slot.t_prefill_start)
+    slot.prefill_pos = new_pos
+    slot.pos = new_pos
+    slot.prompt_tok_count = new_pos.to_u64()
+    slot.req_ttft_ms = (slot.wake_ns + pre_ns).to_f64() / 1000000.0
+    slot.req_prefill_tok_s = if pre_ns > 0u64 {
+        (slot.prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
+    } else {
+        0.0
+    }
+    slot.req_cold_prefill_tok_s = compute_cold_prefill_tok_s(slot.prompt_tok_count, slot.cached_tokens, pre_ns, 0.0)
+
+    if first_tok == 0xFFFFFFFEu32 {
+        slot.client_cancelled = true
+        slot.phase = SLOT_PHASE_DONE
+        return
+    }
+    if first_tok == 0xFFFFFFFFu32 {
+        let ec = qwen4_engine_last_error_raw(eng_raw)
+        slot.engine_error = true
+        slot.engine_error_code = ec
+        slot.prefill_failed = true
+        slot.prefill_record_stat = (ec == MALM_ERR_GPU_CB || ec == MALM_ERR_KV_ALLOC || ec == MALM_ERR_INVALID_STATE)
+        slot.phase = SLOT_PHASE_DONE
+        return
+    }
+
+    let ttft_v = slot.req_ttft_ms
+    let pre_tps_v = slot.req_prefill_tok_s
+    state_mu.with({ mut st =>
+        st.active_in_prefill_call = false
+        st.stats.ttft_ms = ttft_v
+        if pre_tps_v > 0.0 {
+            st.stats.prefill_tok_s = pre_tps_v
+        }
+    })
+
+    live_slot_init_sse_headers(mut slot)
+    live_slot_push_token(mut slot, tok, eng_raw, first_tok, TokenSource.PrefillFirst)
+    if !slot.done_gen && !slot.engine_error {
+        live_slot_flush_sse(mut slot)
+    }
+
+    if slot.client_cancelled || slot.done_gen || slot.hit_stop_sequence || slot.engine_error || slot.sent >= slot.max_new || slot.pos.to_u64() >= ctx_cap {
+        if slot.pos.to_u64() >= ctx_cap && !slot.done_gen && !slot.hit_stop_sequence && !slot.engine_error && slot.sent < slot.max_new {
+            slot.hit_context_limit = true
+        }
+        slot.phase = SLOT_PHASE_DONE
+    } else {
+        slot.phase = SLOT_PHASE_DECODE
+    }
+}
+
+priv fn finish_and_drop_live_slot(
+    move slot: LiveSlot,
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>,
+    has_df2: bool
+) needs { std.sys.Net, Qwen4Sys } {
+    let LiveSlot {
+        conn,
+        raw_fd: _,
+        protocol,
+        req,
+        prompt_ids: _,
+        req_id,
+        max_new,
+        slot_id,
+        is_solo,
+        has_gpu_slot,
+        promote_failed: _,
+        phase: _,
+        prefill_pos: _,
+        pos: _,
+        last_tok: _,
+        prompt_tok_count,
+        cached_tokens,
+        cache_source,
+        t_req_start: _,
+        t_prefill_start: _,
+        wake_ns: _,
+        req_ttft_ms,
+        req_prefill_tok_s,
+        req_cold_prefill_tok_s,
+        decode_started,
+        t_dec,
+        decode_rounds,
+        decode_emitted_raw,
+        sent,
+        thinking_tokens,
+        reply_tokens,
+        tool_call_count,
+        decoded_toks,
+        mdraft0,
+        macc0,
+        df2_r0,
+        mtp_r0,
+        headers_sent,
+        client_cancelled,
+        done_gen,
+        hit_stop_sequence,
+        hit_context_limit,
+        engine_error,
+        engine_error_code,
+        prefill_failed,
+        prefill_record_stat,
+        sse_buf,
+        oai_stream,
+        oai_ctx,
+        oai_buf,
+        anth_stream,
+        anth_opts,
+        anth_buf,
+    } = slot
+    defer std.sys.Net.close_quiet(move conn)
+
+    if !is_solo && has_gpu_slot {
+        let save_pref = if !client_cancelled && !engine_error { SLOT_RELEASE_SAVE_PREFIX } else { SLOT_RELEASE_DISCARD }
+        qwen4_engine_slot_release_raw(eng_raw, slot_id, save_pref)
+    }
+
+    let is_anthropic = protocol == PROTO_ANTHROPIC
+    let t_dec_end = std.perf.now_ns()
+    let req_decode_tok_s = if decode_started && t_dec_end > t_dec {
+        compute_decode_tok_s(decoded_toks, t_dec_end - t_dec)
+    } else {
+        0.0
+    }
+    let truncated_mid_tool_call = false
+
+    if prefill_failed {
+        if !client_cancelled {
+            if engine_error_code == MALM_ERR_GPU_CB || engine_error_code == MALM_ERR_KV_ALLOC || engine_error_code == MALM_ERR_INVALID_STATE {
+                let err_body = if is_anthropic { anthropic_engine_error_json(engine_error_code) } else { engine_error_json(engine_error_code) }
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", err_body))
+            } else if engine_error_code == MALM_ERR_CTX_EXHAUSTED {
+                let err_body = if is_anthropic { anthropic_engine_error_json(engine_error_code) } else { engine_error_json(engine_error_code) }
+                let _ = try_send_str(conn, http_json_response("400 Bad Request", err_body))
+            } else {
+                let err_body = if is_anthropic {
+                    anthropic_error_json("invalid_request_error", "prefill failed (invalid image or prompt exceeds context window)")
+                } else {
+                    r#"{"error":{"message":"prefill failed (invalid image or prompt exceeds context window)","type":"invalid_request_error"}}"#
+                }
+                let _ = try_send_str(conn, http_json_response("400 Bad Request", err_body))
+            }
+        }
+        if !prefill_record_stat {
+            return
+        }
+    } else if !client_cancelled {
+        let hit_length_now = !done_gen && !hit_stop_sequence && !engine_error && (sent >= max_new || hit_context_limit)
+        if is_anthropic && req.stream {
+            if engine_error {
+                if !headers_sent {
+                    let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(engine_error_code)))
+                } else {
+                    let (emsg, _) = engine_error_details(engine_error_code)
+                    sse_buf.clear()
+                    append_anthropic_sse_error(mut sse_buf, "api_error", emsg)
+                    std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                        std.sys.IoError => { client_cancelled = true }
+                    }
+                }
+            } else {
+                truncated_mid_tool_call = anthropic_stream_finish(
+                    mut anth_stream,
+                    anth_opts,
+                    req.stop_sequences,
+                    AnthropicStreamEnd { done_gen, hit_length: hit_length_now },
+                    mut sse_buf
+                )
+                hit_stop_sequence = anth_stream.hit_stop_sequence
+                tool_call_count = anth_stream.tool_call_count
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        } else if is_anthropic {
+            if anth_buf.in_tool_call && hit_length_now {
+                truncated_mid_tool_call = true
+            }
+            let (full_reasoning, full_text) = anthropic_buffered_finalize(mut anth_buf, req.stop_sequences, done_gen)
+            hit_stop_sequence = anth_buf.hit_stop_sequence
+            tool_call_count = anth_buf.tool_calls_out.len()
+            if engine_error {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", anthropic_engine_error_json(engine_error_code)))
+            } else {
+                let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    hit_stop_sequence,
+                    truncated_mid_tool_call,
+                })
+                let stop_seq_opt: Option<str> = if stop_reason == "stop_sequence" {
+                    anth_buf.stop_buf.matched.clone()
+                } else {
+                    .None
+                }
+                let body = anthropic_message_json(
+                    req_id,
+                    req.model,
+                    full_text,
+                    full_reasoning,
+                    anth_buf.tool_calls_out,
+                    stop_reason,
+                    stop_seq_opt,
+                    AnthropicUsage {
+                        prompt_tokens: prompt_tok_count,
+                        cached_tokens,
+                        output_tokens: sent,
+                    }
+                )
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        } else if req.stream {
+            if oai_stream.in_tool_call && hit_length_now {
+                truncated_mid_tool_call = true
+            }
+            if engine_error {
+                if !headers_sent {
+                    let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(engine_error_code)))
+                } else {
+                    sse_buf.clear()
+                    append_sse_error_chunk(mut sse_buf, req_id, oai_ctx.escaped_model, engine_error_code, prompt_tok_count, sent)
+                    std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                        std.sys.IoError => { client_cancelled = true }
+                    }
+                }
+            } else {
+                let end_r = stream_utf8_flush(mut oai_stream.reason_dec)
+                if !end_r.is_empty() {
+                    append_sse_prefixed_chunk(mut sse_buf, oai_ctx.sse_reason_pre, end_r)
+                }
+                let end_c = stream_utf8_flush(mut oai_stream.content_dec)
+                if !end_c.is_empty() {
+                    emit_sse_content_with_note(mut oai_stream, oai_ctx, end_c, mut sse_buf)
+                }
+                if oai_stream.in_tool_call && done_gen {
+                    let end_tc = stream_utf8_flush(mut oai_stream.tool_call_dec)
+                    oai_stream.tool_call_dec = stream_utf8_new()
+                    emit_sse_content_with_note(mut oai_stream, oai_ctx, "<tool_call>$end_tc", mut sse_buf)
+                    oai_stream.in_tool_call = false
+                }
+                if oai_ctx.needs_vision_note && !oai_stream.vision_note_sent {
+                    emit_sse_content_with_note(mut oai_stream, oai_ctx, "", mut sse_buf)
+                }
+                let finish_reason = resolve_finish_reason_for(FinishOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    truncated_mid_tool_call,
+                    engine_error: false,
+                })
+                append_sse_stop_chunk(mut sse_buf, req_id, oai_ctx.escaped_model, finish_reason, prompt_tok_count, sent)
+                std.sys.Net.send(conn, sse_buf.view_of()) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        } else {
+            if oai_buf.in_tool_call && hit_length_now {
+                truncated_mid_tool_call = true
+            }
+            if oai_buf.in_tool_call && done_gen {
+                buffered_decode_finish_eos(mut oai_buf)
+            }
+            tool_call_count = oai_buf.tool_calls_out.len()
+            if engine_error {
+                let _ = try_send_str(conn, http_json_response("500 Internal Server Error", engine_error_json(engine_error_code)))
+            } else {
+                let full_reasoning = stream_utf8_flush(mut oai_buf.reasoning_dec)
+                let full_text = stream_utf8_flush(mut oai_buf.content_dec)
+                let finish_reason = resolve_finish_reason_for(FinishOutcome {
+                    tool_call_count,
+                    hit_length: hit_length_now,
+                    truncated_mid_tool_call,
+                    engine_error: false,
+                })
+                let body = completion_json_with_finish_reason(req_id, req.model, full_text, full_reasoning, oai_buf.tool_calls_out, finish_reason, prompt_tok_count, sent)
+                send_str(conn, http_json_response("200 OK", body)) catch {
+                    std.sys.IoError => { client_cancelled = true }
+                }
+            }
+        }
+    }
+
+    let final_finish_reason = if client_cancelled {
+        "cancelled"
+    } else {
+        let hit_length_final = !done_gen && !hit_stop_sequence && !engine_error && (sent >= max_new || hit_context_limit)
+        resolve_finish_reason_for(FinishOutcome {
+            tool_call_count,
+            hit_length: hit_length_final,
+            truncated_mid_tool_call,
+            engine_error,
+        })
+    }
+    let snap1 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let prog1 = qwen4_engine_prefill_progress_raw(eng_raw)
+    let d_draft = u64_sub_sat(snap1.mtp_drafted, mdraft0)
+    let d_acc = u64_sub_sat(snap1.mtp_accepted, macc0)
+    let req_mtp_rate = if d_draft > 0u64 {
+        d_acc.to_f64() / d_draft.to_f64()
+    } else if snap1.mtp_drafted > 0u64 {
+        snap1.mtp_accepted.to_f64() / snap1.mtp_drafted.to_f64()
+    } else {
+        0.0
+    }
+    let req_tokens_per_step = compute_tokens_per_step(decode_emitted_raw, decode_rounds)
+    let req_drafter_used = resolve_drafter_used(
+        u64_sub_sat(snap1.df2_rounds, df2_r0),
+        u64_sub_sat(snap1.mtp_rounds, mtp_r0),
+        d_draft,
+        has_df2
+    )
+    let now_done = std.perf.now_ns()
+    let q_now = queued.load(std.sync.Ordering.Acquire)
+
+    state_mu.with({ mut st =>
+        apply_engine_telemetry_to_state(mut st, snap1, prog1, q_now, now_done, true)
+        st.stats.total_tokens += sent
+        if req_decode_tok_s > 0.0 {
+            st.stats.decode_tok_s = req_decode_tok_s
+        }
+        if req_tokens_per_step > 0.0 {
+            st.stats.tokens_per_step = req_tokens_per_step
+        }
+        if snap1.mtp_drafted > 0u64 {
+            st.stats.mtp_accept_rate = req_mtp_rate
+        }
+        push_recent_request(
+            mut st,
+            RequestStat {
+                id: req_id,
+                prompt_tokens: prompt_tok_count,
+                output_tokens: sent,
+                ttft_ms: req_ttft_ms,
+                prefill_tok_s: if client_cancelled || prefill_failed { 0.0 } else { req_prefill_tok_s },
+                decode_tok_s: req_decode_tok_s,
+                mtp_accept_rate: req_mtp_rate,
+                engram_hit_rate: st.stats.engram_hit_rate,
+                drafting_enabled: d_draft > 0u64,
+                cached_tokens,
+                cache_source: cache_source.clone(),
+                cold_prefill_tok_s: if client_cancelled || prefill_failed { 0.0 } else { req_cold_prefill_tok_s },
+                tokens_per_step: req_tokens_per_step,
+                drafter_used: req_drafter_used.clone(),
+                finish_reason: final_finish_reason.clone(),
+                requested_max_tokens: max_new,
+                thinking_tokens,
+                reply_tokens,
+                tool_call_count,
+                image_count: 0u64,
+                vision_ms: 0.0,
+            }
+        )
+    })
+}
+
+priv fn sync_live_active_stats(
+    active: Vec<LiveSlot>,
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    has_df2: bool,
+    mut last_update_ns: u64,
+    mode: StatSyncMode
+) needs { Qwen4Sys } {
+    if active.is_empty() {
+        reset_active_state_idle(state_mu)
+        last_update_ns = 0u64
+        return
+    }
+    let now_ns = std.perf.now_ns()
+    if mode is .Throttled {
+        if last_update_ns > 0u64 && now_ns >= last_update_ns && (now_ns - last_update_ns) < 25000000u64 {
+            return
+        }
+    }
+    last_update_ns = now_ns
+
+    let agg_tps = 0.0
+    for i in 0..active.len() {
+        if active[i].phase == SLOT_PHASE_DECODE && active[i].decode_started && now_ns > active[i].t_dec {
+            agg_tps += compute_decode_tok_s(active[i].decoded_toks, now_ns - active[i].t_dec)
+        }
+    }
+    let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+    let cur_dr = resolve_drafter_used(
+        u64_sub_sat(step_snap.df2_rounds, active[0].df2_r0),
+        u64_sub_sat(step_snap.mtp_rounds, active[0].mtp_r0),
+        u64_sub_sat(step_snap.mtp_drafted, active[0].mdraft0),
+        has_df2
+    )
+    let oldest_stage = if active[0].phase == SLOT_PHASE_DECODE { "decoding" } else { "prefill" }
+    let oldest_tps = if active[0].phase == SLOT_PHASE_DECODE && active[0].decode_started && now_ns > active[0].t_dec {
+        compute_decode_tok_s(active[0].decoded_toks, now_ns - active[0].t_dec)
+    } else {
+        0.0
+    }
+    let oldest_el = if now_ns > active[0].t_req_start { (now_ns - active[0].t_req_start).to_f64() / 1000000.0 } else { 0.0 }
+    let n_slots = active.len()
+    let p_tok0 = active[0].prompt_tok_count
+    let cached0 = active[0].cached_tokens
+    let csrc0 = active[0].cache_source.clone()
+    let sent0 = active[0].sent
+    let t0 = active[0].t_req_start
+    state_mu.with({ mut st =>
+        st.stats.status = "generating"
+        st.stats.active_slots = n_slots
+        st.stats.aggregate_decode_tok_s = agg_tps
+        st.active_started_ns = t0
+        st.active_in_prefill_call = false
+        st.stats.active_request = ActiveRequestStat {
+            active: true,
+            stage: oldest_stage,
+            prompt_tokens: p_tok0,
+            cached_tokens: cached0,
+            cache_source: csrc0,
+            output_tokens: sent0,
+            live_decode_tok_s: oldest_tps,
+            elapsed_ms: oldest_el,
+            drafter: cur_dr,
+        }
+    })
+}
+
+priv fn ensure_live_engine_resident(
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    prompt_tokens: u64
+) -> (u64, u64) needs { Qwen4Sys } {
+    let t_wake0 = std.perf.now_ns()
+    if qwen4_engine_is_resident_raw(eng_raw) {
+        return (t_wake0, 0u64)
+    }
+    begin_waking_state(state_mu, prompt_tokens, t_wake0)
+    qwen4_engine_set_resident_raw(eng_raw, true)
+    let t_wake1 = std.perf.now_ns()
+    let wake_ns = u64_sub_sat(t_wake1, t_wake0)
+    let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+    state_mu.with({ mut st =>
+        st.stats.resident = true
+        if alloc_b > 0u64 {
+            st.stats.allocated_mib = alloc_b / 1048576u64
+        }
+        st.stats_rev += 1u64
+    })
+    (t_wake0, wake_ns)
+}
+
+priv fn execute_live_ctrl_job(
+    move job: GpuJob,
+    eng_raw: u64,
+    state_mu: view std.sync.Mutex<ServerState>,
+    queued: std.sync.Atomic<u64>,
+    unpin_queued: std.sync.Atomic<bool>,
+    idle_unpin_sec_atom: std.sync.Atomic<u64>
+) needs { std.sys.Net, Qwen4Sys } {
+    let GpuJob { kind, protocol: _, conn, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk } = job
+    if kind == JOB_KIND_UNPIN_NOW {
+        unpin_queued.store(false, std.sync.Ordering.Release)
+        if qwen4_engine_is_resident_raw(eng_raw) {
+            qwen4_engine_set_resident_raw(eng_raw, false)
+        }
+        let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+        let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+        let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+        let now_ns = std.perf.now_ns()
+        let q = queued.load(std.sync.Ordering.Acquire)
+        let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+        let alloc_mib = alloc_idle / 1048576u64
+        state_mu.with({ mut st =>
+            st.stats.resident = false
+            st.stats.idle_unpin_sec = cur_idle_sec
+            if alloc_idle > 0u64 {
+                st.stats.allocated_mib = alloc_mib
+            }
+            apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+            st.stats_rev += 1u64
+        })
+        let body = std.json.encode<ResidencyResponse>(ResidencyResponse {
+            resident: false,
+            idle_unpin_sec: cur_idle_sec,
+            allocated_mib: alloc_mib,
+        })
+        match move conn {
+            .Some(c) => {
+                let _ = try_send_str(c, http_json_response("200 OK", body))
+                std.sys.Net.close_quiet(move c)
+            }
+            .None => {}
+        }
+    } else if kind == JOB_KIND_CLEAR_CACHE {
+        let res = qwen4_engine_clear_prefix_cache_raw(eng_raw, clear_disk)
+        let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+        let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+        let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+        let now_ns = std.perf.now_ns()
+        let q = queued.load(std.sync.Ordering.Acquire)
+        state_mu.with({ mut st =>
+            if alloc_b > 0u64 {
+                st.stats.allocated_mib = alloc_b / 1048576u64
+            }
+            apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+            st.stats_rev += 1u64
+        })
+        let body = std.json.encode<CacheClearResponse>(CacheClearResponse {
+            cleared: res.cleared != 0u32,
+            ram_cleared: res.ram_cleared != 0u32,
+            disk_cleared: res.disk_cleared != 0u32,
+            ram_slots_freed: res.ram_slots_freed,
+            ram_mib_freed: res.ram_bytes_freed.to_f64() / 1048576.0,
+            disk_entries_freed: res.disk_entries_freed,
+            disk_mib_freed: res.disk_bytes_freed.to_f64() / 1048576.0,
+        })
+        match move conn {
+            .Some(c) => {
+                let _ = try_send_str(c, http_json_response("200 OK", body))
+                std.sys.Net.close_quiet(move c)
+            }
+            .None => {}
+        }
+    } else {
+        match move conn {
+            .Some(c) => std.sys.Net.close_quiet(move c)
+            .None => {}
+        }
+    }
+}
+
+priv fn reject_unadmittable_live_job(
+    move job: GpuJob,
+    err_code: u32,
+    state_mu: view std.sync.Mutex<ServerState>
+) needs { std.sys.Net } {
+    let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+    let is_anthropic = protocol == PROTO_ANTHROPIC
+    let eff_err = if err_code != MALM_ERR_NONE { err_code } else { MALM_ERR_KV_ALLOC }
+    let status = if eff_err == MALM_ERR_CTX_EXHAUSTED { "400 Bad Request" } else { "500 Internal Server Error" }
+    let err_body = if is_anthropic { anthropic_engine_error_json(eff_err) } else { engine_error_json(eff_err) }
+    match move conn_opt {
+        .Some(c) => {
+            let _ = try_send_str(c, http_json_response(status, err_body))
+            std.sys.Net.close_quiet(move c)
+        }
+        .None => {}
+    }
+    if eff_err != MALM_ERR_CTX_EXHAUSTED {
+        state_mu.with({ mut st =>
+            st.stats.total_requests += 1u64
+            let req_id = st.stats.total_requests
+            push_recent_request(
+                mut st,
+                RequestStat {
+                    id: req_id,
+                    prompt_tokens: prompt_ids.len(),
+                    output_tokens: 0u64,
+                    ttft_ms: 0.0,
+                    prefill_tok_s: 0.0,
+                    decode_tok_s: 0.0,
+                    mtp_accept_rate: 0.0,
+                    engram_hit_rate: st.stats.engram_hit_rate,
+                    drafting_enabled: false,
+                    cached_tokens: 0u64,
+                    cache_source: "cold",
+                    cold_prefill_tok_s: 0.0,
+                    tokens_per_step: 0.0,
+                    drafter_used: "none",
+                    finish_reason: "error",
+                    requested_max_tokens: req.max_tokens,
+                    thinking_tokens: 0u64,
+                    reply_tokens: 0u64,
+                    tool_call_count: 0u64,
+                    image_count: 0u64,
+                    vision_ms: 0.0,
+                }
+            )
+        })
+    }
+}
+
 pub fn run_server_live(
     port: u16,
     gpu_name: str,
@@ -6754,7 +8106,8 @@ pub fn run_server_live(
     state.stats.reasoning_effort_default = default_reasoning.clone()
     let vision_ready = qwen4_engine_has_vision(eng)
     state.stats.vision_ready = vision_ready
-    state.stats.drafter = if qwen4_engine_has_dflash2(eng) { "dflash2+hybrid" } else { "mtp" }
+    let has_df2 = qwen4_engine_has_dflash2(eng)
+    state.stats.drafter = if has_df2 { "dflash2+hybrid" } else { "mtp" }
     state.stats.kv_quant = "Q8_0"
     let init_idle_unpin_sec = qwen4_engine_idle_unpin_sec()
     state.stats.idle_unpin_sec = init_idle_unpin_sec
@@ -6768,6 +8121,7 @@ pub fn run_server_live(
     let scaffold = make_prompt_scaffold(tok)
     let tok_cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
     let queued = std.sync.Atomic.new<u64>(0u64)
+    let pending_jobs = std.sync.Atomic.new<u64>(0u64)
     let ka_active = std.sync.Atomic.new<u64>(0u64)
     let last_gpu_ns = std.sync.Atomic.new<u64>(std.perf.now_ns())
     let gpu_busy = std.sync.Atomic.new<bool>(false)
@@ -6779,141 +8133,833 @@ pub fn run_server_live(
 
     scope {
         let gpu_task = fork {
+            let max_slots_u32 = qwen4_engine_max_slots_raw(eng_raw)
+            let max_slots: u64 = if max_slots_u32 == 0u32 {
+                1u64
+            } else if max_slots_u32 > 4u32 {
+                4u64
+            } else {
+                max_slots_u32.to_u64()
+            }
+            let ctx_cap: u64 = if max_ctx > 0u64 { max_ctx } else { 65536u64 }
+            let ms_ctx_cap: u64 = ms_max_paged_ctx(ctx_cap)
+            let max_pool_pages: u64 = ms_ctx_cap / 256u64
+            let max_draft_cap: u64 = if has_df2 { 7u64 } else { 6u64 }
+
+            let active = Vec.new_linear<LiveSlot>()
+            let wait_q = job_queue_new()
+            let ctrl_q = job_queue_new()
+            let in_multislot = false
+            let pool_grow_blocked = false
+            let direct_wake_t0: u64 = 0u64
+            let direct_wake_ns: u64 = 0u64
+            let last_stat_update_ns: u64 = 0u64
+            let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+            let batch_out_toks: Vec<u32> = Vec.filled<u32>(32u64, 0u32)
+            let batch_out_counts: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+            let batch_out_pos: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+
             loop {
-                let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                let GpuJob { kind, protocol, conn, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk } = job
-                if kind == JOB_KIND_IDLE_UNPIN {
-                    unpin_queued.store(false, std.sync.Ordering.Release)
-                    let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
-                    if cur_idle_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
-                        let now_ns = std.perf.now_ns()
-                        let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
-                        if now_ns >= last_ns && (now_ns - last_ns) >= cur_idle_sec * 1000000000u64 {
-                            qwen4_engine_set_resident_raw(eng_raw, false)
-                            let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                            let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
-                            let prog = qwen4_engine_prefill_progress_raw(eng_raw)
-                            let q = queued.load(std.sync.Ordering.Acquire)
-                            state_mu.with({ mut st =>
-                                st.stats.resident = false
-                                if alloc_idle > 0u64 {
-                                    st.stats.allocated_mib = alloc_idle / 1048576u64
-                                }
-                                apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                if active.is_empty() && job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    pool_grow_blocked = false
+                    direct_wake_t0 = 0u64
+                    direct_wake_ns = 0u64
+                    if in_multislot {
+                        qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                        in_multislot = false
+                    }
+                    ensure_active_state_idle(state_mu)
+                    let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                    if alloc_after > 0u64 {
+                        state_mu.with({ mut st =>
+                            let mib = alloc_after / 1048576u64
+                            if st.stats.allocated_mib != mib {
+                                st.stats.allocated_mib = mib
                                 st.stats_rev += 1u64
+                            }
+                        })
+                    }
+                    last_gpu_ns.store(std.perf.now_ns(), std.sync.Ordering.Release)
+                    gpu_busy.store(false, std.sync.Ordering.Release)
+
+                    let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                    if job.kind == JOB_KIND_IDLE_UNPIN {
+                        unpin_queued.store(false, std.sync.Ordering.Release)
+                        let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
+                        if cur_idle_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
+                            let now_ns = std.perf.now_ns()
+                            let last_ns = last_gpu_ns.load(std.sync.Ordering.Acquire)
+                            if now_ns >= last_ns && (now_ns - last_ns) >= cur_idle_sec * 1000000000u64 {
+                                qwen4_engine_set_resident_raw(eng_raw, false)
+                                let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                                let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                                let q = queued.load(std.sync.Ordering.Acquire)
+                                state_mu.with({ mut st =>
+                                    st.stats.resident = false
+                                    if alloc_idle > 0u64 {
+                                        st.stats.allocated_mib = alloc_idle / 1048576u64
+                                    }
+                                    apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
+                                    st.stats_rev += 1u64
+                                })
+                            }
+                        }
+                        drop_gpu_job(move job)
+                        continue
+                    } else if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
+                        gpu_busy.store(true, std.sync.Ordering.Release)
+                        job_queue_push(mut ctrl_q, move job)
+                    } else {
+                        gpu_busy.store(true, std.sync.Ordering.Release)
+                        job_queue_push(mut wait_q, move job)
+                    }
+                }
+
+                // Non-blocking drain of newly arrived jobs (1ns atomic fast-path when empty)
+                if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                    loop {
+                        match std.sync.Channel.try_recv(gpu_ch) {
+                            .Ok(job) => {
+                                let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                if job.kind == JOB_KIND_IDLE_UNPIN {
+                                    unpin_queued.store(false, std.sync.Ordering.Release)
+                                    drop_gpu_job(move job)
+                                } else if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
+                                    job_queue_push(mut ctrl_q, move job)
+                                } else {
+                                    job_queue_push(mut wait_q, move job)
+                                }
+                            }
+                            .Err(e) => {
+                                match e {
+                                    .Empty | .Closed => break
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Per-slot disconnect sweep BEFORE exit-to-solo / admission checks so a disconnecting
+                // final slot or dead queued text pair always drains cleanly back to solo before Case A!
+                let si = active.len()
+                let cancelled_any = false
+                while si > 0u64 {
+                    si -= 1u64
+                    if NetAuxSys.peer_closed(active[si].raw_fd) != 0i32 {
+                        let dead_slot = Vec.remove(mut active, si) catch { std.NotFound => break }
+                        dead_slot.client_cancelled = true
+                        finish_and_drop_live_slot(move dead_slot, eng_raw, state_mu, queued, has_df2)
+                        cancelled_any = true
+                    }
+                }
+                if cancelled_any {
+                    pool_grow_blocked = false
+                    sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                }
+
+                // Drop disconnected jobs at the head of wait_q before checking pair coexistence
+                let dropped_wait_head = false
+                while !job_queue_is_empty(wait_q) && job_queue_front_peer_closed(mut wait_q) {
+                    if job_queue_pop(mut wait_q) is .Some(dead_job) {
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        drop_gpu_job(move dead_job)
+                        dropped_wait_head = true
+                    }
+                }
+                if dropped_wait_head {
+                    pool_grow_blocked = false
+                }
+
+                // Execute pending control commands once active slots have drained, or exit multislot
+                // whenever the live wait_q front pair cannot safely coexist (prevents odd-ctx livelock,
+                // prevents multimodal running with e->ms_active==1, and returns solo jobs to DFlash2!).
+                if active.is_empty() {
+                    pool_grow_blocked = false
+                    let can_pair_ms = false
+                    if ms_ctx_cap >= 256u64 && job_queue_is_empty(ctrl_q) && job_queue_len(wait_q) >= 2u64 &&
+                       !job_queue_front_is_mm(mut wait_q, vision_ready) &&
+                       !job_queue_second_is_mm(mut wait_q, vision_ready) {
+                        let p0_len = job_queue_front_prompt_len(mut wait_q)
+                        let p1_len = job_queue_second_prompt_len(mut wait_q)
+                        let b0_pages = job_queue_front_budget_pages(mut wait_q, ctx_cap, ms_ctx_cap)
+                        let b1_pages = job_queue_second_budget_pages(mut wait_q, ctx_cap, ms_ctx_cap)
+                        if p0_len < ms_ctx_cap && p1_len < ms_ctx_cap && b0_pages + b1_pages <= max_pool_pages {
+                            can_pair_ms = true
+                        }
+                    }
+                    if in_multislot && !can_pair_ms {
+                        qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                        in_multislot = false
+                        let alloc_solo = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                        if alloc_solo > 0u64 {
+                            state_mu.with({ mut st =>
+                                let mib = alloc_solo / 1048576u64
+                                if st.stats.allocated_mib != mib {
+                                    st.stats.allocated_mib = mib
+                                    st.stats_rev += 1u64
+                                }
                             })
                         }
                     }
-                    match move conn {
-                        .Some(c) => std.sys.Net.close_quiet(move c)
-                        .None => {}
-                    }
-                } else if kind == JOB_KIND_UNPIN_NOW {
-                    unpin_queued.store(false, std.sync.Ordering.Release)
-                    if qwen4_engine_is_resident_raw(eng_raw) {
-                        qwen4_engine_set_resident_raw(eng_raw, false)
-                    }
-                    let alloc_idle = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
-                    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
-                    let now_ns = std.perf.now_ns()
-                    let q = queued.load(std.sync.Ordering.Acquire)
-                    let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
-                    let alloc_mib = alloc_idle / 1048576u64
-                    state_mu.with({ mut st =>
-                        st.stats.resident = false
-                        st.stats.idle_unpin_sec = cur_idle_sec
-                        if alloc_idle > 0u64 {
-                            st.stats.allocated_mib = alloc_mib
+                    if !job_queue_is_empty(ctrl_q) {
+                        if job_queue_pop(mut ctrl_q) is .Some(cjob) {
+                            execute_live_ctrl_job(move cjob, eng_raw, state_mu, queued, unpin_queued, idle_unpin_sec_atom)
                         }
-                        apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
-                        st.stats_rev += 1u64
-                    })
-                    let body = std.json.encode<ResidencyResponse>(ResidencyResponse {
-                        resident: false,
-                        idle_unpin_sec: cur_idle_sec,
-                        allocated_mib: alloc_mib,
-                    })
-                    match move conn {
-                        .Some(c) => {
-                            let _ = try_send_str(c, http_json_response("200 OK", body))
-                            std.sys.Net.close_quiet(move c)
-                        }
-                        .None => {}
+                        continue
                     }
-                } else if kind == JOB_KIND_CLEAR_CACHE {
-                    let res = qwen4_engine_clear_prefix_cache_raw(eng_raw, clear_disk)
-                    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
-                    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
-                    let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                    let now_ns = std.perf.now_ns()
-                    let q = queued.load(std.sync.Ordering.Acquire)
-                    state_mu.with({ mut st =>
-                        if alloc_b > 0u64 {
-                            st.stats.allocated_mib = alloc_b / 1048576u64
-                        }
-                        apply_engine_telemetry_to_state(mut st, snap, prog, q, now_ns, true)
-                        st.stats_rev += 1u64
-                    })
-                    let body = std.json.encode<CacheClearResponse>(CacheClearResponse {
-                        cleared: res.cleared != 0u32,
-                        ram_cleared: res.ram_cleared != 0u32,
-                        disk_cleared: res.disk_cleared != 0u32,
-                        ram_slots_freed: res.ram_slots_freed,
-                        ram_mib_freed: res.ram_bytes_freed.to_f64() / 1048576.0,
-                        disk_entries_freed: res.disk_entries_freed,
-                        disk_mib_freed: res.disk_bytes_freed.to_f64() / 1048576.0,
-                    })
-                    match move conn {
-                        .Some(c) => {
-                            let _ = try_send_str(c, http_json_response("200 OK", body))
-                            std.sys.Net.close_quiet(move c)
-                        }
-                        .None => {}
-                    }
-                } else {
-                    gpu_busy.store(true, std.sync.Ordering.Release)
-                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    match move conn {
-                        .Some(c) => {
-                            let raw_fd = c.borrow().raw_fd()
-                            if NetAuxSys.peer_closed(raw_fd) == 0i32 {
-                                let t_wake0 = std.perf.now_ns()
-                                let wake_ns: u64 = 0u64
-                                if !qwen4_engine_is_resident_raw(eng_raw) {
-                                    begin_waking_state(state_mu, prompt_ids.len(), t_wake0)
-                                    qwen4_engine_set_resident_raw(eng_raw, true)
-                                    let t_wake1 = std.perf.now_ns()
-                                    if t_wake1 > t_wake0 {
-                                        wake_ns = t_wake1 - t_wake0
-                                    }
-                                    let alloc_b = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                                    state_mu.with({ mut st =>
-                                        st.stats.resident = true
-                                        if alloc_b > 0u64 {
-                                            st.stats.allocated_mib = alloc_b / 1048576u64
-                                        }
+                }
+
+                if active.is_empty() && (job_queue_is_empty(wait_q) || !job_queue_is_empty(ctrl_q)) {
+                    continue
+                }
+
+                // Case A: Starting from idle (active is empty, no pending ctrl commands)
+                if active.is_empty() && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    let first_is_mm = job_queue_front_is_mm(mut wait_q, vision_ready)
+                    if max_slots <= 1u64 || first_is_mm {
+                        if in_multislot {
+                            qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                            in_multislot = false
+                            let alloc_solo = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                            if alloc_solo > 0u64 {
+                                state_mu.with({ mut st =>
+                                    let mib = alloc_solo / 1048576u64
+                                    if st.stats.allocated_mib != mib {
+                                        st.stats.allocated_mib = mib
                                         st.stats_rev += 1u64
-                                    })
+                                    }
+                                })
+                            }
+                        }
+                        let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk: _ } = job
+                        match move conn_opt {
+                            .Some(c) => {
+                                let raw_fd = c.borrow().raw_fd()
+                                if NetAuxSys.peer_closed(raw_fd) == 0i32 {
+                                    let (t_wake0, wake_ns) = ensure_live_engine_resident(eng_raw, state_mu, prompt_ids.len())
+                                    if NetAuxSys.peer_closed(raw_fd) == 0i32 {
+                                        serve_qwen4_chat_concurrent(c, protocol, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
+                                    }
+                                    ensure_active_state_idle(state_mu)
                                 }
-                                serve_qwen4_chat_concurrent(c, protocol, req, prompt_ids, sys_prefix_len, tool_hints, tok, eng_raw, state_mu, queued, t_wake0, wake_ns)
-                                ensure_active_state_idle(state_mu)
-                                let alloc_after = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
-                                if alloc_after > 0u64 {
+                                std.sys.Net.close_quiet(move c)
+                            }
+                            .None => {}
+                        }
+                        continue
+                    }
+
+                    // If 2+ text-only jobs are already queued and fit together in the unified paged KV pool,
+                    // enter multislot directly; otherwise run the first job solo (Case B can still CoW-promote
+                    // once job 0 finishes prefill if job 1 shares a long prefix!).
+                    if !in_multislot && ms_ctx_cap >= 256u64 && job_queue_len(wait_q) >= 2u64 && !job_queue_second_is_mm(mut wait_q, vision_ready) {
+                        let p0_len = job_queue_front_prompt_len(mut wait_q)
+                        let p1_len = job_queue_second_prompt_len(mut wait_q)
+                        let b0_pages = job_queue_front_budget_pages(mut wait_q, ctx_cap, ms_ctx_cap)
+                        let b1_pages = job_queue_second_budget_pages(mut wait_q, ctx_cap, ms_ctx_cap)
+                        if p0_len < ms_ctx_cap && p1_len < ms_ctx_cap && b0_pages + b1_pages <= max_pool_pages {
+                            let (tw0, wns) = ensure_live_engine_resident(eng_raw, state_mu, p0_len)
+                            let sum_budget_toks = (b0_pages + b1_pages) * 256u64
+                            let default_pool = if ms_ctx_cap >= 32768u64 { 32768u64 } else { ms_ctx_cap }
+                            let pool_floor: u64 = if sum_budget_toks > default_pool { sum_budget_toks } else { default_pool }
+                            let eff_pool: u64 = if pool_floor > ms_ctx_cap { ms_ctx_cap } else { pool_floor }
+                            if qwen4_engine_multislot_ensure_ready_raw(eng_raw, eff_pool.to_u32()) {
+                                in_multislot = true
+                                direct_wake_t0 = tw0
+                                direct_wake_ns = wns
+                                let alloc_ms = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                if alloc_ms > 0u64 {
                                     state_mu.with({ mut st =>
-                                        st.stats.allocated_mib = alloc_after / 1048576u64
+                                        st.stats.allocated_mib = alloc_ms / 1048576u64
                                         st.stats_rev += 1u64
                                     })
                                 }
                             }
-                            std.sys.Net.close_quiet(move c)
                         }
-                        .None => {}
                     }
-                    last_gpu_ns.store(std.perf.now_ns(), std.sync.Ordering.Release)
-                    gpu_busy.store(false, std.sync.Ordering.Release)
+
+                    // Solo S=1 Fast Path (zero multislot overhead when only 1 text job is present!)
+                    if !in_multislot {
+                        let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                        let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                        let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk: _ } = job
+                        match move conn_opt {
+                            .Some(c) => {
+                                let raw_fd = c.borrow().raw_fd()
+                                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                                    std.sys.Net.close_quiet(move c)
+                                    continue
+                                }
+                                let (t_wake0, wake_ns) = ensure_live_engine_resident(eng_raw, state_mu, prompt_ids.len())
+                                if NetAuxSys.peer_closed(raw_fd) != 0i32 {
+                                    ensure_active_state_idle(state_mu)
+                                    std.sys.Net.close_quiet(move c)
+                                    continue
+                                }
+                                if prompt_ids.len() >= ctx_cap {
+                                    let is_anth = protocol == PROTO_ANTHROPIC
+                                    let err_body = if is_anth {
+                                        anthropic_error_json("invalid_request_error", "prompt exceeds $ctx_cap token context window")
+                                    } else {
+                                        "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}"
+                                    }
+                                    let _ = try_send_str(c, http_json_response("400 Bad Request", err_body))
+                                    ensure_active_state_idle(state_mu)
+                                    std.sys.Net.close_quiet(move c)
+                                    continue
+                                }
+
+                                let prompt_hint_bytes: u64 = prompt_ids.len() * 4u64
+                                let hint_u32: u32 = if prompt_hint_bytes > 1048576u64 { 1048576u32 } else { prompt_hint_bytes.to_u32() }
+                                let _ = qwen4_engine_dvfs_warmup_async_raw(eng_raw, hint_u32)
+
+                                let max_new = compute_req_max_new(protocol, req.max_tokens, ctx_cap)
+                                let t_req_start = if wake_ns > 0u64 && t_wake0 > 0u64 { t_wake0 } else { std.perf.now_ns() }
+                                let req_id: u64 = state_mu.with({ mut st =>
+                                    st.stats.status = "generating"
+                                    st.stats.active_slots = 1u64
+                                    st.stats.aggregate_decode_tok_s = 0.0
+                                    st.stats.total_requests += 1u64
+                                    st.active_started_ns = t_req_start
+                                    st.active_in_prefill_call = true
+                                    st.stats.active_request = ActiveRequestStat {
+                                        active: true,
+                                        stage: "prefill",
+                                        prompt_tokens: prompt_ids.len(),
+                                        cached_tokens: 0u64,
+                                        cache_source: "cold",
+                                        output_tokens: 0u64,
+                                        live_decode_tok_s: 0.0,
+                                        elapsed_ms: 0.0,
+                                        drafter: "none",
+                                    }
+                                    st.stats.total_requests
+                                })
+
+                                qwen4_engine_set_sampling_raw(eng_raw, req.temperature.to_f32(), req.top_p.to_f32(), req.top_k.to_u32(), req.seed)
+                                qwen4_engine_set_tool_hints_raw(eng_raw, tool_hints)
+                                let snap0 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                                qwen4_engine_set_cancel_fd_raw(eng_raw, raw_fd)
+                                let t_pre0 = std.perf.now_ns()
+                                let first_tok = qwen4_engine_prefill_cached_raw(eng_raw, prompt_ids, sys_prefix_len, true)
+                                qwen4_engine_set_cancel_fd_raw(eng_raw, -1i32)
+
+                                let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+                                let p_len_u32 = prompt_ids.len().to_u32()
+                                let meta = LiveSlotInitMeta {
+                                    protocol,
+                                    req_id,
+                                    max_new,
+                                    slot_id: 0u32,
+                                    is_solo: true,
+                                    has_gpu_slot: false,
+                                    prefill_pos: p_len_u32,
+                                    cached_tokens: prog.cached_tokens.to_u64(),
+                                    t_req_start,
+                                    t_prefill_start: t_pre0,
+                                    wake_ns,
+                                    vision_ready,
+                                    mdraft0: snap0.mtp_drafted,
+                                    macc0: snap0.mtp_accepted,
+                                    df2_r0: snap0.df2_rounds,
+                                    mtp_r0: snap0.mtp_rounds,
+                                }
+                                let slot = live_slot_create(move c, move req, move prompt_ids, cache_source_code_to_str(prog.cache_source), meta)
+                                live_slot_handle_prefill_result(mut slot, first_tok, p_len_u32, tok, eng_raw, state_mu, ctx_cap)
+                                if slot.phase == SLOT_PHASE_DONE {
+                                    finish_and_drop_live_slot(move slot, eng_raw, state_mu, queued, has_df2)
+                                } else {
+                                    Vec.push_linear(mut active, move slot)
+                                }
+                                sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                            }
+                            .None => {}
+                        }
+                        continue
+                    }
+                }
+
+                // Case B: Seamless zero-copy promotion from Solo S=1 -> Multislot when 2nd text request arrives
+                //         and BOTH requests can safely coexist within max_pool_pages (accounting for CoW prefix sharing)!
+                if !in_multislot && ms_ctx_cap >= 256u64 && active.len() == 1u64 && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    let next_is_text = !job_queue_front_is_mm(mut wait_q, vision_ready)
+                    let next_plen = job_queue_front_prompt_len(mut wait_q)
+                    let s0_budget_toks = ms_slot_budget_tokens(active[0].prompt_tok_count, active[0].max_new, ms_ctx_cap)
+                    let s0_pages = ms_pages_for_tokens(s0_budget_toks)
+                    let next_pages = job_queue_front_budget_pages(mut wait_q, ctx_cap, ms_ctx_cap)
+                    let cow_pages = job_queue_front_cow_pages_with(mut wait_q, active[0].prompt_ids, active[0].pos)
+                    let fits_together = next_plen < ms_ctx_cap && active[0].pos.to_u64() < ms_ctx_cap && (s0_pages + next_pages <= max_pool_pages + cow_pages)
+                    if next_is_text && fits_together && !active[0].promote_failed && active[0].phase == SLOT_PHASE_DECODE {
+                        match qwen4_engine_slot_promote_live_raw(eng_raw) {
+                            .Some(sid) => {
+                                in_multislot = true
+                                active[0].slot_id = sid
+                                active[0].is_solo = false
+                                active[0].has_gpu_slot = true
+                                let _ = qwen4_engine_slot_commit_budget_raw(eng_raw, sid, s0_budget_toks.to_u32())
+                                let alloc_ms = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                if alloc_ms > 0u64 {
+                                    state_mu.with({ mut st =>
+                                        st.stats.allocated_mib = alloc_ms / 1048576u64
+                                        st.stats_rev += 1u64
+                                    })
+                                }
+                            }
+                            .None => {
+                                active[0].promote_failed = true
+                            }
+                        }
+                    }
+                }
+
+                // Case C: Multislot admission of eligible text jobs up to max_slots (<= 4)
+                if in_multislot && !pool_grow_blocked && active.len() < max_slots && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
+                    let admitted_any = false
+                    while active.len() < max_slots && !job_queue_is_empty(wait_q) {
+                        if job_queue_front_is_mm(mut wait_q, vision_ready) {
+                            break
+                        }
+                        if job_queue_front_peer_closed(mut wait_q) {
+                            if job_queue_pop(mut wait_q) is .Some(dead) {
+                                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                drop_gpu_job(move dead)
+                            }
+                            continue
+                        }
+                        let front_plen = job_queue_front_prompt_len(mut wait_q)
+                        if front_plen >= ctx_cap {
+                            if job_queue_pop(mut wait_q) is .Some(bad_job) {
+                                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                reject_unadmittable_live_job(move bad_job, MALM_ERR_CTX_EXHAUSTED, state_mu)
+                            }
+                            continue
+                        }
+                        if front_plen >= ms_ctx_cap {
+                            // Prompt fits ctx_cap on solo S=1 (non-256-aligned ctx) but exceeds paged cap:
+                            // wait for active slots to finish and run solo.
+                            break
+                        }
+                        let (t_wake0_raw, wake_ns_raw) = ensure_live_engine_resident(eng_raw, state_mu, front_plen)
+                        let t_wake0 = if wake_ns_raw > 0u64 { t_wake0_raw } else { direct_wake_t0 }
+                        let wake_ns = if wake_ns_raw > 0u64 { wake_ns_raw } else { direct_wake_ns }
+                        if job_queue_front_peer_closed(mut wait_q) {
+                            if job_queue_pop(mut wait_q) is .Some(dead) {
+                                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                drop_gpu_job(move dead)
+                            }
+                            if active.is_empty() {
+                                ensure_active_state_idle(state_mu)
+                            }
+                            continue
+                        }
+                        job_queue_prepare_front(mut wait_q)
+                        let fi = wait_q.outbox.len() - 1u64
+                        let front_max_new = compute_req_max_new(wait_q.outbox[fi].protocol, wait_q.outbox[fi].req.max_tokens, ctx_cap)
+                        let front_budget_toks = ms_slot_budget_tokens(front_plen, front_max_new, ms_ctx_cap)
+                        if !qwen4_engine_multislot_can_admit_raw(eng_raw, wait_q.outbox[fi].prompt_ids, front_budget_toks.to_u32()) {
+                            if active.is_empty() {
+                                qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                                in_multislot = false
+                                let alloc_solo = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                if alloc_solo > 0u64 {
+                                    state_mu.with({ mut st =>
+                                        let mib = alloc_solo / 1048576u64
+                                        if st.stats.allocated_mib != mib {
+                                            st.stats.allocated_mib = mib
+                                            st.stats_rev += 1u64
+                                        }
+                                    })
+                                }
+                            }
+                            break
+                        }
+                        let .Some(sid) = qwen4_engine_slot_acquire_raw(eng_raw) else {
+                            break
+                        }
+                        qwen4_engine_slot_set_sampling_raw(
+                            eng_raw,
+                            sid,
+                            wait_q.outbox[fi].req.temperature.to_f32(),
+                            wait_q.outbox[fi].req.top_p.to_f32(),
+                            wait_q.outbox[fi].req.top_k.to_u32(),
+                            wait_q.outbox[fi].req.seed
+                        )
+                        qwen4_engine_slot_set_tool_hints_raw(eng_raw, sid, wait_q.outbox[fi].tool_hints)
+                        match qwen4_engine_slot_prepare_prefix_raw(eng_raw, sid, wait_q.outbox[fi].prompt_ids, wait_q.outbox[fi].sys_prefix_len) {
+                            .Some((matched_toks, cache_src)) => {
+                                if !qwen4_engine_slot_commit_budget_raw(eng_raw, sid, front_budget_toks.to_u32()) {
+                                    qwen4_engine_slot_release_raw(eng_raw, sid, SLOT_RELEASE_DISCARD)
+                                    if active.is_empty() {
+                                        qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                                        in_multislot = false
+                                        let alloc_solo = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                        if alloc_solo > 0u64 {
+                                            state_mu.with({ mut st =>
+                                                let mib = alloc_solo / 1048576u64
+                                                if st.stats.allocated_mib != mib {
+                                                    st.stats.allocated_mib = mib
+                                                    st.stats_rev += 1u64
+                                                }
+                                            })
+                                        }
+                                    } else {
+                                        // Avoid re-attempting Metal pool growth / prefix scatter on every decode tick
+                                        // until a running sibling slot releases pages!
+                                        pool_grow_blocked = true
+                                    }
+                                    break
+                                }
+                                direct_wake_t0 = 0u64
+                                direct_wake_ns = 0u64
+                                let .Some(job) = job_queue_pop(mut wait_q) else {
+                                    qwen4_engine_slot_release_raw(eng_raw, sid, SLOT_RELEASE_DISCARD)
+                                    break
+                                }
+                                let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+                                match move conn_opt {
+                                    .Some(c) => {
+                                        let snap0 = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+                                        let now_adm = std.perf.now_ns()
+                                        let t_req_start = if wake_ns > 0u64 && t_wake0 > 0u64 { t_wake0 } else { now_adm }
+                                        let req_id: u64 = state_mu.with({ mut st =>
+                                            st.stats.total_requests += 1u64
+                                            st.stats.total_requests
+                                        })
+                                        let max_new = compute_req_max_new(protocol, req.max_tokens, ctx_cap)
+                                        let meta = LiveSlotInitMeta {
+                                            protocol,
+                                            req_id,
+                                            max_new,
+                                            slot_id: sid,
+                                            is_solo: false,
+                                            has_gpu_slot: true,
+                                            prefill_pos: matched_toks,
+                                            cached_tokens: matched_toks.to_u64(),
+                                            t_req_start,
+                                            t_prefill_start: now_adm,
+                                            wake_ns,
+                                            vision_ready,
+                                            mdraft0: snap0.mtp_drafted,
+                                            macc0: snap0.mtp_accepted,
+                                            df2_r0: snap0.df2_rounds,
+                                            mtp_r0: snap0.mtp_rounds,
+                                        }
+                                        let slot = live_slot_create(move c, move req, move prompt_ids, cache_source_code_to_str(cache_src), meta)
+                                        Vec.push_linear(mut active, move slot)
+                                        admitted_any = true
+                                    }
+                                    .None => {
+                                        qwen4_engine_slot_release_raw(eng_raw, sid, SLOT_RELEASE_DISCARD)
+                                    }
+                                }
+                            }
+                            .None => {
+                                qwen4_engine_slot_release_raw(eng_raw, sid, SLOT_RELEASE_DISCARD)
+                                let err_code = qwen4_engine_last_error_raw(eng_raw)
+                                if !active.is_empty() && (err_code == MALM_ERR_NONE || err_code == MALM_ERR_KV_ALLOC) {
+                                    // Unified KV pool temporarily full while sibling slots hold pages: retry after a slot finishes!
+                                    pool_grow_blocked = true
+                                    break
+                                }
+                                if job_queue_pop(mut wait_q) is .Some(bad_job) {
+                                    let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                    reject_unadmittable_live_job(move bad_job, err_code, state_mu)
+                                }
+                            }
+                        }
+                    }
+                    if admitted_any {
+                        sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                    }
+                    direct_wake_t0 = 0u64
+                    direct_wake_ns = 0u64
+                }
+
+                if active.is_empty() {
+                    continue
+                }
+
+                // Step Execution: Solo S=1 (untouched spec_step path!) vs Multislot (chunked prefill + step_batch!)
+                if !in_multislot {
+                    let s0 = Vec.pop_linear(mut active) catch { std.NotFound => continue }
+                    let (can_step, ctx_full, want_draft) = compute_decode_step_draft(
+                        s0.sent, s0.max_new, s0.pos.to_u64(), ctx_cap, max_draft_cap
+                    )
+                    if !can_step {
+                        if ctx_full {
+                            s0.hit_context_limit = true
+                        }
+                        finish_and_drop_live_slot(move s0, eng_raw, state_mu, queued, has_df2)
+                        sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                        continue
+                    }
+                    if !s0.decode_started {
+                        s0.decode_started = true
+                        s0.t_dec = std.perf.now_ns()
+                    }
+                    let n_emit = qwen4_engine_spec_step_raw(eng_raw, s0.last_tok, s0.pos, want_draft, mut spec_buf)
+                    if n_emit == 0u32 {
+                        let ec = qwen4_engine_last_error_raw(eng_raw)
+                        if ec == MALM_ERR_CTX_EXHAUSTED {
+                            s0.hit_context_limit = true
+                        } else {
+                            s0.engine_error = true
+                            s0.engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                        }
+                        finish_and_drop_live_slot(move s0, eng_raw, state_mu, queued, has_df2)
+                        sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                        continue
+                    }
+                    s0.decode_rounds += 1u64
+                    s0.decode_emitted_raw += n_emit.to_u64()
+                    s0.pos += n_emit
+                    for k in 0..n_emit.to_u64() {
+                        live_slot_push_token(mut s0, tok, eng_raw, spec_buf[k], TokenSource.DecodeStep)
+                        if s0.done_gen || s0.hit_stop_sequence || s0.engine_error || s0.sent >= s0.max_new {
+                            break
+                        }
+                    }
+                    live_slot_flush_sse(mut s0)
+                    if s0.client_cancelled || s0.done_gen || s0.hit_stop_sequence || s0.engine_error || s0.sent >= s0.max_new || s0.pos.to_u64() >= ctx_cap {
+                        if s0.pos.to_u64() >= ctx_cap && !s0.done_gen && !s0.hit_stop_sequence && !s0.engine_error && s0.sent < s0.max_new {
+                            s0.hit_context_limit = true
+                        }
+                        finish_and_drop_live_slot(move s0, eng_raw, state_mu, queued, has_df2)
+                        sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                    } else {
+                        Vec.push_linear(mut active, move s0)
+                        sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Throttled)
+                    }
+                } else {
+                    // Multislot Step 1: Run ONE prefill chunk for the oldest prefilling slot (interleaved with decode!)
+                    let pre_idx_opt: Option<u64> = .None
+                    let has_decoding_slot = false
+                    for i in 0..active.len() {
+                        if active[i].phase == SLOT_PHASE_DECODE {
+                            has_decoding_slot = true
+                        } else if active[i].phase == SLOT_PHASE_PREFILL && pre_idx_opt.is_none() {
+                            pre_idx_opt = .Some(i)
+                        }
+                    }
+                    let finished_any = false
+                    let still_prefilling_long = false
+                    if pre_idx_opt is .Some(pi) {
+                        let chunk_size: u32 = if has_decoding_slot { 256u32 } else { 1024u32 }
+                        qwen4_engine_set_cancel_fd_raw(eng_raw, active[pi].raw_fd)
+                        let (rc, new_pos, first_tok) = qwen4_engine_slot_prefill_chunk_raw(
+                            eng_raw,
+                            active[pi].slot_id,
+                            active[pi].prompt_ids,
+                            active[pi].prefill_pos,
+                            chunk_size
+                        )
+                        qwen4_engine_set_cancel_fd_raw(eng_raw, -1i32)
+                        if rc == 0i32 {
+                            active[pi].prefill_pos = new_pos
+                            active[pi].pos = new_pos
+                            still_prefilling_long = true
+                        } else if rc == 1i32 {
+                            live_slot_handle_prefill_result(mut active[pi], first_tok, new_pos, tok, eng_raw, state_mu, ms_ctx_cap)
+                        } else if rc == 2i32 {
+                            let pre_ns = u64_sub_sat(std.perf.now_ns(), active[pi].t_prefill_start)
+                            active[pi].req_ttft_ms = (active[pi].wake_ns + pre_ns).to_f64() / 1000000.0
+                            active[pi].client_cancelled = true
+                            active[pi].phase = SLOT_PHASE_DONE
+                        } else {
+                            let pre_ns = u64_sub_sat(std.perf.now_ns(), active[pi].t_prefill_start)
+                            active[pi].req_ttft_ms = (active[pi].wake_ns + pre_ns).to_f64() / 1000000.0
+                            let ec = qwen4_engine_last_error_raw(eng_raw)
+                            active[pi].engine_error = true
+                            active[pi].engine_error_code = ec
+                            active[pi].prefill_failed = true
+                            active[pi].prefill_record_stat = (ec == MALM_ERR_GPU_CB || ec == MALM_ERR_KV_ALLOC || ec == MALM_ERR_INVALID_STATE)
+                            active[pi].phase = SLOT_PHASE_DONE
+                        }
+                        if active[pi].phase == SLOT_PHASE_DONE {
+                            let pslot = Vec.remove(mut active, pi) catch { std.NotFound => continue }
+                            finish_and_drop_live_slot(move pslot, eng_raw, state_mu, queued, has_df2)
+                            finished_any = true
+                        }
+                    }
+
+                    // Multislot Step 2: Batched decode across ALL currently decoding slots (1..4 slots).
+                    // When interleaving alongside a multi-chunk long prefill, run up to 4 decode ticks
+                    // (~96 ms) per C=256 chunk (~240 ms) so decoding clients stay smooth and finish early;
+                    // when a short prompt finished in 1 chunk, keep 1 tick so concurrent short bursts ramp fast.
+                    let decode_budget: u64 = if still_prefilling_long && has_decoding_slot { 4u64 } else { 1u64 }
+                    let d_tick: u64 = 0u64
+                    while d_tick < decode_budget {
+                        d_tick += 1u64
+                        let dec_slot_ids = Vec.with_capacity<u32>(4u64)
+                        let dec_last_toks = Vec.with_capacity<u32>(4u64)
+                        let dec_max_new = Vec.with_capacity<u32>(4u64)
+                        let t_step_now = std.perf.now_ns()
+                        for i in 0..active.len() {
+                            if active[i].phase == SLOT_PHASE_DECODE {
+                                if NetAuxSys.peer_closed(active[i].raw_fd) != 0i32 {
+                                    active[i].client_cancelled = true
+                                    active[i].phase = SLOT_PHASE_DONE
+                                } else if active[i].sent >= active[i].max_new {
+                                    active[i].phase = SLOT_PHASE_DONE
+                                } else if active[i].pos.to_u64() >= ms_ctx_cap {
+                                    active[i].hit_context_limit = true
+                                    active[i].phase = SLOT_PHASE_DONE
+                                } else {
+                                    if !active[i].decode_started {
+                                        active[i].decode_started = true
+                                        active[i].t_dec = t_step_now
+                                    }
+                                    let rem_b = active[i].max_new - active[i].sent
+                                    let rem_c = ms_ctx_cap - active[i].pos.to_u64()
+                                    let eff_rem = if rem_c < rem_b { rem_c } else { rem_b }
+                                    let eff_u32 = if eff_rem > 4294967295u64 { 4294967295u32 } else { eff_rem.to_u32() }
+                                    dec_slot_ids.push(active[i].slot_id)
+                                    dec_last_toks.push(active[i].last_tok)
+                                    dec_max_new.push(eff_u32)
+                                }
+                            }
+                        }
+
+                        if !dec_slot_ids.is_empty() {
+                            for k in 0..dec_slot_ids.len() {
+                                batch_out_counts[k] = 0u32
+                                batch_out_pos[k] = 0u32
+                            }
+                            let batch_ok = qwen4_engine_step_batch_raw(
+                                eng_raw,
+                                dec_slot_ids,
+                                dec_last_toks,
+                                dec_max_new,
+                                mut batch_out_toks,
+                                mut batch_out_counts,
+                                mut batch_out_pos
+                            )
+                            if !batch_ok {
+                                // Fatal GPU batch error: report HTTP 500 / mid-stream SSE error on every active slot and exit multislot cleanly!
+                                let ec_raw = qwen4_engine_last_error_raw(eng_raw)
+                                let ec = if ec_raw != MALM_ERR_NONE { ec_raw } else { MALM_ERR_GPU_CB }
+                                let rev_err = reverse_live_slots(move active, eng_raw)
+                                while !rev_err.is_empty() {
+                                    let err_slot = Vec.pop_linear(mut rev_err) catch { std.NotFound => break }
+                                    if err_slot.phase != SLOT_PHASE_DONE {
+                                        err_slot.engine_error = true
+                                        err_slot.engine_error_code = ec
+                                    }
+                                    finish_and_drop_live_slot(move err_slot, eng_raw, state_mu, queued, has_df2)
+                                }
+                                Vec.drain_with(move rev_err, { move s => drop_live_slot_quiet(move s, eng_raw) })
+                                active = Vec.new_linear<LiveSlot>()
+                                qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+                                in_multislot = false
+                                let alloc_err = qwen4_engine_metal_allocated_bytes_raw(eng_raw)
+                                if alloc_err > 0u64 {
+                                    state_mu.with({ mut st =>
+                                        let mib = alloc_err / 1048576u64
+                                        if st.stats.allocated_mib != mib {
+                                            st.stats.allocated_mib = mib
+                                            st.stats_rev += 1u64
+                                        }
+                                    })
+                                }
+                                sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, StatSyncMode.Immediate)
+                                break
+                            }
+
+                            let rev_active = reverse_live_slots(move active, eng_raw)
+                            let next_active = Vec.new_linear<LiveSlot>()
+                            let bi: u64 = 0u64
+                            while !rev_active.is_empty() {
+                                let s = Vec.pop_linear(mut rev_active) catch { std.NotFound => break }
+                                if s.phase == SLOT_PHASE_DECODE {
+                                    let raw_cnt = batch_out_counts[bi]
+                                    let new_pos = batch_out_pos[bi]
+                                    let base = bi * 8u64
+                                    bi += 1u64
+                                    if raw_cnt == 0u32 {
+                                        let ec = qwen4_engine_last_error_raw(eng_raw)
+                                        if ec == MALM_ERR_CTX_EXHAUSTED {
+                                            s.hit_context_limit = true
+                                        } else {
+                                            s.engine_error = true
+                                            s.engine_error_code = if ec != MALM_ERR_NONE { ec } else { MALM_ERR_GPU_CB }
+                                        }
+                                        s.phase = SLOT_PHASE_DONE
+                                    } else {
+                                        let n_emit = if raw_cnt > 8u32 { 8u32 } else { raw_cnt }
+                                        s.decode_rounds += 1u64
+                                        s.decode_emitted_raw += n_emit.to_u64()
+                                        if new_pos > s.pos {
+                                            s.pos = new_pos
+                                        } else {
+                                            s.pos += n_emit
+                                        }
+                                        for k in 0..n_emit.to_u64() {
+                                            live_slot_push_token(mut s, tok, eng_raw, batch_out_toks[base + k], TokenSource.DecodeStep)
+                                            if s.done_gen || s.hit_stop_sequence || s.engine_error || s.sent >= s.max_new {
+                                                break
+                                            }
+                                        }
+                                        live_slot_flush_sse(mut s)
+                                        if s.client_cancelled || s.done_gen || s.hit_stop_sequence || s.engine_error || s.sent >= s.max_new || s.pos.to_u64() >= ms_ctx_cap {
+                                            if s.pos.to_u64() >= ms_ctx_cap && !s.done_gen && !s.hit_stop_sequence && !s.engine_error && s.sent < s.max_new {
+                                                s.hit_context_limit = true
+                                            }
+                                            s.phase = SLOT_PHASE_DONE
+                                        }
+                                    }
+                                    if s.phase == SLOT_PHASE_DONE {
+                                        finish_and_drop_live_slot(move s, eng_raw, state_mu, queued, has_df2)
+                                        finished_any = true
+                                    } else {
+                                        Vec.push_linear(mut next_active, move s)
+                                    }
+                                } else if s.phase == SLOT_PHASE_DONE {
+                                    finish_and_drop_live_slot(move s, eng_raw, state_mu, queued, has_df2)
+                                    finished_any = true
+                                } else {
+                                    Vec.push_linear(mut next_active, move s)
+                                }
+                            }
+                            Vec.drain_with(move rev_active, { move s => drop_live_slot_quiet(move s, eng_raw) })
+                            active = move next_active
+                            if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                                break
+                            }
+                        } else {
+                            // Sweep any slots marked SLOT_PHASE_DONE before batch collection
+                            let k_sweep = active.len()
+                            while k_sweep > 0u64 {
+                                k_sweep -= 1u64
+                                if active[k_sweep].phase == SLOT_PHASE_DONE {
+                                    let done_s = Vec.remove(mut active, k_sweep) catch { std.NotFound => break }
+                                    finish_and_drop_live_slot(move done_s, eng_raw, state_mu, queued, has_df2)
+                                    finished_any = true
+                                }
+                            }
+                            break
+                        }
+                    }
+
+                    if finished_any {
+                        pool_grow_blocked = false
+                    }
+                    let sync_mode = if finished_any { StatSyncMode.Immediate } else { StatSyncMode.Throttled }
+                    sync_live_active_stats(active, eng_raw, state_mu, has_df2, mut last_stat_update_ns, sync_mode)
                 }
             }
+
+            Vec.drain_with(move active, { move s => drop_live_slot_quiet(move s, eng_raw) })
+            job_queue_drain(move wait_q)
+            job_queue_drain(move ctrl_q)
+            if in_multislot {
+                qwen4_engine_multislot_exit_to_solo_raw(eng_raw)
+            }
+            ensure_active_state_idle(state_mu)
         }
 
         let idle_task = fork {
@@ -6949,9 +8995,11 @@ pub fn run_server_live(
                         tool_hints: [],
                         clear_disk: false,
                     }
+                    let _ = pending_jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
                     match std.sync.Channel.send(gpu_ch, move unpin_job) {
                         .Ok(()) => {}
                         .Err(err) => {
+                            let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                             unpin_queued.store(false, std.sync.Ordering.Release)
                             match move err {
                                 .Full { item } | .Closed { item } => drop_gpu_job(move item)
@@ -6968,7 +9016,7 @@ pub fn run_server_live(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection(move conn, gpu_ch, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw, vision_ready)
+                    handle_http_connection(move conn, gpu_ch, pending_jobs, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw, vision_ready)
                 }
             }
             http_tasks.push(move t)

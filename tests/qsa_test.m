@@ -6314,6 +6314,839 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
     me->vision_handle = 0ULL;
 }
 
+static void test_paged_kv_pool_cow_and_invariants(void) {
+    MalmPagedKVPool pool;
+    malm_pkv_init(&pool, 16u);
+    assert(pool.total_pages == 16u && pool.free_count == 16u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 1. Adopt identity pages for Slot 0 (600 tokens = 2 full pages + 88-tok partial tail)
+    assert(malm_pkv_slot_adopt_identity(&pool, 0u, 600u) == 1);
+    assert(pool.slot_active[0] == 1u && pool.slot_num_pages[0] == 3u && pool.slot_len[0] == 600u);
+    assert(pool.slot_pages[0][0] == 0u && pool.slot_pages[0][1] == 1u && pool.slot_pages[0][2] == 2u);
+    assert(pool.refcnt[0] == 1u && pool.refcnt[1] == 1u && pool.refcnt[2] == 1u);
+    assert(pool.free_count == 13u);
+    assert(malm_pkv_phys_tok(&pool, 0u, 599u) == 599u);
+    assert(malm_pkv_phys_blk(&pool, 0u, 149u) == 149u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 2. Acquire Slot 1 and zero-copy share exact 512-tok prefix (2 full pages, 0 free pages consumed!)
+    uint32_t s1 = 99u;
+    assert(malm_pkv_slot_acquire(&pool, &s1) == 1 && s1 == 1u);
+    MalmPageCopyOp op;
+    uint32_t has_copy = 99u;
+    assert(malm_pkv_slot_share_prefix(&pool, s1, 0u, 512u, &op, &has_copy) == 1);
+    assert(has_copy == 0u);
+    assert(pool.slot_num_pages[s1] == 2u && pool.slot_len[s1] == 512u);
+    assert(pool.slot_pages[s1][0] == 0u && pool.slot_pages[s1][1] == 1u);
+    assert(pool.refcnt[0] == 2u && pool.refcnt[1] == 2u && pool.free_count == 13u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // Release Slot 1 -> refcnt drops back to 1 with zero leaks
+    malm_pkv_slot_release(&pool, s1);
+    assert(pool.slot_active[s1] == 0u && pool.refcnt[0] == 1u && pool.refcnt[1] == 1u && pool.free_count == 13u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 3. Re-acquire Slot 1 and share 600-tok prefix (2 shared full pages + 88-tok private CoW tail!)
+    assert(malm_pkv_slot_acquire(&pool, &s1) == 1 && s1 == 1u);
+    assert(malm_pkv_slot_share_prefix(&pool, s1, 0u, 600u, &op, &has_copy) == 1);
+    assert(has_copy == 1u && op.src_phys_page == 2u && op.dst_phys_page != 2u && op.n_toks == 88u);
+    assert(pool.slot_num_pages[s1] == 3u && pool.slot_len[s1] == 600u);
+    assert(pool.slot_pages[s1][0] == 0u && pool.slot_pages[s1][1] == 1u && pool.slot_pages[s1][2] == op.dst_phys_page);
+    assert(pool.refcnt[0] == 2u && pool.refcnt[1] == 2u && pool.refcnt[2] == 1u && pool.refcnt[op.dst_phys_page] == 1u);
+    assert(pool.free_count == 12u);
+    assert(malm_pkv_phys_tok(&pool, s1, 599u) == (op.dst_phys_page << MALM_MS_PAGE_SHIFT) + 87u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 4. Acquire Slot 2 (share 512) and Slot 3 (share 256 -> break CoW at start_pos=100, end_pos=300!)
+    uint32_t s2 = 99u, s3 = 99u;
+    assert(malm_pkv_slot_acquire(&pool, &s2) == 1 && s2 == 2u);
+    assert(malm_pkv_slot_share_prefix(&pool, s2, 0u, 512u, &op, &has_copy) == 1 && has_copy == 0u);
+    assert(pool.refcnt[0] == 3u && pool.refcnt[1] == 3u);
+    // Extending Slot 2 past 512 leaves shared pages 0,1 untouched and allocates private page 2
+    assert(malm_pkv_slot_ensure_writable(&pool, s2, 512u, 768u, &op, &has_copy) == 1);
+    assert(has_copy == 0u && pool.slot_num_pages[s2] == 3u && pool.refcnt[0] == 3u && pool.refcnt[1] == 3u);
+    assert(pool.refcnt[pool.slot_pages[s2][2]] == 1u && pool.free_count == 11u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    assert(malm_pkv_slot_acquire(&pool, &s3) == 1 && s3 == 3u);
+    // 5th acquire MUST fail cleanly when all 4 slots are active
+    uint32_t s4 = 99u;
+    assert(malm_pkv_slot_acquire(&pool, &s4) == 0);
+    assert(malm_pkv_slot_share_prefix(&pool, s3, 0u, 256u, &op, &has_copy) == 1 && has_copy == 0u);
+    assert(pool.refcnt[0] == 4u);
+    // Overwriting starting inside shared page 0 (start_pos=100, end_pos=300) MUST CoW-break page 0 + alloc page 1!
+    assert(malm_pkv_slot_ensure_writable(&pool, s3, 100u, 300u, &op, &has_copy) == 1);
+    assert(has_copy == 1u && op.src_phys_page == 0u && op.dst_phys_page != 0u && op.n_toks == 100u);
+    assert(pool.refcnt[0] == 3u && pool.slot_pages[s3][0] == op.dst_phys_page && pool.refcnt[op.dst_phys_page] == 1u);
+    assert(pool.slot_num_pages[s3] == 2u && pool.refcnt[pool.slot_pages[s3][1]] == 1u && pool.free_count == 9u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 5. Atomic OOM check: requesting 12 more pages when only 9 are free MUST fail with ZERO leaks!
+    uint32_t prev_np = pool.slot_num_pages[s3];
+    uint32_t prev_free = pool.free_count;
+    assert(malm_pkv_slot_ensure_writable(&pool, s3, 512u, 512u + 12u * 256u, &op, &has_copy) == 0);
+    assert(pool.slot_num_pages[s3] == prev_np && pool.free_count == prev_free);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    // 6. Pool resize: grow 16 -> 32, shrink 32 -> 16 (clean), grow 16 -> 32, use high pages -> shrink rejected!
+    assert(malm_pkv_resize_pool(&pool, 32u) == 1);
+    assert(pool.total_pages == 32u && pool.free_count == prev_free + 16u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+    assert(malm_pkv_resize_pool(&pool, 16u) == 1);
+    assert(pool.total_pages == 16u && pool.free_count == prev_free);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+
+    assert(malm_pkv_resize_pool(&pool, 32u) == 1);
+    // Allocate 20 more pages on Slot 3 so high pages (>=16) are definitely referenced
+    assert(malm_pkv_slot_ensure_writable(&pool, s3, 512u, 512u + 20u * 256u, &op, &has_copy) == 1);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+    assert(malm_pkv_resize_pool(&pool, 16u) == 0); // MUST refuse shrink while high pages referenced!
+    assert(pool.total_pages == 32u && malm_pkv_verify_invariants(&pool) == 1);
+
+    // 7. Page-table GPU sync sanity check + full release returns every single page cleanly
+    uint32_t pt_buf[MALM_MS_MAX_SLOTS * MALM_MS_MAX_PAGES_SLOT];
+    malm_pkv_sync_table(&pool, pt_buf);
+    assert(pt_buf[0] == 0u && pt_buf[1] == 1u && pt_buf[2] == 2u);
+    assert(pt_buf[s1 * MALM_MS_MAX_PAGES_SLOT + 0u] == 0u);
+    assert(pt_buf[s1 * MALM_MS_MAX_PAGES_SLOT + 2u] == pool.slot_pages[s1][2]);
+
+    malm_pkv_slot_release(&pool, 0u);
+    malm_pkv_slot_release(&pool, s1);
+    malm_pkv_slot_release(&pool, s2);
+    malm_pkv_slot_release(&pool, s3);
+    assert(pool.free_count == pool.total_pages);
+    for (uint32_t p = 0u; p < pool.total_pages; ++p) assert(pool.refcnt[p] == 0u);
+    assert(malm_pkv_verify_invariants(&pool) == 1);
+}
+
+static void test_multislot_lifecycle_and_memory_budget(id<MTLDevice> dev, id<MTLCommandQueue> queue) {
+    MalmQwen4Engine *me = [MalmQwen4Engine new];
+    me->device = dev;
+    me->queue = queue;
+    me->max_ctx = 65536u;
+    me->has_indexer = 1u;
+    me->has_mtp = 1u;
+    me->has_dflash2 = 1u;
+    me->is_resident = 1u;
+    me->kv_alloc_cap = malm_initial_kv_cap(me->max_ctx);
+    assert(me->kv_alloc_cap == 4096u);
+
+    MockBufShed mock_shed = { 0u, 0u, 0u, NULL };
+    me->metal_ctx_raw = &mock_shed;
+    me->set_slab_buf_shed_fn = mock_buf_shed_cb;
+    me->dflash_slab = alloc_shared(dev, 4096ULL);
+    me->b_df_tap    = alloc_shared(dev, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+    me->df_tap_cap  = MALM_DF2_TAP_MIN_ROWS;
+    me->b_df_K_ring = alloc_shared(dev, dflash2_ring_bytes());
+    me->b_df_V_ring = alloc_shared(dev, dflash2_ring_bytes());
+    me->b_df_logits = alloc_shared(dev, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float));
+
+    me->cert_lm_capable = 1u;
+    me->use_certified_lm = 1u;
+    me->use_draft_shortlist = 1u;
+    me->b_draft_lm_qs = alloc_shared(dev, 4096ULL);
+    me->b_draft_lm_sc = alloc_shared(dev, 4096ULL);
+    me->b_lm_sketch_err = alloc_shared(dev, 4096ULL);
+
+    uint32_t cap0 = me->kv_alloc_cap;
+    size_t kv0 = (size_t)cap0 * 512ULL;
+    size_t sc0 = (size_t)cap0 * 32ULL;
+    size_t pl0 = (size_t)engine_idx_pool_blocks(cap0) * 256ULL;
+    me->b_K_cache          = alloc_shared(dev, 10ULL * kv0);
+    me->b_V_cache          = alloc_shared(dev, 10ULL * kv0);
+    me->b_K_scales         = alloc_shared(dev, 10ULL * sc0);
+    me->b_V_scales         = alloc_shared(dev, 10ULL * sc0);
+    me->b_mtp_K_cache      = alloc_shared(dev, kv0);
+    me->b_mtp_V_cache      = alloc_shared(dev, kv0);
+    me->b_mtp_K_scales     = alloc_shared(dev, sc0);
+    me->b_mtp_V_scales     = alloc_shared(dev, sc0);
+    me->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl0);
+
+    BOOL isParavirt = [dev.name localizedCaseInsensitiveContainsString:@"Paravirtual"];
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+        rd.initialCapacity = 48;
+        NSError *err = nil;
+        id<MTLResidencySet> rset = [dev newResidencySetWithDescriptor:rd error:&err];
+        if (!isParavirt) assert(rset != nil);
+        if (rset) {
+            id<MTLBuffer> init_b[] = {
+                me->b_K_cache, me->b_V_cache, me->b_K_scales, me->b_V_scales,
+                me->b_mtp_K_cache, me->b_mtp_V_cache, me->b_mtp_K_scales, me->b_mtp_V_scales,
+                me->b_idx_k_pool_cache,
+                me->b_df_tap, me->b_df_K_ring, me->b_df_V_ring, me->b_df_logits,
+                me->b_draft_lm_qs, me->b_draft_lm_sc, me->b_lm_sketch_err
+            };
+            for (size_t i = 0; i < sizeof(init_b) / sizeof(init_b[0]); ++i) [rset addAllocation:init_b[i]];
+            [rset commit];
+            [rset requestResidency];
+            [queue addResidencySet:rset];
+            me->engine_rset = rset;
+        }
+    }
+
+    uint64_t mh = (uint64_t)(uintptr_t)(__bridge void *)me;
+
+    // 1. Solo S=1 zero-overhead invariant: NO multislot GPU buffers allocated before ensure_ready!
+    assert(malm_qwen4_max_slots(mh) == 4u);
+    assert(me->ms_active == 0u);
+    assert(me->b_ms_page_table == nil && me->b_ms_ple_hist == nil && me->b_ms_gdn_cstate == nil &&
+           me->b_ms_gdn_S == nil && me->b_ms_idx_k_raw == nil && me->b_ms_mtp_h_pending == nil &&
+           me->b_ms_pool_items == nil);
+    uint64_t alloc_solo = malm_qwen4_metal_allocated_bytes(mh);
+
+    // 2. Enter Mode C1 default 32K unified pool -> sheds DFlash2, retains CertLM, allocates 7 b_ms_* buffers!
+    assert(malm_qwen4_multislot_ensure_ready(mh, 0u) == 1u);
+    assert(me->ms_active == 1u);
+    assert(me->kv_alloc_cap == 32768u);
+    assert(me->ms_pool.total_pages == 128u && me->ms_pool.free_count == 128u);
+    assert(malm_pkv_verify_invariants(&me->ms_pool) == 1);
+    assert(me->df2_shed == 1u && mock_shed.is_shed == 1u);
+    assert(me->b_df_tap == nil && me->b_df_K_ring == nil && me->b_df_V_ring == nil && me->b_df_logits == nil);
+    // CertLM MUST stay live at 32K unified pool (sheds only >32K on tight-budget Macs!)
+    assert(me->cert_lm_shed == 0u && me->use_certified_lm == 1u && me->b_draft_lm_qs != nil);
+    assert(me->b_ms_page_table.length    == 4ULL * 256ULL * sizeof(uint32_t));
+    assert(me->b_ms_ple_hist.length      == 4ULL * ms_ple_hist_slot_bytes());
+    assert(me->b_ms_gdn_cstate.length    == 4ULL * ms_gdn_cstate_slot_bytes());
+    assert(me->b_ms_gdn_S.length         == 4ULL * ms_gdn_s_slot_bytes());
+    assert(me->b_ms_idx_k_raw.length     == 4ULL * ms_idx_k_raw_slot_bytes());
+    assert(me->b_ms_mtp_h_pending.length == 4ULL * ms_mtp_h_slot_bytes());
+    assert(me->b_ms_pool_items.length    == 260ULL * sizeof(MalmIdxPoolItem));
+
+    uint64_t alloc_ms = malm_qwen4_metal_allocated_bytes(mh);
+    assert(alloc_ms > alloc_solo);
+    // Expected delta: +346.5 MiB KV (4K->32K) + 132.85 MiB ms buffers - ~25 MiB DF2 scratch = ~454 MiB
+    uint64_t delta_mb = (alloc_ms - alloc_solo) / (1024ULL * 1024ULL);
+    assert(delta_mb >= 400ULL && delta_mb <= 540ULL);
+
+    // 3. Acquire all 4 slots, verify 5th rejected, verify exit_to_solo refuses while slots are active
+    uint32_t sids[4] = { 99u, 99u, 99u, 99u };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        assert(malm_qwen4_slot_acquire(mh, &sids[i]) == 1u && sids[i] == i);
+    }
+    uint32_t extra_sid = 99u;
+    assert(malm_qwen4_slot_acquire(mh, &extra_sid) == 0u);
+    malm_qwen4_multislot_exit_to_solo(mh); // MUST be no-op while slots active!
+    assert(me->ms_active == 1u && me->b_ms_gdn_S != nil);
+
+    // 4. Release all 4 slots and exit cleanly back to solo 4K + DFlash2 unshed!
+    for (uint32_t i = 0u; i < 4u; ++i) malm_qwen4_slot_release(mh, sids[i], 0u);
+    assert(me->ms_pool.free_count == 128u && malm_pkv_verify_invariants(&me->ms_pool) == 1);
+
+    malm_qwen4_multislot_exit_to_solo(mh);
+    assert(me->ms_active == 0u);
+    assert(me->b_ms_page_table == nil && me->b_ms_ple_hist == nil && me->b_ms_gdn_cstate == nil &&
+           me->b_ms_gdn_S == nil && me->b_ms_idx_k_raw == nil && me->b_ms_mtp_h_pending == nil &&
+           me->b_ms_pool_items == nil);
+    assert(me->kv_alloc_cap == 4096u);
+    assert(me->df2_shed == 0u && mock_shed.is_shed == 0u && me->b_df_tap != nil && me->b_df_K_ring != nil);
+    assert(me->cert_lm_shed == 0u && me->use_certified_lm == 1u);
+
+    uint64_t alloc_after_exit = malm_qwen4_metal_allocated_bytes(mh);
+    int64_t drift = (int64_t)alloc_after_exit - (int64_t)alloc_solo;
+    assert(drift >= -(16LL * 1024LL * 1024LL) && drift <= (16LL * 1024LL * 1024LL));
+
+    // 5. Verify ms_max_slots cap (2) + idle set_resident(0) releases multislot buffers cleanly
+    me->ms_max_slots = 2u;
+    assert(malm_qwen4_max_slots(mh) == 2u);
+    uint32_t a0 = 99u, a1 = 99u, a2 = 99u;
+    assert(malm_qwen4_slot_acquire(mh, &a0) == 1u && a0 == 0u);
+    assert(malm_qwen4_slot_acquire(mh, &a1) == 1u && a1 == 1u);
+    assert(malm_qwen4_slot_acquire(mh, &a2) == 0u);
+    malm_qwen4_slot_release(mh, a0, 0u);
+    malm_qwen4_slot_release(mh, a1, 0u);
+    assert(me->ms_active == 1u && me->b_ms_gdn_S != nil);
+
+    malm_qwen4_set_resident(mh, 0u);
+    assert(me->ms_active == 0u && me->b_ms_gdn_S == nil && me->b_ms_page_table == nil);
+    malm_qwen4_set_resident(mh, 1u);
+    assert(me->ms_active == 0u && me->b_ms_gdn_S == nil);
+}
+
+static void test_multislot_promote_live_cow_and_paged_qsa(
+    MalmQwen4Engine *base_e,
+    id<MTLBuffer> k_q8,
+    id<MTLBuffer> v_q8,
+    id<MTLBuffer> k_sc,
+    id<MTLBuffer> v_sc
+) {
+    id<MTLDevice> dev = base_e->device;
+    id<MTLCommandQueue> queue = base_e->queue;
+    id<MTLLibrary> lib = base_e->lib;
+
+    // ------------------------------------------------------------------------
+    // Part A: malm_qwen4_slot_promote_live + Cases 1a, 1b, 2, 3 of prepare_prefix
+    // ------------------------------------------------------------------------
+    {
+        MalmQwen4Engine *pe = [MalmQwen4Engine new];
+        pe->device = dev;
+        pe->queue = queue;
+        pe->max_ctx = 65536u;
+        pe->has_indexer = 1u;
+        pe->has_mtp = 1u;
+        pe->is_resident = 1u;
+        pe->prefix_max_bytes = MALM_PREFIX_MAX_BYTES;
+        pe->kv_alloc_cap = malm_initial_kv_cap(pe->max_ctx);
+        assert(pe->kv_alloc_cap == 4096u);
+
+        size_t kv0 = (size_t)pe->kv_alloc_cap * 512ULL;
+        size_t sc0 = (size_t)pe->kv_alloc_cap * 32ULL;
+        size_t pl0 = (size_t)engine_idx_pool_blocks(pe->kv_alloc_cap) * 256ULL;
+        pe->b_K_cache          = alloc_shared(dev, 10ULL * kv0);
+        pe->b_V_cache          = alloc_shared(dev, 10ULL * kv0);
+        pe->b_K_scales         = alloc_shared(dev, 10ULL * sc0);
+        pe->b_V_scales         = alloc_shared(dev, 10ULL * sc0);
+        pe->b_mtp_K_cache      = alloc_shared(dev, kv0);
+        pe->b_mtp_V_cache      = alloc_shared(dev, kv0);
+        pe->b_mtp_K_scales     = alloc_shared(dev, sc0);
+        pe->b_mtp_V_scales     = alloc_shared(dev, sc0);
+        pe->b_idx_k_pool_cache = alloc_shared(dev, 11ULL * pl0);
+        pe->b_idx_k_raw_cache  = alloc_shared(dev, 11ULL * (size_t)MALM_IDX_RAW_RING * 128ULL * sizeof(float));
+        pe->b_gdn_S            = alloc_shared(dev, ms_gdn_s_slot_bytes());
+        pe->b_gdn_cstate       = alloc_shared(dev, ms_gdn_cstate_slot_bytes());
+        pe->b_ple_hist         = alloc_shared(dev, ms_ple_hist_slot_bytes());
+        pe->b_mtp_h_pending    = alloc_shared(dev, ms_mtp_h_slot_bytes());
+        pe->live_tokens        = (uint32_t *)calloc(pe->max_ctx, sizeof(uint32_t));
+        malm_sam_init(&pe->sam, pe->max_ctx);
+        malm_recycle_init(&pe->recycle);
+
+        // Seed solo live session at live_len = 600 (2 full 256-tok pages + 88-tok partial tail!)
+        const uint32_t L = 600u;
+        pe->live_len    = L;
+        pe->mtp_ready   = 1u;
+        pe->temperature = 0.7f;
+        pe->top_p       = 0.9f;
+        pe->top_k       = 32u;
+        pe->rng_state   = 0x123456789ABCDEF0ULL;
+        for (uint32_t i = 0u; i < L; ++i) pe->live_tokens[i] = 500u + i * 3u;
+
+        // Unique sentinels across KV, scales, MTP KV, indexer pool, indexer raw ring, and GDN/PLE/MTP state
+        const uint32_t check_pos[] = { 0u, 255u, 256u, 511u, 512u, 599u };
+        for (uint32_t l = 0u; l < 10u; ++l) {
+            uint8_t *kl = (uint8_t *)pe->b_K_cache.contents + (size_t)l * kv0;
+            uint8_t *vl = (uint8_t *)pe->b_V_cache.contents + (size_t)l * kv0;
+            uint16_t *ksl = (uint16_t *)((uint8_t *)pe->b_K_scales.contents + (size_t)l * sc0);
+            uint16_t *vsl = (uint16_t *)((uint8_t *)pe->b_V_scales.contents + (size_t)l * sc0);
+            for (size_t ci = 0; ci < sizeof(check_pos) / sizeof(check_pos[0]); ++ci) {
+                uint32_t p = check_pos[ci];
+                kl[(size_t)p * 512ULL + 13] = (uint8_t)((l * 19u + p) & 0xFFu);
+                vl[(size_t)p * 512ULL + 29] = (uint8_t)((l * 23u + p + 7u) & 0xFFu);
+                ksl[(size_t)p * 16ULL + 5]  = (uint16_t)((l << 8) | (p & 0xFFu));
+                vsl[(size_t)p * 16ULL + 11] = (uint16_t)(((l + 3u) << 8) | ((p + 9u) & 0xFFu));
+            }
+        }
+        for (size_t ci = 0; ci < sizeof(check_pos) / sizeof(check_pos[0]); ++ci) {
+            uint32_t p = check_pos[ci];
+            ((uint8_t *)pe->b_mtp_K_cache.contents)[(size_t)p * 512ULL + 77] = (uint8_t)((p * 11u + 5u) & 0xFFu);
+            ((uint8_t *)pe->b_mtp_V_cache.contents)[(size_t)p * 512ULL + 88] = (uint8_t)((p * 13u + 9u) & 0xFFu);
+            ((uint16_t *)pe->b_mtp_K_scales.contents)[(size_t)p * 16ULL + 2] = (uint16_t)(0x3C00u ^ (p & 0xFFu));
+            ((uint16_t *)pe->b_mtp_V_scales.contents)[(size_t)p * 16ULL + 9] = (uint16_t)(0x3900u ^ (p & 0xFFu));
+        }
+        for (uint32_t l = 0u; l < 11u; ++l) {
+            uint16_t *pl = (uint16_t *)((uint8_t *)pe->b_idx_k_pool_cache.contents + (size_t)l * pl0);
+            pl[0]                         = (uint16_t)(0xA000u + l);
+            pl[(size_t)149u * 128ULL + 5] = (uint16_t)(0xB000u + l); // block 149 is inside partial page 2!
+            float *rl = (float *)pe->b_idx_k_raw_cache.contents + (size_t)l * MALM_IDX_RAW_RING * 128ULL;
+            for (uint32_t p = L - 16u; p < L; ++p) {
+                rl[(size_t)(p & (MALM_IDX_RAW_RING - 1u)) * 128ULL + 3u] = (float)(l * 1000u + p);
+            }
+        }
+        memset(pe->b_gdn_S.contents,         0xA1, ms_gdn_s_slot_bytes());
+        memset(pe->b_gdn_cstate.contents,    0xB2, ms_gdn_cstate_slot_bytes());
+        memset(pe->b_ple_hist.contents,      0xC3, ms_ple_hist_slot_bytes());
+        memset(pe->b_mtp_h_pending.contents, 0xD4, ms_mtp_h_slot_bytes());
+
+        uint64_t ph = (uint64_t)(uintptr_t)(__bridge void *)pe;
+
+        // 1. Promote solo live state -> Slot 0 (identity pages {0, 1, 2}, KV grown 4K->32K preserving all 600 toks!)
+        uint32_t sid0 = 99u;
+        assert(malm_qwen4_slot_promote_live(ph, &sid0) == 1u && sid0 == 0u);
+        assert(pe->ms_active == 1u && pe->live_len == 0u && pe->kv_alloc_cap == 32768u);
+        assert(pe->ms_pool.slot_num_pages[0] == 3u && pe->ms_pool.slot_len[0] == L);
+        assert(pe->ms_pool.slot_pages[0][0] == 0u && pe->ms_pool.slot_pages[0][1] == 1u && pe->ms_pool.slot_pages[0][2] == 2u);
+        assert(malm_pkv_verify_invariants(&pe->ms_pool) == 1);
+        assert(pe->ms_slots[0].len == L && pe->ms_slots[0].mtp_ready == 1u);
+        assert(fabsf(pe->ms_slots[0].temperature - 0.7f) < 1e-6f && pe->ms_slots[0].top_k == 32u);
+        assert(pe->ms_slots[0].rng_state == 0x123456789ABCDEF0ULL);
+        assert(pe->ms_slots[0].tokens[0] == 500u && pe->ms_slots[0].tokens[L - 1u] == 500u + (L - 1u) * 3u);
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[0] == 0xA1u);
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[ms_gdn_s_slot_bytes() - 1u] == 0xA1u);
+        assert(((const uint8_t *)pe->b_ms_gdn_cstate.contents)[0] == 0xB2u);
+        assert(((const uint8_t *)pe->b_ms_ple_hist.contents)[0] == 0xC3u);
+        assert(((const uint8_t *)pe->b_ms_mtp_h_pending.contents)[0] == 0xD4u);
+        for (uint32_t l = 0u; l < 11u; ++l) {
+            const float *ms_rl = (const float *)pe->b_ms_idx_k_raw.contents + (size_t)l * MALM_MS_IDX_RAW_SLOTS * 128ULL;
+            for (uint32_t p = L - 16u; p < L; ++p) {
+                assert(ms_rl[(size_t)(p & MALM_MS_IDX_RAW_MASK) * 128ULL + 3u] == (float)(l * 1000u + p));
+            }
+        }
+
+        // Verify KV + indexer pool preserved across 4K -> 32K growth
+        size_t kv32 = 32768ULL * 512ULL;
+        size_t sc32 = 32768ULL * 32ULL;
+        size_t pl32 = (size_t)engine_idx_pool_blocks(32768u) * 256ULL;
+        assert(((const uint8_t *)pe->b_K_cache.contents)[9ULL * kv32 + 599ULL * 512ULL + 13] == (uint8_t)((9u * 19u + 599u) & 0xFFu));
+        assert(((const uint8_t *)pe->b_mtp_K_cache.contents)[599ULL * 512ULL + 77] == (uint8_t)((599u * 11u + 5u) & 0xFFu));
+        assert(((const uint16_t *)((const uint8_t *)pe->b_idx_k_pool_cache.contents + 10ULL * pl32))[149ULL * 128ULL + 5] == (uint16_t)(0xB000u + 10u));
+
+        // Build query prompt sharing first 600 tokens + 100 new tokens
+        uint32_t qtoks[700];
+        for (uint32_t i = 0u; i < L; ++i) qtoks[i] = 500u + i * 3u;
+        for (uint32_t i = L; i < 700u; ++i) qtoks[i] = 80000u + i;
+
+        // 2. Case 1a: Live sibling exact-length match -> pages 0,1 zero-copy CoW shared + partial page 2 copied!
+        uint32_t sid1 = 99u, matched = 0u, src = 0u;
+        assert(malm_qwen4_slot_acquire(ph, &sid1) == 1u && sid1 == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(ph, sid1, qtoks, 700u, 0u, &matched, &src) == 1u);
+        assert(matched == L && src == 1u);
+        assert(pe->ms_pool.slot_pages[sid1][0] == 0u && pe->ms_pool.slot_pages[sid1][1] == 1u);
+        uint32_t s1_p2 = pe->ms_pool.slot_pages[sid1][2];
+        assert(s1_p2 != 2u && pe->ms_pool.refcnt[0] == 2u && pe->ms_pool.refcnt[1] == 2u);
+        assert(pe->ms_pool.refcnt[2] == 1u && pe->ms_pool.refcnt[s1_p2] == 1u);
+        assert(malm_pkv_verify_invariants(&pe->ms_pool) == 1);
+        // Verify partial tail token 599 (offset 87 inside s1_p2) and block 149 (offset 21 inside s1_p2) copied bit-exact!
+        uint32_t phys_599_s1 = (s1_p2 << MALM_MS_PAGE_SHIFT) + 87u;
+        uint32_t phys_blk149_s1 = (s1_p2 << MALM_MS_PAGE_BLK_SHIFT) + 21u;
+        assert(((const uint8_t *)pe->b_K_cache.contents)[9ULL * kv32 + (size_t)phys_599_s1 * 512ULL + 13] == (uint8_t)((9u * 19u + 599u) & 0xFFu));
+        assert(((const uint8_t *)pe->b_V_cache.contents)[4ULL * kv32 + (size_t)phys_599_s1 * 512ULL + 29] == (uint8_t)((4u * 23u + 599u + 7u) & 0xFFu));
+        assert(((const uint16_t *)((const uint8_t *)pe->b_K_scales.contents + 7ULL * sc32))[(size_t)phys_599_s1 * 16ULL + 5] == (uint16_t)((7u << 8) | (599u & 0xFFu)));
+        assert(((const uint8_t *)pe->b_mtp_K_cache.contents)[(size_t)phys_599_s1 * 512ULL + 77] == (uint8_t)((599u * 11u + 5u) & 0xFFu));
+        assert(((const uint16_t *)((const uint8_t *)pe->b_idx_k_pool_cache.contents + 10ULL * pl32))[(size_t)phys_blk149_s1 * 128ULL + 5] == (uint16_t)(0xB000u + 10u));
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[(size_t)sid1 * ms_gdn_s_slot_bytes()] == 0xA1u);
+        assert(((const uint8_t *)pe->b_ms_ple_hist.contents)[(size_t)sid1 * ms_ple_hist_slot_bytes()] == 0xC3u);
+
+        // Save 600-tok snapshot to RAM prefix cache on release of Slot 1
+        malm_qwen4_slot_release(ph, sid1, 1u);
+        assert(pe->ms_pool.refcnt[0] == 1u && pe->ms_pool.refcnt[1] == 1u && pe->prefix_slots[0].len == L);
+
+        // 3. Case 1b: Slot 0 advances past 600 (mutated GDN state 0xDD!), Slot 2 enters ->
+        //    MUST zero-copy CoW share pages 0,1 with Slot 0 while taking GDN state 0xA1 from RAM snapshot!
+        pe->ms_slots[0].len = 650u;
+        pe->ms_pool.slot_len[0] = 650u;
+        memset(pe->b_ms_gdn_S.contents, 0xDD, 64);
+
+        uint32_t sid2 = 99u;
+        assert(malm_qwen4_slot_acquire(ph, &sid2) == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(ph, sid2, qtoks, 700u, 0u, &matched, &src) == 1u);
+        assert(matched == L && src == 1u);
+        assert(pe->ms_pool.slot_pages[sid2][0] == 0u && pe->ms_pool.slot_pages[sid2][1] == 1u);
+        assert(pe->ms_pool.refcnt[0] == 2u && pe->ms_pool.refcnt[1] == 2u);
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[(size_t)sid2 * ms_gdn_s_slot_bytes()] == 0xA1u); // NOT 0xDD!
+        assert(malm_pkv_verify_invariants(&pe->ms_pool) == 1);
+
+        // 4. Case 2: Release all live siblings -> Slot 3 scatter-copies from RAM snapshot into fresh private pages!
+        malm_qwen4_slot_release(ph, sid0, 0u);
+        malm_qwen4_slot_release(ph, sid2, 0u);
+        assert(pe->ms_pool.free_count == pe->ms_pool.total_pages);
+
+        uint32_t sid3 = 99u;
+        assert(malm_qwen4_slot_acquire(ph, &sid3) == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(ph, sid3, qtoks, 700u, 0u, &matched, &src) == 1u);
+        assert(matched == L && src == 1u);
+        assert(pe->ms_pool.slot_num_pages[sid3] == 3u);
+        uint32_t p0_s3 = pe->ms_pool.slot_pages[sid3][0];
+        uint32_t p2_s3 = pe->ms_pool.slot_pages[sid3][2];
+        assert(pe->ms_pool.refcnt[p0_s3] == 1u && pe->ms_pool.refcnt[p2_s3] == 1u);
+        uint32_t phys_599_s3 = (p2_s3 << MALM_MS_PAGE_SHIFT) + 87u;
+        assert(((const uint8_t *)pe->b_K_cache.contents)[9ULL * kv32 + (size_t)phys_599_s3 * 512ULL + 13] == (uint8_t)((9u * 19u + 599u) & 0xFFu));
+        assert(((const uint8_t *)pe->b_mtp_K_cache.contents)[(size_t)phys_599_s3 * 512ULL + 77] == (uint8_t)((599u * 11u + 5u) & 0xFFu));
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[(size_t)sid3 * ms_gdn_s_slot_bytes()] == 0xA1u);
+
+        // 5. Case 3: Cold start with non-matching tokens -> matched=0, cache_source=0, zeroed GPU state!
+        qtoks[0] = 999999u;
+        uint32_t sid_cold = 99u;
+        assert(malm_qwen4_slot_acquire(ph, &sid_cold) == 1u);
+        memset((uint8_t *)pe->b_ms_gdn_S.contents + (size_t)sid_cold * ms_gdn_s_slot_bytes(), 0xEE, 64);
+        assert(malm_qwen4_slot_prepare_prefix(ph, sid_cold, qtoks, 700u, 0u, &matched, &src) == 1u);
+        assert(matched == 0u && src == 0u && pe->ms_slots[sid_cold].len == 0u && pe->ms_slots[sid_cold].mtp_ready == 0u);
+        assert(((const uint8_t *)pe->b_ms_gdn_S.contents)[(size_t)sid_cold * ms_gdn_s_slot_bytes()] == 0x00u);
+
+        malm_qwen4_slot_release(ph, sid3, 0u);
+        malm_qwen4_slot_release(ph, sid_cold, 0u);
+        malm_qwen4_multislot_exit_to_solo(ph);
+        assert(pe->ms_active == 0u && pe->kv_alloc_cap == 4096u);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Verify all 10 multislot PSOs compile/load + ms_encode_qsa_attention
+    //         mixed dense (pos=600,601) + sparse (pos=2100,2101) with scrambled pages!
+    // ------------------------------------------------------------------------
+    {
+        base_e->p_ple_conv_inject_ms            = make_pso(dev, lib, @"ple_dilated_conv_inject_multislot");
+        base_e->p_gdn_conv1d_ms                 = make_pso(dev, lib, @"gdn_conv1d_silu_multislot");
+        base_e->p_gdn_recur_ms_bf16             = make_pso(dev, lib, @"gdn_recurrence_multislot_bf16");
+        base_e->p_qsa_qknorm_rope_kvstore_ms_q8 = make_pso(dev, lib, @"qsa_qknorm_rope_kvstore_multislot_q8");
+        base_e->p_qsa_idx_qk_store_ms           = make_pso(dev, lib, @"qsa_indexer_qk_store_multislot");
+        base_e->p_qsa_idx_pool_ms               = make_pso(dev, lib, @"qsa_indexer_pool_blocks_multislot");
+        base_e->p_qsa_idx_score_ms              = make_pso(dev, lib, @"qsa_indexer_score_blocks_multislot");
+        base_e->p_qsa_idx_topk512_ms            = make_pso(dev, lib, @"qsa_indexer_topk512_multislot");
+        base_e->p_qsa_idx_union_ms              = make_pso(dev, lib, @"qsa_indexer_union_topk512_multislot");
+        base_e->p_ple_hist_adv_ms               = make_pso(dev, lib, @"ple_hist_advance_multislot");
+        base_e->p_gdn_conv1d_adv_all30_ms       = make_pso(dev, lib, @"gdn_conv1d_adv_all30_multislot");
+        assert(base_e->p_ple_conv_inject_ms && base_e->p_gdn_conv1d_ms && base_e->p_gdn_recur_ms_bf16 &&
+               base_e->p_qsa_qknorm_rope_kvstore_ms_q8 && base_e->p_qsa_idx_qk_store_ms &&
+               base_e->p_qsa_idx_pool_ms && base_e->p_qsa_idx_score_ms && base_e->p_qsa_idx_topk512_ms &&
+               base_e->p_qsa_idx_union_ms && base_e->p_ple_hist_adv_ms && base_e->p_gdn_conv1d_adv_all30_ms);
+
+        // Set up scrambled physical page table across 32 pages (8192 tokens)
+        id<MTLBuffer> b_pt = alloc_shared(dev, (size_t)MALM_MS_MAX_SLOTS * MALM_MS_MAX_PAGES_SLOT * sizeof(uint32_t));
+        uint32_t *pt = (uint32_t *)b_pt.contents;
+        memset(pt, 0, b_pt.length);
+        // Slot 0 (dense, len=602): logical pages 0..2 -> physical pages {5, 2, 7}
+        const uint32_t s0_pgs[3] = { 5u, 2u, 7u };
+        for (uint32_t i = 0u; i < 3u; ++i) pt[0u * MALM_MS_MAX_PAGES_SLOT + i] = s0_pgs[i];
+        // Slot 1 (sparse > 2051, len=2102): logical pages 0..8 -> physical pages {1, 8, 3, 6, 4, 9, 10, 11, 12}
+        const uint32_t s1_pgs[9] = { 1u, 8u, 3u, 6u, 4u, 9u, 10u, 11u, 12u };
+        for (uint32_t i = 0u; i < 9u; ++i) pt[1u * MALM_MS_MAX_PAGES_SLOT + i] = s1_pgs[i];
+        base_e->b_ms_page_table = b_pt;
+
+        // Deterministic indexer Q & K_pool so top-512 block selection is unambiguous for Slot 1
+        uint32_t seed = 0x55AA1234u;
+        float *iq = (float *)base_e->b_idx_q_rot.contents;
+        for (uint32_t i = 0u; i < 4u * 512u; ++i) iq[i] = st_randf(&seed, -0.5f, 0.5f);
+        __fp16 *kp = (__fp16 *)base_e->b_idx_k_pool_cache.contents;
+        for (uint32_t i = 0u; i < 2048u * 128u; ++i) kp[i] = (__fp16)st_randf(&seed, -0.5f, 0.5f);
+
+        MalmBatchMeta meta;
+        memset(&meta, 0, sizeof(meta));
+        meta.B = 4u;
+        meta.n_slots = 2u;
+        meta.chunk_mode = 0u;
+        meta.mode = 0u;
+        meta.max_pages_per_slot = MALM_MS_MAX_PAGES_SLOT;
+        meta.max_ctx_pages = 32u;
+        meta.kv_stride_toks = base_e->max_ctx;
+        meta.idx_pool_stride_blks = base_e->max_ctx >> 2;
+        meta.raw_ring_stride = MALM_MS_IDX_RAW_SLOTS;
+        meta.raw_ring_mask = MALM_MS_IDX_RAW_MASK;
+        meta.max_b_scores = (525u + 7u) & ~7u;
+        const uint32_t row_sids[4] = { 0u, 0u, 1u, 1u };
+        const uint32_t row_pos[4]  = { 600u, 601u, 2100u, 2101u };
+        for (uint32_t bi = 0u; bi < 4u; ++bi) {
+            meta.slot_id[bi] = row_sids[bi];
+            meta.pos[bi]     = row_pos[bi];
+        }
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        ms_encode_qsa_attention(
+            base_e, enc, 0u,
+            k_q8, v_q8, k_sc, v_sc,
+            0ULL, 0ULL,
+            &meta, 1u, 525u, 2102u, 0u
+        );
+        finish(cb, enc);
+
+        // Verify dense rows (bi=0,1) selected exact physical tokens [0..pos] via scrambled page table,
+        // sparse rows (bi=2,3) selected <= 2051 unique physical tokens in Slot 1's pages,
+        // AND every row's GPU output matches CPU FP32 reference!
+        const uint32_t *sel_pos = (const uint32_t *)base_e->b_idx_sel_pos.contents;
+        const uint32_t *sel_len = (const uint32_t *)base_e->b_idx_sel_len.contents;
+        const float *gpu_o      = (const float *)base_e->b_attn_o.contents;
+        float ref_o[4096];
+
+        for (uint32_t bi = 0u; bi < 4u; ++bi) {
+            uint32_t n_sel = sel_len[bi];
+            const uint32_t *row_sel = sel_pos + (size_t)bi * MALM_QSA_MAX_SEL;
+            if (bi < 2u) {
+                // Dense row: exact count = pos + 1 and exact physical token order!
+                assert(n_sel == row_pos[bi] + 1u);
+                for (uint32_t lt = 0u; lt < n_sel; ++lt) {
+                    uint32_t exp_phys = (s0_pgs[lt >> 8] << 8) | (lt & 255u);
+                    assert(row_sel[lt] == exp_phys);
+                }
+            } else {
+                // Sparse row (>2051): 512 blocks * 4 + tail = 2048 + (pos + 1 - (n_vis * 4))
+                uint32_t n_vis = (row_pos[bi] + 1u) >> 2;
+                uint32_t tail  = (row_pos[bi] + 1u) - (n_vis << 2);
+                assert(n_sel == 512u * 4u + tail);
+            }
+            cpu_qsa_attn_row_q8(
+                (const float *)base_e->b_Q_rot.contents  + (size_t)bi * 4096ULL,
+                (const float *)base_e->b_G_attn.contents + (size_t)bi * 4096ULL,
+                (const int8_t *)k_q8.contents,
+                (const int8_t *)v_q8.contents,
+                (const __fp16 *)k_sc.contents,
+                (const __fp16 *)v_sc.contents,
+                row_sel, n_sel, ref_o
+            );
+            assert_close("ms_encode_qsa_attention_paged", gpu_o + (size_t)bi * 4096ULL, ref_o, 4096u, 5e-3f);
+        }
+
+        // Verify B=8 Shared-KV MMA union across CoW-shared pages + exact 4-tok block tail boundary (pos % 4 = 0,1,2,3)!
+        // Slot 0 and Slot 1 CoW-share physical pages {1, 8} (logical pages 0..1) and diverge on later pages.
+        const uint32_t cow_s0[3] = { 1u, 8u, 7u };
+        const uint32_t cow_s1[9] = { 1u, 8u, 3u, 6u, 4u, 9u, 10u, 11u, 12u };
+        for (uint32_t i = 0u; i < 3u; ++i) pt[0u * MALM_MS_MAX_PAGES_SLOT + i] = cow_s0[i];
+        for (uint32_t i = 0u; i < 9u; ++i) pt[1u * MALM_MS_MAX_PAGES_SLOT + i] = cow_s1[i];
+        for (uint32_t i = 0u; i < 8u * 512u; ++i) iq[i] = st_randf(&seed, -0.5f, 0.5f);
+
+        meta.B = 8u;
+        meta.n_slots = 2u;
+        const uint32_t row8_sids[8] = { 0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u };
+        const uint32_t row8_pos[8]  = { 600u, 601u, 602u, 603u, 2100u, 2101u, 2102u, 2103u };
+        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+            meta.slot_id[bi] = row8_sids[bi];
+            meta.pos[bi]     = row8_pos[bi];
+        }
+        meta.max_b_scores = (526u + 7u) & ~7u;
+
+        id<MTLCommandBuffer> cb8 = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc8 = [cb8 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        ms_encode_qsa_attention(
+            base_e, enc8, 0u,
+            k_q8, v_q8, k_sc, v_sc,
+            0ULL, 0ULL,
+            &meta, 1u, 526u, 2104u, 0u
+        );
+        finish(cb8, enc8);
+
+        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+            uint32_t n_sel = sel_len[bi];
+            const uint32_t *row_sel = sel_pos + (size_t)bi * MALM_QSA_MAX_SEL;
+            cpu_qsa_attn_row_q8(
+                (const float *)base_e->b_Q_rot.contents  + (size_t)bi * 4096ULL,
+                (const float *)base_e->b_G_attn.contents + (size_t)bi * 4096ULL,
+                (const int8_t *)k_q8.contents,
+                (const int8_t *)v_q8.contents,
+                (const __fp16 *)k_sc.contents,
+                (const __fp16 *)v_sc.contents,
+                row_sel, n_sel, ref_o
+            );
+            assert_close("ms_encode_qsa_shared_mma_cow_b8", gpu_o + (size_t)bi * 4096ULL, ref_o, 4096u, 5e-3f);
+        }
+        base_e->b_ms_page_table = nil;
+    }
+}
+
+typedef struct {
+    uint32_t slot0_calls;
+    uint32_t slot1_calls;
+    uint32_t saw_invalid;
+} ScriptedEosCtx;
+
+static ScriptedEosCtx g_eos_test_ctx;
+
+static int scripted_eos_wave_fn(
+    MalmQwen4Engine *e,
+    const uint32_t *w_sids,
+    const uint32_t *w_pos,
+    uint32_t B_w,
+    uint32_t *out_vocab,
+    uint32_t *out_n_base,
+    uint32_t *out_spec_base
+) {
+    *out_vocab = 248320u;
+    *out_n_base = 248320u;
+    *out_spec_base = 248320u;
+    const uint32_t *in_toks = (const uint32_t *)e->b_tokens_in.contents;
+    float *logits = (float *)e->b_logits.contents;
+    for (uint32_t bi = 0u; bi < B_w; ++bi) {
+        if (w_sids[bi] == 0u) g_eos_test_ctx.slot0_calls++;
+        if (w_sids[bi] == 1u) g_eos_test_ctx.slot1_calls++;
+        if (in_toks[bi] >= 248320u) g_eos_test_ctx.saw_invalid++;
+        memset(logits + (size_t)bi * 248320ULL, 0, 248320ULL * sizeof(float));
+        // Slot 0 drafts EOS (248046) on wave 0 (pos == 128); Slot 1 always drafts token 33
+        uint32_t pred = (w_sids[bi] == 0u && w_pos[bi] == 128u) ? 248046u : 33u;
+        logits[(size_t)bi * 248320ULL + pred] = 1.0f;
+    }
+    return 1;
+}
+
+static void test_multislot_codex_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> dummy_pso) {
+    // 1. EOS slot permanently stops drafting across remaining MTP waves (never reads uninit draft_toks[s][2])
+    {
+        MalmQwen4Engine *we = [MalmQwen4Engine new];
+        we->device = dev;
+        we->b_R = alloc_shared(dev, 32ULL * 8192ULL * sizeof(float));
+        we->b_logits = alloc_shared(dev, 2ULL * 248320ULL * sizeof(float));
+        we->b_tokens_in = alloc_shared(dev, 8ULL * sizeof(uint32_t));
+        we->b_ms_mtp_h_pending = alloc_shared(dev, 2ULL * 8192ULL * sizeof(float));
+        assert(we->b_R && we->b_logits && we->b_tokens_in && we->b_ms_mtp_h_pending);
+
+        uint32_t slot_ids[2] = { 0u, 1u };
+        uint32_t pos0[MALM_MS_MAX_SLOTS] = { 128u, 128u, 0u, 0u };
+        uint32_t K_slot[MALM_MS_MAX_SLOTS] = { 3u, 3u, 0u, 0u };
+        uint32_t tj_used[MALM_MS_MAX_SLOTS] = { 0u, 0u, 0u, 0u };
+        uint32_t draft_toks[MALM_MS_MAX_SLOTS][MALM_MS_MAX_BATCH];
+        uint32_t draft_q_ids[MALM_MS_MAX_SLOTS][MALM_MS_MAX_BATCH][256];
+        float    draft_q_probs[MALM_MS_MAX_SLOTS][MALM_MS_MAX_BATCH][256];
+        uint32_t draft_q_keep[MALM_MS_MAX_SLOTS][MALM_MS_MAX_BATCH];
+        float    draft_q_chosen_p[MALM_MS_MAX_SLOTS][MALM_MS_MAX_BATCH];
+        uint32_t actual_K[MALM_MS_MAX_SLOTS] = { 0u, 0u, 0u, 0u };
+        uint32_t ran_wave0[MALM_MS_MAX_SLOTS] = { 0u, 0u, 0u, 0u };
+
+        // Poison draft_toks with 0xAAAAAAAA to prove uninitialized entries are never read!
+        memset(draft_toks, 0xAA, sizeof(draft_toks));
+        draft_toks[0][0] = 10u;
+        draft_toks[1][0] = 11u;
+        memset(&g_eos_test_ctx, 0, sizeof(g_eos_test_ctx));
+
+        ms_draft_mtp_waves(
+            we, scripted_eos_wave_fn, slot_ids, 2u, pos0, K_slot, 3u, tj_used,
+            draft_toks, draft_q_ids, draft_q_probs, draft_q_keep, draft_q_chosen_p,
+            actual_K, ran_wave0
+        );
+        assert(g_eos_test_ctx.saw_invalid == 0u);
+        assert(g_eos_test_ctx.slot0_calls == 1u); // ran wave 0 only, stopped permanently after EOS!
+        assert(g_eos_test_ctx.slot1_calls == 3u); // sibling completed all 3 waves
+        assert(actual_K[0] == 1u && draft_toks[0][1] == 248046u);
+        assert(actual_K[1] == 3u && draft_toks[1][1] == 33u && draft_toks[1][2] == 33u && draft_toks[1][3] == 33u);
+
+        // Also test slot starting with EOS as last_tok -> 0 waves!
+        memset(draft_toks, 0xAA, sizeof(draft_toks));
+        draft_toks[0][0] = 248044u;
+        draft_toks[1][0] = 11u;
+        memset(actual_K, 0, sizeof(actual_K));
+        memset(ran_wave0, 0, sizeof(ran_wave0));
+        memset(&g_eos_test_ctx, 0, sizeof(g_eos_test_ctx));
+        ms_draft_mtp_waves(
+            we, scripted_eos_wave_fn, slot_ids, 2u, pos0, K_slot, 3u, tj_used,
+            draft_toks, draft_q_ids, draft_q_probs, draft_q_keep, draft_q_chosen_p,
+            actual_K, ran_wave0
+        );
+        assert(g_eos_test_ctx.saw_invalid == 0u && g_eos_test_ctx.slot0_calls == 0u && g_eos_test_ctx.slot1_calls == 3u);
+        assert(actual_K[0] == 0u && actual_K[1] == 3u);
+    }
+
+    // 2. Direct 4K batch entry & exit unconditionally invalidates stale solo cache/spec state
+    {
+        MalmQwen4Engine *se = [MalmQwen4Engine new];
+        se->device = dev;
+        se->queue = queue;
+        se->max_ctx = 4096u;
+        se->is_resident = 1u;
+        se->has_indexer = 1u;
+        se->has_mtp = 1u;
+        uint64_t sh = (uint64_t)(uintptr_t)(__bridge void *)se;
+        assert(malm_qwen4_fit_kv_cap_reset(se, 4096u, 0u));
+        se->live_tokens = (uint32_t *)calloc(4096u, sizeof(uint32_t));
+        se->live_len = 128u;
+        se->mtp_ready = 1u;
+        se->gdn_tape_pending = 1u;
+        se->df_ring_len = 64u;
+        memset(se->b_K_cache.contents, 11, 128u * 512u);
+
+        assert(malm_qwen4_multislot_ensure_ready(sh, 4096u) == 1u);
+        // Must already be invalidated on direct entry (not slot_promote_live)!
+        assert(se->live_len == 0u && se->mtp_ready == 0u && se->gdn_tape_pending == 0u && se->df_ring_len == 0u);
+
+        uint32_t sid0 = 99u, sid1 = 99u, matched = 0u, csrc = 0u;
+        uint32_t p_a[2048], p_b[2048];
+        for (uint32_t i = 0u; i < 2048u; ++i) { p_a[i] = 100u + i; p_b[i] = 5000u + i; }
+
+        // 3. Admission budget reservation + zero-side-effect can_admit pre-check:
+        //    disjoint 1865 + 352 = 2217 (9 pages each) CANNOT coexist in 16 pages!
+        assert(malm_qwen4_slot_acquire(sh, &sid0) == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(sh, sid0, p_a, 1865u, 0u, &matched, &csrc) == 1u && matched == 0u);
+        assert(malm_qwen4_slot_commit_budget(sh, sid0, 1865u + 352u) == 1u);
+
+        uint64_t hits_pre_can = se->prefix_hits;
+        uint32_t free_pre_can = se->ms_pool.free_count;
+        assert(malm_qwen4_multislot_can_admit(sh, p_b, 1865u, 1865u + 352u) == 0u);
+        assert(se->prefix_hits == hits_pre_can && se->ms_pool.free_count == free_pre_can);
+
+        assert(malm_qwen4_slot_acquire(sh, &sid1) == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(sh, sid1, p_b, 1865u, 0u, &matched, &csrc) == 1u && matched == 0u);
+        // 9 + 9 = 18 > 16 physical pages -> MUST refuse admission cleanly!
+        assert(malm_qwen4_slot_commit_budget(sh, sid1, 1865u + 352u) == 0u);
+        malm_qwen4_slot_release(sh, sid1, 0u);
+
+        // Now populate Slot 0's 1865 tokens (8 pages: 7 full shared + 1 partial tail) and verify CoW sibling CAN coexist!
+        MalmPageCopyOp cop;
+        uint32_t has_cop = 0u;
+        assert(malm_pkv_slot_ensure_writable(&se->ms_pool, sid0, 0u, 1865u, &cop, &has_cop) == 1);
+        memcpy(se->ms_slots[sid0].tokens, p_a, 1865u * sizeof(uint32_t));
+        se->ms_slots[sid0].len = se->ms_pool.slot_len[sid0] = 1865u;
+        se->ms_slots[sid0].mtp_ready = 1u;
+        memset((uint8_t *)se->b_K_cache.contents + (size_t)malm_pkv_phys_tok(&se->ms_pool, sid0, 0u) * 512ULL, 42, 256u * 512u);
+
+        // 3b. slot_prefill_chunk MUST reject start_pos != slot->len with MALM_ERR_INVALID_STATE
+        {
+            uint32_t bad_pos = 0u, bad_tok = 0u;
+            se->p_ple_conv_inject_ms = dummy_pso;
+            se->p_gdn_conv1d_ms = dummy_pso;
+            se->p_gdn_recur_ms_bf16 = dummy_pso;
+            se->p_qsa_qknorm_rope_kvstore_ms_q8 = dummy_pso;
+            se->p_qsa_idx_topk512_ms = dummy_pso;
+            assert(malm_qwen4_slot_prefill_chunk(sh, sid0, p_a, 1900u, 100u, 64u, &bad_pos, &bad_tok) == -1);
+            assert(malm_qwen4_last_error(sh) == MALM_ERR_INVALID_STATE);
+            se->p_ple_conv_inject_ms = nil;
+            se->p_gdn_conv1d_ms = nil;
+            se->p_gdn_recur_ms_bf16 = nil;
+            se->p_qsa_qknorm_rope_kvstore_ms_q8 = nil;
+            se->p_qsa_idx_topk512_ms = nil;
+        }
+
+        // Build sibling sharing exact first 1865 tokens + 32 new tokens -> CoW-shares 7 full pages!
+        uint32_t p_cow[2048];
+        memcpy(p_cow, p_a, 1865u * sizeof(uint32_t));
+        for (uint32_t i = 1865u; i < 1897u; ++i) p_cow[i] = 90000u + i;
+        hits_pre_can = se->prefix_hits;
+        free_pre_can = se->ms_pool.free_count;
+        assert(malm_qwen4_multislot_can_admit(sh, p_cow, 1897u, 1897u + 320u) == 1u);
+        assert(se->prefix_hits == hits_pre_can && se->ms_pool.free_count == free_pre_can);
+
+        assert(malm_qwen4_slot_acquire(sh, &sid1) == 1u);
+        assert(malm_qwen4_slot_prepare_prefix(sh, sid1, p_cow, 1897u, 0u, &matched, &csrc) == 1u && matched == 1865u);
+        // 7 shared + 2 private tails = 9 used + 1 future(s0) + 1 future(s1) = 11 <= 16 -> ADMITTED!
+        assert(malm_qwen4_slot_commit_budget(sh, sid1, 1897u + 320u) == 1u);
+        // Both slots can now write all the way through their full reserved budgets without running out of pages!
+        assert(malm_pkv_slot_ensure_writable(&se->ms_pool, sid0, 1865u, 1865u + 352u, &cop, &has_cop) == 1);
+        assert(malm_pkv_slot_ensure_writable(&se->ms_pool, sid1, 1865u, 1897u + 320u, &cop, &has_cop) == 1);
+        assert(malm_pkv_verify_invariants(&se->ms_pool) == 1);
+
+        malm_qwen4_slot_release(sh, sid0, 0u);
+        malm_qwen4_slot_release(sh, sid1, 0u);
+
+        // Re-inject stale solo fields before 4K->4K exit_to_solo to verify exit unconditionally clears them too
+        se->live_len = 128u;
+        se->live_img_sig = 0x123456ULL;
+        se->rope_pos_delta = -42;
+        se->mrope_active = 1u;
+        se->mtp_ready = 1u;
+        se->gdn_tape_pending = 1u;
+        se->df_ring_len = 32u;
+        malm_qwen4_multislot_exit_to_solo(sh);
+        assert(se->ms_active == 0u && se->kv_alloc_cap == 4096u);
+        assert(se->live_len == 0u && se->live_img_sig == 0ULL && se->rope_pos_delta == 0 && se->mrope_active == 0u);
+        assert(se->mtp_ready == 0u && se->gdn_tape_pending == 0u && se->df_ring_len == 0u);
+
+        // 4. slot_promote_live MUST reject solo multimodal/M-RoPE state cleanly
+        {
+            uint32_t psid = 99u;
+            se->live_len = 64u;
+            se->rope_pos_delta = -12;
+            assert(malm_qwen4_slot_promote_live(sh, &psid) == 0u);
+            assert(malm_qwen4_last_error(sh) == MALM_ERR_INVALID_STATE && se->ms_active == 0u);
+            se->rope_pos_delta = 0;
+            se->live_img_sig = 0xBEEFULL;
+            assert(malm_qwen4_slot_promote_live(sh, &psid) == 0u);
+            assert(malm_qwen4_last_error(sh) == MALM_ERR_INVALID_STATE && se->ms_active == 0u);
+            se->live_img_sig = 0ULL;
+            se->live_len = 0u;
+        }
+
+        // Follow-up matching old solo tokens must NOT get a stale live prefix hit!
+        uint64_t hits_before = se->prefix_hits;
+        uint64_t saved_before = se->prefix_tokens_saved;
+        uint32_t p_old[132];
+        memset(p_old, 0, sizeof(p_old));
+        se->test_force_prefill_batch_err_once = 1u;
+        (void)malm_qwen4_prefill_cached_ex(sh, p_old, 132u, 0u, 1u);
+        assert(se->prefix_hits == hits_before && se->prefix_tokens_saved == saved_before);
+
+        // 5. Defensive solo-prefill guard: calling solo prefill while ms_active==1 MUST tear down
+        //    multislot buffers and invalidate ms_pool so kv_alloc_cap can never desync from ms_pool!
+        assert(malm_qwen4_multislot_ensure_ready(sh, 4096u) == 1u);
+        assert(se->ms_active == 1u && se->b_ms_page_table != nil);
+        se->test_force_prefill_batch_err_once = 1u;
+        (void)malm_qwen4_prefill_cached_ex(sh, p_old, 132u, 0u, 1u);
+        assert(se->ms_active == 0u && se->b_ms_page_table == nil && se->b_ms_gdn_S == nil);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
@@ -6322,6 +7155,7 @@ int main(void) {
         test_vision_content_hash();
         test_engram_thread_and_inline_fallback();
         test_model_content_fingerprint_cpu();
+        test_paged_kv_pool_cow_and_invariants();
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -6458,6 +7292,9 @@ int main(void) {
         test_sprint_u_prefill_outlier_parity(e);
         test_sprint_u_agx_micro_opts(e);
         test_sprint_u_mtp_tree(e, k_q8, v_q8, k_sc, v_sc);
+        test_multislot_lifecycle_and_memory_budget(e->device, e->queue);
+        test_multislot_promote_live_cow_and_paged_qsa(e, k_q8, v_q8, k_sc, v_sc);
+        test_multislot_codex_regressions(e->device, e->queue, e->p_gemv_bf16);
 
         // Verify moe_down_q4_k_b8_c12 stays off the <512 occupancy cliff & DFlash2 EWMA alpha converges/clamps
         {
@@ -6483,7 +7320,7 @@ int main(void) {
             assert(de->df_alpha_ema <= 0.96f + 1e-5f && de->df_alpha_ema >= 0.90f);
         }
 
-        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
+        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), Mode C1 multislot (PagedKV CoW + lifecycle/memory budget + promote_live + paged dense/sparse QSA), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
     }
     return 0;
 }

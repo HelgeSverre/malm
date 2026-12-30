@@ -93,6 +93,8 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
           "kv_quant": "q8_0",
           "reasoning_effort_default": "low",
           "queued_requests": 1,
+          "active_slots": 2,
+          "aggregate_decode_tok_s": 241.4,
           "active_request": {
             "active": true,
             "stage": "decoding",
@@ -113,6 +115,8 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertTrue(modern.visionReady)
         XCTAssertEqual(modern.activeRequest?.stage, "decoding")
         XCTAssertEqual(modern.queuedRequests, 1)
+        XCTAssertEqual(modern.activeSlots, 2)
+        XCTAssertEqual(modern.aggregateDecodeTokS ?? 0, 241.4, accuracy: 0.01)
 
         // Supports ctx_limit alias if server returns ctx_limit instead of max_ctx
         let ctxLimitAliasJSON = """
@@ -167,7 +171,65 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertNil(legacy.resident)
         XCTAssertNil(legacy.idleUnpinSec)
         XCTAssertNil(legacy.recentRequests)
+        XCTAssertNil(legacy.activeSlots)
+        XCTAssertNil(legacy.aggregateDecodeTokS)
         XCTAssertNil(legacy.activeRequest)
+    }
+
+    @MainActor
+    func testMultiSlotLiveActivityFormatting() throws {
+        let (ud, suite) = makeIsolatedDefaults()
+        defer { ud.removePersistentDomain(forName: suite) }
+        let (dir, chatsURL) = try makeTempChatsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MalmStore(userDefaults: ud, chatsFileURL: chatsURL, startBackgroundTasks: false)
+        store.engineMode = .answering
+
+        let json = """
+        {
+          "status": "generating",
+          "engine": "malm",
+          "version": "0.6.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 21845,
+          "max_buffer_mib": 16384,
+          "allocated_mib": 20597,
+          "resident": true,
+          "decode_tok_s": 119.5,
+          "prefill_tok_s": 1100.0,
+          "ttft_ms": 150.0,
+          "engram_hit_rate": 0.5,
+          "mtp_accept_rate": 0.8,
+          "total_requests": 4,
+          "total_tokens": 512,
+          "queued_requests": 1,
+          "active_slots": 4,
+          "aggregate_decode_tok_s": 228.4,
+          "active_request": {
+            "active": true,
+            "stage": "decoding",
+            "prompt_tokens": 120,
+            "output_tokens": 40,
+            "live_decode_tok_s": 62.0,
+            "elapsed_ms": 800.0,
+            "drafter": "mtp"
+          }
+        }
+        """
+        store.stats = try JSONDecoder().decode(EngineStats.self, from: Data(json.utf8))
+        XCTAssertTrue(store.isBusy)
+        XCTAssertEqual(store.activeSlotsCount, 4)
+        XCTAssertEqual(store.liveActivityText, "4 slots · 228 tok/s · 1 queued")
+        XCTAssertEqual(store.liveActivityCompactText, "4× · 228 tok/s · +1")
+
+        // When aggregate_decode_tok_s is 0 (all slots prefilling), still shows multi-slot count cleanly
+        store.stats?.aggregateDecodeTokS = 0
+        store.stats?.queuedRequests = 0
+        XCTAssertEqual(store.liveActivityText, "4 active slots")
+        XCTAssertEqual(store.liveActivityCompactText, "4 slots")
     }
 
     // MARK: - Daemon Launch Arguments & Environment
@@ -470,5 +532,52 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertEqual(MalmTheme.formatUInt64(1_234_567), "1 234 567")
         XCTAssertEqual(MalmTheme.formatMiBNumber(1024), "1 024")
         XCTAssertEqual(MalmTheme.formatMiBNumber(4.5), "4.5")
+    }
+
+    @MainActor
+    func testMultiSlotStatsTelemetryAndBusyState() throws {
+        let (ud, suite) = makeIsolatedDefaults()
+        defer { ud.removePersistentDomain(forName: suite) }
+        let (dir, chatsURL) = try makeTempChatsURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = MalmStore(
+            userDefaults: ud,
+            chatsFileURL: chatsURL,
+            startBackgroundTasks: false
+        )
+        let statsJSON = """
+        {
+          "status": "generating",
+          "engine": "malm",
+          "version": "0.6.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 21845,
+          "max_buffer_mib": 16384,
+          "max_ctx": 65536,
+          "decode_tok_s": 72.5,
+          "prefill_tok_s": 1200.0,
+          "ttft_ms": 180.0,
+          "engram_hit_rate": 0.15,
+          "mtp_accept_rate": 0.65,
+          "total_requests": 4,
+          "total_tokens": 500,
+          "queued_requests": 1,
+          "active_slots": 3,
+          "aggregate_decode_tok_s": 241.6
+        }
+        """
+        store.stats = try JSONDecoder().decode(EngineStats.self, from: Data(statsJSON.utf8))
+        store.engineMode = .ready
+
+        XCTAssertEqual(store.activeSlotsCount, 3)
+        XCTAssertEqual(store.aggregateDecodeTokS, 241.6, accuracy: 0.01)
+        XCTAssertTrue(store.isBusy)
+        XCTAssertEqual(store.footerDotKind, .busy)
+        XCTAssertEqual(store.menuStatusTitle, "Engine answering (3 slots)")
+        XCTAssertEqual(store.liveActivityText, "3 slots · 242 tok/s · 1 queued")
+        XCTAssertEqual(store.liveActivityCompactText, "3× · 242 tok/s · +1")
     }
 }

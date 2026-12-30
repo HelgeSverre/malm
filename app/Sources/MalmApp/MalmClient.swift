@@ -532,6 +532,8 @@ struct EngineStats: Codable, Sendable {
     var toolJumpAccepted: UInt64?
     var samHits: UInt64?
     var queuedRequests: UInt64?
+    var activeSlots: UInt64?
+    var aggregateDecodeTokS: Double?
     var activeRequest: EngineActiveRequest?
 
     enum CodingKeys: String, CodingKey {
@@ -569,6 +571,8 @@ struct EngineStats: Codable, Sendable {
         case toolJumpAccepted = "tool_jump_accepted"
         case samHits = "sam_hits"
         case queuedRequests = "queued_requests"
+        case activeSlots = "active_slots"
+        case aggregateDecodeTokS = "aggregate_decode_tok_s"
         case activeRequest = "active_request"
     }
 
@@ -626,6 +630,8 @@ struct EngineStats: Codable, Sendable {
         toolJumpAccepted = try c.decodeIfPresent(UInt64.self, forKey: .toolJumpAccepted)
         samHits = try c.decodeIfPresent(UInt64.self, forKey: .samHits)
         queuedRequests = try c.decodeIfPresent(UInt64.self, forKey: .queuedRequests)
+        activeSlots = try c.decodeIfPresent(UInt64.self, forKey: .activeSlots)
+        aggregateDecodeTokS = try c.decodeIfPresent(Double.self, forKey: .aggregateDecodeTokS)
         activeRequest = try c.decodeIfPresent(EngineActiveRequest.self, forKey: .activeRequest)
     }
 }
@@ -1375,13 +1381,31 @@ final class MalmStore {
         return Int(stats?.queuedRequests ?? 0)
     }
 
+    var activeSlotsCount: Int {
+        guard engineMode.isUp else { return 0 }
+        return Int(stats?.activeSlots ?? 0)
+    }
+
+    var aggregateDecodeTokS: Double {
+        guard engineMode.isUp else { return 0 }
+        return stats?.aggregateDecodeTokS ?? 0
+    }
+
     var isBusy: Bool {
-        isGenerating || engineMode == .answering || liveActiveRequest != nil
+        isGenerating || engineMode == .answering || liveActiveRequest != nil || activeSlotsCount > 0
     }
 
     var liveActivityText: String? {
         let queued = queuedRequestsCount
         let queueSuffix = queued > 0 ? " · \(queued) queued" : ""
+        let slots = activeSlotsCount
+        if slots >= 2 {
+            let agg = aggregateDecodeTokS
+            let base = agg > 0
+                ? String(format: "%d slots · %.0f tok/s", slots, agg)
+                : "\(slots) active slots"
+            return base + queueSuffix
+        }
         if let act = liveActiveRequest {
             let base: String
             switch act.stage {
@@ -1417,6 +1441,14 @@ final class MalmStore {
     var liveActivityCompactText: String? {
         let queued = queuedRequestsCount
         let queueSuffix = queued > 0 ? " · +\(queued)" : ""
+        let slots = activeSlotsCount
+        if slots >= 2 {
+            let agg = aggregateDecodeTokS
+            let base = agg > 0
+                ? String(format: "%d× · %.0f tok/s", slots, agg)
+                : "\(slots) slots"
+            return base + queueSuffix
+        }
         if let act = liveActiveRequest {
             let base: String
             switch act.stage {
@@ -1580,11 +1612,15 @@ final class MalmStore {
 
     /// Engine menu headline.
     var menuStatusTitle: String {
+        let slots = activeSlotsCount
         switch engineMode {
         case .ready:
-            return isGenerating ? "Engine answering" : "Engine ready"
+            if isBusy {
+                return slots >= 2 ? "Engine answering (\(slots) slots)" : "Engine answering"
+            }
+            return "Engine ready"
         case .answering:
-            return "Engine answering"
+            return slots >= 2 ? "Engine answering (\(slots) slots)" : "Engine answering"
         case .loading:
             return "Loading model"
         case .stopped:
@@ -1612,7 +1648,7 @@ final class MalmStore {
     }
 
     var footerDotKind: StatusDotKind {
-        if isGenerating || liveActiveRequest != nil { return .busy }
+        if isBusy { return .busy }
         return engineMode.dotKind
     }
 
@@ -1788,7 +1824,7 @@ final class MalmStore {
             return .milliseconds(350)
         }
         let visible = isPopoverVisible || isMainWindowVisible
-        let activeInFlight = isGenerating || liveActiveRequest != nil || engineMode == .answering || queuedRequestsCount > 0
+        let activeInFlight = isBusy || queuedRequestsCount > 0
         if visible && activeInFlight {
             return .milliseconds(300)
         }
@@ -1807,12 +1843,12 @@ final class MalmStore {
             while !Task.isCancelled {
                 guard let self else { break }
                 let visible = self.isMainWindowVisible || self.isPopoverVisible
-                let needsFastTick = visible && (self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.liveActiveRequest != nil)
+                let needsFastTick = visible && (self.engineMode == .loading || self.isBusy)
                 let sleepDuration: Duration = needsFastTick ? .milliseconds(250) : .seconds(1)
                 try? await Task.sleep(for: sleepDuration)
                 guard !Task.isCancelled else { break }
                 if self.isMainWindowVisible || self.isPopoverVisible {
-                    if self.engineMode == .loading || self.engineMode == .answering || self.isGenerating || self.liveActiveRequest != nil || self.engineStartedAt != nil {
+                    if self.engineMode == .loading || self.isBusy || self.engineStartedAt != nil {
                         self.nowTick = Date()
                     }
                 }

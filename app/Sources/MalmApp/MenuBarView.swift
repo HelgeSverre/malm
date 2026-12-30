@@ -73,11 +73,11 @@ struct MenuBarView: View {
         let subtitle: String
         switch store.engineMode {
         case .answering:
-            title = "Answering"
+            title = store.activeSlotsCount >= 2 ? "Answering (\(store.activeSlotsCount) slots)" : "Answering"
             subtitle = String(format: "%.1f s elapsed", store.answeringElapsedSeconds)
         case .ready:
-            if store.isGenerating || store.liveActiveRequest != nil {
-                title = "Answering"
+            if store.isBusy {
+                title = store.activeSlotsCount >= 2 ? "Answering (\(store.activeSlotsCount) slots)" : "Answering"
                 subtitle = String(format: "%.1f s elapsed", store.answeringElapsedSeconds)
             } else {
                 title = "Ready"
@@ -196,8 +196,13 @@ struct MenuBarView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             if let act = store.liveActiveRequest {
-                liveActivityCard(act: act, queued: store.queuedRequestsCount)
-                    .padding(.bottom, 12)
+                liveActivityCard(
+                    act: act,
+                    queued: store.queuedRequestsCount,
+                    activeSlots: store.activeSlotsCount,
+                    aggregateDecodeTokS: store.aggregateDecodeTokS
+                )
+                .padding(.bottom, 12)
             }
 
             HStack(alignment: .firstTextBaseline) {
@@ -304,8 +309,19 @@ struct MenuBarView: View {
         }
     }
 
-    private func liveActivityCard(act: EngineActiveRequest, queued: Int) -> some View {
+    private func liveActivityCard(
+        act: EngineActiveRequest,
+        queued: Int,
+        activeSlots: Int,
+        aggregateDecodeTokS: Double
+    ) -> some View {
         let headline: String = {
+            if activeSlots >= 2 {
+                if aggregateDecodeTokS > 0 {
+                    return String(format: "%d slots · %.0f tok/s", activeSlots, aggregateDecodeTokS)
+                }
+                return "\(activeSlots) active slots"
+            }
             switch act.stage {
             case "waking":
                 return "Waking GPU…"
@@ -365,7 +381,7 @@ struct MenuBarView: View {
                                 .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
                         )
                 } else {
-                    Text("LIVE")
+                    Text(activeSlots >= 2 ? "\(activeSlots)× LIVE" : "LIVE")
                         .font(MalmTheme.sans(9, .semibold))
                         .tracking(0.8)
                         .foregroundStyle(MalmTheme.accentText)

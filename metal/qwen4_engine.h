@@ -224,6 +224,90 @@ uint32_t malm_qwen4_idle_unpin_sec(void);
 
 uint32_t malm_qwen4_last_error(uint64_t eng_handle);
 
+// ============================================================================
+// Mode C1 Continuous Batching & Unified Paged KV Slot API (S = 1..4)
+// ============================================================================
+// Return maximum concurrent slots supported (default 4; override via MALM_MAX_SLOTS=1..4).
+uint32_t malm_qwen4_max_slots(uint64_t eng_handle);
+
+// Ensure multislot fixed state buffers and unified paged KV pool (>= min_pool_tokens) are ready.
+// Returns 1 if ready, 0 on allocation failure (caller falls back to S=1 FIFO).
+uint32_t malm_qwen4_multislot_ensure_ready(uint64_t eng_handle, uint32_t min_pool_tokens);
+
+// Adopt the current solo S=1 live GPU state into physical slot 0 zero-copy (identity pages)
+// so a 2nd concurrent request can join without interrupting Slot 0's active generation.
+// Writes slot id (0) to *out_slot_id. Returns 1 on success, 0 if promotion failed.
+uint32_t malm_qwen4_slot_promote_live(uint64_t eng_handle, uint32_t *out_slot_id);
+
+// Exit multislot mode cleanly once active slots reach 0 (frees/purges extra slot scratch as needed).
+void malm_qwen4_multislot_exit_to_solo(uint64_t eng_handle);
+
+// Acquire an inactive physical slot (0..3). Writes slot id into *out_slot_id. Returns 1 on success.
+uint32_t malm_qwen4_slot_acquire(uint64_t eng_handle, uint32_t *out_slot_id);
+
+// Release an active physical slot, reclaiming unshared KV pages and optionally saving prefix to RAM/NVMe.
+void malm_qwen4_slot_release(uint64_t eng_handle, uint32_t slot_id, uint32_t save_prefix);
+
+// Per-slot sampling, XML tool jump hints, and physical KV pool admission reservation.
+void malm_qwen4_slot_set_sampling(uint64_t eng_handle, uint32_t slot_id, float temperature, float top_p, uint32_t top_k, uint64_t seed);
+void malm_qwen4_slot_set_tool_hints(uint64_t eng_handle, uint32_t slot_id, const uint32_t *packed, uint64_t n_u32);
+// Zero-allocation admission pre-check: returns 1 if a new slot for `tokens[0..n_tokens)` with
+// total token budget `max_total_toks` can safely coexist with all active slots (accounting for
+// CoW prefix sharing with live siblings) without exhausting the unified paged KV pool.
+uint32_t malm_qwen4_multislot_can_admit(
+    uint64_t eng_handle,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t max_total_toks
+);
+// Reserve worst-case physical KV pages for slot_id up to max_total_toks alongside all active slots
+// (accounting for CoW-shared pages already mapped by slot_prepare_prefix, and growing the Metal pool
+// up front if required). Returns 1 if admitted safely, 0 if pool capacity would be exceeded.
+uint32_t malm_qwen4_slot_commit_budget(uint64_t eng_handle, uint32_t slot_id, uint32_t max_total_toks);
+
+// Match & prepare prefix for a newly acquired slot:
+//   1. Checks live sibling slots for CoW zero-copy page sharing (full 256-tok pages shared read-only!),
+//   2. Falls back to RAM / NVMe prefix cache slots.
+// Writes matched prefix length into *out_matched_toks and source (0=cold, 1=ram/cow, 2=nvme) into *out_cache_source.
+// Returns 1 on success, 0 on fatal error (e.g. out of KV pages / GPU error).
+uint32_t malm_qwen4_slot_prepare_prefix(
+    uint64_t eng_handle,
+    uint32_t slot_id,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t sys_prefix_len,
+    uint32_t *out_matched_toks,
+    uint32_t *out_cache_source
+);
+
+// Prefill ONE chunk (up to chunk_size tokens, e.g. 256 interleaved or 1024 solo) for slot_id.
+// Writes updated position into *out_new_pos; when complete (*out_new_pos == n_tokens), writes
+// the first output token into *out_first_tok.
+// Return value: 0 = more chunks, 1 = prefill complete, 2 = cancelled, -1 = error.
+int32_t malm_qwen4_slot_prefill_chunk(
+    uint64_t eng_handle,
+    uint32_t slot_id,
+    const uint32_t *tokens, uint64_t n_tokens,
+    uint32_t start_pos,
+    uint32_t chunk_size,
+    uint32_t *out_new_pos,
+    uint32_t *out_first_tok
+);
+
+// Execute ONE unified Mode C1 batched decode step across n_slots (1..4) decoding slots:
+//   - S=2: batched blk.40 MTP (K <= 3 via up to 3 waves of B_wave=2) -> unified B <= 8 trunk verify
+//   - S=3..4: batched blk.40 MTP (K <= 1 via 1 wave of B_wave=S) -> unified B <= 8 trunk verify
+//   - Clean fallback to B=S non-spec if blk.40 MTP unready for any slot.
+// Writes slot i's emitted tokens into out_toks[i*8 .. i*8 + out_counts[i] - 1] and new pos into out_pos[i].
+// Returns 1 on success, 0 on GPU/Engram/KV error.
+uint32_t malm_qwen4_step_batch(
+    uint64_t eng_handle,
+    const uint32_t *slot_ids, uint64_t n_slots,
+    const uint32_t *last_toks, uint64_t last_toks_len,
+    const uint32_t *max_new, uint64_t max_new_len,
+    uint32_t *out_toks, uint64_t out_toks_cap,
+    uint32_t *out_counts, uint64_t out_counts_cap,
+    uint32_t *out_pos, uint64_t out_pos_cap
+);
+
 #ifdef __cplusplus
 }
 #endif

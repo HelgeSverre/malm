@@ -109,6 +109,42 @@ priv shareable extern service Qwen4Sys {
         compute_last_logits: u32,
         mut final_kv_len: u32
     ) -> u32 = "malm_qwen4_prefill_multimodal"
+    fn max_slots(eng: u64) -> u32 = "malm_qwen4_max_slots"
+    fn multislot_ensure_ready(eng: u64, min_pool_tokens: u32) -> u32 = "malm_qwen4_multislot_ensure_ready"
+    fn slot_promote_live(eng: u64, mut out_slot_id: u32) -> u32 = "malm_qwen4_slot_promote_live"
+    fn multislot_exit_to_solo(eng: u64) = "malm_qwen4_multislot_exit_to_solo"
+    fn slot_acquire(eng: u64, mut out_slot_id: u32) -> u32 = "malm_qwen4_slot_acquire"
+    fn slot_release(eng: u64, slot_id: u32, save_prefix: u32) = "malm_qwen4_slot_release"
+    fn slot_set_sampling(eng: u64, slot_id: u32, temperature: f32, top_p: f32, top_k: u32, seed: u64) = "malm_qwen4_slot_set_sampling"
+    fn slot_set_tool_hints(eng: u64, slot_id: u32, packed: [u32]) = "malm_qwen4_slot_set_tool_hints"
+    fn multislot_can_admit(eng: u64, tokens: [u32], max_total_toks: u32) -> u32 = "malm_qwen4_multislot_can_admit"
+    fn slot_commit_budget(eng: u64, slot_id: u32, max_total_toks: u32) -> u32 = "malm_qwen4_slot_commit_budget"
+    fn slot_prepare_prefix(
+        eng: u64,
+        slot_id: u32,
+        tokens: [u32],
+        sys_prefix_len: u32,
+        mut out_matched_toks: u32,
+        mut out_cache_source: u32
+    ) -> u32 = "malm_qwen4_slot_prepare_prefix"
+    fn slot_prefill_chunk(
+        eng: u64,
+        slot_id: u32,
+        tokens: [u32],
+        start_pos: u32,
+        chunk_size: u32,
+        mut out_new_pos: u32,
+        mut out_first_tok: u32
+    ) -> i32 = "malm_qwen4_slot_prefill_chunk"
+    fn step_batch(
+        eng: u64,
+        slot_ids: [u32],
+        last_toks: [u32],
+        max_new: [u32],
+        mut out_toks: [u32],
+        mut out_counts: [u32],
+        mut out_pos: [u32]
+    ) -> u32 = "malm_qwen4_step_batch"
 }
 
 pub linear struct Qwen4EngineHandle {
@@ -604,4 +640,128 @@ pub fn qwen4_engine_last_error_raw(eng_h: u64) -> u32 needs { Qwen4Sys } {
 
 pub fn qwen4_engine_last_error(eng: Qwen4EngineHandle) -> u32 needs { Qwen4Sys } {
     Qwen4Sys.last_error(eng.handle)
+}
+
+pub const SLOT_RELEASE_DISCARD: u32 = 0u32
+pub const SLOT_RELEASE_SAVE_PREFIX: u32 = 1u32
+
+pub fn qwen4_engine_max_slots_raw(eng_h: u64) -> u32 needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.max_slots(eng_h)
+    } else {
+        1u32
+    }
+}
+
+pub fn qwen4_engine_multislot_ensure_ready_raw(eng_h: u64, min_pool_tokens: u32) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.multislot_ensure_ready(eng_h, min_pool_tokens) != 0u32
+}
+
+pub fn qwen4_engine_slot_promote_live_raw(eng_h: u64) -> Option<u32> needs { Qwen4Sys } {
+    if eng_h == 0u64 {
+        return .None
+    }
+    let sid: u32 = 0u32
+    if Qwen4Sys.slot_promote_live(eng_h, mut sid) != 0u32 {
+        .Some(sid)
+    } else {
+        .None
+    }
+}
+
+pub fn qwen4_engine_multislot_exit_to_solo_raw(eng_h: u64) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.multislot_exit_to_solo(eng_h)
+    }
+}
+
+pub fn qwen4_engine_slot_acquire_raw(eng_h: u64) -> Option<u32> needs { Qwen4Sys } {
+    if eng_h == 0u64 {
+        return .None
+    }
+    let sid: u32 = 0u32
+    if Qwen4Sys.slot_acquire(eng_h, mut sid) != 0u32 {
+        .Some(sid)
+    } else {
+        .None
+    }
+}
+
+pub fn qwen4_engine_slot_release_raw(eng_h: u64, slot_id: u32, save_prefix: u32) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.slot_release(eng_h, slot_id, save_prefix)
+    }
+}
+
+pub fn qwen4_engine_slot_set_sampling_raw(
+    eng_h: u64,
+    slot_id: u32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    seed: u64
+) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.slot_set_sampling(eng_h, slot_id, temperature, top_p, top_k, seed)
+    }
+}
+
+pub fn qwen4_engine_slot_set_tool_hints_raw(eng_h: u64, slot_id: u32, packed: Vec<u32>) needs { Qwen4Sys } {
+    if eng_h != 0u64 {
+        Qwen4Sys.slot_set_tool_hints(eng_h, slot_id, packed)
+    }
+}
+
+pub fn qwen4_engine_multislot_can_admit_raw(eng_h: u64, tokens: Vec<u32>, max_total_toks: u32) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.multislot_can_admit(eng_h, tokens, max_total_toks) != 0u32
+}
+
+pub fn qwen4_engine_slot_commit_budget_raw(eng_h: u64, slot_id: u32, max_total_toks: u32) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.slot_commit_budget(eng_h, slot_id, max_total_toks) != 0u32
+}
+
+pub fn qwen4_engine_slot_prepare_prefix_raw(
+    eng_h: u64,
+    slot_id: u32,
+    tokens: Vec<u32>,
+    sys_prefix_len: u32
+) -> Option<(u32, u32)> needs { Qwen4Sys } {
+    if eng_h == 0u64 {
+        return .None
+    }
+    let matched: u32 = 0u32
+    let cache_src: u32 = 0u32
+    if Qwen4Sys.slot_prepare_prefix(eng_h, slot_id, tokens, sys_prefix_len, mut matched, mut cache_src) != 0u32 {
+        .Some((matched, cache_src))
+    } else {
+        .None
+    }
+}
+
+pub fn qwen4_engine_slot_prefill_chunk_raw(
+    eng_h: u64,
+    slot_id: u32,
+    tokens: Vec<u32>,
+    start_pos: u32,
+    chunk_size: u32
+) -> (i32, u32, u32) needs { Qwen4Sys } {
+    if eng_h == 0u64 {
+        return (-1i32, start_pos, 0xFFFFFFFFu32)
+    }
+    let new_pos: u32 = start_pos
+    let first_tok: u32 = 0u32
+    let rc = Qwen4Sys.slot_prefill_chunk(eng_h, slot_id, tokens, start_pos, chunk_size, mut new_pos, mut first_tok)
+    (rc, new_pos, first_tok)
+}
+
+pub fn qwen4_engine_step_batch_raw(
+    eng_h: u64,
+    slot_ids: Vec<u32>,
+    last_toks: Vec<u32>,
+    max_new: Vec<u32>,
+    mut out_toks: Vec<u32>,
+    mut out_counts: Vec<u32>,
+    mut out_pos: Vec<u32>
+) -> bool needs { Qwen4Sys } {
+    eng_h != 0u64 && Qwen4Sys.step_batch(eng_h, slot_ids, last_toks, max_new, mut out_toks, mut out_counts, mut out_pos) != 0u32
 }

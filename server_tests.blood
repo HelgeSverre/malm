@@ -84,6 +84,8 @@ test "openai endpoints return expected json and stats schema" {
     assert r_stats.contains("\"resident\":true")
     assert r_stats.contains("\"engram_cache_mib\":0")
     assert r_stats.contains("\"max_ctx\":65536")
+    assert r_stats.contains("\"active_slots\":0")
+    assert r_stats.contains("\"aggregate_decode_tok_s\":")
     assert r_stats.contains("\"recent_requests\":[]")
 
     // Verify stats_json_fast is byte-for-byte identical to stats_json across empty, populated, active, and invalidated states!
@@ -1978,6 +1980,296 @@ test "anthropic endpoints emit api_error envelope on 500 and mid-stream SSE erro
             assert !sse_resp.contains("event: message_delta")
             assert !sse_resp.contains("event: message_stop")
             assert !sse_resp.contains("end_turn")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "continuous batching interleaves concurrent OpenAI and Anthropic streams with multi-slot telemetry" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 35u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let b1 = r#"{"model":"qwen4-35b-a3b","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"alpha-openai-slot"}]}"#
+            let l1 = b1.len()
+            let req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l1\r\n\r\n$b1"
+
+            let b2 = r#"{"model":"claude-mixed","max_tokens":256,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"beta-anthropic-slot"}]}"#
+            let l2 = b2.len()
+            let req2 = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l2\r\n\r\n$b2"
+
+            let b3 = r#"{"model":"qwen4-35b-a3b","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"gamma-openai-slot"}]}"#
+            let l3 = b3.len()
+            let req3 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l3\r\n\r\n$b3"
+
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+
+            let c1 = fork { http_roundtrip_local(port, req1) }
+            let c2 = fork { http_roundtrip_local(port, req2) }
+            let c3 = fork { http_roundtrip_local(port, req3) }
+
+            let saw_multislot = false
+            let saw_agg_field = false
+            for _ in 0..30 {
+                NetAuxSys.sleep_ms(12u32)
+                let st = http_roundtrip_local(port, stats_req)
+                assert st.contains("200 OK")
+                if st.contains("\"aggregate_decode_tok_s\":") {
+                    saw_agg_field = true
+                }
+                if st.contains("\"active_slots\":2") || st.contains("\"active_slots\":3") {
+                    saw_multislot = true
+                    break
+                }
+            }
+            assert saw_agg_field
+            assert saw_multislot
+
+            let r1 = std.tasks.Task.join_ok(move c1)
+            let r2 = std.tasks.Task.join_ok(move c2)
+            let r3 = std.tasks.Task.join_ok(move c3)
+
+            assert r1.contains("200 OK") && r1.contains("Content-Type: text/event-stream")
+            assert r1.contains("\"object\":\"chat.completion.chunk\"")
+            assert r1.contains("\"reasoning_content\":")
+            assert r1.contains("alpha-openai-slot")
+            assert r1.contains("data: [DONE]")
+            assert !r1.contains("beta-anthropic-slot") && !r1.contains("gamma-openai-slot")
+
+            assert r2.contains("200 OK") && r2.contains("Content-Type: text/event-stream")
+            assert r2.contains("event: message_start")
+            assert r2.contains("\"type\":\"thinking_delta\"")
+            assert r2.contains("\"type\":\"text_delta\"")
+            assert r2.contains("beta-anthropic-slot")
+            assert r2.contains("event: message_stop")
+            assert !r2.contains("alpha-openai-slot") && !r2.contains("gamma-openai-slot")
+            assert_all_sse_data_lines_valid_json(r2)
+
+            assert r3.contains("200 OK") && r3.contains("Content-Type: text/event-stream")
+            assert r3.contains("\"object\":\"chat.completion.chunk\"")
+            assert r3.contains("gamma-openai-slot")
+            assert r3.contains("data: [DONE]")
+            assert !r3.contains("alpha-openai-slot") && !r3.contains("beta-anthropic-slot")
+
+            let st_done = http_roundtrip_local(port, stats_req)
+            assert st_done.contains("\"active_slots\":0")
+            assert st_done.contains("\"active\":false")
+            assert st_done.contains("\"queued_requests\":0")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "continuous batching isolates mid-stream client disconnect without disrupting sibling slots" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 35u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let b1 = r#"{"model":"qwen4-35b-a3b","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"cancel-me-midstream"}]}"#
+            let l1 = b1.len()
+            let req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l1\r\n\r\n$b1"
+
+            let b2 = r#"{"model":"claude-survivor","max_tokens":256,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"survivor-anthropic-stream"}]}"#
+            let l2 = b2.len()
+            let req2 = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l2\r\n\r\n$b2"
+
+            // Launch Client 2 (Anthropic stream) concurrently alongside Client 1 (OpenAI stream)
+            let c2 = fork { http_roundtrip_local(port, req2) }
+
+            let drop_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+                std.sys.IoError => {
+                    assert false
+                    return
+                }
+            }
+            let req1_bs: [u8] = req1
+            let _ = try { std.sys.Net.send(drop_fd, req1_bs)?; true } catch { std.sys.IoError => false }
+            // Read the first SSE bytes so we know Client 1 is actively mid-stream before disconnecting!
+            let first_buf = std.bytes.Bytes.with_capacity(512u64)
+            let n_first = std.sys.Net.recv_upto(drop_fd, mut first_buf, 256u64) catch { std.sys.IoError => 0u64 }
+            assert n_first > 0u64
+            let first_s = first_buf.to_str() catch { std.Malformed => "<malformed>" }
+            assert first_s.contains("200 OK")
+            // Abruptly disconnect Client 1 mid-stream!
+            std.sys.Net.close_quiet(move drop_fd)
+
+            // Client 2 MUST finish 100% intact!
+            let r2 = std.tasks.Task.join_ok(move c2)
+            assert r2.contains("200 OK")
+            assert r2.contains("event: message_start")
+            assert r2.contains("survivor-anthropic-stream")
+            assert r2.contains("event: message_delta")
+            assert r2.contains("event: message_stop")
+            assert !r2.contains("cancel-me-midstream")
+            assert_all_sse_data_lines_valid_json(r2)
+
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+            let st_final = http_roundtrip_local(port, stats_req)
+            assert st_final.contains("200 OK")
+            assert st_final.contains("\"finish_reason\":\"cancelled\"")
+            assert st_final.contains("\"finish_reason\":\"stop\"")
+            assert st_final.contains("\"status\":\"ready\"")
+            assert st_final.contains("\"active\":false")
+            assert st_final.contains("\"active_slots\":0")
+            assert st_final.contains("\"queued_requests\":0")
+
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "control commands (/v1/cache/clear and /v1/residency) queue cleanly behind active slots without dropping responses" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        state.stats.prefix_ram_slots = 3u64
+                        state.stats.prefix_ram_mib = 128.0
+                        state.stats.prefix_disk_entries = 2u64
+                        state.stats.prefix_disk_mib = 256.0
+                        serve_concurrent_stub_on_listener(move listener, move state, 35u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+
+            let b1 = r#"{"model":"qwen4-35b-a3b","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"inflight-oai"}]}"#
+            let l1 = b1.len()
+            let req1 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l1\r\n\r\n$b1"
+
+            let b2 = r#"{"model":"claude-ctrl","max_tokens":256,"stream":true,"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"inflight-anth"}]}"#
+            let l2 = b2.len()
+            let req2 = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l2\r\n\r\n$b2"
+
+            let clear_req = "POST /v1/cache/clear?disk=true HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            let res_body = r#"{"resident":false}"#
+            let res_len = res_body.len()
+            let res_req = "POST /v1/residency HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $res_len\r\n\r\n$res_body"
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+
+            let c1 = fork { http_roundtrip_local(port, req1) }
+            let c2 = fork { http_roundtrip_local(port, req2) }
+            // Wait until both requests are actively running together in multislot before firing control commands
+            let saw_two = false
+            for _ in 0..30 {
+                NetAuxSys.sleep_ms(10u32)
+                let st_mid = http_roundtrip_local(port, stats_req)
+                if st_mid.contains("\"active_slots\":2") {
+                    saw_two = true
+                    break
+                }
+            }
+            assert saw_two
+            let c_clr = fork { http_roundtrip_local(port, clear_req) }
+            let c_res = fork { http_roundtrip_local(port, res_req) }
+
+            let r1 = std.tasks.Task.join_ok(move c1)
+            let r2 = std.tasks.Task.join_ok(move c2)
+            let r_clr = std.tasks.Task.join_ok(move c_clr)
+            let r_res = std.tasks.Task.join_ok(move c_res)
+
+            assert r1.contains("200 OK") && r1.contains("inflight-oai") && r1.contains("data: [DONE]")
+            assert r2.contains("200 OK") && r2.contains("inflight-anth") && r2.contains("event: message_stop")
+            assert r_clr.contains("200 OK") && r_clr.contains("\"cleared\":true") && r_clr.contains("\"ram_cleared\":true") && r_clr.contains("\"disk_cleared\":true") && r_clr.contains("\"ram_slots_freed\":3")
+            assert r_res.contains("200 OK") && r_res.contains("\"resident\":false")
+
+            let st_after = http_roundtrip_local(port, stats_req)
+            assert st_after.contains("\"prefix_ram_slots\":0")
+            assert st_after.contains("\"prefix_disk_entries\":0")
+            assert st_after.contains("\"resident\":false")
+            assert st_after.contains("\"active_slots\":0")
+            assert st_after.contains("\"active\":false")
+            assert st_after.contains("\"queued_requests\":0")
+
+            // Follow-up request wakes cleanly and succeeds!
+            let b3 = r#"{"model":"qwen4-35b-a3b","stream":false,"messages":[{"role":"user","content":"post-ctrl-ok"}]}"#
+            let l3 = b3.len()
+            let r3 = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: $l3\r\n\r\n$b3")
+            assert r3.contains("200 OK") && r3.contains("post-ctrl-ok")
+
+            let st_wake = http_roundtrip_local(port, stats_req)
+            assert st_wake.contains("\"resident\":true")
+            assert st_wake.contains("\"active_slots\":0")
 
             std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
             let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
