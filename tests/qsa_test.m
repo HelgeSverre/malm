@@ -7147,9 +7147,90 @@ static void test_multislot_codex_regressions(id<MTLDevice> dev, id<MTLCommandQue
     }
 }
 
+static void test_dflash2_attachment_fingerprint(id<MTLDevice> dev) {
+    MalmQwen4Engine *e = [MalmQwen4Engine new];
+    e->device = dev;
+    e->cert_lm_capable = 1u;
+    e->n_slabs = 5u; // Drafter references become engine-global indices on attachment.
+    uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)e;
+    id<MTLBuffer> slab = alloc_shared(dev, 2ULL * 1024ULL * 1024ULL);
+    assert(slab);
+    memset(slab.contents, 0, slab.length);
+    MalmTensorRef refs[MALM_DFLASH2_TOTAL_SLOTS] = {0};
+    refs[0].elem_type = 12u;
+    refs[0].offset = 8192u; // Outside the 32 strided slab samples.
+
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/malm_df_fingerprint_%d", (int)getpid());
+    MalmDiskCacheCompat compat = {0};
+    compat.model_fingerprint = 0xDF200001ULL;
+    compat.ctx_cap = 4096u;
+    MalmDiskCacheInitOpts opts = {0};
+    opts.dir_path = dir;
+    opts.has_max_bytes = 1u;
+    opts.max_bytes = 1024u * 1024u;
+    assert(malm_disk_cache_init(&e->disk_cache, &compat, &opts) == MALM_DISK_CACHE_OK);
+    uint64_t slab_h = (uint64_t)(uintptr_t)(__bridge void *)slab;
+    assert(malm_qwen4_attach_dflash2(h, slab_h, refs, MALM_DFLASH2_TOTAL_SLOTS));
+    assert(e->dflash_refs[0].slab_idx == 5u);
+    uint64_t before = e->disk_cache->df_fingerprint;
+    assert(malm_qwen4_attach_dflash2(h, slab_h, refs, MALM_DFLASH2_TOTAL_SLOTS));
+    assert(e->disk_cache->df_fingerprint == before);
+    ((uint8_t *)slab.contents)[8192u] = 42u;
+    assert(malm_qwen4_attach_dflash2(h, slab_h, refs, MALM_DFLASH2_TOTAL_SLOTS));
+    assert(e->disk_cache->df_fingerprint != before);
+    assert(e->dflash_refs[0].slab_idx == 5u); // GPU references retain their global index.
+    malm_disk_cache_free(e->disk_cache);
+    e->disk_cache = NULL;
+    assert(rmdir(dir) == 0);
+    printf("DFlash2 attachment fingerprints off-grid tensors at nonzero slab indices: ok\n");
+}
+
+static void test_multislot_post_error_survives_lifecycle(void) {
+    // Each lifecycle operation can be the first observer of a failed shared CB.
+    // The surviving slot must keep reporting GPU_CB until the batch is torn down.
+    for (uint32_t observer = 0u; observer < 3u; ++observer) {
+        MalmQwen4Engine *e = [MalmQwen4Engine new];
+        e->ms_active = 1u;
+        e->is_resident = 1u;
+        e->max_ctx = 4096u;
+        malm_pkv_init(&e->ms_pool, 16u);
+        uint64_t h = (uint64_t)(uintptr_t)(__bridge void *)e;
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            uint32_t sid = 99u;
+            assert(malm_pkv_slot_acquire(&e->ms_pool, &sid));
+            e->ms_slots[sid].active = 1u;
+            e->ms_slots[sid].gdn_pend_cnt = 2u;
+        }
+        uint32_t sid = 1u, tok = 42u, limit = 1u;
+        uint32_t output[8], count = 0u, pos = 0u, matched = 0u, source = 0u;
+        e->test_force_post_cb_err = 1u;
+        if (observer == 0u) {
+            malm_qwen4_slot_release(h, 0u, 1u);
+        } else if (observer == 1u) {
+            uint32_t newcomer = 99u;
+            assert(malm_qwen4_slot_acquire(h, &newcomer) == 0u);
+        } else {
+            assert(malm_qwen4_slot_prepare_prefix(h, 0u, &tok, 1u, 0u, &matched, &source) == 0u);
+        }
+        assert(malm_qwen4_last_error(h) == MALM_ERR_GPU_CB);
+        assert(malm_qwen4_slot_prefill_chunk(h, sid, &tok, 1u, 0u, 1u, &pos, &output[0]) == -1);
+        assert(malm_qwen4_last_error(h) == MALM_ERR_GPU_CB);
+        assert(malm_qwen4_step_batch(h, &sid, 1u, &tok, 1u, &limit, 1u,
+                                    output, 8u, &count, 1u, &pos, 1u) == 0u);
+        assert(malm_qwen4_last_error(h) == MALM_ERR_GPU_CB);
+        malm_qwen4_slot_release(h, 0u, 1u);
+        malm_qwen4_slot_release(h, 1u, 1u);
+        ms_force_reset_all(e);
+        assert(!e->ms_active && !flush_pending_post_cb(e));
+    }
+    printf("multislot shared post-CB error survives release, admission and prefill: ok\n");
+}
+
 int main(void) {
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
+        test_multislot_post_error_survives_lifecycle();
         test_tool_jump_drafter();
         test_sprint_s_prefix_disk_cache();
         test_vision_content_hash();
@@ -7295,6 +7376,7 @@ int main(void) {
         test_multislot_lifecycle_and_memory_budget(e->device, e->queue);
         test_multislot_promote_live_cow_and_paged_qsa(e, k_q8, v_q8, k_sc, v_sc);
         test_multislot_codex_regressions(e->device, e->queue, e->p_gemv_bf16);
+        test_dflash2_attachment_fingerprint(e->device);
 
         // Verify moe_down_q4_k_b8_c12 stays off the <512 occupancy cliff & DFlash2 EWMA alpha converges/clamps
         {

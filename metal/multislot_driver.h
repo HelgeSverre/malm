@@ -96,6 +96,7 @@ static void ms_teardown_buffers(MalmQwen4Engine *e) {
     }
     memset(&e->ms_pool, 0, sizeof(e->ms_pool));
     e->ms_active = 0u;
+    e->ms_post_cb_error = 0u;
 }
 
 static inline void ms_invalidate_solo_live_state(MalmQwen4Engine *e) {

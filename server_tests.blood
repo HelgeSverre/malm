@@ -2095,6 +2095,82 @@ test "continuous batching interleaves concurrent OpenAI and Anthropic streams wi
     }
 }
 
+test "continuous batching bounds pending chat and control jobs and recovers after overload" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        state.stats.reasoning_effort_default = "off"
+                        state.stats.resident = false
+                        serve_concurrent_stub_on_listener_with_err(move listener, move state, 20u32, 1500u32, 0u32, sflag)
+                    }
+                    .None => { let _ = std.sync.Channel.send(port_ch, 0u16) }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            let body = r#"{"messages":[{"role":"user","content":"bounded queue"}],"max_tokens":2}"#
+            let blen = body.len()
+            let chat_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: $blen\r\n\r\n$body"
+            let stats_req = "GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            let first = fork { http_roundtrip_local(port, chat_req) }
+            let waking = false
+            for _ in 0..100 {
+                let st = http_roundtrip_local(port, stats_req)
+                if st.contains("\"stage\":\"waking\"") { waking = true; break }
+                NetAuxSys.sleep_ms(5u32)
+            }
+            assert waking
+            let clients: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+            // Neither 32 controls nor 128 chats exceed the limit alone; together they must.
+            for i in 0..160u64 {
+                let client = fork {
+                    let req = if i < 32u64 {
+                        "POST /v1/cache/clear HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
+                    } else {
+                        let b = r#"{"messages":[{"role":"user","content":"bounded queue"}],"max_tokens":2}"#
+                        let n = b.len()
+                        let path = if i % 2u64 == 0u64 { "/v1/messages" } else { "/v1/chat/completions" }
+                        "POST $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: $n\r\n\r\n$b"
+                    }
+                    http_roundtrip_local(port, req)
+                }
+                clients.push(move client)
+            }
+            let rejected = 0u64
+            for client in move clients {
+                let response = std.tasks.Task.join_ok(move client)
+                if response.contains("503 Service Unavailable") {
+                    rejected += 1u64
+                    assert response.contains("\"error\"")
+                } else { assert response.contains("200 OK") }
+            }
+            assert std.tasks.Task.join_ok(move first).contains("200 OK")
+            assert rejected > 0u64
+            let st = http_roundtrip_local(port, stats_req)
+            assert st.contains("\"queued_requests\":0")
+            assert st.contains("\"active_slots\":0")
+            assert http_roundtrip_local(port, chat_req).contains("200 OK")
+            std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+            let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
 test "continuous batching isolates mid-stream client disconnect without disrupting sibling slots" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
         let stop_flag = std.sync.Shared.new_atomic<bool>(false)

@@ -670,6 +670,7 @@ static int cmp_score_desc(const void *a, const void *b) {
 
     uint32_t        ms_max_slots;
     uint32_t        ms_active;
+    uint32_t        ms_post_cb_error; // Shared state is unusable until multislot teardown.
     MalmPagedKVPool ms_pool;
     MalmSlotState   ms_slots[MALM_MS_MAX_SLOTS];
 
@@ -3651,8 +3652,15 @@ uint32_t malm_qwen4_attach_dflash2(
             malm_hybrid_spec_init(&e->hybrid_spec, e->has_dflash2, e->has_mtp);
             if (e->disk_cache) {
                 id<MTLBuffer> df_slabs[1] = { slab };
+                // The digest sees only the drafter slab, so use slab-local indices.
+                // Keep the engine-global references intact for GPU dispatches.
+                MalmTensorRef df_refs[MALM_DFLASH2_TOTAL_SLOTS];
+                memcpy(df_refs, e->dflash_refs, sizeof(df_refs));
+                for (uint32_t i = 0u; i < MALM_DFLASH2_TOTAL_SLOTS; ++i) {
+                    df_refs[i].slab_idx = 0u;
+                }
                 uint64_t df_fp = malm_compute_weight_content_digest(
-                    df_slabs, 1u, e->dflash_refs, MALM_DFLASH2_TOTAL_SLOTS,
+                    df_slabs, 1u, df_refs, MALM_DFLASH2_TOTAL_SLOTS,
                     (uint64_t)slab.length, NULL, 0ULL, 0ULL
                 );
                 malm_disk_cache_set_dflash2_fingerprint(e->disk_cache, df_fp);
@@ -5688,12 +5696,18 @@ static void resolve_certified_lm_overflow(
 // Drain any in-flight async post-verify state-advance CB before CPU reads/writes shared buffers.
 static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
     if (!e) return 0u;
+    if (e->ms_post_cb_error) {
+        e->last_cb_error = 1u;
+        e->last_error_code = MALM_ERR_GPU_CB;
+        return 1u;
+    }
     if (e->test_force_post_cb_err) {
         e->test_force_post_cb_err = 0u;
         e->pending_post_cb = nil;
         e->pending_post_uses_tokens_in = 0u;
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
+        e->ms_post_cb_error = e->ms_active;
         e->gdn_tape_pending = 0u;
         e->live_len = 0u;
         sync_draft_history_reset(e);
@@ -5711,6 +5725,7 @@ static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
                 cb.error.localizedDescription.UTF8String);
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
+        e->ms_post_cb_error = e->ms_active;
         e->gdn_tape_pending = 0u;
         e->live_len = 0u;
         sync_draft_history_reset(e);

@@ -3759,27 +3759,46 @@ priv fn begin_waking_state(state_mu: view std.sync.Mutex<ServerState>, prompt_to
     })
 }
 
+priv const MAX_PENDING_GPU_JOBS: u64 = 128u64
+
+priv fn reserve_gpu_job(pending_jobs: std.sync.Atomic<u64>) -> bool {
+    let prev = pending_jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    if prev >= MAX_PENDING_GPU_JOBS {
+        let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    true
+}
+
+priv fn reject_gpu_job_http(move job: GpuJob, err_body: str) -> bool needs { std.sys.Net } {
+    let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+    match move c_back_opt {
+        .Some(c_back) => {
+            let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", err_body))
+            std.sys.Net.close_quiet(move c_back)
+        }
+        .None => {}
+    }
+    false
+}
+
 priv fn enqueue_gpu_job_http(
     gpu_ch: std.sync.Channel<GpuJob>,
     pending_jobs: std.sync.Atomic<u64>,
     move job: GpuJob,
     err_body: str
 ) -> bool needs { std.sys.Net } {
-    let _ = pending_jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    // Retain the reservation across channel -> wait/control queue transfers.
+    if !reserve_gpu_job(pending_jobs) {
+        return reject_gpu_job_http(move job, err_body)
+    }
     match std.sync.Channel.send(gpu_ch, move job) {
         .Ok(()) => true
         .Err(err) => {
             let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             match move err {
                 .Full { item } | .Closed { item } => {
-                    let GpuJob { kind: _, protocol: _, conn: c_back_opt, req: _, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = item
-                    match move c_back_opt {
-                        .Some(c_back) => {
-                            let _ = try_send_str(c_back, http_json_response("503 Service Unavailable", err_body))
-                            std.sys.Net.close_quiet(move c_back)
-                        }
-                        .None => {}
-                    }
+                    let _ = reject_gpu_job_http(move item, err_body)
                 }
             }
             false
@@ -3940,7 +3959,7 @@ priv fn handle_http_connection(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                     return
                 }
                 let is_res = qwen4_engine_is_resident_raw(eng_raw)
@@ -3967,7 +3986,7 @@ priv fn handle_http_connection(
                     tool_hints: [],
                     clear_disk,
                 }
-                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -4059,7 +4078,7 @@ priv fn handle_http_connection(
                 tool_hints,
                 clear_disk: false,
             }
-            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#) {
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
@@ -4262,7 +4281,7 @@ priv fn handle_http_connection_stub(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                     return
                 }
                 let resp = state_mu.with({ st =>
@@ -4288,7 +4307,7 @@ priv fn handle_http_connection_stub(
                     tool_hints: [],
                     clear_disk,
                 }
-                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#)
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -4343,7 +4362,7 @@ priv fn handle_http_connection_stub(
                 tool_hints: [],
                 clear_disk: false,
             }
-            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server shutting down","type":"server_error"}}"#) {
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
@@ -6164,9 +6183,10 @@ priv fn job_queue_prepare_front(mut q: JobQueue) {
     }
 }
 
-priv fn job_queue_pop(mut q: JobQueue) -> Option<GpuJob> {
+priv fn job_queue_pop(mut q: JobQueue, pending_jobs: std.sync.Atomic<u64>) -> Option<GpuJob> {
     job_queue_prepare_front(mut q)
     let item = Vec.pop_linear(mut q.outbox) catch { std.NotFound => return .None }
+    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
     .Some(move item)
 }
 
@@ -6875,10 +6895,10 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                     in_multislot = false
                     ensure_active_state_idle(state_mu)
                     let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
                         job_queue_push(mut ctrl_q, move job)
                     } else if job.kind == JOB_KIND_IDLE_UNPIN {
+                        let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         drop_gpu_job(move job)
                     } else {
                         job_queue_push(mut wait_q, move job)
@@ -6889,10 +6909,10 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                     loop {
                         match std.sync.Channel.try_recv(gpu_ch) {
                             .Ok(job) => {
-                                let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
                                     job_queue_push(mut ctrl_q, move job)
                                 } else if job.kind == JOB_KIND_IDLE_UNPIN {
+                                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                     drop_gpu_job(move job)
                                 } else {
                                     job_queue_push(mut wait_q, move job)
@@ -6909,7 +6929,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
 
                 if active.is_empty() && !job_queue_is_empty(ctrl_q) {
                     in_multislot = false
-                    if job_queue_pop(mut ctrl_q) is .Some(cjob) {
+                    if job_queue_pop(mut ctrl_q, pending_jobs) is .Some(cjob) {
                         execute_stub_ctrl_job(move cjob, state_mu)
                     }
                     continue
@@ -6933,7 +6953,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
 
                 // Drop disconnected jobs at the head of wait_q
                 while !job_queue_is_empty(wait_q) && job_queue_front_peer_closed(mut wait_q) {
-                    if job_queue_pop(mut wait_q) is .Some(dead) {
+                    if job_queue_pop(mut wait_q, pending_jobs) is .Some(dead) {
                         let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         drop_gpu_job(move dead)
                     }
@@ -6947,7 +6967,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                 // Solo fast path when starting from idle with no queued control commands
                 if active.is_empty() && !job_queue_is_empty(wait_q) && job_queue_is_empty(ctrl_q) {
                     in_multislot = false
-                    let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                    let .Some(job) = job_queue_pop(mut wait_q, pending_jobs) else { continue }
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
                     match move conn_opt {
@@ -7021,7 +7041,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                     let chunks: u32 = if delay_ms >= 20u32 { 2u32 } else if delay_ms > 0u32 { 1u32 } else { 0u32 }
                     let admitted = false
                     while active.len() < STUB_MAX_SLOTS && !job_queue_is_empty(wait_q) {
-                        let .Some(job) = job_queue_pop(mut wait_q) else { break }
+                        let .Some(job) = job_queue_pop(mut wait_q, pending_jobs) else { break }
                         let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids: _, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
                         match move conn_opt {
@@ -8183,8 +8203,8 @@ pub fn run_server_live(
                     gpu_busy.store(false, std.sync.Ordering.Release)
 
                     let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
-                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     if job.kind == JOB_KIND_IDLE_UNPIN {
+                        let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         unpin_queued.store(false, std.sync.Ordering.Release)
                         let cur_idle_sec = idle_unpin_sec_atom.load(std.sync.Ordering.Acquire)
                         if cur_idle_sec > 0u64 && queued.load(std.sync.Ordering.Acquire) == 0u64 && qwen4_engine_is_resident_raw(eng_raw) {
@@ -8217,13 +8237,13 @@ pub fn run_server_live(
                     }
                 }
 
-                // Non-blocking drain of newly arrived jobs (1ns atomic fast-path when empty)
+                // Pending capacity covers the channel plus both scheduler queues.
                 if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
                     loop {
                         match std.sync.Channel.try_recv(gpu_ch) {
                             .Ok(job) => {
-                                let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 if job.kind == JOB_KIND_IDLE_UNPIN {
+                                    let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                     unpin_queued.store(false, std.sync.Ordering.Release)
                                     drop_gpu_job(move job)
                                 } else if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW {
@@ -8262,7 +8282,7 @@ pub fn run_server_live(
                 // Drop disconnected jobs at the head of wait_q before checking pair coexistence
                 let dropped_wait_head = false
                 while !job_queue_is_empty(wait_q) && job_queue_front_peer_closed(mut wait_q) {
-                    if job_queue_pop(mut wait_q) is .Some(dead_job) {
+                    if job_queue_pop(mut wait_q, pending_jobs) is .Some(dead_job) {
                         let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         drop_gpu_job(move dead_job)
                         dropped_wait_head = true
@@ -8304,7 +8324,7 @@ pub fn run_server_live(
                         }
                     }
                     if !job_queue_is_empty(ctrl_q) {
-                        if job_queue_pop(mut ctrl_q) is .Some(cjob) {
+                        if job_queue_pop(mut ctrl_q, pending_jobs) is .Some(cjob) {
                             execute_live_ctrl_job(move cjob, eng_raw, state_mu, queued, unpin_queued, idle_unpin_sec_atom)
                         }
                         continue
@@ -8333,7 +8353,7 @@ pub fn run_server_live(
                                 })
                             }
                         }
-                        let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                        let .Some(job) = job_queue_pop(mut wait_q, pending_jobs) else { continue }
                         let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk: _ } = job
                         match move conn_opt {
@@ -8384,7 +8404,7 @@ pub fn run_server_live(
 
                     // Solo S=1 Fast Path (zero multislot overhead when only 1 text job is present!)
                     if !in_multislot {
-                        let .Some(job) = job_queue_pop(mut wait_q) else { continue }
+                        let .Some(job) = job_queue_pop(mut wait_q, pending_jobs) else { continue }
                         let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         let GpuJob { kind: _, protocol, conn: conn_opt, req, prompt_ids, sys_prefix_len, tool_hints, clear_disk: _ } = job
                         match move conn_opt {
@@ -8524,7 +8544,7 @@ pub fn run_server_live(
                             break
                         }
                         if job_queue_front_peer_closed(mut wait_q) {
-                            if job_queue_pop(mut wait_q) is .Some(dead) {
+                            if job_queue_pop(mut wait_q, pending_jobs) is .Some(dead) {
                                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 drop_gpu_job(move dead)
                             }
@@ -8532,7 +8552,7 @@ pub fn run_server_live(
                         }
                         let front_plen = job_queue_front_prompt_len(mut wait_q)
                         if front_plen >= ctx_cap {
-                            if job_queue_pop(mut wait_q) is .Some(bad_job) {
+                            if job_queue_pop(mut wait_q, pending_jobs) is .Some(bad_job) {
                                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 reject_unadmittable_live_job(move bad_job, MALM_ERR_CTX_EXHAUSTED, state_mu)
                             }
@@ -8547,7 +8567,7 @@ pub fn run_server_live(
                         let t_wake0 = if wake_ns_raw > 0u64 { t_wake0_raw } else { direct_wake_t0 }
                         let wake_ns = if wake_ns_raw > 0u64 { wake_ns_raw } else { direct_wake_ns }
                         if job_queue_front_peer_closed(mut wait_q) {
-                            if job_queue_pop(mut wait_q) is .Some(dead) {
+                            if job_queue_pop(mut wait_q, pending_jobs) is .Some(dead) {
                                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 drop_gpu_job(move dead)
                             }
@@ -8615,7 +8635,7 @@ pub fn run_server_live(
                                 }
                                 direct_wake_t0 = 0u64
                                 direct_wake_ns = 0u64
-                                let .Some(job) = job_queue_pop(mut wait_q) else {
+                                let .Some(job) = job_queue_pop(mut wait_q, pending_jobs) else {
                                     qwen4_engine_slot_release_raw(eng_raw, sid, SLOT_RELEASE_DISCARD)
                                     break
                                 }
@@ -8666,7 +8686,7 @@ pub fn run_server_live(
                                     pool_grow_blocked = true
                                     break
                                 }
-                                if job_queue_pop(mut wait_q) is .Some(bad_job) {
+                                if job_queue_pop(mut wait_q, pending_jobs) is .Some(bad_job) {
                                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                     reject_unadmittable_live_job(move bad_job, err_code, state_mu)
                                 }
@@ -8995,7 +9015,11 @@ pub fn run_server_live(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    let _ = pending_jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    if !reserve_gpu_job(pending_jobs) {
+                        unpin_queued.store(false, std.sync.Ordering.Release)
+                        drop_gpu_job(move unpin_job)
+                        continue
+                    }
                     match std.sync.Channel.send(gpu_ch, move unpin_job) {
                         .Ok(()) => {}
                         .Err(err) => {
