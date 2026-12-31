@@ -4,6 +4,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <assert.h>
+#include "prefix_admission_test.h"
 
 static void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
     [enc endEncoding];
@@ -7803,6 +7804,7 @@ static void test_wave3_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 int main(void) {
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
+        test_prefix_admission();
         test_multislot_post_error_survives_lifecycle();
         test_tool_jump_drafter();
         test_sprint_s_prefix_disk_cache();

@@ -2893,7 +2893,10 @@ final class MalmStore {
         turns = []
         chatTitle = "New chat"
         if !chatPersistenceBlocked {
-            try? FileManager.default.removeItem(at: chatsFileURL)
+            let targetURL = chatsFileURL
+            persistQueue.async {
+                try? FileManager.default.removeItem(at: targetURL)
+            }
         }
     }
 

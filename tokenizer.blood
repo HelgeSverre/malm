@@ -550,31 +550,98 @@ priv fn is_ascii_direct_byte(b: u8) -> bool {
     b >= 33u8 && b <= 126u8
 }
 
+priv const BPE_NO_NODE: u32 = 0xFFFFFFFFu32
+
+// Entries sort by merge rank, then original byte position for leftmost ties.
+@overflow(wrap)
+priv fn bpe_heap_push(mut heap: Vec<u64>, entry: u64) {
+    heap.push(entry)
+    let child = heap.len() - 1u64
+    while child > 0u64 {
+        let parent = (child - 1u64) / 2u64
+        if heap[parent] <= entry { break }
+        heap[child] = heap[parent]
+        child = parent
+    }
+    heap[child] = entry
+}
+
+@overflow(wrap)
+priv fn bpe_heap_pop(mut heap: Vec<u64>) -> Option<u64> {
+    if heap.is_empty() { return .None }
+    let first = heap[0]
+    let last = heap.pop() catch { std.NotFound => return .None }
+    let n = heap.len()
+    if n > 0u64 {
+        let parent = 0u64
+        loop {
+            let child = parent * 2u64 + 1u64
+            if child >= n { break }
+            if child + 1u64 < n && heap[child + 1u64] < heap[child] { child += 1u64 }
+            if heap[child] >= last { break }
+            heap[parent] = heap[child]
+            parent = child
+        }
+        heap[parent] = last
+    }
+    .Some(first)
+}
+
+priv fn bpe_queue_pair(tok: Tokenizer, syms: Vec<u32>, next: Vec<u32>, left: u32, mut heap: Vec<u64>) {
+    if left == BPE_NO_NODE { return }
+    let li = left.to_u64()
+    let right = next[li]
+    if right == BPE_NO_NODE || syms[li] == BPE_NO_NODE { return }
+    let key = (syms[li].to_u64() << 32u64) | syms[right.to_u64()].to_u64()
+    if tok.merges_u64.get_cloned(key) is .Some(packed) {
+        bpe_heap_push(mut heap, (packed & 0xFFFFFFFF00000000u64) | li)
+    }
+}
+
+// Long pretokens retain their original BPE boundaries. Linked symbols avoid
+// shifting the remaining input after every merge; stale heap entries are skipped.
+@overflow(wrap)
+priv fn bpe_merge_long(tok: Tokenizer, mut syms: Vec<u32>, mut out_ids: Vec<u32>) {
+    let n = syms.len()
+    let prev = Vec.with_capacity<u32>(n)
+    let next = Vec.with_capacity<u32>(n)
+    let heap = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        prev.push(if i == 0u64 { BPE_NO_NODE } else { (i - 1u64).to_u32() })
+        next.push(if i + 1u64 == n { BPE_NO_NODE } else { (i + 1u64).to_u32() })
+    }
+    for i in 0..(n - 1u64) { bpe_queue_pair(tok, syms, next, i.to_u32(), mut heap) }
+    while bpe_heap_pop(mut heap) is .Some(entry) {
+        let left = (entry & 0xFFFFFFFFu64).to_u32()
+        let li = left.to_u64()
+        if syms[li] == BPE_NO_NODE { continue }
+        let right = next[li]
+        if right == BPE_NO_NODE { continue }
+        let ri = right.to_u64()
+        let key = (syms[li].to_u64() << 32u64) | syms[ri].to_u64()
+        let .Some(packed) = tok.merges_u64.get_cloned(key) else { continue }
+        if (packed >> 32u64) != (entry >> 32u64) { continue }
+
+        syms[li] = (packed & 0xFFFFFFFFu64).to_u32()
+        syms[ri] = BPE_NO_NODE
+        let after = next[ri]
+        next[li] = after
+        next[ri] = BPE_NO_NODE
+        if after != BPE_NO_NODE { prev[after.to_u64()] = left }
+        bpe_queue_pair(tok, syms, next, prev[li], mut heap)
+        bpe_queue_pair(tok, syms, next, left, mut heap)
+    }
+    let node = 0u32
+    while node != BPE_NO_NODE {
+        out_ids.push(syms[node.to_u64()])
+        node = next[node.to_u64()]
+    }
+}
+
 priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes.Bytes, mut syms: Vec<u32>, mut out_ids: Vec<u32>) {
     let bs: [u8] = chunk
     let n = bs.len()
     if n == 0 {
-        return
-    }
-    // Bound single-chunk BPE length to <= 256 bytes (aligned on UTF-8 char boundaries)
-    // so adversarial unbroken runs cannot trigger O(n^2) CPU DoS.
-    if n > 256u64 {
-        let pos: u64 = 0u64
-        while pos < n {
-            let lim = if pos + 256u64 < n { pos + 256u64 } else { n }
-            let end = lim
-            if end < n {
-                while end > pos && (bs[end] & 0xC0u8) == 0x80u8 {
-                    end -= 1u64
-                }
-                if end == pos {
-                    end = lim
-                }
-            }
-            let sub = std.text.from_utf8_slice(bs[pos..end]) catch { std.Malformed => chunk[pos..end].clone() }
-            bpe_encode_chunk_fast(tok, sub, mut scratch, mut syms, mut out_ids)
-            pos = end
-        }
         return
     }
     // CRITICAL Qwen4 rule (ignore_merges = true): direct whole-chunk lookup FIRST!
@@ -625,7 +692,7 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
         }
     }
 
-    // Zero-allocation in-place u32 BPE merge loop using packed u64->u64 merge table!
+    // Reuse u32 symbol scratch; short pretokens keep their allocation-free merge loop.
     syms.clear()
     let has_b2i = tok.byte_to_id.len() == 256u64
     for i in 0..n {
@@ -638,6 +705,11 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
         if bid != 0xFFFFFFFFu32 {
             syms.push(bid)
         }
+    }
+
+    if syms.len() > 256u64 {
+        bpe_merge_long(tok, mut syms, mut out_ids)
+        return
     }
 
     loop (steps: u64 = 0) {

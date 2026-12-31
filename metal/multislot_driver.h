@@ -2204,12 +2204,16 @@ uint32_t malm_qwen4_slot_prepare_prefix(
                 malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
                                              max_match, 0ULL, req_mtp, &dm) &&
                 dm.n_tokens > best_len && dm.n_tokens < max_paged_ctx) {
+                size_t max_bytes = malm_prefix_max_bytes_limit();
                 MalmPrefixSnapshot loaded;
                 memset(&loaded, 0, sizeof(loaded));
                 if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
                                                      max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
-                    loaded.len > best_len && loaded.len < max_paged_ctx) {
-                    size_t max_bytes = malm_prefix_max_bytes_limit();
+                    loaded.len > best_len && loaded.len < max_paged_ctx &&
+                    loaded.bytes_used <= max_bytes &&
+                    (best_cow_ram < 0 || e->prefix_slots[best_cow_ram].bytes_used <= max_bytes - loaded.bytes_used)) {
+                    // Preflight the protected CoW fallback too: a rejected import must not
+                    // evict best_ram and leave its old match length pointing at empty state.
                     int32_t vic = find_lru_victim_slot(e, 1u, best_cow_ram);
                     if (vic < 0) vic = find_lru_victim_slot(e, 0u, best_cow_ram);
                     if (vic >= 0) {
@@ -2231,6 +2235,11 @@ uint32_t malm_qwen4_slot_prepare_prefix(
                     malm_prefix_snapshot_free(&loaded);
                 }
             }
+        }
+
+        if (best_ram >= 0 && e->prefix_slots[best_ram].len != best_len) {
+            best_ram = best_cow_ram;
+            best_len = best_cow_len;
         }
 
         // 3. Check live sibling slots for exact-length match (sibling's GDN state IS at exact_len!)

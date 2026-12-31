@@ -1,5 +1,154 @@
 namespace malm
 
+priv fn make_bpe_boundary_tokenizer() -> Tokenizer {
+    let (byte_to_gpt2, gpt2_cp_to_byte) = build_gpt2_tables()
+    let vocab: Vec<str> = []
+    let token_to_id: Map<str, u32> = Map.new()
+    for i in 0..256u64 {
+        let s = byte_to_gpt2[i].clone()
+        token_to_id.insert(s.clone(), i.to_u32())
+        vocab.push(s)
+    }
+    token_to_id.insert("bc", 256u32)
+    vocab.push("bc")
+    let merges_u64: Map<u64, u64> = Map.new()
+    merges_u64.insert((98u64 << 32u64) | 99u64, 256u64)
+    Tokenizer {
+        vocab, token_to_id, merges_u64,
+        specials: [], specials_all_lt: true,
+        eos_id: 0u32, pad_id: 0u32, ple_eos_id: 0u32,
+        byte_to_gpt2,
+        byte_to_id: build_byte_to_id(token_to_id, byte_to_gpt2),
+        gpt2_cp_to_byte,
+    }
+}
+
+test "long pretokens preserve boundary merges and whole vocabulary entries" {
+    let tok = make_bpe_boundary_tokenizer()
+    let text = std.bytes.Bytes.with_capacity(257u64)
+    for _ in 0..255u64 { text.push_str("a") }
+    text.push_str("bc")
+    let input = text.to_str()?
+    let ids = tokenizer_encode(tok, input, false)
+    assert ids.len() == 256u64
+    assert ids[255] == 256u32
+    assert tokenizer_decode(tok, ids) == input
+
+    tok.token_to_id.insert(input.clone(), 257u32)
+    tok.vocab.push(input.clone())
+    let whole = tokenizer_encode(tok, input, false)
+    assert whole.len() == 1u64 && whole[0] == 257u32
+}
+
+// The original scan-and-compact algorithm is a small, independent parity oracle.
+priv fn reference_bpe_ids(tok: Tokenizer, input: str) -> Vec<u32> {
+    let bs: [u8] = input
+    let ids: Vec<u32> = []
+    for b in bs { ids.push(tok.byte_to_id[b.to_u64()]) }
+    loop {
+        if ids.len() < 2u64 { break }
+        let found = false
+        let best_rank = 0xFFFFFFFFu64
+        let left = 0u32
+        let right = 0u32
+        let merged = 0u32
+        for i in 0..(ids.len() - 1u64) {
+            let key = (ids[i].to_u64() << 32u64) | ids[i + 1u64].to_u64()
+            if tok.merges_u64.get_cloned(key) is .Some(packed) {
+                let rank = packed >> 32u64
+                if !found || rank < best_rank {
+                    found = true
+                    best_rank = rank
+                    left = ids[i]
+                    right = ids[i + 1u64]
+                    merged = (packed & 0xFFFFFFFFu64).to_u32()
+                }
+            }
+        }
+        if !found { break }
+        let read = 0u64
+        let write = 0u64
+        let n = ids.len()
+        while read < n {
+            if read + 1u64 < n && ids[read] == left && ids[read + 1u64] == right {
+                ids[write] = merged
+                read += 2u64
+            } else {
+                ids[write] = ids[read]
+                read += 1u64
+            }
+            write += 1u64
+        }
+        ids.truncate(write)
+    }
+    ids
+}
+
+test "long BPE matches greedy reference with overlaps stale pairs and utf8" {
+    let tok = make_bpe_boundary_tokenizer()
+    let extras: Vec<str> = ["aa", "ab", "cc", "aaa", "abab", "aabc", "cccc"]
+    let pairs: Vec<(u32, u32)> = [(97u32, 97u32), (97u32, 98u32), (99u32, 99u32),
+        (257u32, 97u32), (258u32, 258u32), (257u32, 256u32), (259u32, 259u32)]
+    for i in 0..extras.len() {
+        let id = (257u64 + i).to_u32()
+        let (l, r) = pairs[i]
+        tok.token_to_id.insert(extras[i].clone(), id)
+        tok.vocab.push(extras[i].clone())
+        tok.merges_u64.insert((l.to_u64() << 32u64) | r.to_u64(), ((i + 1u64) << 32u64) | id.to_u64())
+    }
+    let seed = 12345u64
+    for n in [255u64, 256u64, 257u64, 511u64, 512u64, 1024u64, 4096u64] {
+        for mode in 0..3u64 {
+            let text = std.bytes.Bytes.with_capacity(n)
+            for _ in 0..n {
+                seed = (seed * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+                text.push_byte(if mode == 0u64 { 97u8 } else if mode == 1u64 { (97u64 + seed % 3u64).to_u8() } else { 99u8 })
+            }
+            let input = text.to_str()?
+            let expected = reference_bpe_ids(tok, input)
+            let actual = tokenizer_encode(tok, input, false)
+            assert actual.len() == expected.len()
+            for i in 0..expected.len() { assert actual[i] == expected[i] }
+            assert tokenizer_decode(tok, actual) == input
+        }
+    }
+
+    let partial = "a${tok.byte_to_gpt2[195]}"
+    let complete = "$partial${tok.byte_to_gpt2[169]}"
+    tok.token_to_id.insert(partial.clone(), 264u32)
+    tok.vocab.push(partial)
+    tok.token_to_id.insert(complete.clone(), 265u32)
+    tok.vocab.push(complete)
+    tok.merges_u64.insert((97u64 << 32u64) | 195u64, (8u64 << 32u64) | 264u64)
+    tok.merges_u64.insert((264u64 << 32u64) | 169u64, (9u64 << 32u64) | 265u64)
+    let unicode_text = std.bytes.Bytes.with_capacity(257u64)
+    for _ in 0..254u64 { unicode_text.push_str("c") }
+    unicode_text.push_str("aé")
+    let input = unicode_text.to_str()?
+    let expected = reference_bpe_ids(tok, input)
+    let actual = tokenizer_encode(tok, input, false)
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() { assert actual[i] == expected[i] }
+    assert actual[actual.len() - 1u64] == 265u32
+    assert tokenizer_decode(tok, actual) == input
+}
+
+test "long BPE handles a chain of newly exposed merge candidates" {
+    let tok = make_bpe_boundary_tokenizer()
+    let prefix = "a"
+    let left = 97u32
+    for i in 0..1024u64 {
+        prefix.push("b")
+        let id = tok.vocab.len().to_u32()
+        tok.token_to_id.insert(prefix.clone(), id)
+        tok.vocab.push(prefix.clone())
+        tok.merges_u64.insert((left.to_u64() << 32u64) | 98u64, ((i + 1u64) << 32u64) | id.to_u64())
+        left = id
+    }
+    let actual = tokenizer_encode(tok, "${prefix}x", false)
+    assert actual.len() == 2u64 && actual[0] == left && actual[1] == 120u32
+}
+
 priv fn collect_pretokens(text: str) -> Vec<str> {
     let (cps, offsets) = decode_codepoints_and_offsets(text)
     let chunks = Vec.with_capacity<str>((text.len() / 4) + 8)

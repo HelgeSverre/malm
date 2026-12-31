@@ -224,6 +224,36 @@ final class ChatPersistenceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: backups[0]), malformed)
     }
 
+    @MainActor
+    func testClearHistoryRunsAfterPendingSavesAndAllowsNewChats() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appending(path: "chats.json")
+        let suiteName = "malm.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suiteName)!
+        defer { ud.removePersistentDomain(forName: suiteName) }
+        let store = MalmStore(userDefaults: ud, chatsFileURL: fileURL, startBackgroundTasks: false)
+        let queue = try XCTUnwrap(Mirror(reflecting: store).children.first(where: { $0.label == "persistQueue" })?.value as? DispatchQueue)
+        queue.suspend()
+        store.turns = [ChatTurn(userPrompt: "private history", content: "must stay deleted")]
+        store.startNewChat()
+        store.clearAllSavedChats()
+        XCTAssertTrue(store.savedChats.isEmpty)
+        queue.resume()
+        queue.sync {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+
+        store.turns = [ChatTurn(userPrompt: "new conversation", content: "keep this")]
+        store.startNewChat()
+        queue.sync {}
+        guard case .loaded(let saved) = ChatHistoryStorage.load(from: fileURL) else {
+            XCTFail("Expected the new conversation to persist")
+            return
+        }
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved[0].turns[0].userPrompt, "new conversation")
+    }
+
     func testChatsStorageUnreadableFileReturnsReadFailedWithoutRenaming() throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
