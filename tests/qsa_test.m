@@ -7980,7 +7980,67 @@ static void test_carbon_r1_regressions(id<MTLDevice> dev, id<MTLCommandQueue> qu
         unlink(mp_tmpl);
     }
 
-    puts("Carbon R1 regressions (!has_mtp NULL restore/delta-save, prefix bytes reconcile, DiskCache df_fingerprint index, Vision idle queue recreate): ok");
+    // 4. Mythos #1: Verify all 8 EXIF orientation fallback transforms (especially 5=Transpose vs 7=Transverse) pixel-by-pixel!
+    {
+        // 4x2 asymmetric source: TL=Red(0), TR=Green(1), BL=Blue(2), BR=Yellow(3)
+        static const uint8_t colors[4][4] = {
+            {255, 0, 0, 255},     // 0: Red    (TL)
+            {0, 255, 0, 255},     // 1: Green  (TR)
+            {0, 0, 255, 255},     // 2: Blue   (BL)
+            {255, 255, 0, 255},   // 3: Yellow (BR)
+        };
+        uint8_t src_px[4 * 2 * 4];
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) {
+                int cid = (y == 0 ? 0 : 2) + (x < 2 ? 0 : 1);
+                memcpy(&src_px[(y * 4 + x) * 4], colors[cid], 4);
+            }
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef srcCtx = CGBitmapContextCreate(src_px, 4, 2, 8, 4 * 4, cs,
+                                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGImageRef srcImg = CGBitmapContextCreateImage(srcCtx);
+        assert(srcImg != NULL);
+
+        // Expected corner color indices [TL, TR, BL, BR] for EXIF 1..8
+        static const int expected[9][4] = {
+            {0, 0, 0, 0},
+            {0, 1, 2, 3}, // 1: Normal
+            {1, 0, 3, 2}, // 2: Flip H
+            {3, 2, 1, 0}, // 3: Rotate 180
+            {2, 3, 0, 1}, // 4: Flip V
+            {0, 2, 1, 3}, // 5: Transpose (mirror TL-BR diagonal)
+            {2, 0, 3, 1}, // 6: Rotate 90 CW
+            {3, 1, 2, 0}, // 7: Transverse (mirror BL-TR diagonal)
+            {1, 3, 0, 2}, // 8: Rotate 90 CCW
+        };
+        for (int orient = 1; orient <= 8; ++orient) {
+            size_t tw = (orient >= 5) ? 2u : 4u;
+            size_t th = (orient >= 5) ? 4u : 2u;
+            uint8_t dst_px[4 * 2 * 4];
+            memset(dst_px, 0, sizeof(dst_px));
+            CGContextRef dstCtx = CGBitmapContextCreate(dst_px, tw, th, 8, tw * 4, cs,
+                                                        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+            CGContextSetInterpolationQuality(dstCtx, kCGInterpolationNone);
+            double dw = (double)tw, dh = (double)th;
+            malm_vision_apply_exif_transform(dstCtx, orient, (double)tw, (double)th, &dw, &dh);
+            CGContextDrawImage(dstCtx, CGRectMake(0, 0, (CGFloat)dw, (CGFloat)dh), srcImg);
+            CGContextRelease(dstCtx);
+
+            size_t cx[4] = {0, tw - 1, 0, tw - 1};
+            size_t cy[4] = {0, 0, th - 1, th - 1};
+            for (int c = 0; c < 4; ++c) {
+                const uint8_t *got = &dst_px[(cy[c] * tw + cx[c]) * 4];
+                const uint8_t *exp = colors[expected[orient][c]];
+                assert(got[0] == exp[0] && got[1] == exp[1] && got[2] == exp[2]);
+            }
+        }
+        CGImageRelease(srcImg);
+        CGContextRelease(srcCtx);
+        CGColorSpaceRelease(cs);
+    }
+
+    puts("Carbon R1 regressions (!has_mtp NULL restore/delta-save, prefix bytes reconcile, DiskCache df_fingerprint index, Vision idle queue recreate, EXIF 1..8): ok");
 }
 
 int main(int argc, const char **argv) {

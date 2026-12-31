@@ -444,25 +444,42 @@ priv fn run_generate_cmd(dev: MetalDevice, args: Vec<str>) -> u8 needs { std.sys
         std.sys.Stdio.eprintln(ctx_err)
         return 2u8
     }
+    let (_, md_err) = parse_str_arg_strict(args, "--model-dir")
+    if !md_err.is_empty() {
+        std.sys.Stdio.eprintln(md_err)
+        return 2u8
+    }
     let pos_args: Vec<str> = []
+    let end_of_flags = false
     let ai: u64 = 1u64
     while ai < args.len() {
         let a = args[ai]
-        if a == "--ctx" {
-            ai += 2u64
-            continue
-        }
-        if a == "--dflash" {
-            if ai + 1 < args.len() && !args[ai + 1].starts_with("--") {
-                ai += 2u64
-            } else {
+        if !end_of_flags {
+            if a == "--" {
+                end_of_flags = true
                 ai += 1u64
+                continue
             }
-            continue
-        }
-        if a == "--no-dflash" {
-            ai += 1u64
-            continue
+            if a == "--ctx" || a == "--model-dir" {
+                ai += 2u64
+                continue
+            }
+            if a == "--dflash" {
+                if ai + 1 < args.len() && !args[ai + 1].starts_with("--") {
+                    ai += 2u64
+                } else {
+                    ai += 1u64
+                }
+                continue
+            }
+            if a == "--no-dflash" {
+                ai += 1u64
+                continue
+            }
+            if a.starts_with("--") {
+                std.sys.Stdio.eprintln("malm generate: unknown option '$a'")
+                return 2u8
+            }
         }
         pos_args.push(a.clone())
         ai += 1u64
@@ -918,7 +935,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
             std.sys.Stdio.write_out("malm $MALM_VERSION\n")?
             return
         }
-        if has_flag(args, "--help") || has_flag(args, "-h") {
+        let wants_help = if cmd == "tokenize" || cmd == "generate" {
+            args.len() >= 2 && (args[1] == "--help" || args[1] == "-h")
+        } else {
+            has_flag(args, "--help") || has_flag(args, "-h")
+        }
+        if wants_help {
             print_usage()?
             return
         }

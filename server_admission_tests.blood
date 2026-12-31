@@ -159,5 +159,22 @@ test "prompt cache shares one budget between tool and message entries" {
         assert pc.total_bytes <= 33554432u64
         assert pc.total_bytes == retained_prompt_cache_bytes(pc)
     })
+    // A huge unused cached tool entry must not permanently starve plain-chat message caching.
+    let near_cap_tool = std.bytes.Bytes.with_capacity(6u64 * 1024u64 * 1024u64 + 800000u64)
+    near_cap_tool.push_str(r#"{"type":"function","function":{"name":"huge","description":""#)
+    for _ in 0..(6u64 * 1024u64 * 1024u64 + 400000u64) { near_cap_tool.push_byte(99u8) }
+    near_cap_tool.push_str(r#"","parameters":{"type":"object"}}}"#)
+    let huge_tools: Vec<str> = [near_cap_tool.to_str() catch { std.Malformed => "<bad>" }]
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, [], huge_tools, "off", false)
+    cache.with({ pc =>
+        assert pc.has_tools_cache && pc.tools_bytes > 33000000u64 && pc.msg_cache.is_empty()
+    })
+    let plain_msg: Vec<ChatMessage> = [ChatMessage { role: "user", content: "plain:$block" }]
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, plain_msg, [], "off", false)
+    cache.with({ pc =>
+        assert !pc.has_tools_cache && pc.tools_bytes == 0u64
+        assert pc.msg_cache.len() == 1u64
+        assert pc.total_bytes == retained_prompt_cache_bytes(pc)
+    })
     let _ = std.sync.Mutex.into_inner(move cache)
 }

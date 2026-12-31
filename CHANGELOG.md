@@ -4,16 +4,20 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [0.6.3] - 2026-12-31
+
+### Changed
+- **Blood `0.0.28` Toolchain Upgrade (`package.lock`, `.github/workflows/`, `README.md`, `assets/`):** Upgraded Blood toolchain, `gguf` lockfile pin, CI/Release workflows, README, and data-driven SVG badges from `0.0.26` to `0.0.28`.
 
 ### Fixed
-- Reject mandatory OpenAI (`required` / named function) and Anthropic (`any` / named tool) choices with an explicit HTTP 400 before generation. These modes require constrained decoding, which is not yet supported; `auto` and `none` remain available.
-- Include tool schemas, encoded tool prompts, and jump hints in the shared 32 MiB prompt-cache budget, evict messages when admitting tools, and skip caching oversized tool entries.
+- **Mandatory `tool_choice` & Error Diagnostics (`server.blood`):** Reject mandatory OpenAI (`required` / named function) and Anthropic (`any` / named tool) choices with an explicit HTTP `400` before generation (keeping `auto`, `none`, and `/v1/messages/count_tokens` working); reset `tool_choice` flags cleanly on duplicate JSON keys; and surface field names (`param`) and expected constraints on OpenAI `400` validation errors instead of generic syntax errors.
+- **Prompt Cache Budgeting & `.\n\n` BPE Parity (`server.blood`):** Include tool schemas, encoded tool prompts, and jump hints in the shared 32 MiB prompt-cache budget, evict messages when admitting tools, skip caching oversized tool entries, clear stale cached tools when plain-chat message caching runs out of headroom, and pre-encode combined `effort_*_tools` scaffolds so `.\n\n` merges match full-prompt tokenization bit-for-bit.
+- **Think/Tool-Call Isolation (`server.blood`):** Keep `<tool_call>` tokens emitted inside `<think>...</think>` strictly in reasoning across all four OpenAI/Anthropic buffered and streaming decode state machines, preventing post-call reasoning leaks and duplicate tool execution.
+- **Vision EXIF Orientation & Fail-Closed Residency (`metal/vision.{h,m}`, `metal.blood`, `weights.blood`):** Swapped EXIF orientation `5` (Transpose) and `7` (Transverse) transforms in the CoreGraphics fallback path (`malm_vision_apply_exif_transform`), and restored fail-closed `MetalError.AllocFailed` handling when non-empty `MTLResidencySet` creation fails.
+- **CLI Flag & `--help` Parsing (`main.blood`):** Properly handle `--model-dir`, `--`, and unknown `--*` options in `malm generate`, and scope `-h`/`--help` on `tokenize` and `generate` to `args[1]` so literal `"--help"` prompt/text arguments are not hijacked.
 
 ### Testing
-- Add production HTTP pipeline coverage and deterministic boundary/property tests for chunked framing, stop holdback, UTF-8 recovery, pretokenization and cached prompt parity.
-- Add `just test-mutations` and CI checks that require assertions to catch six selected injected regressions.
-- Add `just test-cpu`, require GPU availability for `just test-qsa`, and report native GPU skips explicitly in CI. Document coverage limits and remaining gaps in `docs/testing.md`.
+- Expanded automated test coverage to **72 Blood tests** (production HTTP pipeline, deterministic framing/stop/UTF-8/pretokenizer/cached-prompt property tests, prompt-cache starvation, duplicate `tool_choice`, and `.\n\n` BPE parity), **33 Swift tests**, **8 native CPU + full Metal GPU suites** (including pixel-by-pixel EXIF `1..8` fallback checks), and **`just test-mutations`** regression-sensitivity verification (`docs/testing.md`).
 
 ## [0.6.2] - 2026-12-31
 

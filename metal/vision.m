@@ -762,17 +762,9 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
     CGRect drawRect = CGRectMake(0, 0, tw, th);
     if (used_fallback && exif_orient >= 2 && exif_orient <= 8) {
         // Apply standard EXIF orientation transform when ImageIO thumbnail-with-transform fell back to raw image.
-        CGFloat Wf = (CGFloat)tw, Hf = (CGFloat)th;
-        switch (exif_orient) {
-            case 2: CGContextTranslateCTM(ctx, Wf, 0); CGContextScaleCTM(ctx, -1, 1); break;
-            case 3: CGContextTranslateCTM(ctx, Wf, Hf); CGContextRotateCTM(ctx, M_PI); break;
-            case 4: CGContextTranslateCTM(ctx, 0, Hf); CGContextScaleCTM(ctx, 1, -1); break;
-            case 5: CGContextTranslateCTM(ctx, 0, Hf); CGContextRotateCTM(ctx, -M_PI_2); CGContextScaleCTM(ctx, -1, 1); CGContextTranslateCTM(ctx, -Hf, 0); drawRect = CGRectMake(0, 0, Hf, Wf); break;
-            case 6: CGContextTranslateCTM(ctx, 0, Hf); CGContextRotateCTM(ctx, -M_PI_2); drawRect = CGRectMake(0, 0, Hf, Wf); break;
-            case 7: CGContextTranslateCTM(ctx, Wf, 0); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, -1, 1); CGContextTranslateCTM(ctx, -Hf, 0); drawRect = CGRectMake(0, 0, Hf, Wf); break;
-            case 8: CGContextTranslateCTM(ctx, Wf, 0); CGContextRotateCTM(ctx, M_PI_2); drawRect = CGRectMake(0, 0, Hf, Wf); break;
-            default: break;
-        }
+        double dw = (double)tw, dh = (double)th;
+        malm_vision_apply_exif_transform(ctx, exif_orient, (double)tw, (double)th, &dw, &dh);
+        drawRect = CGRectMake(0, 0, (CGFloat)dw, (CGFloat)dh);
     }
     CGContextDrawImage(ctx, drawRect, cgImg);
     CGContextRelease(ctx);
@@ -781,6 +773,62 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
     *out_H = th;
     *out_W = tw;
     return b_rgba;
+}
+
+void malm_vision_apply_exif_transform(
+    void *cg_ctx,
+    int exif_orient,
+    double Wf,
+    double Hf,
+    double *out_draw_w,
+    double *out_draw_h
+) {
+    CGContextRef ctx = (CGContextRef)cg_ctx;
+    double dw = Wf, dh = Hf;
+    if (ctx && exif_orient >= 2 && exif_orient <= 8) {
+        switch (exif_orient) {
+            case 2: // Flip horizontal: (x, y) -> (W - x, y)
+                CGContextTranslateCTM(ctx, Wf, 0);
+                CGContextScaleCTM(ctx, -1, 1);
+                break;
+            case 3: // Rotate 180: (x, y) -> (W - x, H - y)
+                CGContextTranslateCTM(ctx, Wf, Hf);
+                CGContextRotateCTM(ctx, M_PI);
+                break;
+            case 4: // Flip vertical: (x, y) -> (x, H - y)
+                CGContextTranslateCTM(ctx, 0, Hf);
+                CGContextScaleCTM(ctx, 1, -1);
+                break;
+            case 5: // Transpose (mirror TL-BR diagonal): (x, y) -> (W - y, H - x)
+                CGContextTranslateCTM(ctx, Wf, 0);
+                CGContextRotateCTM(ctx, M_PI_2);
+                CGContextScaleCTM(ctx, -1, 1);
+                CGContextTranslateCTM(ctx, -Hf, 0);
+                dw = Hf; dh = Wf;
+                break;
+            case 6: // Rotate 90 CW: (x, y) -> (y, H - x)
+                CGContextTranslateCTM(ctx, 0, Hf);
+                CGContextRotateCTM(ctx, -M_PI_2);
+                dw = Hf; dh = Wf;
+                break;
+            case 7: // Transverse (mirror BL-TR diagonal): (x, y) -> (y, x)
+                CGContextTranslateCTM(ctx, 0, Hf);
+                CGContextRotateCTM(ctx, -M_PI_2);
+                CGContextScaleCTM(ctx, -1, 1);
+                CGContextTranslateCTM(ctx, -Hf, 0);
+                dw = Hf; dh = Wf;
+                break;
+            case 8: // Rotate 90 CCW: (x, y) -> (W - y, x)
+                CGContextTranslateCTM(ctx, Wf, 0);
+                CGContextRotateCTM(ctx, M_PI_2);
+                dw = Hf; dh = Wf;
+                break;
+            default:
+                break;
+        }
+    }
+    if (out_draw_w) *out_draw_w = dw;
+    if (out_draw_h) *out_draw_h = dh;
 }
 
 static int vis_pread_all(int fd, void *dst, size_t req_len, size_t min_need, off_t file_off) {

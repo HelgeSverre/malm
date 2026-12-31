@@ -2703,17 +2703,29 @@ test "wave3 loopback CORS on POST/SSE/stats, HTTP/1.1 Host required, and Anthrop
 }
 
 test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunked/HTTP strictness, UTF-8 D93b, 413 CORS" {
-    // 1. H-1: BPE merge across trailing punctuation + "\n" ("}\n") MUST match format_qwen4_chat_prompt_with_tools bit-for-bit
+    // 1. H-1 + Mythos #4: BPE merges across trailing "}\n" AND effort ".\n\n" + tools header MUST match full prompt bit-for-bit
     let tok_bpe = make_test_qwen4_tokenizer()
     let brace_s = tok_bpe.byte_to_gpt2[125].clone() // '}'
     let nl_s = tok_bpe.byte_to_gpt2[10].clone()     // '\n'
+    let dot_s = tok_bpe.byte_to_gpt2[46].clone()    // '.'
     let merged_s = "$brace_s$nl_s"
     let merged_id = tok_bpe.vocab.len().to_u32()    // 256
     tok_bpe.vocab.push(merged_s.clone())
     tok_bpe.token_to_id.insert(merged_s, merged_id)
+    let dot_nl_s = "$dot_s$nl_s"
+    let dot_nl_id = tok_bpe.vocab.len().to_u32()    // 257
+    tok_bpe.vocab.push(dot_nl_s.clone())
+    tok_bpe.token_to_id.insert(dot_nl_s, dot_nl_id)
+    let dot_nlnl_s = "$dot_s$nl_s$nl_s"
+    let dot_nlnl_id = tok_bpe.vocab.len().to_u32()  // 258
+    tok_bpe.vocab.push(dot_nlnl_s.clone())
+    tok_bpe.token_to_id.insert(dot_nlnl_s, dot_nlnl_id)
     let id_brace = tok_bpe.byte_to_id[125].to_u64()
     let id_nl = tok_bpe.byte_to_id[10].to_u64()
+    let id_dot = tok_bpe.byte_to_id[46].to_u64()
     tok_bpe.merges_u64.insert((id_brace << 32u64) | id_nl, (0u64 << 32u64) | merged_id.to_u64())
+    tok_bpe.merges_u64.insert((id_dot << 32u64) | id_nl, (1u64 << 32u64) | dot_nl_id.to_u64())
+    tok_bpe.merges_u64.insert((dot_nl_id.to_u64() << 32u64) | id_nl, (2u64 << 32u64) | dot_nlnl_id.to_u64())
     // Add <tool_call> and </tool_call> specials so format_qwen4_chat_prompt_with_tools matches scaffold tokens
     tok_bpe.specials.push(SpecialToken { text: "</tool_call>", id: QWEN4_TOOL_CALL_END_ID })
     tok_bpe.specials.push(SpecialToken { text: "<tool_call>", id: QWEN4_TOOL_CALL_START_ID })
@@ -2732,13 +2744,17 @@ test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunke
     let direct_ids = tokenizer_encode(tok_bpe, full_prompt_str, true)
     assert cached_ids.len() == direct_ids.len()
     let saw_merged = false
+    let saw_dot_nlnl = false
     for i in 0..cached_ids.len() {
         assert cached_ids[i] == direct_ids[i]
         if cached_ids[i] == merged_id {
             saw_merged = true
         }
+        if cached_ids[i] == dot_nlnl_id {
+            saw_dot_nlnl = true
+        }
     }
-    assert saw_merged
+    assert saw_merged && saw_dot_nlnl
     let _ = std.sync.Mutex.into_inner(move cache_bpe)
 
     // 2. H-5, H-6, L-2: OpenAI & Anthropic request validation, tool_choice, and duplicate XML params
@@ -2764,7 +2780,16 @@ test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunke
 
     let tc_spec_raw: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#
     let tc_spec = parse_chat_completion_request_bytes(tc_spec_raw) catch { std.json.Bad => { assert false; return } }
-    assert tc_spec.tools.len() == 1u64 && tc_spec.tools[0].contains("\"name\":\"b\"")
+    assert tc_spec.tools.len() == 1u64 && tc_spec.tools[0].contains("\"name\":\"b\"") && tc_spec.requires_tool_call
+
+    // Duplicate tool_choice key: later "auto" overrides earlier "required" / "any" cleanly
+    let dup_oai_tc: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":"required","tool_choice":"auto"}"#
+    let dup_oai_req = parse_chat_completion_request_bytes(dup_oai_tc) catch { std.json.Bad => { assert false; return } }
+    assert !dup_oai_req.requires_tool_call && dup_oai_req.tools.len() == 1u64
+
+    let dup_anth_tc: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"a","input_schema":{"type":"object"}}],"tool_choice":{"type":"any"},"tool_choice":{"type":"auto"}}"#
+    let dup_anth_req = parse_anthropic_messages_request_bytes(dup_anth_tc) catch { AnthropicParseError => { assert false; return } }
+    assert !dup_anth_req.requires_tool_call && dup_anth_req.tools.len() == 1u64
 
     // Anthropic rejects empty tools with tool_choice any, negative temp, top_p > 1, empty messages
     let bad_anth_cases: Vec<str> = [
@@ -2787,20 +2812,28 @@ test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunke
     let .Some(dup_tc) = parse_qwen4_tool_call(dup_xml, dup_tools, "dup1") else { assert false; return }
     assert dup_tc.arguments == r#"{"x":2}"#
 
-    // 3. H-7: Decode state machines handle <tool_call> inside unclosed <think> and unexpected <think> while !in_think
+    // 3. H-7 + Mythos #2: <tool_call> inside <think> stays strictly in reasoning (no premature leak or double-call),
+    //    real <tool_call> after </think> executes once, and unexpected <think> while !in_think routes back to reasoning.
     let tok = make_test_qwen4_tokenizer()
     let fn_xml_ids = tokenizer_encode(tok, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n", false)
     let thk_ids = tokenizer_encode(tok, "plan", false)
+    let more_thk_ids = tokenizer_encode(tok, "check", false)
     let ans_ids = tokenizer_encode(tok, "done", false)
 
-    // 3a. OpenAI buffered: unclosed <think> -> <tool_call> closes think and emits parsed tool call
+    // 3a. OpenAI buffered: <tool_call> inside <think> does NOT end thinking or double-emit when real call follows </think>
     let ob = buffered_decode_new(true, [])
     for id in thk_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
     let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_START_ID, true)
     for id in fn_xml_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
     let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_END_ID, true)
+    for id in more_thk_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
+    assert ob.in_think && ob.tool_calls_out.is_empty()
+    let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_THINK_END_ID, true)
+    let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in fn_xml_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
+    let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_END_ID, true)
     let (ob_r, ob_t) = buffered_decode_finalize(mut ob, [], true)
-    assert ob_r == "plan" && ob_t.is_empty() && ob.tool_calls_out.len() == 1u64 && ob.tool_calls_out[0].arguments == r#"{"x":7}"#
+    assert ob_r.contains("plan") && ob_r.contains("check") && ob_t.is_empty() && ob.tool_calls_out.len() == 1u64 && ob.tool_calls_out[0].arguments == r#"{"x":7}"#
 
     // 3b. OpenAI buffered: unexpected <think> when !in_think routes thought to reasoning, not content
     let ob2 = buffered_decode_new(false, [])
@@ -2811,19 +2844,30 @@ test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunke
     let (ob2_r, ob2_t) = buffered_decode_finalize(mut ob2, [], true)
     assert ob2_r == "plan" && ob2_t == "done"
 
-    // 3c. Anthropic buffered & streaming: <tool_call> inside <think> emits tool_use block
+    // 3c. Anthropic buffered & streaming: <tool_call> inside <think> stays in thinking; only post-</think> call emits tool_use
     let ab = anthropic_buffered_new(true, [])
     for id in thk_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
     let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_START_ID, true)
     for id in fn_xml_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
     let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_END_ID, true)
+    for id in more_thk_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
+    assert ab.in_think && ab.tool_calls_out.is_empty()
+    let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_THINK_END_ID, true)
+    let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in fn_xml_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
+    let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_END_ID, true)
     let (ab_r, ab_t) = anthropic_buffered_finalize(mut ab, [], true)
-    assert ab_r == "plan" && ab_t.is_empty() && ab.tool_calls_out.len() == 1u64
+    assert ab_r.contains("check") && ab_t.is_empty() && ab.tool_calls_out.len() == 1u64
 
     let ast = anthropic_stream_new(true, [])
     let aopts = AnthropicStreamOpts { req_id: 4u64, needs_vision_note: false, total_images: 0u64 }
     let sse_b = std.bytes.Bytes.with_capacity(256)
     for id in thk_ids { let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], id, true, mut sse_b) }
+    let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_START_ID, true, mut sse_b)
+    for id in fn_xml_ids { let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], id, true, mut sse_b) }
+    let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_END_ID, true, mut sse_b)
+    assert ast.in_think && ast.tool_call_count == 0u64
+    let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_THINK_END_ID, true, mut sse_b)
     let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_START_ID, true, mut sse_b)
     for id in fn_xml_ids { let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], id, true, mut sse_b) }
     let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_END_ID, true, mut sse_b)
@@ -2897,6 +2941,11 @@ test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunke
 
                 let r_413 = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n")
                 assert r_413.contains("413 Payload Too Large") && r_413.contains("Access-Control-Allow-Origin: http://localhost:3000") && r_413.contains("Vary: Origin")
+
+                // Mythos #5: OpenAI 400 surfaces rejected field + expected value instead of generic syntax error
+                let bad_top_p = r#"{"messages":[{"role":"user","content":"hi"}],"top_p":1.5}"#
+                let r_top_p = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nContent-Length: ${bad_top_p.len()}\r\nConnection: close\r\n\r\n$bad_top_p")
+                assert r_top_p.contains("400 Bad Request") && r_top_p.contains("\"param\":\"top_p\"") && r_top_p.contains("number in [0, 1]")
 
                 std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
                 let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")

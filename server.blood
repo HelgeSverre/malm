@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.6.2"
+pub const MALM_VERSION: str = "0.6.3"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -920,6 +920,9 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
                 }
             }
         } else if bytes_eq_str(f.key_raw, "tool_choice") {
+            tool_choice_none = false
+            tool_choice_required = false
+            tool_choice_fn_name = ""
             let tc = f.value
             match tc.kind()? {
                 .Str => {
@@ -1581,6 +1584,9 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
                 }
             }
         } else if bytes_eq_str(f.key_raw, "tool_choice") {
+            tool_choice_none = false
+            tool_choice_any = false
+            tool_choice_tool_name = ""
             let tc = f.value
             match tc.kind()? {
                 .Object => {
@@ -2438,7 +2444,10 @@ pub struct PromptScaffold {
     pub effort_low: Vec<u32>
     pub effort_high: Vec<u32>
     pub effort_xhigh: Vec<u32>
-    pub tools_hdr: Vec<u32>
+    pub effort_off_tools: Vec<u32>
+    pub effort_low_tools: Vec<u32>
+    pub effort_high_tools: Vec<u32>
+    pub effort_xhigh_tools: Vec<u32>
     pub tools_ftr_pre: Vec<u32>
     pub tools_ftr_mid: Vec<u32>
     pub tool_call_start: Vec<u32>
@@ -2455,12 +2464,16 @@ pub struct PromptScaffold {
 }
 
 pub fn make_prompt_scaffold(tok: Tokenizer) -> PromptScaffold {
+    let tools_hdr_s = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
     PromptScaffold {
         effort_off: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to off.", true),
         effort_low: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to low.", true),
         effort_high: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to high.", true),
         effort_xhigh: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to xhigh.", true),
-        tools_hdr: tokenizer_encode(tok, "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", false),
+        effort_off_tools: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to off.$tools_hdr_s", true),
+        effort_low_tools: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to low.$tools_hdr_s", true),
+        effort_high_tools: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to high.$tools_hdr_s", true),
+        effort_xhigh_tools: tokenizer_encode(tok, "<|im_start|>system\nReasoning effort is set to xhigh.$tools_hdr_s", true),
         tools_ftr_pre: tokenizer_encode(tok, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", false),
         tools_ftr_mid: tokenizer_encode(tok, "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", false),
         tool_call_start: tokenizer_encode(tok, "<tool_call>", true),
@@ -2642,7 +2655,6 @@ pub fn encode_qwen4_chat_prompt_cached(
         tools_prompt_ids = t_ids
         tool_hints = t_hints
     } else if has_tools {
-        append_u32_vec(scaffold.tools_hdr, mut tools_prompt_ids)
         for t in tools {
             // Encode "$t\n" together so Qwen4 BPE merges trailing "}}\n" identically to full-prompt encoding.
             tokenizer_encode_into(tok, "$t\n", false, mut tools_prompt_ids)
@@ -2704,6 +2716,9 @@ pub fn encode_qwen4_chat_prompt_cached(
                 while pc.msg_cache.len() >= 256u64 || (pc.total_bytes + entry_bytes > PROMPT_CACHE_MAX_BYTES && !pc.msg_keys.is_empty()) {
                     evict_prompt_cache_messages(mut pc)
                 }
+                if pc.total_bytes + entry_bytes > PROMPT_CACHE_MAX_BYTES && !has_tools && pc.has_tools_cache {
+                    clear_cached_tools(mut pc)
+                }
                 if pc.total_bytes + entry_bytes > PROMPT_CACHE_MAX_BYTES {
                     continue
                 }
@@ -2725,17 +2740,27 @@ pub fn encode_qwen4_chat_prompt_cached(
 
     // Assemble final prompt token sequence lock-free directly from immutable PromptScaffold
     let out = Vec.with_capacity<u32>((approx_bytes / 3u64) + 64u64)
-    if effort == "low" {
-        append_u32_vec(scaffold.effort_low, mut out)
-    } else if effort == "high" {
-        append_u32_vec(scaffold.effort_high, mut out)
-    } else if effort == "xhigh" {
-        append_u32_vec(scaffold.effort_xhigh, mut out)
-    } else {
-        append_u32_vec(scaffold.effort_off, mut out)
-    }
     if has_tools {
+        if effort == "low" {
+            append_u32_vec(scaffold.effort_low_tools, mut out)
+        } else if effort == "high" {
+            append_u32_vec(scaffold.effort_high_tools, mut out)
+        } else if effort == "xhigh" {
+            append_u32_vec(scaffold.effort_xhigh_tools, mut out)
+        } else {
+            append_u32_vec(scaffold.effort_off_tools, mut out)
+        }
         append_u32_vec(tools_prompt_ids, mut out)
+    } else {
+        if effort == "low" {
+            append_u32_vec(scaffold.effort_low, mut out)
+        } else if effort == "high" {
+            append_u32_vec(scaffold.effort_high, mut out)
+        } else if effort == "xhigh" {
+            append_u32_vec(scaffold.effort_xhigh, mut out)
+        } else {
+            append_u32_vec(scaffold.effort_off, mut out)
+        }
     }
     append_u32_vec(scaffold.im_end_nl, mut out)
     let sys_prefix_len: u32 = out.len().to_u32()
@@ -4635,6 +4660,24 @@ priv const JOB_KIND_PIN_NOW: u32 = 4u32
 priv const PROTO_OPENAI: u32 = 0u32
 priv const PROTO_ANTHROPIC: u32 = 1u32
 
+priv fn openai_json_bad_error_body(field: Option<str>, expected: str) -> str {
+    match field {
+        .Some(f) => {
+            let ef = json_escape(f)
+            let msg = if !expected.is_empty() {
+                "invalid value for '$f': expected $expected"
+            } else {
+                "invalid value for '$f'"
+            }
+            let em = json_escape(msg)
+            "{\"error\":{\"message\":\"$em\",\"type\":\"invalid_request_error\",\"param\":\"$ef\"}}"
+        }
+        .None => {
+            r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#
+        }
+    }
+}
+
 // Mandatory tool calls require constrained decoding. Reject before queueing or opening SSE
 // until that capability exists; retaining the policy also keeps count_tokens usable.
 priv fn reject_mandatory_tool_choice(conn: std.os.Fd, requires_tool_call: bool, protocol: u32, cors_origin: str) -> bool needs { std.sys.Net } {
@@ -5045,8 +5088,8 @@ priv fn handle_http_connection(
 
             // POST /v1/chat/completions: zero-copy [u8] JSON parse, batched PromptTokenCache, and ctx check on HTTP worker!
             let parsed = parse_chat_completion_request_bytes(body_bs) catch {
-                std.json.Bad => {
-                    let err_resp = http_json_response_cors("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#, frame.cors_origin)
+                std.json.Bad { field, expected, .. } => {
+                    let err_resp = http_json_response_cors("400 Bad Request", openai_json_bad_error_body(field, expected), frame.cors_origin)
                     let _ = try_send_str(conn, err_resp)
                     std.sys.Net.close_quiet(move conn)
                     return
@@ -5391,8 +5434,8 @@ priv fn handle_http_connection_stub(
             }
 
             let parsed = parse_chat_completion_request_bytes(body_bs) catch {
-                std.json.Bad => {
-                    let err_resp = http_json_response_cors("400 Bad Request", r#"{"error":{"message":"invalid JSON request body","type":"invalid_request_error"}}"#, frame.cors_origin)
+                std.json.Bad { field, expected, .. } => {
+                    let err_resp = http_json_response_cors("400 Bad Request", openai_json_bad_error_body(field, expected), frame.cors_origin)
                     let _ = try_send_str(conn, err_resp)
                     std.sys.Net.close_quiet(move conn)
                     return
@@ -5635,12 +5678,6 @@ pub fn buffered_decode_push_token(
             st.in_think = false
             st.sent += 1u64
             st.thinking_tokens += 1u64
-        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
-            st.in_think = false
-            st.in_tool_call = true
-            st.tool_call_dec = stream_utf8_new()
-            st.sent += 1u64
-            st.reply_tokens += 1u64
         } else {
             if t_out != QWEN4_THINK_START_ID {
                 tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
@@ -5829,12 +5866,6 @@ pub fn anthropic_buffered_push_token(
             st.in_think = false
             st.sent += 1u64
             st.thinking_tokens += 1u64
-        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
-            st.in_think = false
-            st.in_tool_call = true
-            st.tool_call_dec = stream_utf8_new()
-            st.sent += 1u64
-            st.reply_tokens += 1u64
         } else {
             if t_out != QWEN4_THINK_START_ID {
                 tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
@@ -6028,17 +6059,6 @@ pub fn anthropic_stream_push_token(
             st.in_think = false
             st.sent += 1u64
             st.thinking_tokens += 1u64
-        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
-            let tail_r = stream_utf8_flush(mut st.reason_dec)
-            if !tail_r.is_empty() {
-                anthropic_sse_emit_thinking_delta(mut st.sse, tail_r, mut sse_buf)
-            }
-            anthropic_sse_close_block(mut st.sse, mut sse_buf)
-            st.in_think = false
-            st.in_tool_call = true
-            st.tool_call_dec = stream_utf8_new()
-            st.sent += 1u64
-            st.reply_tokens += 1u64
         } else {
             if t_out != QWEN4_THINK_START_ID {
                 let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
@@ -6286,16 +6306,6 @@ priv fn stream_decode_push_token(
             st.in_think = false
             st.sent += 1u64
             st.thinking_tokens += 1u64
-        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
-            let tail_r = stream_utf8_flush(mut st.reason_dec)
-            if !tail_r.is_empty() {
-                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, tail_r)
-            }
-            st.in_think = false
-            st.in_tool_call = true
-            st.tool_call_dec = stream_utf8_new()
-            st.sent += 1u64
-            st.reply_tokens += 1u64
         } else {
             if t_out != QWEN4_THINK_START_ID {
                 let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)

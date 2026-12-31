@@ -324,7 +324,12 @@ pub fn load_weights_to_metal_from_header(dev: MetalDevice, path: str, header_buf
                 }
             }
         }
-        let fb_rset = metal_residency_create(dev, fb_handles)
+        let fb_rset = metal_residency_create(dev, fb_handles) catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+                free_buffer_vec(move fb_slabs)
+                fail MetalError.AllocFailed
+            }
+        }
         return LoadedWeights {
             slabs: fb_slabs,
             residency: fb_rset,
@@ -334,7 +339,12 @@ pub fn load_weights_to_metal_from_header(dev: MetalDevice, path: str, header_buf
         }
     }
 
-    let rset = metal_residency_create(dev, handles)
+    let rset = metal_residency_create(dev, handles) catch {
+        MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
+            free_buffer_vec(move slabs)
+            fail MetalError.AllocFailed
+        }
+    }
 
     LoadedWeights {
         slabs,

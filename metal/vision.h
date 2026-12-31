@@ -49,4 +49,15 @@ uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t 
 // Release/restore the vision encoder's dedicated MTLCommandQueue across engine idle unpins.
 void malm_vision_set_resident(uint64_t vis_handle, uint32_t resident);
 
+// Apply EXIF orientation 2..8 CTM transform to a CGContextRef (width Wf, height Hf)
+// and write the raw draw dimensions to *out_draw_w / *out_draw_h.
+void malm_vision_apply_exif_transform(
+    void *cg_ctx,
+    int exif_orient,
+    double Wf,
+    double Hf,
+    double *out_draw_w,
+    double *out_draw_h
+);
+
 #endif
