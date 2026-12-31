@@ -78,7 +78,27 @@ static int dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows) {
         e->df_tap_cap = 0u;
     }
     id<MTLBuffer> nt = alloc_shared(e->device, (size_t)target_rows * 10240ULL * sizeof(float));
-    if (!nt) return 0;
+    if (!nt) {
+        if (target_rows > MALM_DF2_TAP_MIN_ROWS) {
+            // Preserve working 256-row decode buffer if transient 1024-row prefill growth fails.
+            id<MTLBuffer> fb = alloc_shared(e->device, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+            if (fb) {
+                e->b_df_tap = fb;
+                e->df_tap_cap = MALM_DF2_TAP_MIN_ROWS;
+                if (@available(macOS 15.0, *)) {
+                    if (e->engine_rset) {
+                        id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                        [rset addAllocation:fb];
+                        [rset commit];
+                        if (__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE)) {
+                            [rset requestResidency];
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
     e->b_df_tap = nt;
     e->df_tap_cap = target_rows;
     if (@available(macOS 15.0, *)) {
@@ -320,6 +340,37 @@ static void dflash2_prefix_slot_restore(MalmQwen4Engine *e, const MalmPrefixSlot
     }
 }
 
+static void dflash2_release_all_buffers(MalmQwen4Engine *e) {
+    if (!e) return;
+    if (@available(macOS 15.0, *)) {
+        if (e->engine_rset) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+            id<MTLBuffer> drop[] = {
+                e->b_df_tap, e->b_df_hc0, e->b_df_hc, e->b_df_kraw, e->b_df_vraw,
+                e->b_df_K_ring, e->b_df_V_ring, e->b_df_h, e->b_df_xn, e->b_df_dyn, e->b_df_c0,
+                e->b_df_Q, e->b_df_Qrot, e->b_df_Kblk, e->b_df_ao, e->b_df_oout,
+                e->b_df_gate, e->b_df_up, e->b_df_hmlp, e->b_df_hfin, e->b_df_selh,
+                e->b_df_logits, e->b_df_part_val, e->b_df_part_idx, e->b_df_tree_cand
+            };
+            int any = 0;
+            for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                if (drop[i] && (!e->scratch_heap || drop[i].heap != e->scratch_heap)) {
+                    [rset removeAllocation:drop[i]];
+                    any = 1;
+                }
+            }
+            if (any) [rset commit];
+        }
+    }
+    e->b_df_tap = nil; e->b_df_hc0 = nil; e->b_df_hc = nil; e->b_df_kraw = nil; e->b_df_vraw = nil;
+    e->b_df_K_ring = nil; e->b_df_V_ring = nil; e->b_df_h = nil; e->b_df_xn = nil; e->b_df_dyn = nil;
+    e->b_df_c0 = nil; e->b_df_Q = nil; e->b_df_Qrot = nil; e->b_df_Kblk = nil; e->b_df_ao = nil;
+    e->b_df_oout = nil; e->b_df_gate = nil; e->b_df_up = nil; e->b_df_hmlp = nil; e->b_df_hfin = nil;
+    e->b_df_selh = nil; e->b_df_logits = nil; e->b_df_part_val = nil; e->b_df_part_idx = nil;
+    e->b_df_tree_cand = nil;
+    e->df_tap_cap = 0u;
+}
+
 static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
     // Requires certified full-248K Q4_0 LM head sketch capability (built lazily on first wake!)
     // so we reuse it with 0 extra LM head RAM and 0 startup GPU dispatches.
@@ -327,11 +378,14 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         fprintf(stderr, "malm_dflash2: requires certified 248K Q4_0 LM head sketch\n");
         return 0;
     }
-    id<MTLLibrary> lib = load_kernels_library(e->device);
+    id<MTLLibrary> lib = e->lib ? e->lib : load_kernels_library(e->device);
     if (!lib) {
         fprintf(stderr, "malm_dflash2: failed to load metallib\n");
         return 0;
     }
+
+    // Release any previous DFlash2 buffers from engine_rset before (re-)attaching
+    dflash2_release_all_buffers(e);
 
     e->p_df_tap_copy        = make_pso(e->device, lib, @"df2_tap_copy_f32");
     e->p_df_rmsnorm         = make_pso(e->device, lib, @"df2_rmsnorm_batch");
@@ -405,6 +459,7 @@ static int dflash2_init_core_and_psos(MalmQwen4Engine *e) {
         !e->b_df_oout || !e->b_df_gate || !e->b_df_up || !e->b_df_hmlp || !e->b_df_hfin ||
         !e->b_df_selh || !e->b_df_logits || !e->b_df_part_val || !e->b_df_part_idx || !e->b_df_tree_cand) {
         fprintf(stderr, "malm_dflash2: scratch buffer allocation failed\n");
+        dflash2_release_all_buffers(e);
         return 0;
     }
 
@@ -471,6 +526,7 @@ static int encode_dflash2_draft_round(
     uint32_t anchor_pos,
     uint32_t max_draft,
     uint32_t do_sample,
+    uint32_t allow_tree,
     uint32_t *out_draft_toks,
     uint32_t draft_q_ids[MALM_MAX_SPEC_M][256],
     float    draft_q_probs[MALM_MAX_SPEC_M][256],
@@ -782,9 +838,9 @@ static int encode_dflash2_draft_round(
 
                 uint32_t p_idx = raw[v].depth;
                 uint32_t u_idx = raw[v].is_spine ? 0u : raw[v].u_slot;
-                // Only branch to a strong #2 runner-up (r_limit = 2) on spine nodes;
-                // off-spine nodes take their exact top-1 continuation (r == 0).
-                uint32_t r_limit = raw[v].is_spine ? 2u : 1u;
+                // Only branch to a strong #2 runner-up (r_limit = 2) on spine nodes when tree verify is eligible;
+                // off-spine nodes (or linear-only multimodal decode) take their exact top-1 continuation (r == 0).
+                uint32_t r_limit = (allow_tree && raw[v].is_spine) ? 2u : 1u;
                 while (raw[v].next_r < r_limit) {
                     uint32_t r = raw[v].next_r;
                     uint32_t off = ((p_idx * 4u + u_idx) * 4u + r) * 2u;

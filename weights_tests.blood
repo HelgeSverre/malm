@@ -39,4 +39,35 @@ test "weight plan shards synthetic gguf tensors under slab cap" {
     assert plan.tensors[1].slab_idx == 1u32
     assert plan.total_bytes == 512
     assert plan.index.get_cloned("blk.1.attn_norm.weight") == .Some(1u64)
+
+    // Single tensor (256 bytes) exceeding max_slab_bytes (128 bytes) MUST be rejected
+    let oversize_err = try {
+        let _ = build_weight_plan(raw, raw.len(), 128u64)?
+        false
+    } catch { GgufLoadError.InvalidGguf | GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge => true }
+    assert oversize_err
+
+    // Duplicate tensor names MUST be rejected
+    let d = std.bytes.Bytes.with_capacity(512)
+    d.push_u32_le(gguf.MAGIC_LE)
+    d.push_u32_le(3u32)
+    d.push_u64_le(2u64)
+    d.push_u64_le(0u64)
+    for k in 0u64..2u64 {
+        let tn = "dup.weight"
+        d.push_u64_le(tn.len())
+        d.push_str(tn)
+        d.push_u32_le(1u32)
+        d.push_u64_le(64u64)
+        d.push_u32_le(0u32)
+        d.push_u64_le(k * 256u64)
+    }
+    while (d.len() % 32) != 0 { d.push_byte(0u8) }
+    for _ in 0..512 { d.push_byte(0u8) }
+    let dup_raw = d.view_of()
+    let dup_err = try {
+        let _ = build_weight_plan(dup_raw, dup_raw.len(), 65536u64)?
+        false
+    } catch { GgufLoadError.InvalidGguf | GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge => true }
+    assert dup_err
 }

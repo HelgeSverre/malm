@@ -162,7 +162,9 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
         }
         let s = std.text.from_utf8_slice(buf[off..(off + slen)]) catch { std.Malformed => fail TokenizerError.MalformedVocab }
         off += slen
-        token_to_id.insert(s.clone(), i.to_u32())
+        if !token_to_id.contains(s) {
+            token_to_id.insert(s.clone(), i.to_u32())
+        }
         vocab.push(s)
     }
 
@@ -170,13 +172,12 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
     let special_flags = Vec.filled<u8>(vocab_len, 0u8)
     let has_token_types = false
     if gguf.get_array_info(buf, "tokenizer.ggml.token_type") is .Some(tt_arr) {
-        if !(tt_arr.elem_type is gguf.ValueType.Int32) {
+        if !(tt_arr.elem_type is gguf.ValueType.Int32) || tt_arr.count != vocab_len {
             fail TokenizerError.MalformedVocab
         }
         has_token_types = true
         let tt_off = tt_arr.data_offset
-        let count = if tt_arr.count < vocab_len { tt_arr.count } else { vocab_len }
-        for i in 0..count {
+        for i in 0..vocab_len {
             if tt_off > blen || blen - tt_off < 4u64 {
                 fail TokenizerError.MalformedVocab
             }
@@ -1015,15 +1016,18 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
                     i += 3
                 } else {
                     push_utf8_replacement(mut out)
-                    i += 1
+                    // Unicode §3.9 D93b: consume maximal valid subpart (2 bytes if b1 was valid, else 1).
+                    i += if ok1 { 2 } else { 1 }
                 }
             }
         } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
             if i + 4 > n {
+                let ok1 = true
                 let partial_ok = true
                 if i + 1 < n {
                     let b1 = dec.pending[i + 1]
                     if !is_utf8_cont(b1) || (b0 == 0xF0u8 && b1 < 0x90u8) || (b0 == 0xF4u8 && b1 >= 0x90u8) {
+                        ok1 = false
                         partial_ok = false
                     }
                 }
@@ -1038,7 +1042,7 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
                     break
                 }
                 push_utf8_replacement(mut out)
-                i += 1
+                i += if ok1 && i + 2 < n { 2 } else { 1 }
             } else {
                 let b1 = dec.pending[i + 1]
                 let b2 = dec.pending[i + 2]
@@ -1052,7 +1056,7 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
                     i += 4
                 } else {
                     push_utf8_replacement(mut out)
-                    i += 1
+                    i += if ok1 && is_utf8_cont(b2) { 3 } else if ok1 { 2 } else { 1 }
                 }
             }
         } else {

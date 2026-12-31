@@ -725,9 +725,11 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform : @YES,
         (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize : @(thumb_max),
     };
+    int used_fallback = 0;
     CGImageRef cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
     if (!cgImg) {
         cgImg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts);
+        used_fallback = 1;
     }
     CFRelease(src);
     if (!cgImg) {
@@ -757,7 +759,22 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
     CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     CGContextFillRect(ctx, CGRectMake(0, 0, tw, th));
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), cgImg);
+    CGRect drawRect = CGRectMake(0, 0, tw, th);
+    if (used_fallback && exif_orient >= 2 && exif_orient <= 8) {
+        // Apply standard EXIF orientation transform when ImageIO thumbnail-with-transform fell back to raw image.
+        CGFloat Wf = (CGFloat)tw, Hf = (CGFloat)th;
+        switch (exif_orient) {
+            case 2: CGContextTranslateCTM(ctx, Wf, 0); CGContextScaleCTM(ctx, -1, 1); break;
+            case 3: CGContextTranslateCTM(ctx, Wf, Hf); CGContextRotateCTM(ctx, M_PI); break;
+            case 4: CGContextTranslateCTM(ctx, 0, Hf); CGContextScaleCTM(ctx, 1, -1); break;
+            case 5: CGContextTranslateCTM(ctx, 0, Hf); CGContextRotateCTM(ctx, -M_PI_2); CGContextScaleCTM(ctx, -1, 1); CGContextTranslateCTM(ctx, -Hf, 0); drawRect = CGRectMake(0, 0, Hf, Wf); break;
+            case 6: CGContextTranslateCTM(ctx, 0, Hf); CGContextRotateCTM(ctx, -M_PI_2); drawRect = CGRectMake(0, 0, Hf, Wf); break;
+            case 7: CGContextTranslateCTM(ctx, Wf, 0); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, -1, 1); CGContextTranslateCTM(ctx, -Hf, 0); drawRect = CGRectMake(0, 0, Hf, Wf); break;
+            case 8: CGContextTranslateCTM(ctx, Wf, 0); CGContextRotateCTM(ctx, M_PI_2); drawRect = CGRectMake(0, 0, Hf, Wf); break;
+            default: break;
+        }
+    }
+    CGContextDrawImage(ctx, drawRect, cgImg);
     CGContextRelease(ctx);
     CGImageRelease(cgImg);
 
@@ -1021,6 +1038,15 @@ int malm_vision_encode_url(
             return 0;
         }
 
+        if (!v->queue && v->device) {
+            v->queue = [v->device newCommandQueue];
+        }
+        if (!v->queue) {
+            v->last_error = MALM_VIS_ERR_GPU_CB;
+            close(mfd);
+            return 0;
+        }
+
         uint8_t *stg_ptr = (uint8_t *)b_stg.contents;
         double t0 = CFAbsoluteTimeGetCurrent();
         double gpu_ms_total = 0.0;
@@ -1035,7 +1061,12 @@ int malm_vision_encode_url(
                 close(mfd); return 0;
             }
             id<MTLCommandBuffer> cb = [v->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (!cb || !enc) {
+                v->last_error = MALM_VIS_ERR_GPU_CB;
+                fprintf(stderr, "malm_vision: failed to allocate Metal command buffer/encoder for patch embed\n");
+                close(mfd); return 0;
+            }
             uint32_t pcfg[4] = { grid_w, grid_h, H, W };
             [enc setComputePipelineState:v->p_patch_pos];
             [enc setBuffer:b_img offset:0     atIndex:0];
@@ -1082,7 +1113,13 @@ int malm_vision_encode_url(
             }
 
             id<MTLCommandBuffer> cb = [v->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (!cb || !enc) {
+                if (prev_cb[half_idx ^ 1u]) [prev_cb[half_idx ^ 1u] waitUntilCompleted];
+                v->last_error = MALM_VIS_ERR_GPU_CB;
+                fprintf(stderr, "malm_vision: failed to allocate Metal command buffer/encoder for ViT layer %u\n", il);
+                close(mfd); return 0;
+            }
 
             vis_enc_ln_staged(v, enc, b_x, b_stg, o[0], o[1], b_act, n_patches, VIS_EMBD);
             vis_enc_gemm_staged(v, enc, v->p_gemm_f16, b_stg, o[2], o[3], b_act, nil, b_tmp, VIS_EMBD, 3456u, n_patches, 0u);
@@ -1136,7 +1173,12 @@ int malm_vision_encode_url(
                 close(mfd); return 0;
             }
             id<MTLCommandBuffer> cb = [v->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (!cb || !enc) {
+                v->last_error = MALM_VIS_ERR_GPU_CB;
+                fprintf(stderr, "malm_vision: failed to allocate Metal command buffer/encoder for merger\n");
+                close(mfd); return 0;
+            }
             vis_enc_ln_staged(v, enc, b_x, b_stg, mo[0], mo[1], b_act, n_patches, VIS_EMBD);
             vis_enc_gemm_staged(v, enc, v->p_gemm_f16,     b_stg, mo[2], mo[3], b_act, nil, b_tmp, 4608u, 4608u,       n_tokens, 1u);
             vis_enc_gemm_staged(v, enc, v->p_gemm_f16_f32, b_stg, mo[4], mo[5], b_tmp, nil, b_out, 4608u, VIS_OUT_DIM, n_tokens, 0u);
@@ -1189,5 +1231,17 @@ int malm_vision_encode_url(
         *out_ph       = ph;
         *out_pw       = pw;
         return 1;
+    }
+}
+
+void malm_vision_set_resident(uint64_t vis_handle, uint32_t resident) {
+    if (!vis_handle) return;
+    @autoreleasepool {
+        MalmVisionEncoder *v = (__bridge MalmVisionEncoder *)(void *)(uintptr_t)vis_handle;
+        if (!resident) {
+            v->queue = nil;
+        } else if (!v->queue && v->device) {
+            v->queue = [v->device newCommandQueue];
+        }
     }
 }

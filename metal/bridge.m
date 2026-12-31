@@ -199,6 +199,7 @@ void malm_metal_destroy(uint64_t ctx_handle) {
     if (!ctx_handle) return;
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        malm_metal_set_resident_impl(ctx, 0u);
         pthread_mutex_lock(&ctx->queue_mu);
         ctx->rset_shed = nil;
         ctx->rset_bufs = nil;
@@ -419,6 +420,9 @@ uint64_t malm_metal_device_allocated_bytes(uint64_t ctx_handle) {
 
 uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_handles, uint64_t n_bufs) {
     if (!ctx_handle || !buf_handles || n_bufs == 0) return 0;
+    for (uint64_t i = 0; i < n_bufs; ++i) {
+        if (!buf_handles[i]) return 0;
+    }
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
         if (@available(macOS 15.0, *)) {
@@ -508,11 +512,20 @@ void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
                 (__bridge_transfer NSArray<id<MTLResidencySet>> *)(void *)(uintptr_t)rset_handle;
             MalmMetalCtx *ctx = ctx_handle ? (MalmMetalCtx *)(uintptr_t)ctx_handle : NULL;
             if (ctx) pthread_mutex_lock(&ctx->queue_mu);
+            uint32_t cur_resident = ctx ? __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE) : 0u;
+            NSMutableArray<NSNumber *> *activeFlags = [NSMutableArray arrayWithCapacity:rsets.count];
+            for (NSUInteger i = 0; i < rsets.count; ++i) [activeFlags addObject:@(NO)];
             if (ctx && ctx->rsets) {
                 @synchronized(ctx->rsets) {
-                    for (id<MTLResidencySet> rs in rsets) {
+                    for (NSUInteger ri = 0; ri < rsets.count; ++ri) {
+                        id<MTLResidencySet> rs = rsets[ri];
                         NSUInteger idx = [ctx->rsets indexOfObjectIdenticalTo:rs];
                         if (idx != NSNotFound) {
+                            uint32_t was_shed = (ctx->rset_shed && idx < ctx->rset_shed.count)
+                                ? [ctx->rset_shed[idx] unsignedIntValue] : 0u;
+                            if (cur_resident && !was_shed) {
+                                activeFlags[ri] = @(YES);
+                            }
                             [ctx->rsets removeObjectAtIndex:idx];
                             if (ctx->rset_bufs && idx < ctx->rset_bufs.count) [ctx->rset_bufs removeObjectAtIndex:idx];
                             if (ctx->rset_shed && idx < ctx->rset_shed.count) [ctx->rset_shed removeObjectAtIndex:idx];
@@ -520,9 +533,10 @@ void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
                     }
                 }
             }
-            for (id<MTLResidencySet> rs in rsets) {
+            for (NSUInteger ri = 0; ri < rsets.count; ++ri) {
+                id<MTLResidencySet> rs = rsets[ri];
                 if (ctx && ctx->queue) [ctx->queue removeResidencySet:rs];
-                [rs endResidency];
+                if ([activeFlags[ri] boolValue]) [rs endResidency];
             }
             if (ctx) pthread_mutex_unlock(&ctx->queue_mu);
             (void)rsets;

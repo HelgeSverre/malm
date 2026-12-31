@@ -2701,3 +2701,209 @@ test "wave3 loopback CORS on POST/SSE/stats, HTTP/1.1 Host required, and Anthrop
         std.sync.Shared.release_atomic(move stop_flag)
     }
 }
+
+test "carbon r2 regressions: prompt BPE parity, tool_choice, decode FSMs, chunked/HTTP strictness, UTF-8 D93b, 413 CORS" {
+    // 1. H-1: BPE merge across trailing punctuation + "\n" ("}\n") MUST match format_qwen4_chat_prompt_with_tools bit-for-bit
+    let tok_bpe = make_test_qwen4_tokenizer()
+    let brace_s = tok_bpe.byte_to_gpt2[125].clone() // '}'
+    let nl_s = tok_bpe.byte_to_gpt2[10].clone()     // '\n'
+    let merged_s = "$brace_s$nl_s"
+    let merged_id = tok_bpe.vocab.len().to_u32()    // 256
+    tok_bpe.vocab.push(merged_s.clone())
+    tok_bpe.token_to_id.insert(merged_s, merged_id)
+    let id_brace = tok_bpe.byte_to_id[125].to_u64()
+    let id_nl = tok_bpe.byte_to_id[10].to_u64()
+    tok_bpe.merges_u64.insert((id_brace << 32u64) | id_nl, (0u64 << 32u64) | merged_id.to_u64())
+    // Add <tool_call> and </tool_call> specials so format_qwen4_chat_prompt_with_tools matches scaffold tokens
+    tok_bpe.specials.push(SpecialToken { text: "</tool_call>", id: QWEN4_TOOL_CALL_END_ID })
+    tok_bpe.specials.push(SpecialToken { text: "<tool_call>", id: QWEN4_TOOL_CALL_START_ID })
+
+    let scaf_bpe = make_prompt_scaffold(tok_bpe)
+    let cache_bpe = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let bpe_tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}"#,
+    ]
+    let bpe_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "Check weather" },
+        ChatMessage { role: "tool", content: r#"{"result":"sunny","temp":21,"padding":"ensure_this_is_well_over_64_bytes_for_cache"}"# },
+    ]
+    let (cached_ids, _, _) = encode_qwen4_chat_prompt_cached(tok_bpe, scaf_bpe, cache_bpe, bpe_msgs, bpe_tools, "off", false)
+    let full_prompt_str = format_qwen4_chat_prompt_with_tools(bpe_msgs, bpe_tools, "off")
+    let direct_ids = tokenizer_encode(tok_bpe, full_prompt_str, true)
+    assert cached_ids.len() == direct_ids.len()
+    let saw_merged = false
+    for i in 0..cached_ids.len() {
+        assert cached_ids[i] == direct_ids[i]
+        if cached_ids[i] == merged_id {
+            saw_merged = true
+        }
+    }
+    assert saw_merged
+    let _ = std.sync.Mutex.into_inner(move cache_bpe)
+
+    // 2. H-5, H-6, L-2: OpenAI & Anthropic request validation, tool_choice, and duplicate XML params
+    let bad_oai_cases: Vec<str> = [
+        r#"{"model":"qwen4-35b-a3b","messages":[]}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_tokens":0}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"temperature":-0.1}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"top_p":1.5}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}"#,
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#,
+    ]
+    for bc in bad_oai_cases {
+        let b_bytes: [u8] = bc
+        let rejected = try { let _ = parse_chat_completion_request_bytes(b_bytes)?; false } catch { std.json.Bad => true }
+        assert rejected
+    }
+
+    // OpenAI tool_choice "none" strips tools; specific function filters tools
+    let tc_none_raw: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":"none"}"#
+    let tc_none = parse_chat_completion_request_bytes(tc_none_raw) catch { std.json.Bad => { assert false; return } }
+    assert tc_none.tools.is_empty()
+
+    let tc_spec_raw: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"name":"b"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#
+    let tc_spec = parse_chat_completion_request_bytes(tc_spec_raw) catch { std.json.Bad => { assert false; return } }
+    assert tc_spec.tools.len() == 1u64 && tc_spec.tools[0].contains("\"name\":\"b\"")
+
+    // Anthropic rejects empty tools with tool_choice any, negative temp, top_p > 1, empty messages
+    let bad_anth_cases: Vec<str> = [
+        r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[],"tools":[]}"#,
+        r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"any"}}"#,
+        r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"temperature":-0.2}"#,
+        r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"top_p":1.2}"#,
+    ]
+    for ba in bad_anth_cases {
+        let ba_bytes: [u8] = ba
+        let rejected = try { let _ = parse_anthropic_messages_request_bytes(ba_bytes)?; false } catch { AnthropicParseError => true }
+        assert rejected
+    }
+
+    // L-2: Repeated XML <parameter=x> deduplicates (last-wins)
+    let dup_tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}"#,
+    ]
+    let dup_xml = "\n<function=f>\n<parameter=x>\n1\n</parameter>\n<parameter=x>\n2\n</parameter>\n</function>\n"
+    let .Some(dup_tc) = parse_qwen4_tool_call(dup_xml, dup_tools, "dup1") else { assert false; return }
+    assert dup_tc.arguments == r#"{"x":2}"#
+
+    // 3. H-7: Decode state machines handle <tool_call> inside unclosed <think> and unexpected <think> while !in_think
+    let tok = make_test_qwen4_tokenizer()
+    let fn_xml_ids = tokenizer_encode(tok, "\n<function=f>\n<parameter=x>\n7\n</parameter>\n</function>\n", false)
+    let thk_ids = tokenizer_encode(tok, "plan", false)
+    let ans_ids = tokenizer_encode(tok, "done", false)
+
+    // 3a. OpenAI buffered: unclosed <think> -> <tool_call> closes think and emits parsed tool call
+    let ob = buffered_decode_new(true, [])
+    for id in thk_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
+    let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in fn_xml_ids { let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, id, true) }
+    let _ = buffered_decode_push_token(mut ob, tok, dup_tools, [], 1u64, QWEN4_TOOL_CALL_END_ID, true)
+    let (ob_r, ob_t) = buffered_decode_finalize(mut ob, [], true)
+    assert ob_r == "plan" && ob_t.is_empty() && ob.tool_calls_out.len() == 1u64 && ob.tool_calls_out[0].arguments == r#"{"x":7}"#
+
+    // 3b. OpenAI buffered: unexpected <think> when !in_think routes thought to reasoning, not content
+    let ob2 = buffered_decode_new(false, [])
+    let _ = buffered_decode_push_token(mut ob2, tok, [], [], 2u64, QWEN4_THINK_START_ID, true)
+    for id in thk_ids { let _ = buffered_decode_push_token(mut ob2, tok, [], [], 2u64, id, true) }
+    let _ = buffered_decode_push_token(mut ob2, tok, [], [], 2u64, QWEN4_THINK_END_ID, true)
+    for id in ans_ids { let _ = buffered_decode_push_token(mut ob2, tok, [], [], 2u64, id, true) }
+    let (ob2_r, ob2_t) = buffered_decode_finalize(mut ob2, [], true)
+    assert ob2_r == "plan" && ob2_t == "done"
+
+    // 3c. Anthropic buffered & streaming: <tool_call> inside <think> emits tool_use block
+    let ab = anthropic_buffered_new(true, [])
+    for id in thk_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
+    let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_START_ID, true)
+    for id in fn_xml_ids { let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, id, true) }
+    let _ = anthropic_buffered_push_token(mut ab, tok, dup_tools, [], 3u64, QWEN4_TOOL_CALL_END_ID, true)
+    let (ab_r, ab_t) = anthropic_buffered_finalize(mut ab, [], true)
+    assert ab_r == "plan" && ab_t.is_empty() && ab.tool_calls_out.len() == 1u64
+
+    let ast = anthropic_stream_new(true, [])
+    let aopts = AnthropicStreamOpts { req_id: 4u64, needs_vision_note: false, total_images: 0u64 }
+    let sse_b = std.bytes.Bytes.with_capacity(256)
+    for id in thk_ids { let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], id, true, mut sse_b) }
+    let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_START_ID, true, mut sse_b)
+    for id in fn_xml_ids { let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], id, true, mut sse_b) }
+    let _ = anthropic_stream_push_token(mut ast, aopts, tok, dup_tools, [], QWEN4_TOOL_CALL_END_ID, true, mut sse_b)
+    let sse_s = sse_b.to_str() catch { std.Malformed => "<bad>" }
+    assert ast.tool_call_count == 1u64 && sse_s.contains("\"type\":\"tool_use\"") && sse_s.contains(r#"\"x\":7"#)
+
+    // 4. M-1 & M-2: Strict chunked size/trailer validation and HTTP head method/target validation
+    let bad_chunk_sp: [u8] = "5 bogus\r\nhello\r\n0\r\n\r\n"
+    let d1 = inc_chunked_new(1024u64)
+    let _ = inc_chunked_feed(mut d1, bad_chunk_sp, 0u64)
+    assert d1.stage == CHUNK_STAGE_MALFORMED
+
+    let bad_trailer: [u8] = "0\r\nnot-a-header\r\n\r\n"
+    let d2 = inc_chunked_new(1024u64)
+    let _ = inc_chunked_feed(mut d2, bad_trailer, 0u64)
+    assert d2.stage == CHUNK_STAGE_MALFORMED
+
+    let bad_fold_tr: [u8] = "0\r\n folded: 1\r\n\r\n"
+    let d3 = inc_chunked_new(1024u64)
+    let _ = inc_chunked_feed(mut d3, bad_fold_tr, 0u64)
+    assert d3.stage == CHUNK_STAGE_MALFORMED
+
+    assert parse_http_head_bytes("GET /a\u{0001}b HTTP/1.1\r\nHost: localhost") is .None
+    assert parse_http_head_bytes("G\u{0001}T /health HTTP/1.1\r\nHost: localhost") is .None
+
+    // 5. M-6: UTF-8 streaming decoder follows Unicode §3.9 D93b maximal valid subpart rule
+    let udec1 = stream_utf8_new()
+    udec1.pending.push(0xE2u8)
+    udec1.pending.push(0x82u8)
+    udec1.pending.push(97u8) // 'a'
+    assert stream_utf8_drain(mut udec1, false) == "\u{FFFD}a"
+
+    let udec2 = stream_utf8_new()
+    udec2.pending.push(0xF0u8)
+    udec2.pending.push(0x9Fu8)
+    udec2.pending.push(0x98u8)
+    udec2.pending.push(98u8) // 'b'
+    assert stream_utf8_drain(mut udec2, false) == "\u{FFFD}b"
+
+    // 6. M-2 & L-1: Live stub server rejects invalid loopback port (0 / 99999) and includes CORS on 413
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            if port > 0u16 {
+                let r_p0 = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: localhost:0\r\nConnection: close\r\n\r\n")
+                assert r_p0.contains("403 Forbidden")
+
+                let r_pbig = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: localhost:99999\r\nConnection: close\r\n\r\n")
+                assert r_pbig.contains("403 Forbidden")
+
+                let r_413 = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n")
+                assert r_413.contains("413 Payload Too Large") && r_413.contains("Access-Control-Allow-Origin: http://localhost:3000") && r_413.contains("Vary: Origin")
+
+                std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+                let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}

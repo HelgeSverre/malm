@@ -169,11 +169,13 @@ pub fn metal_allocated_bytes(dev: MetalDevice) -> u64 needs { MetalSys } {
     MetalSys.device_allocated_bytes(dev.ctx)
 }
 
-pub fn metal_residency_create(dev: MetalDevice, buf_handles: [u64]) -> MetalResidencySet needs { MetalSys } fails { MetalError } {
-    let h = MetalSys.residency_create(dev.ctx, buf_handles)
-    if h == 0 {
-        fail MetalError.AllocFailed
+pub fn metal_residency_create(dev: MetalDevice, buf_handles: [u64]) -> MetalResidencySet needs { MetalSys } {
+    if buf_handles.is_empty() {
+        return MetalResidencySet { handle: 0u64 }
     }
+    let h = MetalSys.residency_create(dev.ctx, buf_handles)
+    // On macOS < 15 or devices without MTLResidencySet support, residency_create returns 0;
+    // treat handle 0 as a graceful no-op rather than aborting already-allocated weight slabs.
     MetalResidencySet { handle: h }
 }
 

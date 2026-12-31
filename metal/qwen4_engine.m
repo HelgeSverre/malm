@@ -736,8 +736,10 @@ static void free_prefix_slot(MalmPrefixSlot *s) {
     if (@available(macOS 15.0, *)) {
         if (engine_rset) {
             id<MTLResidencySet> rset = (id<MTLResidencySet>)engine_rset;
-            [queue removeResidencySet:rset];
-            [rset endResidency];
+            if (queue) [queue removeResidencySet:rset];
+            if (__atomic_load_n(&is_resident, __ATOMIC_ACQUIRE)) {
+                [rset endResidency];
+            }
             engine_rset = nil;
         }
     }
@@ -1093,23 +1095,23 @@ static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueu
         return 1;
     }
 
-    int newly_alloc_cert_ctrl = (!e->b_cert_xnorm) ? 1 : 0;
-    if (!e->b_cert_xnorm)    e->b_cert_xnorm    = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
-    if (!e->b_cert_lb_val)   e->b_cert_lb_val   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
-    if (!e->b_cert_lb_idx)   e->b_cert_lb_idx   = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
-    if (!e->b_cert_surv_cnt) e->b_cert_surv_cnt = alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
-    if (!e->b_cert_surv_ids) e->b_cert_surv_ids = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
-    if (!e->b_cert_surv_val) e->b_cert_surv_val = alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
-    if (!e->b_cert_indirect) e->b_cert_indirect = alloc_shared(e->device, 8ULL * sizeof(uint32_t));
+    int newly_alloc_cert_ctrl = (!e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
+                               !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val ||
+                               !e->b_cert_indirect) ? 1 : 0;
+    id<MTLBuffer> cx  = e->b_cert_xnorm    ? e->b_cert_xnorm    : alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+    id<MTLBuffer> clv = e->b_cert_lb_val   ? e->b_cert_lb_val   : alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(float));
+    id<MTLBuffer> cli = e->b_cert_lb_idx   ? e->b_cert_lb_idx   : alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+    id<MTLBuffer> csc = e->b_cert_surv_cnt ? e->b_cert_surv_cnt : alloc_shared(e->device, MALM_MAX_SPEC_M * sizeof(uint32_t));
+    id<MTLBuffer> csi = e->b_cert_surv_ids ? e->b_cert_surv_ids : alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(uint32_t));
+    id<MTLBuffer> csv = e->b_cert_surv_val ? e->b_cert_surv_val : alloc_shared(e->device, (size_t)MALM_MAX_SPEC_M * MALM_CERT_SURV_CAP * sizeof(float));
+    id<MTLBuffer> cin = e->b_cert_indirect ? e->b_cert_indirect : alloc_shared(e->device, 8ULL * sizeof(uint32_t));
 
     int newly_alloc_sketch = (!e->b_draft_lm_qs || !e->b_draft_lm_sc || !e->b_lm_sketch_err) ? 1 : 0;
     id<MTLBuffer> qs  = e->b_draft_lm_qs   ? e->b_draft_lm_qs   : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * 16ULL);
     id<MTLBuffer> sc  = e->b_draft_lm_sc   ? e->b_draft_lm_sc   : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * 64ULL * sizeof(uint16_t));
     id<MTLBuffer> err = e->b_lm_sketch_err ? e->b_lm_sketch_err : alloc_shared(e->device, (size_t)MALM_FULL_VOCAB * sizeof(float));
 
-    if (!qs || !sc || !err ||
-        !e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
-        !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val || !e->b_cert_indirect) {
+    if (!qs || !sc || !err || !cx || !clv || !cli || !csc || !csi || !csv || !cin) {
         fprintf(stderr, "malm_qwen4: certified 248K sketch alloc failed; falling back to full Q6_K LM head\n");
         if (@available(macOS 15.0, *)) {
             if (e->engine_rset) {
@@ -1130,7 +1132,14 @@ static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueu
 
     uint32_t cfg[4] = { MALM_FULL_VOCAB, 0u, 0u, 0u };
     id<MTLCommandBuffer> rcb = [q commandBuffer];
-    id<MTLComputeCommandEncoder> renc = [rcb computeCommandEncoder];
+    id<MTLComputeCommandEncoder> renc = rcb ? [rcb computeCommandEncoder] : nil;
+    if (!rcb || !renc) {
+        fprintf(stderr, "malm_qwen4: certified 248K sketch CB alloc failed; falling back to full Q6_K LM head\n");
+        e->use_certified_lm = 0u;
+        e->use_draft_shortlist = 0u;
+        e->cert_lm_needs_rebuild = 1u;
+        return 0;
+    }
     [renc setComputePipelineState:e->p_repack_q4_0_full];
     [renc setBuffer:e->slabs[e->refs[4].slab_idx] offset:e->refs[4].offset atIndex:0];
     [renc setBuffer:qs  offset:0 atIndex:1];
@@ -1166,6 +1175,13 @@ static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueu
         return 0;
     }
 
+    e->b_cert_xnorm    = cx;
+    e->b_cert_lb_val   = clv;
+    e->b_cert_lb_idx   = cli;
+    e->b_cert_surv_cnt = csc;
+    e->b_cert_surv_ids = csi;
+    e->b_cert_surv_val = csv;
+    e->b_cert_indirect = cin;
     e->b_draft_lm_qs   = qs;
     e->b_draft_lm_sc   = sc;
     e->b_lm_sketch_err = err;
@@ -1826,13 +1842,53 @@ static id<MTLLibrary> load_kernels_library_ex(id<MTLDevice> dev, uint64_t *lib_h
         @"metal/kernels.metal"
     ];
     for (NSString *p in srcPaths) {
-        NSString *src = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:p]) continue;
+        __block uint64_t combined_hash = 14695981039346656037ULL;
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        __block NSString *(^expandIncludes)(NSString *, int) = nil;
+        __weak __block NSString *(^weakExpand)(NSString *, int) = nil;
+        expandIncludes = ^NSString *(NSString *filePath, int depth) {
+            if (depth > 16) return nil;
+            NSString *canon = [filePath stringByStandardizingPath];
+            NSString *raw = [NSString stringWithContentsOfFile:canon encoding:NSUTF8StringEncoding error:nil];
+            if (!raw) return nil;
+            uint64_t fh = malm_hash_file_fingerprint(canon.UTF8String);
+            combined_hash ^= fh;
+            combined_hash *= 1099511628211ULL;
+            NSString *dir = [canon stringByDeletingLastPathComponent];
+            NSMutableString *out = [NSMutableString stringWithCapacity:raw.length];
+            NSArray<NSString *> *lines = [raw componentsSeparatedByString:@"\n"];
+            for (NSUInteger i = 0; i < lines.count; ++i) {
+                NSString *line = lines[i];
+                NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if ([trimmed hasPrefix:@"#include \""] && [trimmed hasSuffix:@"\""] && trimmed.length > 11) {
+                    NSString *rel = [trimmed substringWithRange:NSMakeRange(10, trimmed.length - 11)];
+                    NSString *incPath = [[dir stringByAppendingPathComponent:rel] stringByStandardizingPath];
+                    if (![seen containsObject:incPath]) {
+                        [seen addObject:incPath];
+                        NSString *expanded = weakExpand ? weakExpand(incPath, depth + 1) : nil;
+                        if (!expanded) return nil;
+                        [out appendString:expanded];
+                        [out appendString:@"\n"];
+                    }
+                } else {
+                    [out appendString:line];
+                    if (i + 1 < lines.count) [out appendString:@"\n"];
+                }
+            }
+            return out;
+        };
+        weakExpand = expandIncludes;
+        NSString *src = expandIncludes(p, 0);
         if (src) {
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.mathMode = MTLMathModeFast;
+            if (@available(macOS 15.0, *)) {
+                opts.languageVersion = MTLLanguageVersion3_2;
+            }
             id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
             if (!lib) fprintf(stderr, "malm_qwen4: compile error: %s\n", err.localizedDescription.UTF8String);
-            if (lib && lib_hash_out) *lib_hash_out = malm_hash_file_fingerprint(p.UTF8String);
+            if (lib && lib_hash_out) *lib_hash_out = combined_hash ? combined_hash : 1ULL;
             return lib;
         }
     }
@@ -3792,6 +3848,13 @@ uint32_t malm_qwen4_attach_dflash2(
             }
         }
 
+        uint32_t prev_n_slabs = e->n_slabs;
+        uint32_t prev_df_idx  = e->dflash_slab_idx;
+        id<MTLBuffer> prev_df_slab = e->dflash_slab;
+        id<MTLBuffer> prev_slot_slab = e->slabs[df_idx];
+        MalmTensorRef prev_refs[MALM_DFLASH2_TOTAL_SLOTS];
+        memcpy(prev_refs, e->dflash_refs, sizeof(prev_refs));
+
         e->slabs[df_idx]   = slab;
         e->dflash_slab     = slab;
         e->dflash_slab_idx = df_idx;
@@ -3822,6 +3885,11 @@ uint32_t malm_qwen4_attach_dflash2(
             }
             return 1u;
         }
+        e->slabs[df_idx]   = prev_slot_slab;
+        e->dflash_slab     = prev_df_slab;
+        e->dflash_slab_idx = prev_df_idx;
+        e->n_slabs         = prev_n_slabs;
+        memcpy(e->dflash_refs, prev_refs, sizeof(prev_refs));
         e->has_dflash2 = 0u;
         malm_hybrid_spec_init(&e->hybrid_spec, e->has_dflash2, e->has_mtp);
         return 0u;
@@ -6773,6 +6841,44 @@ static size_t prefix_slot_bytes_for_cap(MalmQwen4Engine *e, uint32_t cap) {
            22ULL * (kv_1l + sc_1l) + idx_raw + 11ULL * idx_pl_1l + df_bytes;
 }
 
+static size_t prefix_slot_actual_bytes(MalmQwen4Engine *e, const MalmPrefixSlot *s) {
+    if (!e || !s || s->cap == 0u) return 0ULL;
+    size_t tok_bytes = (size_t)s->cap * sizeof(uint32_t);
+    size_t S_bytes   = s->gdn_S ? e->b_gdn_S.length : 0ULL;
+    size_t cs_bytes  = s->gdn_cstate ? e->b_gdn_cstate.length : 0ULL;
+    size_t ple_bytes = s->ple_hist ? e->b_ple_hist.length : 0ULL;
+    size_t mtp_bytes = s->mtp_h_pending ? e->b_mtp_h_pending.length : 0ULL;
+    size_t kv_1l     = (size_t)s->cap * 2ULL * 256ULL * sizeof(int8_t);
+    size_t sc_1l     = (size_t)s->cap * 2ULL * 8ULL * sizeof(uint16_t);
+    size_t total = tok_bytes + S_bytes + cs_bytes + ple_bytes + mtp_bytes;
+    for (uint32_t l = 0; l < 10u; ++l) {
+        if (s->K_cache[l])  total += kv_1l;
+        if (s->V_cache[l])  total += kv_1l;
+        if (s->K_scales[l]) total += sc_1l;
+        if (s->V_scales[l]) total += sc_1l;
+    }
+    if (s->mtp_K_cache)  total += kv_1l;
+    if (s->mtp_V_cache)  total += kv_1l;
+    if (s->mtp_K_scales) total += sc_1l;
+    if (s->mtp_V_scales) total += sc_1l;
+    if (s->idx_k_raw)    total += 11ULL * 3ULL * 128ULL * sizeof(float);
+    size_t idx_pl_1l = (size_t)(s->cap >> 2) * 128ULL * sizeof(uint16_t);
+    for (uint32_t l = 0; l < 11u; ++l) {
+        if (s->idx_k_pool[l]) total += idx_pl_1l;
+    }
+    if (s->df_K_ring) total += dflash2_ring_bytes();
+    if (s->df_V_ring) total += dflash2_ring_bytes();
+    return total;
+}
+
+static void prefix_slot_reconcile_bytes(MalmQwen4Engine *e, MalmPrefixSlot *dst) {
+    size_t actual = prefix_slot_actual_bytes(e, dst);
+    if (e->prefix_cache_bytes >= dst->bytes_used) e->prefix_cache_bytes -= dst->bytes_used;
+    else e->prefix_cache_bytes = 0ULL;
+    dst->bytes_used = actual;
+    e->prefix_cache_bytes += actual;
+}
+
 static int prefix_realloc_buf(void **ptr, size_t new_bytes) {
     void *q = realloc(*ptr, new_bytes);
     if (!q) return 0;
@@ -6927,12 +7033,30 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
             e->prefix_cache_bytes += new_bytes;
         }
 
+        if (e->has_mtp) {
+            // Lazily allocate optional MTP buffers if slot originated from a !has_mtp disk snapshot.
+            size_t kv_cap_1l = (size_t)dst->cap * kv_tok_sz;
+            size_t sc_cap_1l = (size_t)dst->cap * sc_tok_sz;
+            if (!dst->mtp_h_pending) dst->mtp_h_pending = malloc(mtp_bytes);
+            if (!dst->mtp_K_cache)   dst->mtp_K_cache   = malloc(kv_cap_1l);
+            if (!dst->mtp_V_cache)   dst->mtp_V_cache   = malloc(kv_cap_1l);
+            if (sc_cap_1l && !dst->mtp_K_scales) dst->mtp_K_scales = malloc(sc_cap_1l);
+            if (sc_cap_1l && !dst->mtp_V_scales) dst->mtp_V_scales = malloc(sc_cap_1l);
+            if (!dst->mtp_h_pending || !dst->mtp_K_cache || !dst->mtp_V_cache ||
+                (sc_cap_1l && (!dst->mtp_K_scales || !dst->mtp_V_scales))) {
+                evict_slot(e, (uint32_t)target);
+                return;
+            }
+        }
+
         uint32_t delta_len = len - old_len;
         memcpy(dst->tokens + old_len, e->live_tokens + old_len, (size_t)delta_len * sizeof(uint32_t));
         memcpy(dst->gdn_S, e->b_gdn_S.contents, S_bytes);
         memcpy(dst->gdn_cstate, e->b_gdn_cstate.contents, cs_bytes);
         memcpy(dst->ple_hist, e->b_ple_hist.contents, ple_bytes);
-        memcpy(dst->mtp_h_pending, e->b_mtp_h_pending.contents, mtp_bytes);
+        if (dst->mtp_h_pending && e->b_mtp_h_pending) {
+            memcpy(dst->mtp_h_pending, e->b_mtp_h_pending.contents, mtp_bytes);
+        }
         if (e->engram) malm_engram_save_state(e->engram, dst->engram);
 
         size_t kv_off   = (size_t)old_len * kv_tok_sz;
@@ -6944,15 +7068,17 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
             memcpy((uint8_t *)dst->V_cache[l] + kv_off, srcV + (size_t)l * kv_stride + kv_off, kv_delta);
         }
         size_t copied_kv = 20ULL * kv_delta;
-        if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
-            memcpy((uint8_t *)dst->mtp_K_cache + kv_off, (const uint8_t *)e->b_mtp_K_cache.contents + kv_off, kv_delta);
-            memcpy((uint8_t *)dst->mtp_V_cache + kv_off, (const uint8_t *)e->b_mtp_V_cache.contents + kv_off, kv_delta);
-            copied_kv += 2ULL * kv_delta;
-        } else {
-            size_t kv_full = (size_t)len * kv_tok_sz;
-            memcpy(dst->mtp_K_cache, e->b_mtp_K_cache.contents, kv_full);
-            memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_full);
-            copied_kv += 2ULL * kv_full;
+        if (dst->mtp_K_cache && dst->mtp_V_cache && e->b_mtp_K_cache && e->b_mtp_V_cache) {
+            if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
+                memcpy((uint8_t *)dst->mtp_K_cache + kv_off, (const uint8_t *)e->b_mtp_K_cache.contents + kv_off, kv_delta);
+                memcpy((uint8_t *)dst->mtp_V_cache + kv_off, (const uint8_t *)e->b_mtp_V_cache.contents + kv_off, kv_delta);
+                copied_kv += 2ULL * kv_delta;
+            } else {
+                size_t kv_full = (size_t)len * kv_tok_sz;
+                memcpy(dst->mtp_K_cache, e->b_mtp_K_cache.contents, kv_full);
+                memcpy(dst->mtp_V_cache, e->b_mtp_V_cache.contents, kv_full);
+                copied_kv += 2ULL * kv_full;
+            }
         }
         if (sc_tok_sz) {
             size_t sc_off   = (size_t)old_len * sc_tok_sz;
@@ -6964,15 +7090,17 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
                 memcpy((uint8_t *)dst->V_scales[l] + sc_off, srcVs + (size_t)l * sc_stride + sc_off, sc_delta);
             }
             copied_kv += 20ULL * sc_delta;
-            if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
-                memcpy((uint8_t *)dst->mtp_K_scales + sc_off, (const uint8_t *)e->b_mtp_K_scales.contents + sc_off, sc_delta);
-                memcpy((uint8_t *)dst->mtp_V_scales + sc_off, (const uint8_t *)e->b_mtp_V_scales.contents + sc_off, sc_delta);
-                copied_kv += 2ULL * sc_delta;
-            } else {
-                size_t sc_full = (size_t)len * sc_tok_sz;
-                memcpy(dst->mtp_K_scales, e->b_mtp_K_scales.contents, sc_full);
-                memcpy(dst->mtp_V_scales, e->b_mtp_V_scales.contents, sc_full);
-                copied_kv += 2ULL * sc_full;
+            if (dst->mtp_K_scales && dst->mtp_V_scales && e->b_mtp_K_scales && e->b_mtp_V_scales) {
+                if (!e->has_mtp || dst->mtp_ready == e->mtp_ready) {
+                    memcpy((uint8_t *)dst->mtp_K_scales + sc_off, (const uint8_t *)e->b_mtp_K_scales.contents + sc_off, sc_delta);
+                    memcpy((uint8_t *)dst->mtp_V_scales + sc_off, (const uint8_t *)e->b_mtp_V_scales.contents + sc_off, sc_delta);
+                    copied_kv += 2ULL * sc_delta;
+                } else {
+                    size_t sc_full = (size_t)len * sc_tok_sz;
+                    memcpy(dst->mtp_K_scales, e->b_mtp_K_scales.contents, sc_full);
+                    memcpy(dst->mtp_V_scales, e->b_mtp_V_scales.contents, sc_full);
+                    copied_kv += 2ULL * sc_full;
+                }
             }
         }
 
@@ -7006,6 +7134,7 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
         dst->len       = len;
         dst->mtp_ready = e->mtp_ready;
         if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
+        prefix_slot_reconcile_bytes(e, dst);
         dst->last_used = ++e->prefix_lru_tick;
         e->prefix_delta_saves++;
         e->prefix_kv_bytes_copied += copied_kv;
@@ -7134,8 +7263,8 @@ static void save_live_to_prefix_cache(MalmQwen4Engine *e, uint32_t is_sys_anchor
     if (e->has_dflash2) dflash2_prefix_slot_save(e, dst);
     dst->is_sys_anchor = is_sys_anchor;
     dst->last_used     = ++e->prefix_lru_tick;
-    dst->bytes_used    = need_bytes;
-    e->prefix_cache_bytes += need_bytes;
+    dst->bytes_used    = 0ULL;
+    prefix_slot_reconcile_bytes(e, dst);
     e->prefix_kv_bytes_copied += copied_kv;
     sync_prefix_ram_stats(e);
     if (e->disk_cache && (dst->is_sys_anchor || dst->len >= 2048u)) {
@@ -7167,7 +7296,11 @@ static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx,
     memcpy(e->b_gdn_S.contents, src->gdn_S, e->b_gdn_S.length);
     memcpy(e->b_gdn_cstate.contents, src->gdn_cstate, e->b_gdn_cstate.length);
     memcpy(e->b_ple_hist.contents, src->ple_hist, e->b_ple_hist.length);
-    memcpy(e->b_mtp_h_pending.contents, src->mtp_h_pending, e->b_mtp_h_pending.length);
+    if (src->mtp_h_pending && e->b_mtp_h_pending) {
+        memcpy(e->b_mtp_h_pending.contents, src->mtp_h_pending, e->b_mtp_h_pending.length);
+    } else if (e->b_mtp_h_pending) {
+        memset(e->b_mtp_h_pending.contents, 0, e->b_mtp_h_pending.length);
+    }
     if (e->engram) malm_engram_restore_state(e->engram, src->engram);
 
     uint8_t *dstK = (uint8_t *)e->b_K_cache.contents;
@@ -7176,17 +7309,23 @@ static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx,
         memcpy(dstK + (size_t)l * kv_stride, src->K_cache[l], kv_1l);
         memcpy(dstV + (size_t)l * kv_stride, src->V_cache[l], kv_1l);
     }
-    memcpy(e->b_mtp_K_cache.contents, src->mtp_K_cache, kv_1l);
-    memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
-    if (src->K_scales[0] && src->V_scales[0] && src->mtp_K_scales && src->mtp_V_scales) {
-        size_t sc_1l = (size_t)len * 2ULL * 8ULL * sizeof(uint16_t);
-        size_t sc_stride = (size_t)kv_cap * 2ULL * 8ULL * sizeof(uint16_t);
+    if (src->mtp_K_cache && src->mtp_V_cache && e->b_mtp_K_cache && e->b_mtp_V_cache) {
+        memcpy(e->b_mtp_K_cache.contents, src->mtp_K_cache, kv_1l);
+        memcpy(e->b_mtp_V_cache.contents, src->mtp_V_cache, kv_1l);
+    }
+    size_t sc_1l = (size_t)len * 2ULL * 8ULL * sizeof(uint16_t);
+    size_t sc_stride = (size_t)kv_cap * 2ULL * 8ULL * sizeof(uint16_t);
+    if (src->K_scales[0] && src->V_scales[0]) {
         uint8_t *dstKs = (uint8_t *)e->b_K_scales.contents;
         uint8_t *dstVs = (uint8_t *)e->b_V_scales.contents;
         for (uint32_t l = 0; l < 10u; ++l) {
-            memcpy(dstKs + (size_t)l * sc_stride, src->K_scales[l], sc_1l);
-            memcpy(dstVs + (size_t)l * sc_stride, src->V_scales[l], sc_1l);
+            if (src->K_scales[l] && src->V_scales[l]) {
+                memcpy(dstKs + (size_t)l * sc_stride, src->K_scales[l], sc_1l);
+                memcpy(dstVs + (size_t)l * sc_stride, src->V_scales[l], sc_1l);
+            }
         }
+    }
+    if (src->mtp_K_scales && src->mtp_V_scales && e->b_mtp_K_scales && e->b_mtp_V_scales) {
         memcpy(e->b_mtp_K_scales.contents, src->mtp_K_scales, sc_1l);
         memcpy(e->b_mtp_V_scales.contents, src->mtp_V_scales, sc_1l);
     }
@@ -7322,17 +7461,27 @@ uint32_t malm_qwen4_prefill_cached_ex(
                 uint32_t max_match = (uint32_t)(n_tokens - 1u);
                 if (max_match >= e->max_ctx) max_match = e->max_ctx - 1u;
                 uint32_t req_mtp = (!df2_covers && e->has_mtp) ? 1u : 0u;
+                uint32_t eff_req_mtp = req_mtp;
                 MalmDiskCacheMatch dm;
-                if (max_match > best_len &&
-                    malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
-                                                 max_match, 0ULL, req_mtp, &dm) &&
+                int found_dm = (max_match > best_len) ? malm_disk_cache_find_best_ex(
+                    e->disk_cache, tokens, (uint32_t)n_tokens, max_match, 0ULL, eff_req_mtp, &dm
+                ) : 0;
+                if (found_dm && eff_req_mtp == 0u && e->has_mtp && !dm.mtp_ready &&
+                    !(df2_covers && (dm.df_valid || (n_tokens > (uint64_t)dm.n_tokens && n_tokens - (uint64_t)dm.n_tokens >= MALM_DF2_RING_SIZE)))) {
+                    // Longest entry has stale DFlash2 ring and no MTP KV: fall back to longest mtp_ready anchor!
+                    eff_req_mtp = 1u;
+                    found_dm = malm_disk_cache_find_best_ex(
+                        e->disk_cache, tokens, (uint32_t)n_tokens, max_match, 0ULL, eff_req_mtp, &dm
+                    );
+                }
+                if (found_dm &&
                     dm.n_tokens > best_len && dm.n_tokens < e->max_ctx &&
                     (!e->has_mtp || dm.mtp_ready ||
                      (df2_covers && (dm.df_valid || (n_tokens > (uint64_t)dm.n_tokens && n_tokens - (uint64_t)dm.n_tokens >= MALM_DF2_RING_SIZE))))) {
                     MalmPrefixSnapshot loaded;
                     memset(&loaded, 0, sizeof(loaded));
                     if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
-                                                         max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
+                                                         max_match, 0ULL, eff_req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
                         loaded.len > best_len && loaded.len < e->max_ctx &&
                         (!e->has_mtp || loaded.mtp_ready ||
                          (df2_covers && ((loaded.df_valid && loaded.df_ring_len == loaded.len) ||
@@ -7713,10 +7862,19 @@ uint32_t malm_qwen4_prefill_multimodal(
                 uint32_t cand_max[2]  = { max_match, (icur > 0u && spans[0].start_kv < max_match) ? spans[0].start_kv : max_match };
                 uint32_t n_cands = (full_img_sig != 0ULL) ? 2u : 1u;
                 for (uint32_t ci = 0u; ci < n_cands; ++ci) {
+                    uint32_t eff_req_mtp = req_mtp;
                     MalmDiskCacheMatch dm;
-                    if (cand_max[ci] > best_len &&
-                        malm_disk_cache_find_best_ex(e->disk_cache, exp_tokens, cur_kv,
-                                                     cand_max[ci], cand_sigs[ci], req_mtp, &dm) &&
+                    int found_dm = (cand_max[ci] > best_len) ? malm_disk_cache_find_best_ex(
+                        e->disk_cache, exp_tokens, cur_kv, cand_max[ci], cand_sigs[ci], eff_req_mtp, &dm
+                    ) : 0;
+                    if (found_dm && eff_req_mtp == 0u && e->has_mtp && !dm.mtp_ready &&
+                        !(df2_covers && (dm.df_valid || (cur_kv > dm.n_tokens && cur_kv - dm.n_tokens >= MALM_DF2_RING_SIZE)))) {
+                        eff_req_mtp = 1u;
+                        found_dm = malm_disk_cache_find_best_ex(
+                            e->disk_cache, exp_tokens, cur_kv, cand_max[ci], cand_sigs[ci], eff_req_mtp, &dm
+                        );
+                    }
+                    if (found_dm &&
                         dm.n_tokens > best_len && dm.n_tokens < e->max_ctx &&
                         (!e->has_mtp || dm.mtp_ready ||
                          (df2_covers && (dm.df_valid || (cur_kv > dm.n_tokens && cur_kv - dm.n_tokens >= MALM_DF2_RING_SIZE))))) {
@@ -7726,7 +7884,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                             MalmPrefixSnapshot loaded;
                             memset(&loaded, 0, sizeof(loaded));
                             if (malm_disk_cache_find_and_load_ex(e->disk_cache, exp_tokens, cur_kv,
-                                                                 cand_max[ci], cand_sigs[ci], req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
+                                                                 cand_max[ci], cand_sigs[ci], eff_req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
                                 loaded.len > best_len && loaded.len < e->max_ctx &&
                                 (!e->has_mtp || loaded.mtp_ready ||
                                  (df2_covers && ((loaded.df_valid && loaded.df_ring_len == loaded.len) ||
@@ -8103,6 +8261,11 @@ uint32_t malm_qwen4_spec_step(
         // Adaptive Hybrid DFlash2 <-> blk.40 MTP drafter selection
         MalmHybridDrafter hybrid_choice = malm_hybrid_spec_choose(&e->hybrid_spec, pos, df2_ready, mtp_ready);
 
+        const uint32_t tree_kv_ok = (e->p_qsa_qknorm_rope_tree_q8 != nil && e->p_qsa_attn_tree_causal_q8 != nil &&
+             e->p_qsa_attn_tree_sparse_gqa8_sk_q8 != nil && e->p_spec_compact_tree_q8 != nil) ? 1u : 0u;
+        const uint32_t allow_df2_tree = (tree_kv_ok && !e->mrope_active && e->rope_pos_delta == 0 &&
+             e->p_gdn_recur_tree_bf16 != nil) ? 1u : 0u;
+
         // 2a-3. Native Metal 3.1 DFlash2 parallel block drafter (1-CB 7-token draft, overlaps anchor Engram read!)
         if (!used_fast_draft && e->has_dflash2 && df2_ready && hybrid_choice == MALM_HYBRID_DRAFT_DFLASH2) {
             malm_engram_fetch_async(
@@ -8116,7 +8279,7 @@ uint32_t malm_qwen4_spec_step(
 
             uint32_t df_k = 0u;
             if (encode_dflash2_draft_round(
-                    e, last_token, pos, K_max, do_sample,
+                    e, last_token, pos, K_max, do_sample, allow_df2_tree,
                     verify_toks + 1u, draft_q_ids, draft_q_probs, draft_q_keep, draft_q_chosen_p,
                     &df_k) && df_k > 0u) {
                 K = df_k;
@@ -8137,10 +8300,7 @@ uint32_t malm_qwen4_spec_step(
         }
 
         // 2b. Otherwise draft via blk.40: Adaptive Branching Tree (MALM_MTP_TREE=1) OR legacy linear chain (=0)!
-        const uint32_t tree_kv_ok = (e->p_qsa_qknorm_rope_tree_q8 != nil && e->p_qsa_attn_tree_causal_q8 != nil &&
-             e->p_qsa_attn_tree_sparse_gqa8_sk_q8 != nil && e->p_spec_compact_tree_q8 != nil) ? 1u : 0u;
-        const uint32_t can_mtp_tree = (e->env_mtp_tree && tree_kv_ok &&
-             !e->mrope_active && e->rope_pos_delta == 0 && e->p_gdn_recur_tree_bf16 != nil) ? 1u : 0u;
+        const uint32_t can_mtp_tree = (e->env_mtp_tree && allow_df2_tree) ? 1u : 0u;
         MalmMtpTreeFinal mtp_tree_final;
         memset(&mtp_tree_final, 0, sizeof(mtp_tree_final));
         MalmMtpStochDist mtp_tree_q[MALM_MTP_TREE_MAX_NODES];
@@ -8969,6 +9129,9 @@ void malm_qwen4_set_resident(uint64_t eng_handle, uint32_t resident) {
                 }
             }
             e->queue = nil;
+            if (e->vision_handle) {
+                malm_vision_set_resident(e->vision_handle, 0u);
+            }
             if (e->set_slab_residency_fn) {
                 e->set_slab_residency_fn(e->metal_ctx_raw, 0u);
             }

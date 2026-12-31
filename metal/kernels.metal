@@ -95,7 +95,7 @@ static inline void malm_device_tg_barrier() {
     threadgroup_barrier(mem_flags::mem_device, thread_scope_device);
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 #else
-    threadgroup_barrier(mem_flags::mem_device);
+#error "Malm requires Metal 3.2+ (__HAVE_BARRIER_MEMORY_SCOPE__ and __HAVE_ATOMIC_FENCE__) for cross-threadgroup device barriers"
 #endif
 }
 

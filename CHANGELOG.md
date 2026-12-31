@@ -4,6 +4,26 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-31
+
+### Added
+- **OpenAI `tool_choice` Support (`server.blood`):** Added full parsing and validation for OpenAI `tool_choice` (`"none"`, `"auto"`, `"required"`, and `{"type":"function","function":{"name":...}}` tool filtering) alongside stricter request validation across OpenAI and Anthropic endpoints (rejecting empty `messages`, `max_tokens: 0`, out-of-range/NaN `temperature` and `top_p`, and Anthropic `tool_choice: {"type":"any"}` with empty `tools`).
+
+### Fixed
+- **Metal Engine, Vision, DFlash2 & Prefix Cache Hardening (`metal/qwen4_engine.m`, `metal/vision.{h,m}`, `metal/dflash2_driver.h`, `metal/multislot_driver.h`, `metal/prefix_disk_cache.h`, `metal/kernels.metal`, `metal/bridge.m`):**
+  - Guarded NULL MTP/QSA buffers during prefix restore and delta-save when running without MTP layers, and reconciled RAM prefix-cache byte totals after saving DFlash2 snapshots.
+  - Checked every command buffer and encoder in `malm_vision_encode_url` so GPU failures return errors instead of caching zero embeddings; dropped the vision command queue on idle unpin with lazy recreation and applied EXIF orientation on the ImageIO fallback path.
+  - Disabled DFlash2 tree drafting during multimodal (mRoPE) decode so draft and verify positions stay aligned; hashed recursive `#include` shader headers and enforced Metal 3.2 compilation in runtime shader loading; fingerprinted DFlash2 weights in the NVMe prefix index with anchor fallback; rejected null buffer handles and balanced `[MTLResidencySet endResidency]` on cleanup.
+  - Recovered KV/CertLM/DFlash2 sizing and cleared stale error codes in multislot admission and OOM paths, and avoided partial CertLM/DFlash2 attachment state on allocation failure.
+- **HTTP Availability, Continuous Batching & Prompt/Decode Parity (`server.blood`, `tokenizer.blood`, `weights.blood`, `gguf_loader.blood`, `metal.blood`, `main.blood`):**
+  - Returned `503 Service Unavailable` and kept accepting connections when `conn_ch` is momentarily full instead of terminating the accept loop; separated unread GPU-channel depth from queued waiting requests so continuous batching keeps interleaving when requests are queued.
+  - Moved engine telemetry reads inside `state_mu` for `/v1/stats`, fixed per-slot telemetry and acceptance-rate deltas, and gated prefill progress snapshots strictly to prefill stages.
+  - Fixed cached prompt encoding for `tools` and `tool` messages so trailing punctuation + newline BPE merges (`}\n`) match uncached tokenization bit-for-bit; deduplicated repeated XML `<parameter=…>` keys (last-wins); and hardened all four OpenAI/Anthropic buffered and streaming decode state machines for `<tool_call>` inside unclosed `<think>` and unexpected `<think>` transitions.
+  - Hardened chunked transfer-encoding size/trailer validation, HTTP request-line byte checks, loopback port bounds (`1..65535`), exact-context multimodal rejection (`400`), loopback CORS headers on `408`/`413`, Unicode §3.9 D93b maximal-subpart UTF-8 streaming recovery, first-ID vocab precedence, GGUF header-size/saturating accounting, duplicate/oversized tensor rejection, graceful no-op residency handles, and CLI `--help`/flag/prompt-length validation.
+
+### Testing
+- Expanded automated test coverage to **58 Blood tests** (`server_tests.blood`, `weights_tests.blood`), **33 Swift tests** (`app/Tests/MalmAppTests/`), and **Carbon R1 Metal/CPU white-box regressions** (`tests/qsa_test.m`).
+
 ## [0.6.1] - 2026-12-31
 
 ### Security

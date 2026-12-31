@@ -1,6 +1,6 @@
 namespace malm
 
-pub const MALM_VERSION: str = "0.6.1"
+pub const MALM_VERSION: str = "0.6.2"
 
 pub const QWEN4_PAD_ID: u32 = 248044u32
 pub const QWEN4_IM_START_ID: u32 = 248045u32
@@ -426,12 +426,12 @@ priv fn apply_engine_telemetry_to_state(
         if has_live_engine && state.active_in_prefill_call {
             if prog.stage == 1u32 || prog.stage == 2u32 {
                 state.stats.active_request.stage = stage_code_to_str(prog.stage)
+                if prog.prompt_tokens > 0u32 {
+                    state.stats.active_request.prompt_tokens = prog.prompt_tokens.to_u64()
+                }
+                state.stats.active_request.cached_tokens = prog.cached_tokens.to_u64()
+                state.stats.active_request.cache_source = cache_source_code_to_str(prog.cache_source)
             }
-            if prog.prompt_tokens > 0u32 {
-                state.stats.active_request.prompt_tokens = prog.prompt_tokens.to_u64()
-            }
-            state.stats.active_request.cached_tokens = prog.cached_tokens.to_u64()
-            state.stats.active_request.cache_source = cache_source_code_to_str(prog.cache_source)
         }
     }
 }
@@ -776,6 +776,34 @@ priv fn parse_chat_message_single_pass(msg_c: std.json.Cursor) -> (ChatMessage, 
     )
 }
 
+priv fn extract_openai_tool_name(raw_t: str) -> str {
+    let bs: [u8] = raw_t
+    let res: str = try {
+        let c = std.json.Cursor.new(bs)
+        if !(c.kind()? is .Object) {
+            return ""
+        }
+        let top_name = ""
+        let fn_name = ""
+        while c.next_field()? is .Some(f) {
+            if bytes_eq_str(f.key_raw, "name") && f.value.kind()? is .Str {
+                top_name = f.value.as_str()?
+            } else if bytes_eq_str(f.key_raw, "function") && f.value.kind()? is .Object {
+                let fc = f.value
+                while fc.next_field()? is .Some(ff) {
+                    if bytes_eq_str(ff.key_raw, "name") && ff.value.kind()? is .Str {
+                        fn_name = ff.value.as_str()?
+                    }
+                }
+            }
+        }
+        if !fn_name.is_empty() { fn_name } else { top_name }
+    } catch {
+        std.json.Bad => "<bad>"
+    }
+    if res == "<bad>" { "" } else { res }
+}
+
 pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fails { std.json.Bad } {
     let trimmed = trim_ascii_ws_bytes(bs)
     if trimmed.len() == 0u64 {
@@ -811,7 +839,9 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
     let model = "qwen4-35b-a3b"
     let stream = false
     let max_completion_tokens: u64 = 0u64
+    let has_max_completion_tokens = false
     let max_tokens_field: u64 = 2048u64
+    let has_max_tokens_field = false
     let temperature: f64 = 0.0
     let top_p: f64 = 1.0
     let top_k: u64 = 40u64
@@ -822,6 +852,9 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
     let enable_thinking_val = false
     let has_messages = false
     let tools: Vec<str> = []
+    let tool_choice_none = false
+    let tool_choice_required = false
+    let tool_choice_fn_name = ""
     let messages: Vec<ChatMessage> = []
     let stop_sequences: Vec<str> = []
     let total_images: u64 = 0
@@ -885,21 +918,92 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
                     let _ = f.value.as_bool()?
                 }
             }
+        } else if bytes_eq_str(f.key_raw, "tool_choice") {
+            let tc = f.value
+            match tc.kind()? {
+                .Str => {
+                    let tcs = tc.as_str()?
+                    if tcs == "none" {
+                        tool_choice_none = true
+                    } else if tcs == "required" {
+                        tool_choice_required = true
+                    } else if tcs != "auto" {
+                        fail std.json.Bad {
+                            at: 0u64,
+                            field: .Some("tool_choice"),
+                            expected: "none, auto, required, or function object",
+                            found: std.json.Token.Other,
+                        }
+                    }
+                }
+                .Object => {
+                    let tctype = ""
+                    let tcfn = ""
+                    while tc.next_field()? is .Some(tcf) {
+                        if bytes_eq_str(tcf.key_raw, "type") && tcf.value.kind()? is .Str {
+                            tctype = tcf.value.as_str()?
+                        } else if bytes_eq_str(tcf.key_raw, "function") && tcf.value.kind()? is .Object {
+                            let fc = tcf.value
+                            while fc.next_field()? is .Some(ff) {
+                                if bytes_eq_str(ff.key_raw, "name") && ff.value.kind()? is .Str {
+                                    tcfn = ff.value.as_str()?
+                                }
+                            }
+                        }
+                    }
+                    if tctype != "function" || tcfn.is_empty() {
+                        fail std.json.Bad {
+                            at: 0u64,
+                            field: .Some("tool_choice"),
+                            expected: "function tool_choice with name",
+                            found: std.json.Token.Other,
+                        }
+                    }
+                    tool_choice_fn_name = tcfn
+                }
+                .Null => {}
+                .Bool | .Number | .Array => {
+                    fail std.json.Bad {
+                        at: 0u64,
+                        field: .Some("tool_choice"),
+                        expected: "string or object",
+                        found: std.json.Token.Other,
+                    }
+                }
+            }
         } else if bytes_eq_str(f.key_raw, "max_completion_tokens") {
             if !(f.value.kind()? is .Null) {
+                has_max_completion_tokens = true
                 max_completion_tokens = f.value.as_u64()?
             }
         } else if bytes_eq_str(f.key_raw, "max_tokens") {
             if !(f.value.kind()? is .Null) {
+                has_max_tokens_field = true
                 max_tokens_field = f.value.as_u64()?
             }
         } else if bytes_eq_str(f.key_raw, "temperature") {
             if !(f.value.kind()? is .Null) {
                 temperature = f.value.as_f64()?
+                if !(temperature >= 0.0) {
+                    fail std.json.Bad {
+                        at: 0u64,
+                        field: .Some("temperature"),
+                        expected: "non-negative number",
+                        found: std.json.Token.Other,
+                    }
+                }
             }
         } else if bytes_eq_str(f.key_raw, "top_p") {
             if !(f.value.kind()? is .Null) {
                 top_p = f.value.as_f64()?
+                if !(top_p >= 0.0 && top_p <= 1.0) {
+                    fail std.json.Bad {
+                        at: 0u64,
+                        field: .Some("top_p"),
+                        expected: "number in [0, 1]",
+                        found: std.json.Token.Other,
+                    }
+                }
             }
         } else if bytes_eq_str(f.key_raw, "top_k") {
             if !(f.value.kind()? is .Null) {
@@ -956,16 +1060,52 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
         }
     }
 
-    if !has_messages {
+    if !has_messages || messages.is_empty() {
         fail std.json.Bad {
             at: 0u64,
             field: .Some("messages"),
-            expected: "messages array",
+            expected: "non-empty messages array",
+            found: std.json.Token.Other,
+        }
+    }
+    if (has_max_completion_tokens && max_completion_tokens == 0u64) ||
+       (has_max_tokens_field && max_tokens_field == 0u64) {
+        fail std.json.Bad {
+            at: 0u64,
+            field: .Some("max_tokens"),
+            expected: "positive integer >= 1",
+            found: std.json.Token.Other,
+        }
+    }
+    if tool_choice_none {
+        tools = []
+    } else if !tool_choice_fn_name.is_empty() {
+        let filtered: Vec<str> = []
+        for t in tools {
+            if extract_openai_tool_name(t) == tool_choice_fn_name {
+                filtered.push(t.clone())
+                break
+            }
+        }
+        if filtered.is_empty() {
+            fail std.json.Bad {
+                at: 0u64,
+                field: .Some("tool_choice"),
+                expected: "tool_choice matching a declared tool",
+                found: std.json.Token.Other,
+            }
+        }
+        tools = filtered
+    } else if tool_choice_required && tools.is_empty() {
+        fail std.json.Bad {
+            at: 0u64,
+            field: .Some("tool_choice"),
+            expected: "non-empty tools when tool_choice is required",
             found: std.json.Token.Other,
         }
     }
 
-    let max_tokens = if max_completion_tokens > 0u64 { max_completion_tokens } else { max_tokens_field }
+    let max_tokens = if has_max_completion_tokens { max_completion_tokens } else { max_tokens_field }
     if !has_reasoning_effort && has_enable_thinking {
         reasoning_effort = if enable_thinking_val { "high" } else { "off" }
     }
@@ -1345,6 +1485,7 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
     let tools: Vec<str> = []
     let tool_names: Vec<str> = []
     let tool_choice_none = false
+    let tool_choice_any = false
     let tool_choice_tool_name = ""
     let stream = false
     let max_tokens: u64 = 4096u64
@@ -1452,12 +1593,14 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
                     }
                     if tctype == "none" {
                         tool_choice_none = true
+                    } else if tctype == "any" {
+                        tool_choice_any = true
                     } else if tctype == "tool" {
                         if tcname.is_empty() {
                             fail AnthropicParseError { message: "tool_choice with type 'tool' requires a tool name" }
                         }
                         tool_choice_tool_name = tcname
-                    } else if tctype != "auto" && tctype != "any" {
+                    } else if tctype != "auto" {
                         fail AnthropicParseError { message: "tool_choice.type must be 'auto', 'any', 'none', or 'tool'" }
                     }
                 }
@@ -1526,11 +1669,17 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
                 temperature = f.value.as_f64() catch {
                     std.json.Bad => fail AnthropicParseError { message: "temperature must be a number" }
                 }
+                if !(temperature >= 0.0) {
+                    fail AnthropicParseError { message: "temperature must be >= 0" }
+                }
             }
         } else if bytes_eq_str(f.key_raw, "top_p") {
             if !(f.value.kind()? is .Null) {
                 top_p = f.value.as_f64() catch {
                     std.json.Bad => fail AnthropicParseError { message: "top_p must be a number" }
+                }
+                if !(top_p >= 0.0 && top_p <= 1.0) {
+                    fail AnthropicParseError { message: "top_p must be between 0 and 1" }
                 }
             }
         } else if bytes_eq_str(f.key_raw, "top_k") {
@@ -1578,6 +1727,8 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
             fail AnthropicParseError { message: "tool_choice specifies unknown tool '$tool_choice_tool_name'" }
         }
         tools = filtered
+    } else if tool_choice_any && tools.is_empty() {
+        fail AnthropicParseError { message: "tool_choice 'any' requires at least one tool" }
     }
 
     let final_messages: Vec<ChatMessage> = []
@@ -1907,9 +2058,8 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
         return .None
     }
 
-    let args_buf = std.bytes.Bytes.with_capacity(256)
-    args_buf.push_str("{")
-    let n_params: u64 = 0
+    let param_keys: Vec<str> = []
+    let param_vals: Vec<str> = []
     let rest = after_fn[(fn_gt + 1)..after_fn.len()].clone()
     let p_tag = "<parameter="
     let p_end_tag = "</parameter>"
@@ -1936,11 +2086,6 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
         }
         let raw_val = strip_single_edge_newlines(val_start[0..p_end].clone())
 
-        if n_params > 0 {
-            args_buf.push_str(",")
-        }
-        let ek = json_escape(p_name)
-        args_buf.push_str("\"$ek\":")
         let schema_mask = lookup_tool_param_type_mask(tools, fn_name, p_name)
         let trimmed_v = raw_val.trim()
         let emit_raw = if schema_mask != 0u32 {
@@ -1948,13 +2093,25 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
         } else {
             (trimmed_v.starts_with("{") || trimmed_v.starts_with("[")) && is_valid_json_value(trimmed_v)
         }
-        if emit_raw {
-            args_buf.push_str(trimmed_v)
+        let formatted_val = if emit_raw {
+            trimmed_v.clone()
         } else {
             let ev = json_escape(raw_val)
-            args_buf.push_str("\"$ev\"")
+            "\"$ev\""
         }
-        n_params += 1
+        // Deduplicate repeated parameter names (last-wins) so output JSON never contains duplicate keys.
+        let replaced = for pi in 0..param_keys.len() {
+            if param_keys[pi] == p_name {
+                param_vals[pi] = formatted_val.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            param_keys.push(p_name)
+            param_vals.push(formatted_val)
+        }
 
         rest = val_start[(p_end + p_end_tag.len())..val_start.len()].clone()
     }
@@ -1963,6 +2120,16 @@ pub fn parse_qwen4_tool_call(xml_body: str, tools: Vec<str>, call_id: str) -> Op
         return .None
     }
 
+    let args_buf = std.bytes.Bytes.with_capacity(256)
+    args_buf.push_str("{")
+    for pi in 0..param_keys.len() {
+        if pi > 0u64 {
+            args_buf.push_str(",")
+        }
+        let ek = json_escape(param_keys[pi])
+        args_buf.push_str("\"$ek\":")
+        args_buf.push_str(param_vals[pi])
+    }
     args_buf.push_str("}")
     let args_json = args_buf.to_str() catch { std.Malformed => "{}" }
     .Some(ToolCall {
@@ -2273,7 +2440,6 @@ pub struct PromptScaffold {
     pub tools_ftr_mid: Vec<u32>
     pub tool_call_start: Vec<u32>
     pub tool_call_end: Vec<u32>
-    pub nl_tok: Vec<u32>
     pub im_start_sys: Vec<u32>
     pub im_start_user: Vec<u32>
     pub im_start_asst_think: Vec<u32>
@@ -2281,7 +2447,6 @@ pub struct PromptScaffold {
     pub think_end: Vec<u32>
     pub im_start_tool: Vec<u32>
     pub im_end_nl: Vec<u32>
-    pub nl_im_end_nl: Vec<u32>
     pub vision_toks: Vec<u32>
     pub im_start_raw: Vec<u32>
 }
@@ -2297,7 +2462,6 @@ pub fn make_prompt_scaffold(tok: Tokenizer) -> PromptScaffold {
         tools_ftr_mid: tokenizer_encode(tok, "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", false),
         tool_call_start: tokenizer_encode(tok, "<tool_call>", true),
         tool_call_end: tokenizer_encode(tok, "</tool_call>", true),
-        nl_tok: tokenizer_encode(tok, "\n", false),
         im_start_sys: tokenizer_encode(tok, "<|im_start|>system\n", true),
         im_start_user: tokenizer_encode(tok, "<|im_start|>user\n", true),
         im_start_asst_think: tokenizer_encode(tok, "<|im_start|>assistant\n<think>", true),
@@ -2305,7 +2469,6 @@ pub fn make_prompt_scaffold(tok: Tokenizer) -> PromptScaffold {
         think_end: tokenizer_encode(tok, "</think>", true),
         im_start_tool: tokenizer_encode(tok, "<|im_start|>tool\n", true),
         im_end_nl: tokenizer_encode(tok, "<|im_end|>\n", true),
-        nl_im_end_nl: tokenizer_encode(tok, "\n<|im_end|>\n", true),
         vision_toks: tokenizer_encode(tok, "<|vision_start|><|image_pad|><|vision_end|>", true),
         im_start_raw: tokenizer_encode(tok, "<|im_start|>", true),
     }
@@ -2367,7 +2530,18 @@ pub fn encode_qwen4_chat_prompt_cached(
     for i in 0..messages.len() {
         let m = messages[i]
         approx_bytes += m.content.len() + 32u64
-        if m.content.len() >= 64u64 {
+        // For role=="tool", Qwen4 pre-tokenizes trailing punctuation/ws + "\n" together (e.g. "}\n"),
+        // so cache and encode "${m.content}\n" as a single string matching format_qwen4_chat_prompt_with_tools.
+        if m.role == "tool" {
+            let tool_text = "${m.content}\n"
+            if tool_text.len() >= 64u64 {
+                let bs: [u8] = tool_text
+                msg_content_slot.push(payloads.len().to_i64())
+                payloads.push(PayloadLookup { text: tool_text, hash: fnv1a_64_bytes(bs) })
+            } else {
+                msg_content_slot.push(-1i64)
+            }
+        } else if m.content.len() >= 64u64 {
             let bs: [u8] = m.content
             msg_content_slot.push(payloads.len().to_i64())
             payloads.push(PayloadLookup { text: m.content.clone(), hash: fnv1a_64_bytes(bs) })
@@ -2441,8 +2615,8 @@ pub fn encode_qwen4_chat_prompt_cached(
     } else if has_tools {
         append_u32_vec(scaffold.tools_hdr, mut tools_prompt_ids)
         for t in tools {
-            tokenizer_encode_into(tok, t, false, mut tools_prompt_ids)
-            append_u32_vec(scaffold.nl_tok, mut tools_prompt_ids)
+            // Encode "$t\n" together so Qwen4 BPE merges trailing "}}\n" identically to full-prompt encoding.
+            tokenizer_encode_into(tok, "$t\n", false, mut tools_prompt_ids)
         }
         append_u32_vec(scaffold.tools_ftr_pre, mut tools_prompt_ids)
         append_u32_vec(scaffold.tool_call_start, mut tools_prompt_ids)
@@ -2601,14 +2775,13 @@ pub fn encode_qwen4_chat_prompt_cached(
             if cslot >= 0i64 {
                 append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
             } else {
-                append_encoded(tok, m.content, false, mut out)
+                append_encoded(tok, "${m.content}\n", false, mut out)
             }
-            append_u32_vec(scaffold.nl_im_end_nl, mut out)
+            append_u32_vec(scaffold.im_end_nl, mut out)
         } else {
             in_leading_sys = false
             append_u32_vec(scaffold.im_start_raw, mut out)
-            tokenizer_encode_into(tok, m.role, false, mut out)
-            append_u32_vec(scaffold.nl_tok, mut out)
+            tokenizer_encode_into(tok, "${m.role}\n", false, mut out)
             if cslot >= 0i64 {
                 append_u32_vec(resolved_ids[cslot.to_u64()], mut out)
             } else {
@@ -2718,12 +2891,14 @@ priv fn is_valid_loopback_host_range(bs: [u8], start: u64, end: u64) -> bool {
         if pstart >= e || (e - pstart) > 5u64 {
             return false
         }
+        let port: u64 = 0u64
         for i in pstart..e {
             if bs[i] < 48u8 || bs[i] > 57u8 {
                 return false
             }
+            port = port * 10u64 + (bs[i] - 48u8).to_u64()
         }
-        return true
+        return port >= 1u64 && port <= 65535u64
     }
     for i in s..e {
         if bs[i] == 58u8 {
@@ -2743,12 +2918,14 @@ priv fn is_valid_loopback_host_range(bs: [u8], start: u64, end: u64) -> bool {
     if pstart >= e || (e - pstart) > 5u64 {
         return false
     }
+    let port: u64 = 0u64
     for i in pstart..e {
         if bs[i] < 48u8 || bs[i] > 57u8 {
             return false
         }
+        port = port * 10u64 + (bs[i] - 48u8).to_u64()
     }
-    true
+    port >= 1u64 && port <= 65535u64
 }
 
 // Validate Origin strictly as http(s)://(localhost|127.0.0.1|[::1])(:port)? with no path/userinfo/whitespace.
@@ -2877,10 +3054,11 @@ priv fn parse_hex_u64(bs: [u8], start: u64, end: u64) -> Option<u64> {
     }
     let acc: u64 = 0u64
     let digits: u64 = 0u64
+    let stop_idx = end
     for i in start..end {
         let b = bs[i]
         if b == 59u8 || b == 32u8 || b == 9u8 {
-            // ';' chunk extension or optional whitespace
+            stop_idx = i
             break
         }
         let d: u64 = if b >= 48u8 && b <= 57u8 {
@@ -2900,6 +3078,22 @@ priv fn parse_hex_u64(bs: [u8], start: u64, end: u64) -> Option<u64> {
     }
     if digits == 0u64 {
         return .None
+    }
+    // RFC 9112 §7.1.1: after chunk-size hex digits, only BWS followed by optional ';' chunk-ext is legal.
+    let j = stop_idx
+    while j < end && (bs[j] == 32u8 || bs[j] == 9u8) {
+        j += 1u64
+    }
+    if j < end {
+        if bs[j] != 59u8 {
+            return .None
+        }
+        for k in j..end {
+            let b = bs[k]
+            if (b < 32u8 && b != 9u8) || b == 127u8 {
+                return .None
+            }
+        }
     }
     .Some(acc)
 }
@@ -3012,6 +3206,31 @@ pub fn inc_chunked_feed(mut dec: IncrementalChunkedDecoder, bs: [u8], start_pos:
                 if (n - pos) + dec.trailer_bytes > MAX_TRAILER_BYTES {
                     dec.stage = CHUNK_STAGE_MALFORMED
                 }
+                return pos
+            }
+            // Validate trailer header syntax: no obs-fold, valid tchar+ ":", and no bare CR/LF inside line.
+            if tend == pos || bs[pos] == 32u8 || bs[pos] == 9u8 {
+                dec.stage = CHUNK_STAGE_MALFORMED
+                return pos
+            }
+            let tcolon = tend
+            for ti in pos..tend {
+                let b = bs[ti]
+                if b == 13u8 || b == 10u8 {
+                    dec.stage = CHUNK_STAGE_MALFORMED
+                    return pos
+                }
+                if tcolon == tend {
+                    if b == 58u8 {
+                        tcolon = ti
+                    } else if !is_http_tchar(b) {
+                        dec.stage = CHUNK_STAGE_MALFORMED
+                        return pos
+                    }
+                }
+            }
+            if tcolon == pos || tcolon >= tend {
+                dec.stage = CHUNK_STAGE_MALFORMED
                 return pos
             }
             let line_bytes = (tend + 2u64) - pos
@@ -3998,6 +4217,16 @@ pub fn parse_http_head_bytes(bs: [u8]) -> Option<(str, str, str, bool, bool, u64
     if sp2 == t_start || sp2 >= line_end {
         return .None
     }
+    for i in 0..sp1 {
+        if !is_http_tchar(bs[i]) {
+            return .None
+        }
+    }
+    for i in t_start..sp2 {
+        if bs[i] <= 32u8 || bs[i] == 127u8 {
+            return .None
+        }
+    }
     let v_start = sp2 + 1u64
     let is_http11 = bytes_eq_str(bs[v_start..line_end], "HTTP/1.1")
     let is_http10 = bytes_eq_str(bs[v_start..line_end], "HTTP/1.0")
@@ -4165,8 +4394,10 @@ priv fn read_http_request_into(
     raw_fd: i32,
     mut cur_timeout_ms: u32,
     mut buf: std.bytes.Bytes,
-    mut rem: std.bytes.Bytes
+    mut rem: std.bytes.Bytes,
+    mut last_cors_origin: str
 ) -> Option<ParsedHttpFrame> needs { std.sys.Net, NetAuxSys } fails { std.sys.IoError, HttpReadError } {
+    last_cors_origin = ""
     let max_req_bytes: u64 = 32u64 * 1024u64 * 1024u64
     // Keep reusable buffer bounded across Keep-Alive turns so an old large POST never lingers on an idle socket
     if buf.len() > 65536u64 {
@@ -4214,6 +4445,7 @@ priv fn read_http_request_into(
                 path = p
                 query = q
                 cors_origin = req_origin
+                last_cors_origin = cors_origin.clone()
                 keep_alive = ka
                 is_chunked = ch
                 if !is_chunked {
@@ -4469,6 +4701,7 @@ priv fn reject_gpu_job_http(move job: GpuJob, err_body: str) -> bool needs { std
 priv fn enqueue_gpu_job_http(
     gpu_ch: std.sync.Channel<GpuJob>,
     pending_jobs: std.sync.Atomic<u64>,
+    channel_unread: std.sync.Atomic<u64>,
     move job: GpuJob,
     err_body: str
 ) -> bool needs { std.sys.Net } {
@@ -4476,9 +4709,11 @@ priv fn enqueue_gpu_job_http(
     if !reserve_gpu_job(pending_jobs) {
         return reject_gpu_job_http(move job, err_body)
     }
+    let _ = channel_unread.fetch_add(1u64, std.sync.Ordering.AcqRel)
     match std.sync.Channel.send(gpu_ch, move job) {
         .Ok(()) => true
         .Err(err) => {
+            let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             match move err {
                 .Full { item } | .Closed { item } => {
@@ -4495,15 +4730,15 @@ priv fn build_live_stats_json(
     queued: std.sync.Atomic<u64>,
     eng_raw: u64
 ) -> str needs { Qwen4Sys } {
-    let q = queued.load(std.sync.Ordering.Acquire)
     let has_live = eng_raw != 0u64
-    let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
-    let prog = qwen4_engine_prefill_progress_raw(eng_raw)
-    let is_res = if has_live { qwen4_engine_is_resident_raw(eng_raw) } else { true }
-    let alloc_b = if has_live { qwen4_engine_metal_allocated_bytes_raw(eng_raw) } else { 0u64 }
-    let alloc_mib_new = alloc_b / 1048576u64
-    let now_ns = std.perf.now_ns()
     state_mu.with({ mut st =>
+        let q = queued.load(std.sync.Ordering.Acquire)
+        let snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+        let prog = qwen4_engine_prefill_progress_raw(eng_raw)
+        let is_res = if has_live { qwen4_engine_is_resident_raw(eng_raw) } else { true }
+        let alloc_b = if has_live { qwen4_engine_metal_allocated_bytes_raw(eng_raw) } else { 0u64 }
+        let alloc_mib_new = alloc_b / 1048576u64
+        let now_ns = std.perf.now_ns()
         let changed = st.stats.queued_requests != q
         if has_live {
             let etot = snap.engram_hits + snap.engram_misses
@@ -4549,6 +4784,7 @@ priv fn handle_http_connection(
     move conn: std.os.Fd,
     gpu_ch: std.sync.Channel<GpuJob>,
     pending_jobs: std.sync.Atomic<u64>,
+    channel_unread: std.sync.Atomic<u64>,
     state_mu: view std.sync.Mutex<ServerState>,
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>,
@@ -4581,7 +4817,8 @@ priv fn handle_http_connection(
             let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
         }
 
-        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem) catch {
+        let last_cors_origin = ""
+        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem, mut last_cors_origin) catch {
             std.sys.IoError => {
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -4590,7 +4827,7 @@ priv fn handle_http_connection(
                 return
             }
             HttpReadError.TooLarge => {
-                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#))
+                let _ = try_send_str(conn, http_json_response_cors("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#, last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -4598,7 +4835,7 @@ priv fn handle_http_connection(
                 return
             }
             HttpReadError.TooLargeAnthropic => {
-                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit")))
+                let _ = try_send_str(conn, http_json_response_cors("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit"), last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -4622,7 +4859,7 @@ priv fn handle_http_connection(
                 return
             }
             HttpReadError.Timeout => {
-                let _ = try_send_str(conn, http_json_response("408 Request Timeout", r#"{"error":{"message":"request timed out while reading body","type":"invalid_request_error"}}"#))
+                let _ = try_send_str(conn, http_json_response_cors("408 Request Timeout", r#"{"error":{"message":"request timed out while reading body","type":"invalid_request_error"}}"#, last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -4678,7 +4915,7 @@ priv fn handle_http_connection(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                     return
                 }
                 let is_res = qwen4_engine_is_resident_raw(eng_raw)
@@ -4705,7 +4942,7 @@ priv fn handle_http_connection(
                     tool_hints: [],
                     clear_disk,
                 }
-                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -4751,7 +4988,7 @@ priv fn handle_http_connection(
                     tool_hints,
                     clear_disk: false,
                 }
-                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
+                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
                 return
@@ -4799,7 +5036,7 @@ priv fn handle_http_connection(
                 tool_hints,
                 clear_disk: false,
             }
-            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
@@ -4914,6 +5151,7 @@ priv fn handle_http_connection_stub(
     move conn: std.os.Fd,
     gpu_ch: std.sync.Channel<GpuJob>,
     pending_jobs: std.sync.Atomic<u64>,
+    channel_unread: std.sync.Atomic<u64>,
     state_mu: view std.sync.Mutex<ServerState>,
     queued: std.sync.Atomic<u64>,
     ka_active: std.sync.Atomic<u64>
@@ -4939,7 +5177,8 @@ priv fn handle_http_connection_stub(
             let _ = NetAuxSys.configure_client(raw_fd, timeout_ms)
         }
 
-        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem) catch {
+        let last_cors_origin = ""
+        let frame_opt = read_http_request_into(conn, raw_fd, mut cur_timeout_ms, mut req_buf, mut rem, mut last_cors_origin) catch {
             std.sys.IoError => {
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
@@ -4948,7 +5187,7 @@ priv fn handle_http_connection_stub(
                 return
             }
             HttpReadError.TooLarge => {
-                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#))
+                let _ = try_send_str(conn, http_json_response_cors("413 Payload Too Large", r#"{"error":{"message":"request body exceeds 32 MiB limit","type":"invalid_request_error"}}"#, last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -4956,7 +5195,7 @@ priv fn handle_http_connection_stub(
                 return
             }
             HttpReadError.TooLargeAnthropic => {
-                let _ = try_send_str(conn, http_json_response("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit")))
+                let _ = try_send_str(conn, http_json_response_cors("413 Payload Too Large", anthropic_error_json("invalid_request_error", "request body exceeds 32 MiB limit"), last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -4980,7 +5219,7 @@ priv fn handle_http_connection_stub(
                 return
             }
             HttpReadError.Timeout => {
-                let _ = try_send_str(conn, http_json_response("408 Request Timeout", r#"{"error":{"message":"request timed out while reading body","type":"invalid_request_error"}}"#))
+                let _ = try_send_str(conn, http_json_response_cors("408 Request Timeout", r#"{"error":{"message":"request timed out while reading body","type":"invalid_request_error"}}"#, last_cors_origin))
                 if holding_ka {
                     let _ = ka_active.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
@@ -5034,7 +5273,7 @@ priv fn handle_http_connection_stub(
                         tool_hints: [],
                         clear_disk: false,
                     }
-                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
+                    let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                     return
                 }
                 let resp = state_mu.with({ st =>
@@ -5060,7 +5299,7 @@ priv fn handle_http_connection_stub(
                     tool_hints: [],
                     clear_disk,
                 }
-                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
+                let _ = enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#)
                 return
             }
 
@@ -5088,7 +5327,7 @@ priv fn handle_http_connection_stub(
                     tool_hints: [],
                     clear_disk: false,
                 }
-                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
+                if !enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, anthropic_error_json("overloaded_error", "server is overloaded or shutting down")) {
                     let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                 }
                 return
@@ -5117,7 +5356,7 @@ priv fn handle_http_connection_stub(
                 tool_hints: [],
                 clear_disk: false,
             }
-            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
+            if !enqueue_gpu_job_http(gpu_ch, pending_jobs, channel_unread, move job, r#"{"error":{"message":"server overloaded or shutting down","type":"server_error"}}"#) {
                 let _ = queued.fetch_sub(1u64, std.sync.Ordering.AcqRel)
             }
             return
@@ -5333,11 +5572,21 @@ pub fn buffered_decode_push_token(
     if st.in_think {
         if t_out == QWEN4_THINK_END_ID {
             st.in_think = false
-        } else if t_out != QWEN4_THINK_START_ID {
-            tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
+        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+            st.in_think = false
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+            st.sent += 1u64
+            st.reply_tokens += 1u64
+        } else {
+            if t_out != QWEN4_THINK_START_ID {
+                tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+            }
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
         }
-        st.sent += 1u64
-        st.thinking_tokens += 1u64
     } else if st.in_tool_call {
         if t_out == QWEN4_TOOL_CALL_END_ID {
             st.in_tool_call = false
@@ -5369,6 +5618,10 @@ pub fn buffered_decode_push_token(
         }
         st.sent += 1u64
         st.reply_tokens += 1u64
+    } else if t_out == QWEN4_THINK_START_ID {
+        st.in_think = true
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
     } else {
         if t_out != QWEN4_THINK_END_ID {
             if !stop_sequences.is_empty() {
@@ -5513,11 +5766,21 @@ pub fn anthropic_buffered_push_token(
     if st.in_think {
         if t_out == QWEN4_THINK_END_ID {
             st.in_think = false
-        } else if t_out != QWEN4_THINK_START_ID {
-            tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
+        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+            st.in_think = false
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+            st.sent += 1u64
+            st.reply_tokens += 1u64
+        } else {
+            if t_out != QWEN4_THINK_START_ID {
+                tokenizer_decode_token_bytes(tok, t_out, mut st.reasoning_dec.pending)
+            }
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
         }
-        st.sent += 1u64
-        st.thinking_tokens += 1u64
     } else if st.in_tool_call {
         if t_out == QWEN4_TOOL_CALL_END_ID {
             st.in_tool_call = false
@@ -5544,6 +5807,10 @@ pub fn anthropic_buffered_push_token(
         }
         st.sent += 1u64
         st.reply_tokens += 1u64
+    } else if t_out == QWEN4_THINK_START_ID {
+        st.in_think = true
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
     } else {
         if t_out != QWEN4_THINK_END_ID {
             let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
@@ -5698,14 +5965,29 @@ pub fn anthropic_stream_push_token(
             }
             anthropic_sse_close_block(mut st.sse, mut sse_buf)
             st.in_think = false
-        } else if t_out != QWEN4_THINK_START_ID {
-            let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
-            if !piece.is_empty() {
-                anthropic_sse_emit_thinking_delta(mut st.sse, piece, mut sse_buf)
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
+        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+            let tail_r = stream_utf8_flush(mut st.reason_dec)
+            if !tail_r.is_empty() {
+                anthropic_sse_emit_thinking_delta(mut st.sse, tail_r, mut sse_buf)
             }
+            anthropic_sse_close_block(mut st.sse, mut sse_buf)
+            st.in_think = false
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+            st.sent += 1u64
+            st.reply_tokens += 1u64
+        } else {
+            if t_out != QWEN4_THINK_START_ID {
+                let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
+                if !piece.is_empty() {
+                    anthropic_sse_emit_thinking_delta(mut st.sse, piece, mut sse_buf)
+                }
+            }
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
         }
-        st.sent += 1u64
-        st.thinking_tokens += 1u64
     } else if st.in_tool_call {
         if t_out == QWEN4_TOOL_CALL_END_ID {
             st.in_tool_call = false
@@ -5735,6 +6017,21 @@ pub fn anthropic_stream_push_token(
         }
         st.sent += 1u64
         st.reply_tokens += 1u64
+    } else if t_out == QWEN4_THINK_START_ID {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            anthropic_stream_emit_text(mut st, opts, tail_c, stop_sequences, mut sse_buf)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                anthropic_sse_emit_text_delta(mut st.sse, rem, mut sse_buf)
+            }
+            anthropic_sse_close_block(mut st.sse, mut sse_buf)
+            st.in_think = true
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
     } else {
         if t_out != QWEN4_THINK_END_ID {
             let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
@@ -5926,14 +6223,28 @@ priv fn stream_decode_push_token(
                 append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, tail_r)
             }
             st.in_think = false
-        } else if t_out != QWEN4_THINK_START_ID {
-            let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
-            if !piece.is_empty() {
-                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, piece)
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
+        } else if t_out == QWEN4_TOOL_CALL_START_ID && tools.len() > 0u64 {
+            let tail_r = stream_utf8_flush(mut st.reason_dec)
+            if !tail_r.is_empty() {
+                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, tail_r)
             }
+            st.in_think = false
+            st.in_tool_call = true
+            st.tool_call_dec = stream_utf8_new()
+            st.sent += 1u64
+            st.reply_tokens += 1u64
+        } else {
+            if t_out != QWEN4_THINK_START_ID {
+                let piece = stream_utf8_push_token(tok, mut st.reason_dec, t_out)
+                if !piece.is_empty() {
+                    append_sse_prefixed_chunk(mut sse_buf, ctx.sse_reason_pre, piece)
+                }
+            }
+            st.sent += 1u64
+            st.thinking_tokens += 1u64
         }
-        st.sent += 1u64
-        st.thinking_tokens += 1u64
     } else if st.in_tool_call {
         if t_out == QWEN4_TOOL_CALL_END_ID {
             st.in_tool_call = false
@@ -5962,6 +6273,20 @@ priv fn stream_decode_push_token(
         }
         st.sent += 1u64
         st.reply_tokens += 1u64
+    } else if t_out == QWEN4_THINK_START_ID {
+        let tail_c = stream_utf8_flush(mut st.content_dec)
+        if !tail_c.is_empty() {
+            emit_sse_content_with_note(mut st, ctx, tail_c, stop_sequences, mut sse_buf)
+        }
+        if !st.hit_stop_sequence {
+            let rem = stop_seq_buffer_flush(mut st.stop_buf)
+            if !rem.is_empty() {
+                append_sse_prefixed_chunk(mut sse_buf, ctx.sse_content_pre, rem)
+            }
+            st.in_think = true
+        }
+        st.sent += 1u64
+        st.thinking_tokens += 1u64
     } else {
         if t_out != QWEN4_THINK_END_ID {
             let piece = stream_utf8_push_token(tok, mut st.content_dec, t_out)
@@ -6210,6 +6535,16 @@ priv fn serve_qwen4_chat_concurrent(
 
     let pos: u32 = final_kv_len
     let prompt_tok_count: u64 = final_kv_len.to_u64()
+    if req_image_count > 0u64 && prompt_tok_count >= ctx_cap {
+        let err_body = if is_anthropic {
+            anthropic_error_json("invalid_request_error", "prompt exceeds $ctx_cap token context window")
+        } else {
+            "{\"error\":{\"message\":\"prompt exceeds $ctx_cap token context window\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}"
+        }
+        let _ = try_send_str(conn, http_json_response_cors("400 Bad Request", err_body, parsed.cors_origin))
+        reset_active_state_idle(state_mu)
+        return
+    }
     let req_ttft_ms = (wake_ns + pre_ns).to_f64() / 1000000.0
     let req_prefill_tok_s = if pre_ns > 0u64 {
         (prompt_tok_count.to_f64() * 1000000000.0) / pre_ns.to_f64()
@@ -7446,7 +7781,7 @@ priv fn stub_slot_step_decode(mut slot: StubSlot, inject_error_code: u32) needs 
     }
     if slot.r_idx >= slot.r_tokens.len() && slot.c_idx >= slot.c_tokens.len() {
         slot.phase = SLOT_PHASE_DONE
-    } else if slot.sent >= slot.max_new {
+    } else if !slot.hit_stop_sequence && slot.sent >= slot.max_new {
         slot.hit_length = true
         slot.phase = SLOT_PHASE_DONE
     }
@@ -7629,7 +7964,7 @@ priv fn finish_and_drop_stub_slot(
         "cancelled"
     } else if injected_err_triggered {
         "error"
-    } else if hit_length {
+    } else if hit_length && !hit_stop_sequence {
         "length"
     } else {
         "stop"
@@ -7790,6 +8125,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
     let state_mu = std.sync.Mutex.new<ServerState>(move state)
     let queued = std.sync.Atomic.new<u64>(0u64)
     let pending_jobs = std.sync.Atomic.new<u64>(0u64)
+    let channel_unread = std.sync.Atomic.new<u64>(0u64)
     let ka_active = std.sync.Atomic.new<u64>(0u64)
     let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
     let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
@@ -7806,6 +8142,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                     in_multislot = false
                     ensure_active_state_idle(state_mu)
                     let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                    let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW || job.kind == JOB_KIND_PIN_NOW {
                         job_queue_push(mut ctrl_q, move job)
                     } else if job.kind == JOB_KIND_IDLE_UNPIN {
@@ -7816,10 +8153,11 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                     }
                 }
 
-                if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                if channel_unread.load(std.sync.Ordering.Acquire) > 0u64 {
                     loop {
                         match std.sync.Channel.try_recv(gpu_ch) {
                             .Ok(job) => {
+                                let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 if job.kind == JOB_KIND_CLEAR_CACHE || job.kind == JOB_KIND_UNPIN_NOW || job.kind == JOB_KIND_PIN_NOW {
                                     job_queue_push(mut ctrl_q, move job)
                                 } else if job.kind == JOB_KIND_IDLE_UNPIN {
@@ -8050,7 +8388,7 @@ pub fn serve_concurrent_stub_on_listener_with_err(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection_stub(move conn, gpu_ch, pending_jobs, state_mu, queued, ka_active)
+                    handle_http_connection_stub(move conn, gpu_ch, pending_jobs, channel_unread, state_mu, queued, ka_active)
                 }
             }
             http_tasks.push(move t)
@@ -8084,9 +8422,15 @@ pub fn serve_concurrent_stub_on_listener_with_err(
                 .Ok(()) => {}
                 .Err(err) => {
                     match move err {
-                        .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item)
+                        .Full { item } => {
+                            let _ = try_send_str(item, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server connection queue full","type":"server_error"}}"#))
+                            std.sys.Net.close_quiet(move item)
+                        }
+                        .Closed { item } => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        }
                     }
-                    break
                 }
             }
         }
@@ -8821,7 +9165,7 @@ priv fn finish_and_drop_live_slot(
         if req_tokens_per_step > 0.0 {
             st.stats.tokens_per_step = req_tokens_per_step
         }
-        if snap1.mtp_drafted > 0u64 {
+        if d_draft > 0u64 {
             st.stats.mtp_accept_rate = req_mtp_rate
         }
         push_recent_request(
@@ -8880,13 +9224,23 @@ priv fn sync_live_active_stats(
             agg_tps += compute_decode_tok_s(active[i].decoded_toks, now_ns - active[i].t_dec)
         }
     }
-    let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
-    let cur_dr = resolve_drafter_used(
-        u64_sub_sat(step_snap.df2_rounds, active[0].df2_r0),
-        u64_sub_sat(step_snap.mtp_rounds, active[0].mtp_r0),
-        u64_sub_sat(step_snap.mtp_drafted, active[0].mdraft0),
-        has_df2
-    )
+    let cur_dr = if !active[0].is_solo && active[0].has_gpu_slot {
+        let (sdr0, _, srd0) = qwen4_engine_slot_telemetry_raw(eng_raw, active[0].slot_id)
+        resolve_drafter_used(
+            active[0].solo_df2_rounds,
+            active[0].solo_mtp_rounds + srd0,
+            active[0].solo_drafted + sdr0,
+            has_df2
+        )
+    } else {
+        let step_snap = qwen4_engine_telemetry_snapshot_raw(eng_raw)
+        resolve_drafter_used(
+            u64_sub_sat(step_snap.df2_rounds, active[0].df2_r0),
+            u64_sub_sat(step_snap.mtp_rounds, active[0].mtp_r0),
+            u64_sub_sat(step_snap.mtp_drafted, active[0].mdraft0),
+            has_df2
+        )
+    }
     let oldest_stage = if active[0].phase == SLOT_PHASE_DECODE { "decoding" } else { "prefill" }
     let oldest_tps = if active[0].phase == SLOT_PHASE_DECODE && active[0].decode_started && now_ns > active[0].t_dec {
         compute_decode_tok_s(active[0].decoded_toks, now_ns - active[0].t_dec)
@@ -9127,6 +9481,7 @@ pub fn run_server_live(
     let unpin_queued = std.sync.Atomic.new<bool>(false)
     let idle_stop = std.sync.Atomic.new<bool>(false)
     let idle_unpin_sec_atom = std.sync.Atomic.new<u64>(init_idle_unpin_sec)
+    let channel_unread = std.sync.Atomic.new<u64>(0u64)
     let conn_ch = std.sync.Channel.new<std.os.Fd>(128u64)
     let gpu_ch = std.sync.Channel.new<GpuJob>(128u64)
 
@@ -9184,6 +9539,7 @@ pub fn run_server_live(
                     gpu_busy.store(false, std.sync.Ordering.Release)
 
                     let job = std.sync.Channel.recv(gpu_ch) catch { std.sync.ChannelClosed => break }
+                    let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     if job.kind == JOB_KIND_IDLE_UNPIN {
                         let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         unpin_queued.store(false, std.sync.Ordering.Release)
@@ -9218,11 +9574,12 @@ pub fn run_server_live(
                     }
                 }
 
-                // Pending capacity covers the channel plus both scheduler queues.
-                if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                // Drain only when unread messages are sitting in gpu_ch (not merely waiting in wait_q/ctrl_q).
+                if channel_unread.load(std.sync.Ordering.Acquire) > 0u64 {
                     loop {
                         match std.sync.Channel.try_recv(gpu_ch) {
                             .Ok(job) => {
+                                let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                 if job.kind == JOB_KIND_IDLE_UNPIN {
                                     let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                                     unpin_queued.store(false, std.sync.Ordering.Release)
@@ -9955,7 +10312,7 @@ pub fn run_server_live(
                             }
                             Vec.drain_with(move rev_active, { move s => drop_live_slot_quiet(move s, eng_raw) })
                             active = move next_active
-                            if pending_jobs.load(std.sync.Ordering.Acquire) > 0u64 {
+                            if channel_unread.load(std.sync.Ordering.Acquire) > 0u64 {
                                 break
                             }
                         } else {
@@ -10028,15 +10385,23 @@ pub fn run_server_live(
                         drop_gpu_job(move unpin_job)
                         continue
                     }
+                    let _ = channel_unread.fetch_add(1u64, std.sync.Ordering.AcqRel)
                     match std.sync.Channel.send(gpu_ch, move unpin_job) {
                         .Ok(()) => {}
                         .Err(err) => {
+                            let _ = channel_unread.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                             let _ = pending_jobs.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                             unpin_queued.store(false, std.sync.Ordering.Release)
                             match move err {
-                                .Full { item } | .Closed { item } => drop_gpu_job(move item)
+                                .Full { item } => {
+                                    drop_gpu_job(move item)
+                                    continue
+                                }
+                                .Closed { item } => {
+                                    drop_gpu_job(move item)
+                                    break
+                                }
                             }
-                            break
                         }
                     }
                 }
@@ -10048,7 +10413,7 @@ pub fn run_server_live(
             let t = fork {
                 loop {
                     let conn = std.sync.Channel.recv(conn_ch) catch { std.sync.ChannelClosed => break }
-                    handle_http_connection(move conn, gpu_ch, pending_jobs, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw, vision_ready)
+                    handle_http_connection(move conn, gpu_ch, pending_jobs, channel_unread, state_mu, queued, ka_active, idle_unpin_sec_atom, tok, scaffold, tok_cache_mu, max_ctx, eng_raw, vision_ready)
                 }
             }
             http_tasks.push(move t)
@@ -10079,9 +10444,15 @@ pub fn run_server_live(
                 .Ok(()) => {}
                 .Err(err) => {
                     match move err {
-                        .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item)
+                        .Full { item } => {
+                            let _ = try_send_str(item, http_json_response("503 Service Unavailable", r#"{"error":{"message":"server connection queue full","type":"server_error"}}"#))
+                            std.sys.Net.close_quiet(move item)
+                        }
+                        .Closed { item } => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        }
                     }
-                    break
                 }
             }
         }

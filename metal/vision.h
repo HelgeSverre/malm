@@ -46,4 +46,7 @@ uint64_t malm_vision_fingerprint(uint64_t vis_handle);
 // Returns 0 if the image data cannot be loaded.
 uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t max_pixels);
 
+// Release/restore the vision encoder's dedicated MTLCommandQueue across engine idle unpins.
+void malm_vision_set_resident(uint64_t vis_handle, uint32_t resident);
+
 #endif

@@ -149,11 +149,19 @@ pub fn plan_metal_slabs(resident_bytes: u64, slab_limit: u64) -> u64 {
     ((resident_bytes - 1u64) / slab_limit) + 1u64
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > 0xFFFFFFFFFFFFFFFFu64 - b {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        a + b
+    }
+}
+
 priv fn add_type_bucket(mut buckets: Vec<TypeBucket>, elem_type: u32, byte_len: u64) {
     for i in 0..buckets.len() {
         if buckets[i].elem_type == elem_type {
             buckets[i].count += 1
-            buckets[i].bytes += byte_len
+            buckets[i].bytes = saturating_add_u64(buckets[i].bytes, byte_len)
             return
         }
     }
@@ -212,9 +220,9 @@ pub fn inspect_gguf_header_bytes(path: str, buf: [u8], file_size: u64) -> GgufSu
         let is_engram = tname.contains("per_layer_token_embd") || tname.contains("engram")
         if is_engram {
             engram_tensors += 1
-            engram_bytes += t.byte_len
+            engram_bytes = saturating_add_u64(engram_bytes, t.byte_len)
         } else {
-            resident_bytes += t.byte_len
+            resident_bytes = saturating_add_u64(resident_bytes, t.byte_len)
         }
         if samples.len() < 12 || is_engram {
             let ty_s = ggml_type_name(t.elem_type)
@@ -277,6 +285,9 @@ pub fn read_gguf_header_file(f: MFile, initial_prefix: u64) -> Vec<u8> needs { I
         let info = gguf.inspect(buf, f.size)
         if info.is_ok() {
             return buf
+        }
+        if info.status == gguf.Status.NeedMoreBytes && prefix_len >= max_prefix && f.size > max_prefix {
+            fail GgufLoadError.HeaderTooLarge
         }
         if info.status != gguf.Status.NeedMoreBytes || prefix_len >= f.size || prefix_len >= max_prefix {
             fail GgufLoadError.InvalidGguf

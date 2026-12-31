@@ -7801,6 +7801,188 @@ static void test_wave3_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue,
     puts("Wave 3 regressions (DF2 >2048 NVMe roundtrip + truncation unlink, top_p==0 nucleus, EXIF orientation 6 portrait, Vision mmproj invalidation/reload): ok");
 }
 
+static void test_carbon_r1_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // 1. C-1 + M-4: Restoring & delta-saving a !has_mtp snapshot with NULL mtp_* pointers
+    //    must NOT SIGSEGV, must still copy all 10 QSA K_scales/V_scales, and must reconcile bytes_used cleanly!
+    {
+        MalmQwen4Engine *ce = [MalmQwen4Engine new];
+        ce->device = dev;
+        ce->queue = queue;
+        ce->max_ctx = 4096u;
+        ce->has_mtp = 0u;
+        ce->has_indexer = 0u;
+        ce->has_dflash2 = 0u;
+        ce->is_resident = 1u;
+        assert(malm_qwen4_resize_kv_cap(ce, 4096u, 0u, 0u) == 1);
+        ce->b_gdn_S         = alloc_shared(dev, ms_gdn_s_slot_bytes());
+        ce->b_gdn_cstate    = alloc_shared(dev, ms_gdn_cstate_slot_bytes());
+        ce->b_ple_hist      = alloc_shared(dev, ms_ple_hist_slot_bytes());
+        ce->b_mtp_h_pending = alloc_shared(dev, ms_mtp_h_slot_bytes());
+        ce->live_tokens     = (uint32_t *)calloc(4096u, sizeof(uint32_t));
+        memset(ce->b_mtp_h_pending.contents, 0xCC, ce->b_mtp_h_pending.length);
+
+        uint32_t len = 128u, cap = 256u;
+        MalmPrefixSlot *ps = &ce->prefix_slots[0];
+        memset(ps, 0, sizeof(*ps));
+        ps->len = len;
+        ps->cap = cap;
+        ps->tokens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        for (uint32_t i = 0; i < len; ++i) ps->tokens[i] = 200u + i;
+        ps->gdn_S = calloc(1, ce->b_gdn_S.length);
+        ps->gdn_cstate = calloc(1, ce->b_gdn_cstate.length);
+        ps->ple_hist = calloc(1, ce->b_ple_hist.length);
+        // Deliberately NULL optional MTP fields (valid !has_mtp NVMe snapshot!)
+        ps->mtp_h_pending = NULL;
+        ps->mtp_K_cache = NULL; ps->mtp_V_cache = NULL;
+        ps->mtp_K_scales = NULL; ps->mtp_V_scales = NULL;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            ps->K_cache[l] = calloc(cap, 512u);
+            ps->V_cache[l] = calloc(cap, 512u);
+            ps->K_scales[l] = calloc(cap, 32u);
+            ps->V_scales[l] = calloc(cap, 32u);
+            ((uint16_t *)ps->K_scales[l])[0] = (uint16_t)(0x4100u + l);
+            ((uint16_t *)ps->V_scales[l])[0] = (uint16_t)(0x4200u + l);
+        }
+        prefix_slot_reconcile_bytes(ce, ps);
+        assert(ce->prefix_cache_bytes == ps->bytes_used && ps->bytes_used > 0ULL);
+
+        assert(restore_prefix_slot_for_target(ce, 0u, 160u) == 1);
+        // b_mtp_h_pending must be zeroed (not 0xCC) and all 10 QSA K_scales/V_scales copied!
+        assert(((const uint8_t *)ce->b_mtp_h_pending.contents)[0] == 0u);
+        size_t sc_stride = 4096ULL * 32ULL;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            const uint16_t *ks = (const uint16_t *)((const uint8_t *)ce->b_K_scales.contents + (size_t)l * sc_stride);
+            const uint16_t *vs = (const uint16_t *)((const uint8_t *)ce->b_V_scales.contents + (size_t)l * sc_stride);
+            assert(ks[0] == (uint16_t)(0x4100u + l));
+            assert(vs[0] == (uint16_t)(0x4200u + l));
+        }
+
+        // Extend live session within cap=256 (128 -> 160) -> Step 3A in-place delta save must NOT crash on NULL mtp_*!
+        for (uint32_t i = 0; i < 160u; ++i) ce->live_tokens[i] = 200u + i;
+        ce->live_len = 160u;
+        save_live_to_prefix_cache(ce, 0u, -1);
+        assert(ps->len == 160u && ce->prefix_cache_bytes == prefix_slot_actual_bytes(ce, ps));
+
+        // M-4: Simulating df_K_ring/df_V_ring attached on same cap -> reconcile updates prefix_cache_bytes by +2*ring!
+        size_t before_b = ce->prefix_cache_bytes;
+        ps->df_K_ring = calloc(1, dflash2_ring_bytes());
+        ps->df_V_ring = calloc(1, dflash2_ring_bytes());
+        prefix_slot_reconcile_bytes(ce, ps);
+        assert(ce->prefix_cache_bytes == before_b + 2ULL * dflash2_ring_bytes());
+    }
+
+    // 2. H-3: MalmDiskIndexEntry tracks df_fingerprint so find_best_ex reports df_valid=0 on mismatch
+    //    and allows immediate fallback to a shorter mtp_ready=1 anchor without wasted NVMe reads.
+    {
+        char dir_tmpl[] = "/tmp/malm-cr1-dc-XXXXXX";
+        assert(mkdtemp(dir_tmpl) != NULL);
+        MalmDiskCacheCompat compat;
+        memset(&compat, 0, sizeof(compat));
+        compat.model_fingerprint = 0x1122334455ULL;
+        compat.kv_q8 = 1u; compat.gdn_bf16 = 1u;
+        compat.has_indexer = 0u; compat.has_mtp = 1u;
+        compat.ctx_cap = 4096u; compat.n_qsa_layers = 10u; compat.n_gdn_layers = 30u;
+
+        MalmDiskCacheInitOpts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.dir_path = dir_tmpl;
+        opts.max_bytes = 256ULL * 1024ULL * 1024ULL;
+        opts.has_max_bytes = 1u; opts.read_threads = 2u;
+
+        MalmDiskCache *dc = NULL;
+        assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
+        malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF1111ULL);
+
+        // Save shorter anchor (len=128, mtp_ready=1) and longer DF2-only snapshot (len=256, mtp_ready=0, df_valid=1)
+        uint32_t toks[300];
+        for (uint32_t i = 0; i < 300u; ++i) toks[i] = 700u + i;
+        for (int pass = 0; pass < 2; ++pass) {
+            uint32_t len = (pass == 0) ? 128u : 256u;
+            uint32_t cap = malm_dc_round_cap(len);
+            MalmPrefixSnapshot snap;
+            memset(&snap, 0, sizeof(snap));
+            snap.len = len; snap.cap = cap;
+            snap.is_sys_anchor = (pass == 0) ? 1u : 0u;
+            snap.mtp_ready = (pass == 0) ? 1u : 0u;
+            snap.tokens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+            memcpy(snap.tokens, toks, len * sizeof(uint32_t));
+            snap.gdn_S = calloc(1, malm_dc_gdn_s_bytes(&compat));
+            snap.gdn_cstate = calloc(1, malm_dc_gdn_cstate_bytes(&compat));
+            snap.ple_hist = calloc(1, MALM_DC_PLE_HIST_BYTES);
+            snap.mtp_h_pending = calloc(1, MALM_DC_MTP_HPEND_BYTES);
+            size_t kv_b = (size_t)cap * 512ULL, sc_b = (size_t)cap * 32ULL;
+            for (uint32_t l = 0; l < 10u; ++l) {
+                snap.K_cache[l] = calloc(1, kv_b); snap.V_cache[l] = calloc(1, kv_b);
+                snap.K_scales[l] = calloc(1, sc_b); snap.V_scales[l] = calloc(1, sc_b);
+            }
+            snap.mtp_K_cache = calloc(1, kv_b); snap.mtp_V_cache = calloc(1, kv_b);
+            snap.mtp_K_scales = calloc(1, sc_b); snap.mtp_V_scales = calloc(1, sc_b);
+            if (pass == 1) {
+                snap.df_valid = 1u; snap.df_ring_len = len;
+                snap.df_K_ring = calloc(1, MALM_DC_DF_RING_BYTES);
+                snap.df_V_ring = calloc(1, MALM_DC_DF_RING_BYTES);
+            }
+            snap.bytes_used = malm_prefix_snapshot_bytes_for_cap(&compat, cap, 1u, snap.df_valid);
+            assert(malm_disk_cache_save(dc, &snap) == MALM_DISK_CACHE_OK);
+            malm_prefix_snapshot_free(&snap);
+        }
+
+        MalmDiskCacheMatch dm;
+        // Same df_fingerprint -> df_valid == 1
+        assert(malm_disk_cache_find_best_ex(dc, toks, 300u, 299u, 0ULL, 0u, &dm) == 1);
+        assert(dm.n_tokens == 256u && dm.df_valid == 1u && dm.df_fingerprint == 0xDF1111ULL);
+
+        // Swap df_fingerprint -> find_best_ex immediately reports df_valid == 0 (no wasted load!)
+        malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF2222ULL);
+        assert(malm_disk_cache_find_best_ex(dc, toks, 300u, 299u, 0ULL, 0u, &dm) == 1);
+        assert(dm.n_tokens == 256u && dm.df_valid == 0u && dm.df_fingerprint == 0xDF1111ULL);
+        // Fallback query with req_mtp == 1 hits the valid 128-token anchor!
+        assert(malm_disk_cache_find_best_ex(dc, toks, 300u, 299u, 0ULL, 1u, &dm) == 1);
+        assert(dm.n_tokens == 128u && dm.mtp_ready == 1u);
+
+        malm_disk_cache_clear(dc, NULL, NULL);
+        malm_disk_cache_free(dc);
+        rmdir(dir_tmpl);
+    }
+
+    // 3. L-2: malm_vision_set_resident(vh, 0) releases v->queue and subsequent encode lazily recreates it cleanly
+    {
+        char mp_tmpl[] = "/tmp/malm-cr1-vis-XXXXXX";
+        int mfd = mkstemp(mp_tmpl);
+        assert(mfd >= 0);
+        assert(write_synthetic_mmproj_file(mfd, 0, 0u, 0) > 0);
+        close(mfd);
+
+        uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
+        uint64_t vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, mp_tmpl);
+        assert(vh != 0ULL);
+        malm_vision_set_resident(vh, 0u);
+
+        // Encode a 64x64 JPEG after unpin -> must lazily recreate queue and succeed!
+        uint8_t *px = (uint8_t *)calloc(64u * 64u * 4u, 1u);
+        assert(px != NULL);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(px, 64, 64, 8, 64 * 4, cs,
+                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGImageRef img = CGBitmapContextCreateImage(cg);
+        NSMutableData *jpg = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpg, CFSTR("public.jpeg"), 1, NULL);
+        CGImageDestinationAddImage(dest, img, NULL);
+        assert(CGImageDestinationFinalize(dest));
+        CFRelease(dest); CGImageRelease(img); CGContextRelease(cg); CGColorSpaceRelease(cs); free(px);
+
+        NSString *dataUrl = [@"data:image/jpeg;base64," stringByAppendingString:[jpg base64EncodedStringWithOptions:0]];
+        float *emb = NULL; uint32_t nt = 0, ph = 0, pw = 0; uint64_t h = 0;
+        assert(malm_vision_encode_url(vh, dataUrl.UTF8String, strlen(dataUrl.UTF8String), &emb, &nt, &ph, &pw, &h) == 1);
+        assert(emb != NULL && ph == 2u && pw == 2u && nt == 4u);
+        free(emb);
+        malm_vision_destroy(vh);
+        unlink(mp_tmpl);
+    }
+
+    puts("Carbon R1 regressions (!has_mtp NULL restore/delta-save, prefix bytes reconcile, DiskCache df_fingerprint index, Vision idle queue recreate): ok");
+}
+
 int main(void) {
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
@@ -7955,6 +8137,7 @@ int main(void) {
         test_wave1_regressions(e->device, e->queue, e->lib);
         test_wave2_regressions(e->device, e->queue, e->lib);
         test_wave3_regressions(e->device, e->queue, e->lib);
+        test_carbon_r1_regressions(e->device, e->queue, e->lib);
 
         // Verify moe_down_q4_k_b8_c12 stays off the <512 occupancy cliff & DFlash2 EWMA alpha converges/clamps
         {

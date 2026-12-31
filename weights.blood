@@ -88,7 +88,12 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
     let it = gguf.TensorIter.new(info)
     loop (seen: u64 = 0) {
         let .Some(t) = it.next(buf) else { break }
-        let tname = t.name.to_str(buf) ?? ""
+        let .Some(tname) = t.name.to_str(buf) else {
+            fail GgufLoadError.InvalidGguf
+        }
+        if tname.is_empty() || index.contains(tname) {
+            fail GgufLoadError.InvalidGguf
+        }
         // Skip Engram table if present in the same file (handled by NVMe pager)
         if tname.contains("per_layer_token_embd") || tname.contains("engram") {
             continue(seen + 1)
@@ -96,6 +101,9 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
         let foff = checked_add_u64(info.data_offset, t.offset)?
         let fend = checked_add_u64(foff, t.byte_len)?
         if fend > file_size {
+            fail GgufLoadError.InvalidGguf
+        }
+        if t.byte_len > max_slab_bytes || (max_slab_bytes >= SLAB_PAGE_ALIGN && checked_align_up(t.byte_len, SLAB_PAGE_ALIGN)? > max_slab_bytes) {
             fail GgufLoadError.InvalidGguf
         }
         let d0 = checked_dim_u32(t.dims[0])?
@@ -171,7 +179,12 @@ pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) ->
     let it = gguf.TensorIter.new(info)
     loop (seen: u64 = 0) {
         let .Some(t) = it.next(buf) else { break }
-        let tname = t.name.to_str(buf) ?? ""
+        let .Some(tname) = t.name.to_str(buf) else {
+            fail GgufLoadError.InvalidGguf
+        }
+        if tname.is_empty() || index.contains(tname) {
+            fail GgufLoadError.InvalidGguf
+        }
         if tname.contains("per_layer_token_embd") || tname.contains("engram") {
             continue(seen + 1)
         }
@@ -184,6 +197,11 @@ pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) ->
         let d1 = checked_dim_u32(t.dims[1])?
         let d2 = checked_dim_u32(t.dims[2])?
         let d3 = checked_dim_u32(t.dims[3])?
+        let single_start = (foff / SLAB_PAGE_ALIGN) * SLAB_PAGE_ALIGN
+        let single_len = checked_align_up(fend - single_start, SLAB_PAGE_ALIGN)?
+        if single_len > max_slab_bytes {
+            fail GgufLoadError.InvalidGguf
+        }
         if cur_slab_count == 0 {
             cur_file_start = (foff / SLAB_PAGE_ALIGN) * SLAB_PAGE_ALIGN
             cur_file_end = fend
@@ -306,12 +324,7 @@ pub fn load_weights_to_metal_from_header(dev: MetalDevice, path: str, header_buf
                 }
             }
         }
-        let fb_rset = metal_residency_create(dev, fb_handles) catch {
-            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-                free_buffer_vec(move fb_slabs)
-                fail MetalError.AllocFailed
-            }
-        }
+        let fb_rset = metal_residency_create(dev, fb_handles)
         return LoadedWeights {
             slabs: fb_slabs,
             residency: fb_rset,
@@ -321,12 +334,7 @@ pub fn load_weights_to_metal_from_header(dev: MetalDevice, path: str, header_buf
         }
     }
 
-    let rset = metal_residency_create(dev, handles) catch {
-        MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => {
-            free_buffer_vec(move slabs)
-            fail MetalError.AllocFailed
-        }
-    }
+    let rset = metal_residency_create(dev, handles)
 
     LoadedWeights {
         slabs,

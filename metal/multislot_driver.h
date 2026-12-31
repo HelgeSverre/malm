@@ -1693,6 +1693,13 @@ static uint32_t ms_ensure_ready_internal(
         e->ms_active = prev_active;
         if (!prev_active) {
             ms_teardown_buffers(e);
+            uint32_t restore_cap = malm_kv_cap_for_tokens(e->max_ctx, preserve);
+            if (engine_kv_cap(e) != restore_cap) {
+                (void)malm_qwen4_resize_kv_cap(e, restore_cap, preserve, 0u);
+            }
+            if (engine_kv_cap(e) > 24576u && malm_qwen4_is_tight_gpu_budget(e)) {
+                malm_qwen4_set_cert_lm_shed(e, 1u, 1u);
+            }
             if (engine_kv_cap(e) <= 8192u) malm_qwen4_set_df2_shed(e, 0u);
         }
         e->last_error_code = MALM_ERR_KV_ALLOC;
@@ -1879,6 +1886,7 @@ uint32_t malm_qwen4_slot_acquire(uint64_t eng_handle, uint32_t *out_slot_id) {
     if (!eng_handle || !out_slot_id) return 0u;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
         if (flush_pending_post_cb(e)) return 0u;
         if (!e->ms_active) {
             if (!malm_qwen4_multislot_ensure_ready(eng_handle, 0u)) return 0u;
@@ -2066,6 +2074,7 @@ uint32_t malm_qwen4_slot_commit_budget(uint64_t eng_handle, uint32_t slot_id, ui
     if (!eng_handle || slot_id >= MALM_MS_MAX_SLOTS) return 0u;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+        e->last_error_code = MALM_ERR_NONE;
         if (!e->ms_active || !e->ms_pool.slot_active[slot_id] || !e->ms_slots[slot_id].active) {
             return 0u;
         }
@@ -2198,41 +2207,65 @@ uint32_t malm_qwen4_slot_prepare_prefix(
         if (e->disk_cache && n_tokens > 64ULL) {
             uint32_t max_match = (uint32_t)(n_tokens - 1ULL);
             if (max_match >= max_paged_ctx) max_match = max_paged_ctx - 1u;
+            uint32_t max_pool_pages = max_paged_ctx >> MALM_MS_PAGE_SHIFT;
+            uint32_t avail_pool_pages = e->ms_pool.free_count +
+                ((max_pool_pages > e->ms_pool.total_pages) ? (max_pool_pages - e->ms_pool.total_pages) : 0u);
             uint32_t req_mtp = e->has_mtp ? 1u : 0u;
             MalmDiskCacheMatch dm;
             if (max_match > best_len &&
                 malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
                                              max_match, 0ULL, req_mtp, &dm) &&
                 dm.n_tokens > best_len && dm.n_tokens < max_paged_ctx) {
-                size_t max_bytes = malm_prefix_max_bytes_limit();
-                MalmPrefixSnapshot loaded;
-                memset(&loaded, 0, sizeof(loaded));
-                if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
-                                                     max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
-                    loaded.len > best_len && loaded.len < max_paged_ctx &&
-                    loaded.bytes_used <= max_bytes &&
-                    (best_cow_ram < 0 || e->prefix_slots[best_cow_ram].bytes_used <= max_bytes - loaded.bytes_used)) {
-                    // Preflight the protected CoW fallback too: a rejected import must not
-                    // evict best_ram and leave its old match length pointing at empty state.
-                    int32_t vic = find_lru_victim_slot(e, 1u, best_cow_ram);
-                    if (vic < 0) vic = find_lru_victim_slot(e, 0u, best_cow_ram);
-                    if (vic >= 0) {
-                        evict_slot(e, (uint32_t)vic);
-                        if (prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, best_cow_ram)) {
-                            e->prefix_slots[vic] = loaded;
-                            e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
-                            e->prefix_cache_bytes += loaded.bytes_used;
-                            best_ram = vic;
-                            best_len = loaded.len;
-                            disk_hit = 1u;
+                // Only load & evict RAM cache if the disk match can actually be materialized in the pool
+                // (either via CoW sharing with an active sibling or via available/growable pool pages).
+                int dm_can_cow = 0;
+                if (dm.n_tokens >= MALM_MS_PAGE_TOKENS) {
+                    for (uint32_t other = 0u; other < MALM_MS_MAX_SLOTS; ++other) {
+                        if (other == slot_id) continue;
+                        if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active ||
+                            e->ms_slots[other].corrupt || !e->ms_slots[other].tokens) continue;
+                        if (e->ms_slots[other].len >= dm.n_tokens && e->ms_pool.slot_len[other] >= dm.n_tokens &&
+                            (!e->has_mtp || e->ms_slots[other].mtp_ready) &&
+                            memcmp(e->ms_slots[other].tokens, tokens, (size_t)dm.n_tokens * sizeof(uint32_t)) == 0) {
+                            dm_can_cow = 1;
+                            break;
+                        }
+                    }
+                }
+                uint32_t dm_need_pages = dm_can_cow
+                    ? (((dm.n_tokens & MALM_MS_PAGE_MASK) > 0u) ? 1u : 0u)
+                    : malm_pkv_pages_for_toks(dm.n_tokens);
+                if (dm_need_pages <= avail_pool_pages) {
+                    size_t max_bytes = malm_prefix_max_bytes_limit();
+                    MalmPrefixSnapshot loaded;
+                    memset(&loaded, 0, sizeof(loaded));
+                    if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
+                                                         max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
+                        loaded.len > best_len && loaded.len < max_paged_ctx &&
+                        loaded.bytes_used <= max_bytes &&
+                        (best_cow_ram < 0 || e->prefix_slots[best_cow_ram].bytes_used <= max_bytes - loaded.bytes_used)) {
+                        // Preflight the protected CoW fallback too: a rejected import must not
+                        // evict best_ram and leave its old match length pointing at empty state.
+                        int32_t vic = find_lru_victim_slot(e, 1u, best_cow_ram);
+                        if (vic < 0) vic = find_lru_victim_slot(e, 0u, best_cow_ram);
+                        if (vic >= 0) {
+                            evict_slot(e, (uint32_t)vic);
+                            if (prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, best_cow_ram)) {
+                                e->prefix_slots[vic] = loaded;
+                                e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                                e->prefix_cache_bytes += loaded.bytes_used;
+                                best_ram = vic;
+                                best_len = loaded.len;
+                                disk_hit = 1u;
+                            } else {
+                                malm_prefix_snapshot_free(&loaded);
+                            }
                         } else {
                             malm_prefix_snapshot_free(&loaded);
                         }
                     } else {
                         malm_prefix_snapshot_free(&loaded);
                     }
-                } else {
-                    malm_prefix_snapshot_free(&loaded);
                 }
             }
         }
@@ -2286,6 +2319,7 @@ uint32_t malm_qwen4_slot_prepare_prefix(
                 } else {
                     malm_pkv_slot_release(&e->ms_pool, slot_id);
                     e->ms_pool.slot_active[slot_id] = 1u;
+                    ms_sync_page_table(e);
                     return 0u;
                 }
             }
@@ -2390,6 +2424,7 @@ uint32_t malm_qwen4_slot_prepare_prefix(
 
         ms_sync_page_table(e);
         sync_prefix_ram_stats(e);
+        e->last_error_code = MALM_ERR_NONE;
         if (out_matched_toks) *out_matched_toks = matched_len;
         if (out_cache_source) *out_cache_source = cache_source;
         return 1u;

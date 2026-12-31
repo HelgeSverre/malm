@@ -749,6 +749,7 @@ typedef struct MalmDiskIndexEntry {
     uint32_t  is_sys_anchor;
     uint32_t  mtp_ready;
     uint32_t  df_valid;
+    uint64_t  df_fingerprint;
     int32_t   rope_pos_delta;
     uint64_t  img_sig;
     uint64_t  token_hash;
@@ -838,6 +839,7 @@ static inline int malm_dc_index_upsert_locked(
             e->is_sys_anchor  = h->is_sys_anchor;
             e->mtp_ready      = h->mtp_ready;
             e->df_valid       = h->df_valid;
+            e->df_fingerprint = h->df_fingerprint;
             e->rope_pos_delta = h->rope_pos_delta;
             e->img_sig        = h->img_sig;
             e->token_hash     = h->token_hash;
@@ -872,6 +874,7 @@ static inline int malm_dc_index_upsert_locked(
     e->is_sys_anchor  = h->is_sys_anchor;
     e->mtp_ready      = h->mtp_ready;
     e->df_valid       = h->df_valid;
+    e->df_fingerprint = h->df_fingerprint;
     e->rope_pos_delta = h->rope_pos_delta;
     e->img_sig        = h->img_sig;
     e->token_hash     = h->token_hash;
@@ -2045,7 +2048,8 @@ static inline int malm_disk_cache_find_best_ex(
             out_match->n_tokens       = best->n_tokens;
             out_match->is_sys_anchor  = best->is_sys_anchor;
             out_match->mtp_ready      = best->mtp_ready;
-            out_match->df_valid       = best->df_valid;
+            out_match->df_fingerprint = best->df_fingerprint;
+            out_match->df_valid       = (best->df_valid && best->df_fingerprint == cache->df_fingerprint) ? 1u : 0u;
             out_match->rope_pos_delta = best->rope_pos_delta;
             out_match->img_sig        = best->img_sig;
             out_match->token_hash     = best->token_hash;
