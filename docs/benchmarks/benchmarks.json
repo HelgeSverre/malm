@@ -14,7 +14,7 @@
   "banner": {
     "subtitle": "Bare-metal Qwen4-35B-A3B inference engine for Apple Silicon",
     "footer_left": "APPLE M2 MAX · 32 GB · 64K QSA",
-    "footer_right": "BLOOD 0.0.26 · METAL 3.1"
+    "footer_right": "BLOOD 0.0.28 · METAL 3.1"
   },
   "headlines": [
     { "value": "203.5", "label": "tok/s mean", "accent": true },
@@ -60,9 +60,9 @@
     ]
   },
   "pipeline": {
-    "subtitle": "Blood 0.0.26 host → Metal 3.1 compute → NVMe SSD",
+    "subtitle": "Blood 0.0.28 host → Metal 3.1 compute → NVMe SSD",
     "nodes": [
-      { "title": "Blood 0.0.26 Host", "sub": "32 HTTP workers · Keep-Alive", "stat": "51 µs stats · 2.7 ms host Δ", "accent": false },
+      { "title": "Blood 0.0.28 Host", "sub": "32 HTTP workers · Keep-Alive", "stat": "51 µs stats · 2.7 ms host Δ", "accent": false },
       { "title": "Serialized GPU Lane", "sub": "110 ms boot · 60 s idle unpin", "stat": "0 MiB wired idle · 120 Hz UI", "accent": false },
       { "title": "40L Hybrid Backbone", "sub": "30 GDN (WY-32) + 10 QSA (64K)", "stat": "165 Metal 3.1 kernels", "accent": true },
       { "title": "Hybrid Speculation", "sub": "DFlash2 ≤2K ↔ blk.40 MTP >2K", "stat": "203.5 mean · 326.1 peak", "accent": true }
