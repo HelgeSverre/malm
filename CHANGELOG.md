@@ -4,6 +4,12 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- Reject mandatory OpenAI (`required` / named function) and Anthropic (`any` / named tool) choices with an explicit HTTP 400 before generation. These modes require constrained decoding, which is not yet supported; `auto` and `none` remain available.
+- Include tool schemas, encoded tool prompts, and jump hints in the shared 32 MiB prompt-cache budget, evict messages when admitting tools, and skip caching oversized tool entries.
+
 ## [0.6.2] - 2026-12-31
 
 ### Added

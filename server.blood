@@ -30,6 +30,7 @@ pub struct ChatCompletionRequest {
     pub model: str = "qwen4-35b-a3b"
     pub messages: Vec<ChatMessage> = []
     pub tools: Vec<str> = []
+    pub requires_tool_call: bool = false
     pub stream: bool = false
     pub max_tokens: u64 = 512
     pub reasoning_effort: str = "off"
@@ -1115,6 +1116,7 @@ pub fn parse_chat_completion_request_bytes(bs: [u8]) -> ChatCompletionRequest fa
         model,
         messages,
         tools,
+        requires_tool_call: !tool_choice_none && (tool_choice_required || !tool_choice_fn_name.is_empty()),
         stream,
         max_tokens,
         reasoning_effort,
@@ -1746,6 +1748,7 @@ priv fn parse_anthropic_messages_inner(bs: [u8]) -> ChatCompletionRequest fails 
         model,
         messages: final_messages,
         tools,
+        requires_tool_call: !tool_choice_none && (tool_choice_any || !tool_choice_tool_name.is_empty()),
         stream,
         max_tokens,
         reasoning_effort,
@@ -2474,10 +2477,13 @@ pub fn make_prompt_scaffold(tok: Tokenizer) -> PromptScaffold {
     }
 }
 
+priv const PROMPT_CACHE_MAX_BYTES: u64 = 33554432u64
+
 pub struct PromptTokenCache {
     pub msg_cache: Map<u64, CachedTokenEntry>
     pub msg_keys: Vec<u64>
     pub total_bytes: u64 = 0u64
+    pub tools_bytes: u64 = 0u64
     pub tools_hash: u64
     pub tools_key: Vec<str>
     pub cached_tools_prompt_ids: Vec<u32>
@@ -2496,6 +2502,29 @@ pub fn make_prompt_token_cache() -> PromptTokenCache {
         cached_tool_hints: [],
         has_tools_cache: false,
     }
+}
+
+priv fn clear_cached_tools(mut pc: PromptTokenCache) {
+    pc.total_bytes = u64_sub_sat(pc.total_bytes, pc.tools_bytes)
+    pc.tools_bytes = 0u64
+    pc.tools_hash = 0u64
+    pc.tools_key = []
+    pc.cached_tools_prompt_ids = []
+    pc.cached_tool_hints = []
+    pc.has_tools_cache = false
+}
+
+priv fn evict_prompt_cache_messages(mut pc: PromptTokenCache) {
+    let drop_n: u64 = if pc.msg_keys.len() > 32u64 { 32u64 } else { pc.msg_keys.len() }
+    for j in 0..drop_n {
+        if pc.msg_cache.get_view(pc.msg_keys[j]) is .Some(old_e) {
+            pc.total_bytes = u64_sub_sat(pc.total_bytes, old_e.text.len() + old_e.ids.len() * 4u64)
+        }
+        let _ = pc.msg_cache.remove(pc.msg_keys[j])
+    }
+    let kept = Vec.with_capacity<u64>(pc.msg_keys.len() - drop_n)
+    for j in drop_n..pc.msg_keys.len() { kept.push(pc.msg_keys[j]) }
+    pc.msg_keys = kept
 }
 
 priv struct PayloadLookup {
@@ -2640,19 +2669,30 @@ pub fn encode_qwen4_chat_prompt_cached(
 
     // Batch-insert any misses in ONE mutex acquisition (skipped completely on warm cache hits!)
     if tools_miss || !missed_indices.is_empty() {
-        let t_key_copy = Vec.with_capacity<str>(if tools_miss { tools.len() } else { 0 })
+        let tools_bytes = (tools_prompt_ids.len() + tool_hints.len()) * 4u64
         if tools_miss {
-            for t in tools {
-                t_key_copy.push(t.clone())
-            }
+            for t in tools { tools_bytes += t.len() }
+        }
+        let cache_tools = tools_miss && tools_bytes <= PROMPT_CACHE_MAX_BYTES
+        let t_key_copy = Vec.with_capacity<str>(if cache_tools { tools.len() } else { 0 })
+        if cache_tools {
+            for t in tools { t_key_copy.push(t.clone()) }
         }
         cache_mu.with({ mut pc =>
             if tools_miss {
-                pc.tools_hash = th
-                pc.tools_key = t_key_copy
-                pc.cached_tools_prompt_ids = tools_prompt_ids.clone()
-                pc.cached_tool_hints = tool_hints.clone()
-                pc.has_tools_cache = true
+                clear_cached_tools(mut pc)
+                if cache_tools {
+                    while pc.total_bytes + tools_bytes > PROMPT_CACHE_MAX_BYTES && !pc.msg_keys.is_empty() {
+                        evict_prompt_cache_messages(mut pc)
+                    }
+                    pc.tools_hash = th
+                    pc.tools_key = t_key_copy
+                    pc.cached_tools_prompt_ids = tools_prompt_ids.clone()
+                    pc.cached_tool_hints = tool_hints.clone()
+                    pc.tools_bytes = tools_bytes
+                    pc.total_bytes += tools_bytes
+                    pc.has_tools_cache = true
+                }
             }
             for mi in missed_indices {
                 let entry_bytes = payloads[mi].text.len() + resolved_ids[mi].len() * 4u64
@@ -2661,20 +2701,11 @@ pub fn encode_qwen4_chat_prompt_cached(
                     continue
                 }
                 let h = payloads[mi].hash
-                while pc.msg_cache.len() >= 256u64 || (pc.total_bytes + entry_bytes > 33554432u64 && !pc.msg_keys.is_empty()) {
-                    let drop_n: u64 = if pc.msg_keys.len() > 32u64 { 32u64 } else { pc.msg_keys.len() }
-                    for j in 0..drop_n {
-                        if pc.msg_cache.get_view(pc.msg_keys[j]) is .Some(old_e) {
-                            let old_b = old_e.text.len() + old_e.ids.len() * 4u64
-                            pc.total_bytes = u64_sub_sat(pc.total_bytes, old_b)
-                        }
-                        let _ = pc.msg_cache.remove(pc.msg_keys[j])
-                    }
-                    let kept = Vec.with_capacity<u64>(pc.msg_keys.len())
-                    for j in drop_n..pc.msg_keys.len() {
-                        kept.push(pc.msg_keys[j])
-                    }
-                    pc.msg_keys = kept
+                while pc.msg_cache.len() >= 256u64 || (pc.total_bytes + entry_bytes > PROMPT_CACHE_MAX_BYTES && !pc.msg_keys.is_empty()) {
+                    evict_prompt_cache_messages(mut pc)
+                }
+                if pc.total_bytes + entry_bytes > PROMPT_CACHE_MAX_BYTES {
+                    continue
                 }
                 let existed = pc.msg_cache.contains(h)
                 if existed {
@@ -4604,6 +4635,20 @@ priv const JOB_KIND_PIN_NOW: u32 = 4u32
 priv const PROTO_OPENAI: u32 = 0u32
 priv const PROTO_ANTHROPIC: u32 = 1u32
 
+// Mandatory tool calls require constrained decoding. Reject before queueing or opening SSE
+// until that capability exists; retaining the policy also keeps count_tokens usable.
+priv fn reject_mandatory_tool_choice(conn: std.os.Fd, requires_tool_call: bool, protocol: u32, cors_origin: str) -> bool needs { std.sys.Net } {
+    if !requires_tool_call { return false }
+    let message = "Mandatory tool_choice is not supported; use auto or none."
+    let body = if protocol == PROTO_ANTHROPIC {
+        anthropic_error_json("invalid_request_error", message)
+    } else {
+        "{\"error\":{\"message\":\"$message\",\"type\":\"invalid_request_error\",\"param\":\"tool_choice\",\"code\":\"unsupported_value\"}}"
+    }
+    let _ = try_send_str(conn, http_json_response_cors("400 Bad Request", body, cors_origin))
+    true
+}
+
 priv linear struct GpuJob {
     kind: u32
     protocol: u32
@@ -4955,6 +5000,10 @@ priv fn handle_http_connection(
                         return
                     }
                 }
+                if reject_mandatory_tool_choice(conn, parsed.requires_tool_call, PROTO_ANTHROPIC, frame.cors_origin) {
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
                 parsed.cors_origin = frame.cors_origin
                 if !parsed.reasoning_effort_explicit {
                     parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
@@ -5002,6 +5051,10 @@ priv fn handle_http_connection(
                     std.sys.Net.close_quiet(move conn)
                     return
                 }
+            }
+            if reject_mandatory_tool_choice(conn, parsed.requires_tool_call, PROTO_OPENAI, frame.cors_origin) {
+                std.sys.Net.close_quiet(move conn)
+                return
             }
             parsed.cors_origin = frame.cors_origin
             if !parsed.reasoning_effort_explicit {
@@ -5312,6 +5365,10 @@ priv fn handle_http_connection_stub(
                         return
                     }
                 }
+                if reject_mandatory_tool_choice(conn, parsed.requires_tool_call, PROTO_ANTHROPIC, frame.cors_origin) {
+                    std.sys.Net.close_quiet(move conn)
+                    return
+                }
                 parsed.cors_origin = frame.cors_origin
                 if !parsed.reasoning_effort_explicit {
                     parsed.reasoning_effort = state_mu.with({ st => st.stats.reasoning_effort_default.clone() })
@@ -5340,6 +5397,10 @@ priv fn handle_http_connection_stub(
                     std.sys.Net.close_quiet(move conn)
                     return
                 }
+            }
+            if reject_mandatory_tool_choice(conn, parsed.requires_tool_call, PROTO_OPENAI, frame.cors_origin) {
+                std.sys.Net.close_quiet(move conn)
+                return
             }
             parsed.cors_origin = frame.cors_origin
             if !parsed.reasoning_effort_explicit {

@@ -1,0 +1,163 @@
+namespace malm
+
+test "mandatory tool choices fail before generation in both HTTP APIs" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => { let _ = std.sync.Channel.send(port_ch, 0u16) }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            if port > 0u16 {
+                let oai_tools = r#"[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]"#
+                let anth_tools = r#"[{"name":"f","input_schema":{"type":"object"}}]"#
+                for streaming in ["false", "true"] {
+                    for choice in [r#""required""#, r#"{"type":"function","function":{"name":"f"}}"#] {
+                        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"say hello\"}],\"tools\":$oai_tools,\"tool_choice\":$choice,\"stream\":$streaming,\"max_tokens\":8}"
+                        let response = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+                        assert response.contains("400 Bad Request")
+                        assert response.contains("Mandatory tool_choice is not supported")
+                        assert response.contains("\"param\":\"tool_choice\"")
+                        assert response.contains("Access-Control-Allow-Origin: http://localhost:3000")
+                        assert !response.contains("data: ")
+                    }
+                    for choice in [r#"{"type":"any"}"#, r#"{"type":"tool","name":"f"}"#] {
+                        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"say hello\"}],\"tools\":$anth_tools,\"tool_choice\":$choice,\"stream\":$streaming,\"max_tokens\":8}"
+                        let response = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+                        assert response.contains("400 Bad Request")
+                        assert response.contains("Mandatory tool_choice is not supported")
+                        assert response.contains("\"type\":\"invalid_request_error\"")
+                        assert response.contains("Access-Control-Allow-Origin: http://localhost:3000")
+                        assert !response.contains("event: ")
+                    }
+                    for choice in ["auto", "none"] {
+                        let oai_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":$oai_tools,\"tool_choice\":\"$choice\",\"stream\":$streaming,\"max_tokens\":8}"
+                        let oai_response = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\nContent-Length: ${oai_body.len()}\r\n\r\n$oai_body")
+                        assert oai_response.contains("200 OK")
+                        let anth_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":$anth_tools,\"tool_choice\":{\"type\":\"$choice\"},\"stream\":$streaming,\"max_tokens\":8}"
+                        let anth_response = http_roundtrip_local(port, "POST /v1/messages HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\nContent-Length: ${anth_body.len()}\r\n\r\n$anth_body")
+                        assert anth_response.contains("200 OK")
+                    }
+                }
+                let stats = http_roundtrip_local(port, "GET /v1/stats HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\n\r\n")
+                assert stats.contains("\"queued_requests\":0")
+                std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+                let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\n\r\n")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+priv fn retained_prompt_cache_bytes(pc: PromptTokenCache) -> u64 {
+    let retained = pc.cached_tools_prompt_ids.len() * 4u64 + pc.cached_tool_hints.len() * 4u64
+    for tool in pc.tools_key { retained += tool.len() }
+    for key in pc.msg_keys {
+        if pc.msg_cache.get_view(key) is .Some(entry) {
+            retained += entry.text.len() + entry.ids.len() * 4u64
+        }
+    }
+    retained
+}
+
+test "prompt cache accounts for tool replacement and warm hits" {
+    let tok = make_test_qwen4_tokenizer()
+    let scaffold = make_prompt_scaffold(tok)
+    let cache = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let messages: Vec<ChatMessage> = [ChatMessage { role: "user", content: "a message with enough bytes to cache its token IDs as well as the tool schemas" }]
+    let tool_sets: Vec<Vec<str>> = [
+        [r#"{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}"#],
+        [r#"{"type":"function","function":{"name":"other","description":"different tool","parameters":{"type":"object"}}}"#],
+    ]
+    for tools in tool_sets {
+        let (cold_ids, _, cold_hints) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, tools, "off", false)
+        let (warm_ids, _, warm_hints) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, tools, "off", false)
+        assert cold_ids.len() == warm_ids.len() && cold_hints.len() == warm_hints.len()
+        for i in 0..cold_ids.len() { assert cold_ids[i] == warm_ids[i] }
+        cache.with({ pc =>
+            assert pc.has_tools_cache && pc.tools_key[0] == tools[0]
+            assert pc.total_bytes == retained_prompt_cache_bytes(pc)
+            assert pc.total_bytes > 0u64 && pc.total_bytes <= 33554432u64
+        })
+    }
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, [], "off", false)
+    cache.with({ pc => assert pc.total_bytes == retained_prompt_cache_bytes(pc) })
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+test "prompt cache skips oversized tools without retaining their token IDs" {
+    let tok = make_test_qwen4_tokenizer()
+    let scaffold = make_prompt_scaffold(tok)
+    let raw = std.bytes.Bytes.with_capacity(7u64 * 1024u64 * 1024u64 + 256u64)
+    raw.push_str(r#"{"type":"function","function":{"name":"f","description":""#)
+    for _ in 0..(7u64 * 1024u64 * 1024u64) { raw.push_byte(97u8) }
+    raw.push_str(r#"","parameters":{"type":"object"}}}"#)
+    let tool = raw.to_str()?
+    let messages: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hi" }]
+    let cache = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, [r#"{"type":"function","function":{"name":"small"}}"#], "off", false)
+    let (ids, _, _) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, [tool], "off", false)
+    assert ids.len() > 65536u64
+    cache.with({ pc =>
+        assert !pc.has_tools_cache && pc.tools_key.is_empty()
+        assert pc.cached_tools_prompt_ids.is_empty() && pc.cached_tool_hints.is_empty()
+        assert pc.total_bytes == 0u64 && retained_prompt_cache_bytes(pc) == 0u64
+    })
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+test "prompt cache shares one budget between tool and message entries" {
+    let tok = make_test_qwen4_tokenizer()
+    let scaffold = make_prompt_scaffold(tok)
+    let raw = std.bytes.Bytes.with_capacity(50000u64)
+    for _ in 0..50000u64 { raw.push_byte(97u8) }
+    let block = raw.to_str()?
+    let messages: Vec<ChatMessage> = []
+    for i in 0..134u64 {
+        messages.push(ChatMessage { role: "user", content: "$i:$block" })
+    }
+    let tool_raw = std.bytes.Bytes.with_capacity(100256u64)
+    tool_raw.push_str(r#"{"type":"function","function":{"name":"f","description":""#)
+    for _ in 0..100000u64 { tool_raw.push_byte(98u8) }
+    tool_raw.push_str(r#"","parameters":{"type":"object"}}}"#)
+    let tools: Vec<str> = [tool_raw.to_str()?]
+    let cache = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, [], "off", false)
+    let before = cache.with({ pc =>
+        assert pc.msg_cache.len() == 134u64
+        assert pc.total_bytes == retained_prompt_cache_bytes(pc)
+        pc.msg_cache.len()
+    })
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, [], tools, "off", false)
+    cache.with({ pc =>
+        assert pc.msg_cache.len() < before && pc.has_tools_cache
+        assert pc.total_bytes <= 33554432u64
+        assert pc.total_bytes == retained_prompt_cache_bytes(pc)
+    })
+    // Re-encode evicted messages while retaining the tools entry; message admission must
+    // account for that entry when it evicts older messages to make room.
+    let _ = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, tools, "off", false)
+    cache.with({ pc =>
+        assert pc.has_tools_cache && pc.tools_bytes > 0u64
+        assert pc.total_bytes <= 33554432u64
+        assert pc.total_bytes == retained_prompt_cache_bytes(pc)
+    })
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
