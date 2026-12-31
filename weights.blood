@@ -39,14 +39,38 @@ pub linear struct LoadedWeights {
     pub total_bytes: u64
 }
 
-priv fn align_up(v: u64, align: u64) -> u64 {
-    if align <= 1 {
+priv const WEIGHTS_U64_MAX: u64 = 18446744073709551615u64
+priv const WEIGHTS_U32_MAX: u64 = 4294967295u64
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { GgufLoadError } {
+    if b > WEIGHTS_U64_MAX - a {
+        fail GgufLoadError.InvalidGguf
+    }
+    a + b
+}
+
+priv fn checked_align_up(v: u64, align: u64) -> u64 fails { GgufLoadError } {
+    if align <= 1u64 {
         return v
     }
-    ((v + align - 1) / align) * align
+    let rem = v % align
+    if rem == 0u64 {
+        return v
+    }
+    checked_add_u64(v, align - rem)?
+}
+
+priv fn checked_dim_u32(d: u64) -> u32 fails { GgufLoadError } {
+    if d > WEIGHTS_U32_MAX {
+        fail GgufLoadError.InvalidGguf
+    }
+    d.to_u32()
 }
 
 pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> WeightPlan fails { GgufLoadError } {
+    if max_slab_bytes == 0u64 {
+        fail GgufLoadError.InvalidGguf
+    }
     let info = gguf.inspect(buf, file_size)
     if !info.is_ok() {
         fail GgufLoadError.InvalidGguf
@@ -69,34 +93,50 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
         if tname.contains("per_layer_token_embd") || tname.contains("engram") {
             continue(seen + 1)
         }
-        let aligned_off = align_up(cur_slab_bytes, TENSOR_ALIGN_BYTES)
-        if cur_slab_count > 0 && aligned_off + t.byte_len > max_slab_bytes {
-            slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count, file_start: 0u64 })
+        let foff = checked_add_u64(info.data_offset, t.offset)?
+        let fend = checked_add_u64(foff, t.byte_len)?
+        if fend > file_size {
+            fail GgufLoadError.InvalidGguf
+        }
+        let d0 = checked_dim_u32(t.dims[0])?
+        let d1 = checked_dim_u32(t.dims[1])?
+        let d2 = checked_dim_u32(t.dims[2])?
+        let d3 = checked_dim_u32(t.dims[3])?
+        let aligned_off = checked_align_up(cur_slab_bytes, TENSOR_ALIGN_BYTES)?
+        let next_end = checked_add_u64(aligned_off, t.byte_len)?
+        if cur_slab_count > 0 && next_end > max_slab_bytes {
+            let slab_bytes = checked_align_up(cur_slab_bytes, SLAB_PAGE_ALIGN)?
+            slabs.push(SlabPlan { bytes: slab_bytes, tensor_count: cur_slab_count, file_start: 0u64 })
             cur_slab_bytes = 0
             cur_slab_count = 0
         }
+        if slabs.len() > WEIGHTS_U32_MAX {
+            fail GgufLoadError.InvalidGguf
+        }
         let slab_idx = slabs.len().to_u32()
-        let dst_off = align_up(cur_slab_bytes, TENSOR_ALIGN_BYTES)
+        let dst_off = checked_align_up(cur_slab_bytes, TENSOR_ALIGN_BYTES)?
+        let end_off = checked_add_u64(dst_off, t.byte_len)?
         let loc_idx = tensors.len()
         tensors.push(TensorLoc {
             slab_idx,
             slab_offset: dst_off,
-            file_offset: info.data_offset + t.offset,
+            file_offset: foff,
             byte_len: t.byte_len,
             elem_type: t.elem_type,
             n_dims: t.n_dims,
-            dims: [t.dims[0].to_u32(), t.dims[1].to_u32(), t.dims[2].to_u32(), t.dims[3].to_u32()],
+            dims: [d0, d1, d2, d3],
         })
         names.push(tname.clone())
         index.insert(tname, loc_idx)
-        cur_slab_bytes = dst_off + t.byte_len
+        cur_slab_bytes = end_off
         cur_slab_count += 1
-        total_bytes += t.byte_len
+        total_bytes = checked_add_u64(total_bytes, t.byte_len)?
         continue(seen + 1)
     }
 
     if cur_slab_count > 0 {
-        slabs.push(SlabPlan { bytes: align_up(cur_slab_bytes, SLAB_PAGE_ALIGN), tensor_count: cur_slab_count, file_start: 0u64 })
+        let slab_bytes = checked_align_up(cur_slab_bytes, SLAB_PAGE_ALIGN)?
+        slabs.push(SlabPlan { bytes: slab_bytes, tensor_count: cur_slab_count, file_start: 0u64 })
     }
 
     WeightPlan {
@@ -110,6 +150,9 @@ pub fn build_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> Weig
 
 // Build a zero-copy 16 KiB-aligned mmap slab plan directly over the GGUF file!
 pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) -> WeightPlan fails { GgufLoadError } {
+    if max_slab_bytes == 0u64 {
+        fail GgufLoadError.InvalidGguf
+    }
     let info = gguf.inspect(buf, file_size)
     if !info.is_ok() {
         fail GgufLoadError.InvalidGguf
@@ -132,16 +175,31 @@ pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) ->
         if tname.contains("per_layer_token_embd") || tname.contains("engram") {
             continue(seen + 1)
         }
-        let foff = info.data_offset + t.offset
-        let fend = foff + t.byte_len
+        let foff = checked_add_u64(info.data_offset, t.offset)?
+        let fend = checked_add_u64(foff, t.byte_len)?
+        if fend > file_size {
+            fail GgufLoadError.InvalidGguf
+        }
+        let d0 = checked_dim_u32(t.dims[0])?
+        let d1 = checked_dim_u32(t.dims[1])?
+        let d2 = checked_dim_u32(t.dims[2])?
+        let d3 = checked_dim_u32(t.dims[3])?
         if cur_slab_count == 0 {
             cur_file_start = (foff / SLAB_PAGE_ALIGN) * SLAB_PAGE_ALIGN
             cur_file_end = fend
         } else {
-            let candidate_len = align_up(fend - cur_file_start, SLAB_PAGE_ALIGN)
-            if foff < cur_file_start || candidate_len > max_slab_bytes {
+            let need_new = foff < cur_file_start
+            if !need_new {
+                let cand_end = if fend > cur_file_end { fend } else { cur_file_end }
+                let candidate_len = checked_align_up(cand_end - cur_file_start, SLAB_PAGE_ALIGN)?
+                if candidate_len > max_slab_bytes {
+                    need_new = true
+                }
+            }
+            if need_new {
+                let prev_bytes = checked_align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN)?
                 slabs.push(SlabPlan {
-                    bytes: align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN),
+                    bytes: prev_bytes,
                     tensor_count: cur_slab_count,
                     file_start: cur_file_start,
                 })
@@ -152,6 +210,9 @@ pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) ->
                 cur_file_end = fend
             }
         }
+        if slabs.len() > WEIGHTS_U32_MAX {
+            fail GgufLoadError.InvalidGguf
+        }
         let slab_idx = slabs.len().to_u32()
         let loc_idx = tensors.len()
         tensors.push(TensorLoc {
@@ -161,18 +222,19 @@ pub fn build_mmap_weight_plan(buf: [u8], file_size: u64, max_slab_bytes: u64) ->
             byte_len: t.byte_len,
             elem_type: t.elem_type,
             n_dims: t.n_dims,
-            dims: [t.dims[0].to_u32(), t.dims[1].to_u32(), t.dims[2].to_u32(), t.dims[3].to_u32()],
+            dims: [d0, d1, d2, d3],
         })
         names.push(tname.clone())
         index.insert(tname, loc_idx)
         cur_slab_count += 1
-        total_bytes += t.byte_len
+        total_bytes = checked_add_u64(total_bytes, t.byte_len)?
         continue(seen + 1)
     }
 
     if cur_slab_count > 0 {
+        let last_bytes = checked_align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN)?
         slabs.push(SlabPlan {
-            bytes: align_up(cur_file_end - cur_file_start, SLAB_PAGE_ALIGN),
+            bytes: last_bytes,
             tensor_count: cur_slab_count,
             file_start: cur_file_start,
         })

@@ -32,7 +32,7 @@ struct ChatView: View {
 
     private var canSend: Bool {
         hasDraftContent
-            && store.engineMode == .ready
+            && store.engineMode.isUp
             && !store.isGenerating
             && !isOverContext
     }
@@ -424,11 +424,11 @@ struct ChatView: View {
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 handled = true
-                let suggested = provider.suggestedName.map { "\($0).png" } ?? "dropped-image.png"
+                let suggested = provider.suggestedName ?? "dropped-image"
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     guard let data else { return }
                     Task { @MainActor in
-                        ingestImageData(data, filename: suggested, ext: "png")
+                        ingestImageData(data, filename: suggested, ext: "")
                     }
                 }
             }
@@ -1516,8 +1516,8 @@ private final class SubmittingNSTextView: NSTextView {
             {
                 let ext = first.pathExtension.lowercased()
                 let isImg = (try? first.resourceValues(forKeys: [.contentTypeKey]).contentType)?.conforms(to: .image) ?? false
-                if isImg, let data = try? Data(contentsOf: first) {
-                    onPasteImage(data, first.lastPathComponent, ext.isEmpty ? "png" : ext)
+                if isImg, case .success(let data) = TextFileLoader.readRegularFileData(url: first, maxBytes: TextFileLoader.maxImageBytes) {
+                    onPasteImage(data, first.lastPathComponent, ext)
                     return
                 }
             }

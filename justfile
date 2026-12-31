@@ -65,7 +65,7 @@ wired-limit mb="26624":
 [group('build')]
 @metal:
     mkdir -p target
-    xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
+    xcrun -sdk macosx metal -std=metal3.2 -O3 -c metal/kernels.metal -o target/kernels.air
     xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
 
 # Build the development Blood engine binary + Metal shader library.

@@ -165,6 +165,10 @@ typedef struct {
     uint32_t  sys_anchored;
     uint32_t  reserved_end;
     uint32_t  active;
+    uint32_t  corrupt;
+    uint64_t  mtp_drafted;
+    uint64_t  mtp_accepted;
+    uint64_t  mtp_rounds;
 } MalmSlotState;
 
 typedef MalmPrefixSnapshot MalmPrefixSlot;
@@ -891,10 +895,38 @@ static inline int malm_qwen4_is_tight_gpu_budget(const MalmQwen4Engine *e) {
     return ((uint64_t)e->device.recommendedMaxWorkingSetSize <= (24ULL * 1024ULL * 1024ULL * 1024ULL)) ? 1 : 0;
 }
 
-static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed);
+static int  dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed);
 static int  dflash2_set_tap_rows(MalmQwen4Engine *e, uint32_t target_rows);
 static uint32_t flush_pending_post_cb(MalmQwen4Engine *e);
 static void flush_pending_warmup_cb(MalmQwen4Engine *e);
+static uint32_t ms_active_slot_count(const MalmQwen4Engine *e);
+static void ms_force_exit_for_solo(MalmQwen4Engine *e);
+static void sync_draft_history_reset(MalmQwen4Engine *e);
+
+static inline int malm_ref_present(MalmTensorRef r) {
+    return (r.elem_type != 0u || r.offset != 0ULL || r.slab_idx != 0u) ? 1 : 0;
+}
+
+static inline void engine_reset_router_scratch(MalmQwen4Engine *e) {
+    if (e && e->b_router_scratch && e->b_router_scratch.contents) {
+        memset(e->b_router_scratch.contents, 0, e->b_router_scratch.length);
+    }
+}
+
+static inline void engine_invalidate_solo_metadata(MalmQwen4Engine *e) {
+    if (!e) return;
+    e->live_len = 0u;
+    e->live_img_sig = 0u;
+    e->rope_pos_delta = 0;
+    e->mrope_active = 0u;
+    e->mtp_ready = 0u;
+    e->gdn_tape_pending = 0u;
+    e->df_ring_len = 0u;
+    e->df_pend_count = 0u;
+    e->df_pend_pos0 = 0u;
+    sync_draft_history_reset(e);
+    engine_reset_router_scratch(e);
+}
 
 static inline id<MTLBuffer> heap_buf(id<MTLHeap> heap, size_t off_bytes, size_t len_bytes) {
     return [heap newBufferWithLength:len_bytes options:MTLResourceStorageModeShared offset:off_bytes];
@@ -1079,9 +1111,20 @@ static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueu
         !e->b_cert_xnorm || !e->b_cert_lb_val || !e->b_cert_lb_idx ||
         !e->b_cert_surv_cnt || !e->b_cert_surv_ids || !e->b_cert_surv_val || !e->b_cert_indirect) {
         fprintf(stderr, "malm_qwen4: certified 248K sketch alloc failed; falling back to full Q6_K LM head\n");
+        if (@available(macOS 15.0, *)) {
+            if (e->engine_rset) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                id<MTLBuffer> drop[] = { e->b_draft_lm_qs, e->b_draft_lm_sc, e->b_lm_sketch_err };
+                for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                    if (drop[i]) [rset removeAllocation:drop[i]];
+                }
+                [rset commit];
+            }
+        }
         e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
         e->use_certified_lm = 0u;
         e->use_draft_shortlist = 0u;
+        e->cert_lm_needs_rebuild = 1u;
         return 0;
     }
 
@@ -1106,9 +1149,20 @@ static int malm_qwen4_build_cert_lm_sketch(MalmQwen4Engine *e, id<MTLCommandQueu
     if (rcb.error || !nonzero_sc) {
         fprintf(stderr, "malm_qwen4: certified 248K sketch repack failed (%s); falling back to full Q6_K LM head\n",
                 rcb.error ? rcb.error.localizedDescription.UTF8String : "all-zero scales");
+        if (@available(macOS 15.0, *)) {
+            if (e->engine_rset) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                id<MTLBuffer> drop[] = { e->b_draft_lm_qs, e->b_draft_lm_sc, e->b_lm_sketch_err };
+                for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                    if (drop[i]) [rset removeAllocation:drop[i]];
+                }
+                [rset commit];
+            }
+        }
         e->b_draft_lm_qs = nil; e->b_draft_lm_sc = nil; e->b_lm_sketch_err = nil;
         e->use_certified_lm = 0u;
         e->use_draft_shortlist = 0u;
+        e->cert_lm_needs_rebuild = 1u;
         return 0;
     }
 
@@ -1217,7 +1271,15 @@ static void malm_qwen4_restore_nonvolatile(MalmQwen4Engine *e) {
         e->b_ms_gdn_S, e->b_ms_idx_k_raw, e->b_ms_mtp_h_pending, e->b_ms_pool_items
     };
     for (size_t i = 0; i < sizeof(restore_bufs) / sizeof(restore_bufs[0]); ++i) {
-        if (restore_bufs[i]) [restore_bufs[i] setPurgeableState:MTLPurgeableStateNonVolatile];
+        if (!restore_bufs[i]) continue;
+        MTLPurgeableState st = [restore_bufs[i] setPurgeableState:MTLPurgeableStateNonVolatile];
+        if (st == MTLPurgeableStateEmpty &&
+            (restore_bufs[i] == e->b_gdn_S || restore_bufs[i] == e->b_gdn_cstate ||
+             restore_bufs[i] == e->b_ple_hist || restore_bufs[i] == e->b_mtp_h_pending)) {
+            if (restore_bufs[i].contents) {
+                memset(restore_bufs[i].contents, 0, restore_bufs[i].length);
+            }
+        }
     }
     if (e->cert_lm_capable && !e->cert_lm_shed && e->b_draft_lm_qs && e->b_draft_lm_sc && e->b_lm_sketch_err) {
         MTLPurgeableState s1 = [e->b_draft_lm_qs   setPurgeableState:MTLPurgeableStateNonVolatile];
@@ -1234,12 +1296,20 @@ static void malm_qwen4_restore_nonvolatile(MalmQwen4Engine *e) {
 static void malm_qwen4_set_df2_shed(MalmQwen4Engine *e, uint32_t shed) {
     if (!e || !e->has_dflash2) return;
     uint32_t want = shed ? 1u : 0u;
-    if (e->df2_shed == want) return;
-    dflash2_set_shed_buffers(e, want);
+    if (__atomic_load_n(&e->df2_shed, __ATOMIC_RELAXED) == want) return;
+    if (!dflash2_set_shed_buffers(e, want)) {
+        if (!want) {
+            if (e->set_slab_buf_shed_fn && e->dflash_slab) {
+                e->set_slab_buf_shed_fn(e->metal_ctx_raw, (__bridge void *)e->dflash_slab, 1u);
+            }
+            __atomic_store_n(&e->df2_shed, 1u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     if (e->set_slab_buf_shed_fn && e->dflash_slab) {
         e->set_slab_buf_shed_fn(e->metal_ctx_raw, (__bridge void *)e->dflash_slab, want);
     }
-    e->df2_shed = want;
+    __atomic_store_n(&e->df2_shed, want, __ATOMIC_RELEASE);
 }
 
 static void malm_qwen4_set_cert_lm_shed(MalmQwen4Engine *e, uint32_t shed, uint32_t defer_rebuild) {
@@ -1353,7 +1423,7 @@ static int malm_qwen4_resize_kv_cap_inner(
     if (copy_len == 0u) {
         e->kv_alloc_cap = 0u;
         e->kv_alloc_invalid = 1u;
-        e->live_len = 0u;
+        engine_invalidate_solo_metadata(e);
         dropped_old = 1;
         @autoreleasepool {
             if (@available(macOS 15.0, *)) {
@@ -2972,7 +3042,7 @@ static uint32_t build_truncated_dist(
     uint32_t out_ids[256],
     float out_probs[256]
 ) {
-    uint32_t k = (e->top_k > 0u && e->top_k < vocab) ? e->top_k : 64u;
+    uint32_t k = (e->top_k > 0u && e->top_k < vocab) ? e->top_k : 256u;
     if (k > 256u) k = 256u;
     if (k > vocab) k = vocab;
     ScoreIdx top[256];
@@ -3015,12 +3085,22 @@ static uint32_t build_truncated_dist(
     float sum = 0.0f;
 #pragma clang loop vectorize(disable)
     for (uint32_t i = 0; i < k; ++i) {
-        out_probs[i] = expf((top[i].score - max_l) * inv_t);
+        float v = expf((top[i].score - max_l) * inv_t);
+        out_probs[i] = isfinite(v) ? v : 0.0f;
         sum += out_probs[i];
+    }
+    if (!(sum > 0.0f) || !isfinite(sum)) {
+        uint32_t tid0 = top[0].blk;
+        if (is_shortlist && tid0 >= MALM_DRAFT_VOCAB_BASE) {
+            tid0 = MALM_DRAFT_VOCAB_SPEC_BASE + (tid0 - MALM_DRAFT_VOCAB_BASE);
+        }
+        out_ids[0] = tid0;
+        out_probs[0] = 1.0f;
+        return 1u;
     }
     float inv_s = 1.0f / sum;
     float cum = 0.0f;
-    float p_cut = (e->top_p > 0.0f && e->top_p < 1.0f) ? e->top_p : 1.0f;
+    float p_cut = (e->top_p >= 0.0f && e->top_p < 1.0f) ? e->top_p : 1.0f;
     uint32_t keep = 0;
     for (uint32_t i = 0; i < k; ++i) {
         out_probs[i] *= inv_s;
@@ -3034,7 +3114,7 @@ static uint32_t build_truncated_dist(
         if (cum >= p_cut) break;
     }
     // Renormalize kept probabilities so sum == 1.0
-    float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+    float inv_cum = (cum > 0.0f && isfinite(cum)) ? (1.0f / cum) : 1.0f;
     for (uint32_t i = 0; i < keep; ++i) out_probs[i] *= inv_cum;
     return keep;
 }
@@ -3047,17 +3127,29 @@ static inline float lookup_dist_prob(const uint32_t *ids, const float *probs, ui
 }
 
 static uint32_t draw_from_dist(MalmQwen4Engine *e, const uint32_t *ids, const float *probs, uint32_t n, float *prob_out) {
+    if (!ids || !probs || n == 0u) {
+        if (prob_out) *prob_out = 0.0f;
+        return 0u;
+    }
     float target = (float)rng_uniform01(&e->rng_state);
     float acc = 0.0f;
+    uint32_t last_pos = 0u;
+    int has_pos = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        acc += probs[i];
-        if (acc >= target) {
-            if (prob_out) *prob_out = probs[i];
-            return ids[i];
+        float p = probs[i];
+        if (p > 0.0f && isfinite(p)) {
+            last_pos = i;
+            has_pos = 1;
+            acc += p;
+            if (acc >= target) {
+                if (prob_out) *prob_out = p;
+                return ids[i];
+            }
         }
     }
-    if (prob_out) *prob_out = probs[n - 1u];
-    return ids[n - 1u];
+    uint32_t fb = has_pos ? last_pos : 0u;
+    if (prob_out) *prob_out = has_pos ? probs[fb] : 0.0f;
+    return ids[fb];
 }
 
 static uint32_t sample_from_logits(MalmQwen4Engine *e, const float *logits, uint32_t vocab) {
@@ -3118,6 +3210,29 @@ uint64_t malm_qwen4_create(
         memcpy(s2path, shard2_path, (size_t)shard2_path_len);
         s2path[shard2_path_len] = '\0';
 
+        // Validate every present tensor reference points to an existing slab within its allocated length.
+        for (uint64_t i = 0; i < n_slabs; ++i) {
+            if (!slab_handles[i]) {
+                fprintf(stderr, "malm_qwen4: null slab handle at index %llu\n", (unsigned long long)i);
+                return 0;
+            }
+        }
+        for (uint64_t i = 0; i < MALM_TOTAL_TENSOR_SLOTS; ++i) {
+            if (!malm_ref_present(refs[i])) continue;
+            if ((uint64_t)refs[i].slab_idx >= n_slabs) {
+                fprintf(stderr, "malm_qwen4: tensor ref %llu slab_idx %u out of range (n_slabs=%llu)\n",
+                        (unsigned long long)i, refs[i].slab_idx, (unsigned long long)n_slabs);
+                return 0;
+            }
+            id<MTLBuffer> sb = (__bridge id<MTLBuffer>)(void *)(uintptr_t)slab_handles[refs[i].slab_idx];
+            if (!sb || refs[i].offset >= (uint64_t)sb.length) {
+                fprintf(stderr, "malm_qwen4: tensor ref %llu offset %llu out of slab bounds (%llu)\n",
+                        (unsigned long long)i, (unsigned long long)refs[i].offset,
+                        sb ? (unsigned long long)sb.length : 0ULL);
+                return 0;
+            }
+        }
+
         // Validate fused UD-IQ4_XS kernel quant expectations up front so incompatible quants fail cleanly.
         if (refs[0].elem_type != 13u) {
             fprintf(stderr, "malm_qwen4: unsupported token_embd quant type %u (expected Q5_K=13 from UD-IQ4_XS)\n",
@@ -3154,8 +3269,20 @@ uint64_t malm_qwen4_create(
             e->slabs[i] = (__bridge id<MTLBuffer>)(void *)(uintptr_t)slab_handles[i];
         }
         memcpy(e->refs, refs, MALM_TOTAL_TENSOR_SLOTS * sizeof(MalmTensorRef));
-        e->has_mtp = (e->refs[13].elem_type != 0u && e->refs[MALM_GLOBAL_SLOTS + 40u * MALM_LAYER_STRIDE + 14u].elem_type != 0u) ? 1u : 0u;
-        e->has_indexer = (e->refs[MALM_GLOBAL_SLOTS + 3u * MALM_LAYER_STRIDE + 21u].elem_type != 0u) ? 1u : 0u;
+        e->has_mtp = (malm_ref_present(e->refs[13]) &&
+                      malm_ref_present(e->refs[MALM_GLOBAL_SLOTS + 40u * MALM_LAYER_STRIDE + 14u])) ? 1u : 0u;
+        {
+            uint32_t idx_ok = 1u;
+            for (uint32_t il = 3u; il < MALM_NUM_LAYERS; il += 4u) {
+                const MalmTensorRef *Lq = &e->refs[MALM_GLOBAL_SLOTS + il * MALM_LAYER_STRIDE];
+                if (!malm_ref_present(Lq[20]) || !malm_ref_present(Lq[21]) ||
+                    !malm_ref_present(Lq[22]) || !malm_ref_present(Lq[23])) {
+                    idx_ok = 0u;
+                    break;
+                }
+            }
+            e->has_indexer = idx_ok;
+        }
         e->temperature = 0.0f;
         e->top_p = 1.0f;
         e->top_k = 40u;
@@ -3401,6 +3528,8 @@ uint64_t malm_qwen4_create(
         if (pso_idx != nPsos) {
             fprintf(stderr, "malm_qwen4: PSO table mismatch (%lu != %lu)\n",
                     (unsigned long)pso_idx, (unsigned long)nPsos);
+            malm_engram_destroy(e->engram);
+            e->engram = NULL;
             return 0;
         }
 
@@ -3433,6 +3562,8 @@ uint64_t malm_qwen4_create(
 
         size_t MB = (size_t)MALM_MAX_BATCH;
         if (!malm_init_scratch_heap(e)) {
+            malm_engram_destroy(e->engram);
+            e->engram = NULL;
             return 0;
         }
 
@@ -3508,6 +3639,22 @@ uint64_t malm_qwen4_create(
 
         // Allocate live token mirror (multi-session LRU slots allocate lazily on demand in pageable CPU RAM!)
         e->live_tokens = (uint32_t *)calloc(e->max_ctx, sizeof(uint32_t));
+        if (!e->b_tokens_in || !e->b_R || !e->b_hc_inj || !e->b_cur ||
+            !e->b_emb_ple || !e->b_emb_ple_alt || !e->b_ple_Ghat_spec || !e->b_ple_hist ||
+            !e->b_gdn_S || !e->b_gdn_cstate ||
+            !e->b_spec_qkv_conv || !e->b_spec_beta_alpha ||
+            !e->b_spec_qkv_conv_alt || !e->b_spec_beta_alpha_alt ||
+            !e->b_router_scratch || !e->b_moe_exp_cnt || !e->b_moe_active_exps ||
+            !e->b_moe_active_cnt || !e->b_moe_hist_part || !e->b_moe_work_pool || !e->b_moe_indirect ||
+            !e->b_logits || !e->b_arg_val || !e->b_arg_idx || !e->b_out_tok ||
+            !e->b_mtp_h_pending || !e->b_mtp_h_next || !e->b_mtp_R || !e->live_tokens) {
+            fprintf(stderr, "malm_qwen4: core activation/scratch allocation failed\n");
+            free(e->live_tokens);
+            e->live_tokens = NULL;
+            malm_engram_destroy(e->engram);
+            e->engram = NULL;
+            return 0;
+        }
         malm_sam_init(&e->sam, e->max_ctx);
         malm_recycle_init(&e->recycle);
         memset(e->prefix_slots, 0, sizeof(e->prefix_slots));
@@ -3636,6 +3783,14 @@ uint32_t malm_qwen4_attach_dflash2(
 
         id<MTLBuffer> slab = (__bridge id<MTLBuffer>)(void *)(uintptr_t)dflash_slab_handle;
         if (!slab) return 0u;
+        uint64_t slab_len = (uint64_t)slab.length;
+        for (uint32_t i = 0u; i < MALM_DFLASH2_TOTAL_SLOTS; ++i) {
+            if (malm_ref_present(refs[i]) && refs[i].offset >= slab_len) {
+                fprintf(stderr, "malm_qwen4: dflash2 ref %u offset %llu out of slab bounds (%llu)\n",
+                        i, (unsigned long long)refs[i].offset, (unsigned long long)slab_len);
+                return 0u;
+            }
+        }
 
         e->slabs[df_idx]   = slab;
         e->dflash_slab     = slab;
@@ -4192,8 +4347,16 @@ void malm_qwen4_set_sampling(uint64_t eng_handle, float temperature, float top_p
     if (!eng_handle) return;
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
-        e->temperature = temperature;
-        e->top_p = top_p;
+        e->temperature = (!isfinite(temperature) || temperature <= 0.0f) ? 0.0f : temperature;
+        if (!isfinite(top_p)) {
+            e->top_p = 1.0f;
+        } else if (top_p < 0.0f) {
+            e->top_p = 0.0f;
+        } else if (top_p > 1.0f) {
+            e->top_p = 1.0f;
+        } else {
+            e->top_p = top_p;
+        }
         e->top_k = top_k;
         if (seed != 0) e->rng_state = seed;
     }
@@ -5445,6 +5608,9 @@ static int run_mtp_tree_wave_sync(
     uint32_t post_err = flush_pending_post_cb(e);
     if (cb.error || post_err) {
         if (cb.error) {
+            e->last_cb_error = 1u;
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+            engine_reset_router_scratch(e);
             fprintf(stderr, "malm_qwen4: mtp tree wave CB error (B=%u kv=%u): %s\n",
                     B, wave->wave_kv_base, cb.error.localizedDescription.UTF8String);
         }
@@ -5708,9 +5874,7 @@ static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
         e->ms_post_cb_error = e->ms_active;
-        e->gdn_tape_pending = 0u;
-        e->live_len = 0u;
-        sync_draft_history_reset(e);
+        engine_invalidate_solo_metadata(e);
         return 1u;
     }
     if (!e->pending_post_cb) return 0u;
@@ -5726,9 +5890,7 @@ static uint32_t flush_pending_post_cb(MalmQwen4Engine *e) {
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
         e->ms_post_cb_error = e->ms_active;
-        e->gdn_tape_pending = 0u;
-        e->live_len = 0u;
-        sync_draft_history_reset(e);
+        engine_invalidate_solo_metadata(e);
         return 1u;
     }
     return 0u;
@@ -5783,9 +5945,7 @@ static void flush_pending_gdn_tape(MalmQwen4Engine *e) {
         fprintf(stderr, "malm_qwen4: flush_pending_gdn_tape CB error: %s\n", cb.error.localizedDescription.UTF8String);
         e->last_cb_error = 1u;
         e->last_error_code = MALM_ERR_GPU_CB;
-        e->live_len = 0u;
-        e->live_img_sig = 0u;
-        sync_draft_history_reset(e);
+        engine_invalidate_solo_metadata(e);
     }
 }
 
@@ -5797,12 +5957,7 @@ static void invalidate_live_state_on_spec_error(MalmQwen4Engine *e, const int32_
     if (!e) return;
     malm_engram_wait(e->engram);
     malm_engram_restore_state(e->engram, engram_ckpt);
-    e->gdn_tape_pending = 0u;
-    e->mtp_ready = 0u;
-    e->live_len = 0u;
-    e->live_img_sig = 0u;
-    e->rope_pos_delta = 0;
-    sync_draft_history_reset(e);
+    engine_invalidate_solo_metadata(e);
     if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
 }
 
@@ -5830,7 +5985,17 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
+        if (e->ms_active) {
+            if (ms_active_slot_count(e) > 0u) {
+                e->last_error_code = MALM_ERR_INVALID_STATE;
+                return 0xFFFFFFFFu;
+            }
+            ms_force_exit_for_solo(e);
+        }
         flush_pending_gdn_tape(e);
+        if (e->has_dflash2 && !e->df2_shed && !e->last_cb_error) {
+            dflash2_flush_pending(e);
+        }
         if (e->last_cb_error) {
             e->last_error_code = MALM_ERR_GPU_CB;
             return 0xFFFFFFFFu;
@@ -5943,27 +6108,28 @@ uint32_t malm_qwen4_step(uint64_t eng_handle, uint32_t token_id, uint32_t pos, u
                 e->last_error_code = MALM_ERR_GPU_CB;
                 fprintf(stderr, "malm_qwen4: step CB error: %s\n", cb.error.localizedDescription.UTF8String);
             }
-            e->live_len = 0u;
-            sync_draft_history_reset(e);
+            engine_invalidate_solo_metadata(e);
             return 0xFFFFFFFFu;
         }
         if (compute_logits && e->use_certified_lm && e->temperature <= 0.0f) {
             resolve_certified_lm_overflow(e, e->b_cur, 0ULL, 1u);
             if (e->last_cb_error) {
                 e->last_error_code = MALM_ERR_GPU_CB;
-                e->live_len = 0u;
-                sync_draft_history_reset(e);
+                engine_invalidate_solo_metadata(e);
                 return 0xFFFFFFFFu;
             }
         }
         e->mtp_ready = 0u; // single-step does not advance blk.40 KV cache
         if (e->has_dflash2 && !e->df2_shed) {
-            dflash2_commit_ctx_sync(e, 0u, 1u, pos);
-            if (e->last_cb_error) {
-                if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
-                e->live_len = 0u;
-                sync_draft_history_reset(e);
-                return 0xFFFFFFFFu;
+            if (e->live_tokens && pos == e->live_len && pos < e->max_ctx && e->df_ring_len == pos) {
+                dflash2_commit_ctx_sync(e, 0u, 1u, pos);
+                if (e->last_cb_error) {
+                    if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+                    engine_invalidate_solo_metadata(e);
+                    return 0xFFFFFFFFu;
+                }
+            } else {
+                dflash2_reset_live(e);
             }
         }
         if (e->live_tokens && pos == e->live_len && pos < e->max_ctx) {
@@ -6366,7 +6532,14 @@ uint32_t malm_qwen4_prefill_batch(
     uint32_t pos0,
     uint32_t compute_last_logits
 ) {
-    if (!eng_handle || !tokens || n_tokens == 0) return 0u;
+    if (!eng_handle) return 0xFFFFFFFFu;
+    if (!tokens || n_tokens == 0) {
+        @autoreleasepool {
+            MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+            e->last_error_code = MALM_ERR_INVALID_STATE;
+        }
+        return 0xFFFFFFFFu;
+    }
     malm_ensure_interactive_qos();
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
@@ -6382,21 +6555,26 @@ uint32_t malm_qwen4_prefill_batch(
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
         }
+        if (e->ms_active) {
+            if (ms_active_slot_count(e) > 0u) {
+                e->last_error_code = MALM_ERR_INVALID_STATE;
+                return 0xFFFFFFFFu;
+            }
+            ms_force_exit_for_solo(e);
+        }
         flush_pending_gdn_tape(e);
         flush_pending_warmup_cb(e);
-        if (e->has_dflash2 && !e->df2_shed) dflash2_flush_pending(e);
+        if (e->has_dflash2 && !e->df2_shed && !e->last_cb_error) dflash2_flush_pending(e);
         if (e->last_cb_error) {
             e->last_error_code = MALM_ERR_GPU_CB;
-            e->live_len = 0u;
-            sync_draft_history_reset(e);
+            engine_invalidate_solo_metadata(e);
             return 0xFFFFFFFFu;
         }
         if ((uint64_t)pos0 + n_tokens > (uint64_t)e->max_ctx) {
             fprintf(stderr, "malm_qwen4: prefill range [%u..%llu) exceeds max_ctx=%u\n",
                     pos0, (unsigned long long)((uint64_t)pos0 + n_tokens), e->max_ctx);
             e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
-            e->live_len = 0u;
-            sync_draft_history_reset(e);
+            engine_invalidate_solo_metadata(e);
             return 0xFFFFFFFFu;
         }
         uint32_t total_end = pos0 + (uint32_t)n_tokens;
@@ -6406,8 +6584,7 @@ uint32_t malm_qwen4_prefill_batch(
             : malm_qwen4_ensure_kv_cap(e, fit_tokens, pos0);
         if (!kv_ok) {
             if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_KV_ALLOC;
-            e->live_len = 0u;
-            sync_draft_history_reset(e);
+            engine_invalidate_solo_metadata(e);
             return 0xFFFFFFFFu;
         }
         uint32_t mtp_env_disable = (e->env_mtp_k_override == 0) ? 1u : 0u;
@@ -6417,6 +6594,13 @@ uint32_t malm_qwen4_prefill_batch(
         uint32_t do_mtp = (need_mtp && !mtp_env_disable && (pos0 == 0u || e->mtp_ready)) ? 1u : 0u;
 
         uint32_t max_chunk = MALM_MAX_BATCH;
+        uint32_t df2_win_lo = (total_end > MALM_DF2_RING_SIZE) ? (total_end - MALM_DF2_RING_SIZE) : 0u;
+        uint32_t df2_ring_complete = (e->df_ring_len >= pos0 || pos0 <= df2_win_lo) ? 1u : 0u;
+        if (e->has_dflash2 && !e->df2_shed && !df2_ring_complete) {
+            // Prefix hit lacked DFlash2 ring KV and suffix is shorter than the full ring window:
+            // keep ring invalidated so spec_step never drafts over stale/zeroed slots [0..pos0).
+            dflash2_reset_live(e);
+        }
 
         uint64_t done = 0;
         uint64_t pending_engram_wait = 0ULL;
@@ -6437,7 +6621,7 @@ uint32_t malm_qwen4_prefill_batch(
             const uint32_t *next_toks = (next_chunk > 0u) ? (tokens + done + chunk) : NULL;
             uint64_t next_engram_wait = 0ULL;
 
-            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && (p0 + chunk + MALM_DF2_RING_SIZE > total_end)) ? 1u : 0u;
+            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && df2_ring_complete && (p0 + chunk + MALM_DF2_RING_SIZE > total_end)) ? 1u : 0u;
             if (need_df2_tap && !dflash2_ensure_tap_cap(e, chunk)) {
                 need_df2_tap = 0u;
             }
@@ -6455,8 +6639,7 @@ uint32_t malm_qwen4_prefill_batch(
                 if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
                     (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
                 }
-                e->live_len = 0u;
-                sync_draft_history_reset(e);
+                engine_invalidate_solo_metadata(e);
                 return 0xFFFFFFFFu;
             }
             if (need_df2_tap) {
@@ -6469,8 +6652,7 @@ uint32_t malm_qwen4_prefill_batch(
                     if (e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
                         (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
                     }
-                    e->live_len = 0u;
-                    sync_draft_history_reset(e);
+                    engine_invalidate_solo_metadata(e);
                     return 0xFFFFFFFFu;
                 }
             }
@@ -6516,8 +6698,7 @@ uint32_t malm_qwen4_prefill_batch(
             if (e->has_dflash2 && !e->df2_shed && e->df_tap_cap > MALM_DF2_TAP_MIN_ROWS) {
                 (void)dflash2_set_tap_rows(e, MALM_DF2_TAP_MIN_ROWS);
             }
-            e->live_len = 0u;
-            sync_draft_history_reset(e);
+            engine_invalidate_solo_metadata(e);
             return 0xFFFFFFFFu;
         }
         sync_engram_telemetry_stats(e);
@@ -7039,8 +7220,10 @@ static int restore_prefix_slot_for_target(MalmQwen4Engine *e, uint32_t slot_idx,
     if (e->has_dflash2 && !e->df2_shed) dflash2_prefix_slot_restore(e, src);
     malm_hybrid_spec_reset(&e->hybrid_spec);
     e->last_cb_error = 0u;
-    memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
-    e->live_len = len;
+    if (e->live_tokens && src->tokens) {
+        memcpy(e->live_tokens, src->tokens, (size_t)len * sizeof(uint32_t));
+    }
+    e->live_len = e->live_tokens ? len : 0u;
     sync_draft_history_rebuild(e);
     src->last_used = ++e->prefix_lru_tick;
     return 1;
@@ -7050,15 +7233,20 @@ static int restore_prefix_slot(MalmQwen4Engine *e, uint32_t slot_idx) {
     return restore_prefix_slot_for_target(e, slot_idx, e->prefix_slots[slot_idx].len);
 }
 
-static void ms_force_exit_for_solo(MalmQwen4Engine *e);
-
 uint32_t malm_qwen4_prefill_cached_ex(
     uint64_t eng_handle,
     const uint32_t *tokens, uint64_t n_tokens,
     uint32_t sys_prefix_len,
     uint32_t compute_last_logits
 ) {
-    if (!eng_handle || !tokens || n_tokens == 0) return 0u;
+    if (!eng_handle) return 0xFFFFFFFFu;
+    if (!tokens || n_tokens == 0) {
+        @autoreleasepool {
+            MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+            e->last_error_code = MALM_ERR_INVALID_STATE;
+        }
+        return 0xFFFFFFFFu;
+    }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
@@ -7071,6 +7259,7 @@ uint32_t malm_qwen4_prefill_cached_ex(
             reset_live_state(e);
             e->last_error_code = MALM_ERR_NONE;
         }
+        flush_pending_warmup_cb(e);
         if (e->ms_active) {
             ms_force_exit_for_solo(e);
         }
@@ -7080,7 +7269,10 @@ uint32_t malm_qwen4_prefill_cached_ex(
 
         // 1. Check live GPU state first (0 ms copy!)
         uint32_t df2_covers = (e->has_dflash2 && !e->df2_shed && n_tokens <= 8192u) ? 1u : 0u;
-        uint32_t live_draft_ok = df2_covers ? 1u : (!e->has_mtp || e->mtp_ready);
+        uint32_t live_df2_ok = (df2_covers &&
+            ((e->df_ring_len == e->live_len && e->df_pend_count == 0u) ||
+             (n_tokens > (uint64_t)e->live_len && n_tokens - (uint64_t)e->live_len >= MALM_DF2_RING_SIZE))) ? 1u : 0u;
+        uint32_t live_draft_ok = live_df2_ok ? 1u : (!e->has_mtp || e->mtp_ready);
         uint32_t disk_hit = 0u;
         if (e->live_len > 0u &&
             e->live_img_sig == 0u &&
@@ -7098,7 +7290,10 @@ uint32_t malm_qwen4_prefill_cached_ex(
             uint32_t best_len = 0u;
             for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                 MalmPrefixSlot *s = &e->prefix_slots[i];
-                uint32_t slot_draft_ok = df2_covers ? 1u : (!e->has_mtp || s->mtp_ready);
+                uint32_t slot_df2_ok = (df2_covers &&
+                    ((s->df_valid && s->df_ring_len == s->len) ||
+                     (n_tokens > (uint64_t)s->len && n_tokens - (uint64_t)s->len >= MALM_DF2_RING_SIZE))) ? 1u : 0u;
+                uint32_t slot_draft_ok = slot_df2_ok ? 1u : (!e->has_mtp || s->mtp_ready);
                 if (s->len > best_len && s->img_sig == 0u && (uint64_t)s->len < n_tokens && s->len < e->max_ctx &&
                     slot_draft_ok && s->tokens &&
                     memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -7131,12 +7326,17 @@ uint32_t malm_qwen4_prefill_cached_ex(
                 if (max_match > best_len &&
                     malm_disk_cache_find_best_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
                                                  max_match, 0ULL, req_mtp, &dm) &&
-                    dm.n_tokens > best_len && dm.n_tokens < e->max_ctx) {
+                    dm.n_tokens > best_len && dm.n_tokens < e->max_ctx &&
+                    (!e->has_mtp || dm.mtp_ready ||
+                     (df2_covers && (dm.df_valid || (n_tokens > (uint64_t)dm.n_tokens && n_tokens - (uint64_t)dm.n_tokens >= MALM_DF2_RING_SIZE))))) {
                     MalmPrefixSnapshot loaded;
                     memset(&loaded, 0, sizeof(loaded));
                     if (malm_disk_cache_find_and_load_ex(e->disk_cache, tokens, (uint32_t)n_tokens,
                                                          max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
-                        loaded.len > best_len && loaded.len < e->max_ctx) {
+                        loaded.len > best_len && loaded.len < e->max_ctx &&
+                        (!e->has_mtp || loaded.mtp_ready ||
+                         (df2_covers && ((loaded.df_valid && loaded.df_ring_len == loaded.len) ||
+                                         (n_tokens > (uint64_t)loaded.len && n_tokens - (uint64_t)loaded.len >= MALM_DF2_RING_SIZE))))) {
                         size_t max_bytes = MALM_PREFIX_MAX_BYTES;
                         const char *env_mb = getenv("MALM_CACHE_MAX_MB");
                         if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
@@ -7144,13 +7344,16 @@ uint32_t malm_qwen4_prefill_cached_ex(
                         if (vic < 0) vic = find_lru_victim_slot(e, 0u, -1);
                         if (vic >= 0) {
                             evict_slot(e, (uint32_t)vic);
-                            prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1);
-                            e->prefix_slots[vic] = loaded;
-                            e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
-                            e->prefix_cache_bytes += loaded.bytes_used;
-                            best_slot = vic;
-                            best_len  = loaded.len;
-                            disk_hit  = 1u;
+                            if (prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1)) {
+                                e->prefix_slots[vic] = loaded;
+                                e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                                e->prefix_cache_bytes += loaded.bytes_used;
+                                best_slot = vic;
+                                best_len  = loaded.len;
+                                disk_hit  = 1u;
+                            } else {
+                                malm_prefix_snapshot_free(&loaded);
+                            }
                         } else {
                             malm_prefix_snapshot_free(&loaded);
                         }
@@ -7270,9 +7473,17 @@ uint32_t malm_qwen4_prefill_multimodal(
     uint32_t compute_last_logits,
     uint32_t *out_final_kv_len
 ) {
-    if (!eng_handle || !tokens || n_tokens == 0) {
+    if (!eng_handle) {
         if (out_final_kv_len) *out_final_kv_len = 0u;
-        return 0u;
+        return 0xFFFFFFFFu;
+    }
+    if (!tokens || n_tokens == 0) {
+        if (out_final_kv_len) *out_final_kv_len = 0u;
+        @autoreleasepool {
+            MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+            e->last_error_code = MALM_ERR_INVALID_STATE;
+        }
+        return 0xFFFFFFFFu;
     }
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
@@ -7294,6 +7505,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                 e->last_error_code = MALM_ERR_NONE;
             }
         }
+        flush_pending_warmup_cb(e);
         if (e->ms_active) {
             ms_force_exit_for_solo(e);
         }
@@ -7343,6 +7555,8 @@ uint32_t malm_qwen4_prefill_multimodal(
                     e->last_error_code = MALM_ERR_KV_ALLOC;
                 } else if (ve == MALM_VIS_ERR_IO) {
                     e->last_error_code = MALM_ERR_INVALID_STATE;
+                } else {
+                    e->last_error_code = MALM_ERR_INVALID_INPUT;
                 }
                 fprintf(stderr, "malm_qwen4: vision encode failed for image %u (len=%u, vis_err=%u)\n", i, ulen, ve);
                 ok_encode = 0u;
@@ -7438,7 +7652,10 @@ uint32_t malm_qwen4_prefill_multimodal(
         uint32_t start_pos = 0u;
         uint32_t disk_hit = 0u;
         uint32_t df2_covers = (e->has_dflash2 && !e->df2_shed && cur_kv <= 8192u) ? 1u : 0u;
-        uint32_t live_draft_ok = df2_covers ? 1u : (!e->has_mtp || e->mtp_ready);
+        uint32_t live_df2_ok = (df2_covers &&
+            ((e->df_ring_len == e->live_len && e->df_pend_count == 0u) ||
+             (cur_kv > e->live_len && cur_kv - e->live_len >= MALM_DF2_RING_SIZE))) ? 1u : 0u;
+        uint32_t live_draft_ok = live_df2_ok ? 1u : (!e->has_mtp || e->mtp_ready);
         int live_strad = 0;
         uint64_t live_want_sig = (e->live_len > 0u && e->live_len < cur_kv)
             ? compute_img_sig_upto(spans, icur, e->live_len, &live_strad) : 0u;
@@ -7459,7 +7676,10 @@ uint32_t malm_qwen4_prefill_multimodal(
             uint32_t best_len = 0u;
             for (uint32_t i = 0; i < MALM_PREFIX_SLOTS; ++i) {
                 MalmPrefixSlot *s = &e->prefix_slots[i];
-                uint32_t slot_draft_ok = df2_covers ? 1u : (!e->has_mtp || s->mtp_ready);
+                uint32_t slot_df2_ok = (df2_covers &&
+                    ((s->df_valid && s->df_ring_len == s->len) ||
+                     (cur_kv > s->len && cur_kv - s->len >= MALM_DF2_RING_SIZE))) ? 1u : 0u;
+                uint32_t slot_draft_ok = slot_df2_ok ? 1u : (!e->has_mtp || s->mtp_ready);
                 if (s->len > best_len && s->len < cur_kv && s->len < e->max_ctx &&
                     slot_draft_ok && s->tokens &&
                     memcmp(s->tokens, exp_tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
@@ -7497,7 +7717,9 @@ uint32_t malm_qwen4_prefill_multimodal(
                     if (cand_max[ci] > best_len &&
                         malm_disk_cache_find_best_ex(e->disk_cache, exp_tokens, cur_kv,
                                                      cand_max[ci], cand_sigs[ci], req_mtp, &dm) &&
-                        dm.n_tokens > best_len && dm.n_tokens < e->max_ctx) {
+                        dm.n_tokens > best_len && dm.n_tokens < e->max_ctx &&
+                        (!e->has_mtp || dm.mtp_ready ||
+                         (df2_covers && (dm.df_valid || (cur_kv > dm.n_tokens && cur_kv - dm.n_tokens >= MALM_DF2_RING_SIZE))))) {
                         int dstrad = 0;
                         uint64_t want_sig = compute_img_sig_upto(spans, icur, dm.n_tokens, &dstrad);
                         if (!dstrad && dm.img_sig == want_sig) {
@@ -7505,7 +7727,10 @@ uint32_t malm_qwen4_prefill_multimodal(
                             memset(&loaded, 0, sizeof(loaded));
                             if (malm_disk_cache_find_and_load_ex(e->disk_cache, exp_tokens, cur_kv,
                                                                  cand_max[ci], cand_sigs[ci], req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
-                                loaded.len > best_len && loaded.len < e->max_ctx) {
+                                loaded.len > best_len && loaded.len < e->max_ctx &&
+                                (!e->has_mtp || loaded.mtp_ready ||
+                                 (df2_covers && ((loaded.df_valid && loaded.df_ring_len == loaded.len) ||
+                                                 (cur_kv > loaded.len && cur_kv - loaded.len >= MALM_DF2_RING_SIZE))))) {
                                 size_t max_bytes = MALM_PREFIX_MAX_BYTES;
                                 const char *env_mb = getenv("MALM_CACHE_MAX_MB");
                                 if (env_mb && atol(env_mb) >= 256) max_bytes = (size_t)atol(env_mb) * 1024ULL * 1024ULL;
@@ -7513,13 +7738,16 @@ uint32_t malm_qwen4_prefill_multimodal(
                                 if (vic < 0) vic = find_lru_victim_slot(e, 0u, -1);
                                 if (vic >= 0) {
                                     evict_slot(e, (uint32_t)vic);
-                                    prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1);
-                                    e->prefix_slots[vic] = loaded;
-                                    e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
-                                    e->prefix_cache_bytes += loaded.bytes_used;
-                                    best_slot = vic;
-                                    best_len  = loaded.len;
-                                    disk_hit  = 1u;
+                                    if (prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1)) {
+                                        e->prefix_slots[vic] = loaded;
+                                        e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                                        e->prefix_cache_bytes += loaded.bytes_used;
+                                        best_slot = vic;
+                                        best_len  = loaded.len;
+                                        disk_hit  = 1u;
+                                    } else {
+                                        malm_prefix_snapshot_free(&loaded);
+                                    }
                                 } else {
                                     malm_prefix_snapshot_free(&loaded);
                                 }
@@ -7585,6 +7813,11 @@ uint32_t malm_qwen4_prefill_multimodal(
         }
 
         uint32_t mm_max_chunk = MALM_MAX_BATCH;
+        uint32_t mm_df2_win_lo = (cur_kv > MALM_DF2_RING_SIZE) ? (cur_kv - MALM_DF2_RING_SIZE) : 0u;
+        uint32_t mm_df2_ring_complete = (e->df_ring_len >= start_pos || start_pos <= mm_df2_win_lo) ? 1u : 0u;
+        if (!cancelled && !failed && e->has_dflash2 && !e->df2_shed && !mm_df2_ring_complete) {
+            dflash2_reset_live(e);
+        }
 
         uint32_t pos = start_pos;
         while (!cancelled && !failed && pos < cur_kv) {
@@ -7627,7 +7860,7 @@ uint32_t malm_qwen4_prefill_multimodal(
                 }
             }
 
-            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && (pos + chunk + MALM_DF2_RING_SIZE > cur_kv)) ? 1u : 0u;
+            uint32_t need_df2_tap = (e->has_dflash2 && !e->df2_shed && mm_df2_ring_complete && (pos + chunk + MALM_DF2_RING_SIZE > cur_kv)) ? 1u : 0u;
             if (need_df2_tap && !dflash2_ensure_tap_cap(e, chunk)) {
                 need_df2_tap = 0u;
             }
@@ -7747,6 +7980,13 @@ uint32_t malm_qwen4_spec_step(
         e->engram_err_seen = malm_engram_io_errors(e->engram);
         if (__builtin_expect(!__atomic_load_n(&e->is_resident, __ATOMIC_ACQUIRE), 0)) {
             malm_qwen4_set_resident(eng_handle, 1u);
+        }
+        if (e->ms_active) {
+            if (ms_active_slot_count(e) > 0u) {
+                e->last_error_code = MALM_ERR_INVALID_STATE;
+                return 0u;
+            }
+            ms_force_exit_for_solo(e);
         }
         if (pos >= e->max_ctx) {
             e->last_error_code = MALM_ERR_CTX_EXHAUSTED;
@@ -7991,13 +8231,10 @@ uint32_t malm_qwen4_spec_step(
                 }
                 if (cb.error) {
                     fprintf(stderr, "malm_qwen4: draft CB error: %s\n", cb.error.localizedDescription.UTF8String);
-                    malm_engram_wait(e->engram);
-                    malm_engram_restore_state(e->engram, engram_ckpt);
-                    e->mtp_ready = 0u;
-                    uint32_t t = malm_qwen4_step(eng_handle, last_token, pos, 1u);
-                    if (t == 0xFFFFFFFFu) return 0u;
-                    out_tokens[0] = t;
-                    return 1u;
+                    e->last_cb_error = 1u;
+                    e->last_error_code = MALM_ERR_GPU_CB;
+                    invalidate_live_state_on_spec_error(e, engram_ckpt);
+                    return 0u;
                 }
 
                 K = i + 1u;
@@ -8378,7 +8615,7 @@ uint32_t malm_qwen4_spec_step(
                 float p_x = lookup_dist_prob(p_ids, p_probs, p_keep, cand);
                 float q_x = draft_q_chosen_p[m];
                 float u   = (float)rng_uniform01(&e->rng_state);
-                if (q_x > 0.0f && u * q_x <= p_x) {
+                if (q_x > 0.0f && u * q_x < p_x) {
                     out_tokens[m] = cand;
                     if (cand == 248046u || cand == 248044u) {
                         rejected = 1u;
@@ -8872,7 +9109,7 @@ uint64_t malm_qwen4_metal_allocated_bytes(uint64_t eng_handle) {
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         uint64_t total = e->device ? (uint64_t)e->device.currentAllocatedSize : 0ULL;
-        if (e->df2_shed && e->dflash_slab) {
+        if (__atomic_load_n(&e->df2_shed, __ATOMIC_ACQUIRE) && e->dflash_slab) {
             uint64_t df_len = (uint64_t)e->dflash_slab.length;
             total = (total > df_len) ? (total - df_len) : 0ULL;
         }

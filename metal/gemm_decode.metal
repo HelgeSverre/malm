@@ -886,7 +886,7 @@ kernel void moe_router_gemv_topk8_b8_fast(
         if (l.fn + 1u < B) atomic_store_explicit(&scratch[(l.fn + 1u) * 256u + row], as_type<uint>(tot.y), memory_order_relaxed);
     }
 
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
     threadgroup uint is_last[1];
     if (tid == 0u) {
         uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
@@ -898,7 +898,7 @@ kernel void moe_router_gemv_topk8_b8_fast(
     if (tid == 0u) {
         atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
         uint base = bi * 256u + lane * 8u;

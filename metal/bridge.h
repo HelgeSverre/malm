@@ -54,6 +54,9 @@ void    malm_io_close(int32_t fd);
 uint64_t malm_io_file_identity(const uint8_t *path, uint64_t path_len, uint64_t max_header_bytes);
 
 void    malm_io_net_ignore_sigpipe(void);
+void    malm_io_net_install_shutdown_signals(void);
+int32_t malm_io_net_shutdown_requested(void);
+int32_t malm_io_net_wait_accept(int32_t listener_fd, uint32_t timeout_ms);
 int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms);
 int32_t malm_io_net_peer_closed(int32_t fd);
 void    malm_io_sleep_ms(uint32_t ms);

@@ -223,4 +223,46 @@ final class ChatPersistenceTests: XCTestCase {
         XCTAssertEqual(backups.count, 1)
         XCTAssertEqual(try Data(contentsOf: backups[0]), malformed)
     }
+
+    func testChatsStorageUnreadableFileReturnsReadFailedWithoutRenaming() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appending(path: "chats.json")
+        let payload = Data("[]".utf8)
+        try payload.write(to: fileURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
+
+        let result = ChatHistoryStorage.load(from: fileURL)
+        guard case .readFailed = result else {
+            XCTFail("Expected .readFailed for chmod 000 chats.json, got \(result)")
+            return
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        XCTAssertFalse(files.contains { $0.lastPathComponent.hasPrefix("chats.backup-") })
+    }
+
+    func testTextFileLoaderRejectsSpecialDeviceAndOversizedFiles() throws {
+        let devZero = URL(fileURLWithPath: "/dev/zero")
+        switch TextFileLoader.readRegularFileData(url: devZero, maxBytes: 1024) {
+        case .failure:
+            break
+        case .success:
+            XCTFail("Expected /dev/zero to be rejected as non-regular file")
+        }
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bigURL = dir.appending(path: "big.txt")
+        try Data(repeating: 0x41, count: 2048).write(to: bigURL)
+        switch TextFileLoader.readRegularFileData(url: bigURL, maxBytes: 512) {
+        case .failure(let reason):
+            XCTAssertTrue(reason.contains("too large"))
+        case .success:
+            XCTFail("Expected oversized file to be rejected")
+        }
+    }
 }

@@ -102,37 +102,148 @@ enum MarkdownParser {
     }
 
     private static func splitToolCalls(_ source: String) -> [TopSegment] {
+        // Scan outside fenced code blocks (``` or ~~~) so literal <tool_call> inside code blocks
+        // stays inside the code fence instead of splitting into a ToolCallCard.
         var result: [TopSegment] = []
         let openTag = "<tool_call>"
         let closeTag = "</tool_call>"
-        var cursor = source.startIndex
 
-        while cursor < source.endIndex {
-            guard let openRange = source.range(of: openTag, range: cursor..<source.endIndex) else {
-                let tail = String(source[cursor...])
-                if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    result.append(.markdown(tail))
-                }
-                break
+        var mdBuffer = ""
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        var inToolCall = false
+        var toolBuffer = ""
+
+        func flushMarkdown() {
+            if !mdBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result.append(.markdown(mdBuffer))
             }
-            if openRange.lowerBound > cursor {
-                let before = String(source[cursor..<openRange.lowerBound])
-                if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    result.append(.markdown(before))
+            mdBuffer = ""
+        }
+
+        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        for (lineIdx, rawLine) in lines.enumerated() {
+            let line = String(rawLine)
+            let suffix = (lineIdx + 1 < lines.count) ? "\n" : ""
+
+            if !inToolCall {
+                let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+                if !inFence {
+                    if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                        let ch = trimmed.first!
+                        let count = trimmed.prefix(while: { $0 == ch }).count
+                        let info = trimmed.dropFirst(count)
+                        // CommonMark §4.5: backtick code fence info strings cannot contain backticks
+                        // (prevents single-line ```<tool_call>``` spans from permanently latching inFence).
+                        if count >= 3 && (ch == "~" || !info.contains("`")) {
+                            inFence = true
+                            fenceChar = ch
+                            fenceLen = count
+                            mdBuffer += line + suffix
+                            continue
+                        }
+                    }
+                } else {
+                    if trimmed.first == fenceChar {
+                        let count = trimmed.prefix(while: { $0 == fenceChar }).count
+                        let rest = trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces)
+                        if count >= fenceLen && rest.isEmpty {
+                            inFence = false
+                            fenceLen = 0
+                        }
+                    }
+                    mdBuffer += line + suffix
+                    continue
                 }
             }
-            let bodyStart = openRange.upperBound
-            if let closeRange = source.range(of: closeTag, range: bodyStart..<source.endIndex) {
-                let body = String(source[bodyStart..<closeRange.lowerBound])
-                result.append(.toolCall(body))
-                cursor = closeRange.upperBound
-            } else {
-                // Streaming unclosed <tool_call>
-                let body = String(source[bodyStart...])
-                result.append(.toolCall(body))
-                break
+
+            // Outside fenced code blocks: parse <tool_call>...</tool_call> tags across lines,
+            // skipping inline backtick code spans (`<tool_call>`) so prose discussing tags stays intact.
+            var cursor = line.startIndex
+            while cursor < line.endIndex {
+                if inToolCall {
+                    if let closeRange = line.range(of: closeTag, range: cursor..<line.endIndex) {
+                        toolBuffer += String(line[cursor..<closeRange.lowerBound])
+                        result.append(.toolCall(toolBuffer))
+                        toolBuffer = ""
+                        inToolCall = false
+                        cursor = closeRange.upperBound
+                    } else {
+                        toolBuffer += String(line[cursor...]) + suffix
+                        cursor = line.endIndex
+                    }
+                } else {
+                    // Find earliest of inline backtick or <tool_call> from cursor.
+                    let tickIdx = line[cursor...].firstIndex(of: "`")
+                    let openRange = line.range(of: openTag, range: cursor..<line.endIndex)
+                    if let tIdx = tickIdx, (openRange == nil || tIdx < openRange!.lowerBound) {
+                        // Count opening backtick run length and seek matching closing run on this line.
+                        var runEnd = tIdx
+                        var tickCount = 0
+                        while runEnd < line.endIndex && line[runEnd] == "`" {
+                            runEnd = line.index(after: runEnd)
+                            tickCount += 1
+                        }
+                        var scan = runEnd
+                        var closedAt: String.Index?
+                        while scan < line.endIndex {
+                            if line[scan] == "`" {
+                                var cEnd = scan
+                                var cCount = 0
+                                while cEnd < line.endIndex && line[cEnd] == "`" {
+                                    cEnd = line.index(after: cEnd)
+                                    cCount += 1
+                                }
+                                if cCount == tickCount {
+                                    closedAt = cEnd
+                                    break
+                                }
+                                scan = cEnd
+                            } else {
+                                scan = line.index(after: scan)
+                            }
+                        }
+                        if let spanEnd = closedAt {
+                            mdBuffer += String(line[cursor..<spanEnd])
+                            cursor = spanEnd
+                            if cursor == line.endIndex {
+                                mdBuffer += suffix
+                            }
+                        } else {
+                            // Unmatched backtick run: emit through end of tick run and keep scanning.
+                            mdBuffer += String(line[cursor..<runEnd])
+                            cursor = runEnd
+                            if cursor == line.endIndex {
+                                mdBuffer += suffix
+                            }
+                        }
+                    } else if let openRange {
+                        mdBuffer += String(line[cursor..<openRange.lowerBound])
+                        flushMarkdown()
+                        inToolCall = true
+                        toolBuffer = ""
+                        cursor = openRange.upperBound
+                    } else {
+                        mdBuffer += String(line[cursor...]) + suffix
+                        cursor = line.endIndex
+                    }
+                }
+            }
+            if line.isEmpty && !suffix.isEmpty {
+                if inToolCall {
+                    toolBuffer += suffix
+                } else {
+                    mdBuffer += suffix
+                }
             }
         }
+
+        if inToolCall {
+            // Streaming unclosed <tool_call>
+            result.append(.toolCall(toolBuffer))
+        }
+        flushMarkdown()
         return result
     }
 
@@ -622,9 +733,15 @@ enum MarkdownParser {
             } else {
                 attr[run.range].font = MalmTheme.sans(size, weight)
             }
-            if run.link != nil {
-                attr[run.range].foregroundColor = MalmTheme.accentText
-                attr[run.range].underlineStyle = .single
+            if let link = run.link {
+                let scheme = link.scheme?.lowercased() ?? ""
+                if scheme == "http" || scheme == "https" {
+                    attr[run.range].foregroundColor = MalmTheme.accentText
+                    attr[run.range].underlineStyle = .single
+                } else {
+                    // Strip non-HTTP(S) link schemes (file://, ssh://, custom app schemes) from model output.
+                    attr[run.range].link = nil
+                }
             }
         }
         if !streaming {

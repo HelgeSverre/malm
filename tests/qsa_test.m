@@ -1,6 +1,8 @@
 // White-box Metal test. Use the actual encoders, including barriers and the CPU
 // selection fallback, without loading model weights or exporting a test ABI.
 #import "../metal/qwen4_engine.m"
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <assert.h>
 
 static void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
@@ -5730,6 +5732,12 @@ static void test_vision_content_hash(void) {
     assert(write(fd, payload_a, strlen(payload_a)) == (ssize_t)strlen(payload_a));
     close(fd);
 
+    // By default, arbitrary local file paths are blocked to prevent local image exfiltration.
+    unsetenv("MALM_VISION_ALLOW_LOCAL_FILES");
+    assert(malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u) == 0ULL);
+
+    // With explicit MALM_VISION_ALLOW_LOCAL_FILES=1 opt-in, local files hash by content.
+    setenv("MALM_VISION_ALLOW_LOCAL_FILES", "1", 1);
     uint64_t h_a1 = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
     uint64_t h_a2 = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
     uint64_t h_mp = malm_vision_content_hash_url(tmpl, strlen(tmpl), 262144u);
@@ -5746,6 +5754,7 @@ static void test_vision_content_hash(void) {
     uint64_t h_b = malm_vision_content_hash_url(tmpl, strlen(tmpl), 1003520u);
     assert(h_b != 0ULL && h_b != h_a1);
 
+    unsetenv("MALM_VISION_ALLOW_LOCAL_FILES");
     unlink(tmpl);
 }
 
@@ -6094,21 +6103,30 @@ static void test_kv_alloc_failure_recovery_and_odd_stride(id<MTLDevice> dev, id<
 
 static void write_u32_le(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void write_u64_le(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
-static void write_gguf_tensor_entry(FILE *f, const char *name) {
+static void write_gguf_tensor_entry_ex(FILE *f, const char *name, uint32_t ttype, uint64_t nelem) {
     uint64_t nlen = (uint64_t)strlen(name);
     write_u64_le(f, nlen);
     fwrite(name, 1, (size_t)nlen, f);
-    write_u32_le(f, 1u);   // ndims = 1
-    write_u64_le(f, 64u);  // nelem = 64
-    write_u32_le(f, 0u);   // F32
-    write_u64_le(f, 0ULL); // offset = 0
+    write_u32_le(f, 1u);    // ndims = 1
+    write_u64_le(f, nelem); // exact expected nelem
+    write_u32_le(f, ttype); // 0=F32, 1=F16
+    write_u64_le(f, 0ULL);  // offset = 0
 }
-
-static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
-    // Build a valid minimal 334-tensor synthetic mmproj GGUF in /tmp
-    char tmpl[] = "/tmp/malm-mmproj-test-XXXXXX";
-    int fd = mkstemp(tmpl);
-    assert(fd >= 0);
+static uint64_t test_vis_expected_nelem(int is_global, int idx) {
+    if (is_global) {
+        static const uint64_t g[10] = {
+            884736ULL, 884736ULL, 1152ULL, 2654208ULL, 1152ULL,
+            1152ULL, 21233664ULL, 4608ULL, 9437184ULL, 2048ULL
+        };
+        return g[idx];
+    }
+    static const uint64_t l[12] = {
+        1152ULL, 1152ULL, 3981312ULL, 3456ULL, 1327104ULL, 1152ULL,
+        1152ULL, 1152ULL, 4958208ULL, 4304ULL, 4958208ULL, 1152ULL
+    };
+    return l[idx];
+}
+static off_t write_synthetic_mmproj_file(int fd, int bad_ttype_g0, uint32_t bad_ttype, int bad_nelem_g0) {
     FILE *f = fdopen(fd, "wb");
     assert(f != NULL);
     write_u32_le(f, 0x46554747u); // "GGUF"
@@ -6125,21 +6143,39 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
         "attn_out.weight", "attn_out.bias", "ln2.weight", "ln2.bias",
         "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias"
     };
-    for (int i = 0; i < 10; ++i) write_gguf_tensor_entry(f, globals[i]);
+    for (int i = 0; i < 10; ++i) {
+        uint32_t tt = (i == 0 || i == 1 || i == 6 || i == 8) ? 1u : 0u;
+        uint64_t ne = test_vis_expected_nelem(1, i);
+        if (i == 0 && bad_ttype_g0) tt = bad_ttype;
+        if (i == 0 && bad_nelem_g0) ne = 64ULL;
+        write_gguf_tensor_entry_ex(f, globals[i], tt, ne);
+    }
     for (int li = 0; li < 27; ++li) {
         for (int s = 0; s < 12; ++s) {
             char nm[64];
             snprintf(nm, sizeof(nm), "v.blk.%d.%s", li, lsuf[s]);
-            write_gguf_tensor_entry(f, nm);
+            uint32_t tt = (s == 2 || s == 4 || s == 8 || s == 10) ? 1u : 0u;
+            write_gguf_tensor_entry_ex(f, nm, tt, test_vis_expected_nelem(0, s));
         }
     }
+    fflush(f);
     long hdr_end = ftell(f);
     assert(hdr_end > 0);
     off_t tensor_data_off = ((off_t)hdr_end + 31) & ~(off_t)31;
+    // Sparse 42 MiB payload covers max tensor mm.0.weight (21233664 * 2 B = 42467328 B) with 0 disk blocks
+    assert(ftruncate(fileno(f), tensor_data_off + (off_t)42467328) == 0);
+    fclose(f);
+    return tensor_data_off;
+}
+
+static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // Build a valid minimal 334-tensor sparse synthetic mmproj GGUF in /tmp
+    char tmpl[] = "/tmp/malm-mmproj-test-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    off_t tensor_data_off = write_synthetic_mmproj_file(fd, 0, 0u, 0);
     uint8_t pad[4096];
     memset(pad, 0, sizeof(pad));
-    fwrite(pad, 1, sizeof(pad), f);
-    fclose(f);
 
     uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
     uint64_t vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, tmpl);
@@ -6283,7 +6319,7 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
         mh, toks, 4u, 0u, (const uint8_t *)bad_url, ulen_bad, &ulen_bad, 1u, 1u, &out_kv
     ) == 0xFFFFFFFFu);
     assert(out_kv == 0u);
-    assert(malm_qwen4_last_error(mh) == MALM_ERR_NONE);
+    assert(malm_qwen4_last_error(mh) == MALM_ERR_INVALID_INPUT);
 
     uint32_t ulen_io = (uint32_t)strlen(valid_png_uri);
     assert(malm_qwen4_prefill_multimodal(
@@ -6303,7 +6339,7 @@ static void test_vision_errors_and_multimodal_anchor_failure(id<MTLDevice> dev, 
         write_u32_le(df, 3u);
         write_u64_le(df, 334ULL);
         write_u64_le(df, 0ULL);
-        for (int i = 0; i < 334; ++i) write_gguf_tensor_entry(df, "v.patch_embd.weight");
+        for (int i = 0; i < 334; ++i) write_gguf_tensor_entry_ex(df, "v.patch_embd.weight", 1u, 884736ULL);
         fwrite(pad, 1, sizeof(pad), df);
         fclose(df);
         assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, dup_tmpl) == 0ULL);
@@ -7227,6 +7263,543 @@ static void test_multislot_post_error_survives_lifecycle(void) {
     printf("multislot shared post-CB error survives release, admission and prefill: ok\n");
 }
 
+static void test_wave1_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // 1. malm_ref_present must treat F32 (elem_type == 0) with size_bytes > 0 as present
+    {
+        MalmTensorRef empty_ref;
+        memset(&empty_ref, 0, sizeof(empty_ref));
+        assert(malm_ref_present(empty_ref) == 0);
+        MalmTensorRef f32_ref;
+        memset(&f32_ref, 0, sizeof(f32_ref));
+        f32_ref.elem_type = 0u; // F32
+        f32_ref.offset = 4096ULL;
+        assert(malm_ref_present(f32_ref) == 1);
+    }
+
+    // 2. malm_mtp_tree_sample_stoch_cands handles duplicate IDs, NaN, and zero-sum without infinite loop
+    {
+        MalmMtpStochDist q;
+        memset(&q, 0, sizeof(q));
+        q.keep = 4u;
+        q.ids[0] = 42u; q.probs[0] = 0.5f;
+        q.ids[1] = 42u; q.probs[1] = 0.5f; // duplicate token ID
+        q.ids[2] = 7u;  q.probs[2] = NAN;
+        q.ids[3] = 9u;  q.probs[3] = 0.0f;
+        uint64_t rng = 0x123456789ABCDEFULL;
+        MalmMtpNodeCands cands;
+        malm_mtp_tree_sample_stoch_cands(&q, &rng, &cands);
+        assert(cands.n_cands >= 1u && cands.n_cands <= 3u);
+        assert(cands.tok[0] == 42u);
+
+        MalmMtpStochDist q_zero;
+        memset(&q_zero, 0, sizeof(q_zero));
+        q_zero.keep = 2u;
+        q_zero.ids[0] = 1u; q_zero.probs[0] = NAN;
+        q_zero.ids[1] = 2u; q_zero.probs[1] = 0.0f;
+        malm_mtp_tree_sample_stoch_cands(&q_zero, &rng, &cands);
+        assert(cands.n_cands == 0u);
+    }
+
+    // 3. malm_engram_fetch_tree_async rejects invalid parent indices cleanly and increments io_errors
+    {
+        char tmpl[] = "/tmp/malm-wave1-eng-XXXXXX";
+        int fd = mkstemp(tmpl);
+        assert(fd >= 0);
+        uint8_t zbuf[4096];
+        memset(zbuf, 0, sizeof(zbuf));
+        assert(write(fd, zbuf, sizeof(zbuf)) == (ssize_t)sizeof(zbuf));
+        close(fd);
+        MalmEngramPager *p = malm_engram_create(tmpl, 0ULL, 1024ULL * 1024ULL);
+        assert(p != NULL);
+        uint32_t toks[2] = { 10u, 20u };
+        int32_t bad_parent[2] = { -1, 1 }; // self-cycle violates parent[i] < i
+        float out_f32[2 * 2048];
+        memset(out_f32, 0x5A, sizeof(out_f32));
+        uint64_t err0 = malm_engram_io_errors(p);
+        malm_engram_fetch_tree_async(p, toks, bad_parent, 2u, out_f32, NULL, NULL);
+        malm_engram_wait(p);
+        assert(malm_engram_io_errors(p) > err0);
+        malm_engram_destroy(p);
+        unlink(tmpl);
+    }
+
+    // 4. Vision rejects non-F16/F32 (BF16 ttype=30), undersized tensors, and local file:// URIs
+    {
+        uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
+        char bf16_tmpl[] = "/tmp/malm-wave1-bf16-XXXXXX";
+        int fd = mkstemp(bf16_tmpl);
+        assert(fd >= 0);
+        (void)write_synthetic_mmproj_file(fd, 1, 30u, 0);
+        assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, bf16_tmpl) == 0ULL);
+        unlink(bf16_tmpl);
+
+        // Undersized tensor (nelem=64 instead of 884736) MUST be rejected
+        char small_tmpl[] = "/tmp/malm-wave2-small-XXXXXX";
+        int sfd = mkstemp(small_tmpl);
+        assert(sfd >= 0);
+        (void)write_synthetic_mmproj_file(sfd, 0, 0u, 1);
+        assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, small_tmpl) == 0ULL);
+        unlink(small_tmpl);
+
+        // Valid sparse mmproj: file:///dev/zero rejected by default AND rejected even with MALM_VISION_ALLOW_LOCAL_FILES=1
+        char ok_tmpl[] = "/tmp/malm-wave1-vis-XXXXXX";
+        int ofd = mkstemp(ok_tmpl);
+        assert(ofd >= 0);
+        (void)write_synthetic_mmproj_file(ofd, 0, 0u, 0);
+        uint64_t vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, ok_tmpl);
+        assert(vh != 0ULL);
+        const char *dev_zero = "file:///dev/zero";
+        float *emb = NULL;
+        uint32_t nt = 0u, ph = 0u, pw = 0u;
+        uint64_t h = 0ULL;
+        unsetenv("MALM_VISION_ALLOW_LOCAL_FILES");
+        assert(malm_vision_encode_url(vh, dev_zero, (uint32_t)strlen(dev_zero), &emb, &nt, &ph, &pw, &h) == 0);
+        assert(malm_vision_last_error(vh) == MALM_VIS_ERR_INVALID_INPUT);
+        assert(emb == NULL);
+        setenv("MALM_VISION_ALLOW_LOCAL_FILES", "1", 1);
+        assert(malm_vision_encode_url(vh, dev_zero, (uint32_t)strlen(dev_zero), &emb, &nt, &ph, &pw, &h) == 0);
+        assert(malm_vision_last_error(vh) == MALM_VIS_ERR_INVALID_INPUT);
+        assert(emb == NULL);
+        unsetenv("MALM_VISION_ALLOW_LOCAL_FILES");
+        malm_vision_destroy(vh);
+        unlink(ok_tmpl);
+    }
+
+    // 5. Prefix disk cache: max_match_len==0 normalizes to n_tokens AND corrupt files are unlinked
+    {
+        char dir_tmpl[] = "/tmp/malm-wave1-dc-XXXXXX";
+        assert(mkdtemp(dir_tmpl) != NULL);
+        MalmDiskCacheCompat compat;
+        memset(&compat, 0, sizeof(compat));
+        compat.model_fingerprint = 0x1122334455667788ULL;
+        compat.kv_q8 = 1u;
+        compat.gdn_bf16 = 1u;
+        compat.ctx_cap = 2048u;
+        compat.n_gdn_layers = 30u;
+        compat.n_qsa_layers = 10u;
+        compat.has_indexer = 0u;
+        compat.has_mtp = 1u;
+
+        MalmDiskCacheInitOpts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.dir_path = dir_tmpl;
+        opts.has_max_bytes = 1u;
+        opts.max_bytes = 256ULL * 1024ULL * 1024ULL;
+        opts.read_threads = 2u;
+
+        MalmDiskCache *dc = NULL;
+        assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
+
+        uint32_t len = 128u;
+        uint32_t cap = malm_dc_round_cap(len);
+        MalmPrefixSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        snap.len = len;
+        snap.cap = cap;
+        snap.mtp_ready = 1u;
+        snap.tokens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        for (uint32_t i = 0; i < len; ++i) snap.tokens[i] = 500u + i;
+        snap.gdn_S = calloc(1, malm_dc_gdn_s_bytes(&compat));
+        snap.gdn_cstate = calloc(1, malm_dc_gdn_cstate_bytes(&compat));
+        snap.ple_hist = calloc(1, MALM_DC_PLE_HIST_BYTES);
+        snap.mtp_h_pending = calloc(1, MALM_DC_MTP_HPEND_BYTES);
+        size_t kv_b = (size_t)cap * 512ULL;
+        size_t sc_b = (size_t)cap * 32ULL;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            snap.K_cache[l] = calloc(1, kv_b);
+            snap.V_cache[l] = calloc(1, kv_b);
+            snap.K_scales[l] = calloc(1, sc_b);
+            snap.V_scales[l] = calloc(1, sc_b);
+        }
+        snap.mtp_K_cache = calloc(1, kv_b);
+        snap.mtp_V_cache = calloc(1, kv_b);
+        snap.mtp_K_scales = calloc(1, sc_b);
+        snap.mtp_V_scales = calloc(1, sc_b);
+        snap.bytes_used = malm_prefix_snapshot_bytes_for_cap(&compat, cap, 1u, 0u);
+        assert(malm_disk_cache_save(dc, &snap) == MALM_DISK_CACHE_OK);
+
+        // max_match_len == 0 MUST normalize to n_tokens and match cleanly
+        MalmPrefixSnapshot loaded;
+        assert(malm_disk_cache_find_and_load_ex(dc, snap.tokens, len, 0u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_OK);
+        assert(loaded.len == len);
+        malm_prefix_snapshot_free(&loaded);
+
+        // Corrupt the saved .mpfx file on disk -> load must reject & unlink it
+        assert(dc->n_entries == 1u);
+        char saved_path[PATH_MAX];
+        snprintf(saved_path, sizeof(saved_path), "%s/%s", dir_tmpl, dc->entries[0].filename);
+        FILE *cf = fopen(saved_path, "r+b");
+        assert(cf != NULL);
+        assert(fseek(cf, 256, SEEK_SET) == 0);
+        uint8_t junk[32];
+        memset(junk, 0xFF, sizeof(junk));
+        assert(fwrite(junk, 1, sizeof(junk), cf) == sizeof(junk));
+        fclose(cf);
+
+        int rc = malm_disk_cache_find_and_load_ex(dc, snap.tokens, len, 0u, 0ULL, 1u, &loaded);
+        assert(rc == MALM_DISK_CACHE_ERR_CORRUPT);
+        struct stat st;
+        assert(stat(saved_path, &st) != 0 && errno == ENOENT);
+        assert(malm_disk_cache_find_and_load_ex(dc, snap.tokens, len, 0u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_ERR_NOT_FOUND);
+
+        malm_disk_cache_free(dc);
+        malm_prefix_snapshot_free(&snap);
+        rmdir(dir_tmpl);
+    }
+
+    // 6. ms_ensure_ready_internal with preserve_solo_live == 1 keeps live_len intact
+    {
+        MalmQwen4Engine *me = [MalmQwen4Engine new];
+        me->device = dev;
+        me->queue = queue;
+        me->max_ctx = 4096u;
+        me->kv_alloc_cap = 4096u;
+        me->is_resident = 1u;
+        me->has_indexer = 0u;
+        size_t kv0 = 4096ULL * 512ULL, sc0 = 4096ULL * 32ULL;
+        me->b_K_cache      = alloc_shared(dev, 10ULL * kv0);
+        me->b_V_cache      = alloc_shared(dev, 10ULL * kv0);
+        me->b_K_scales     = alloc_shared(dev, 10ULL * sc0);
+        me->b_V_scales     = alloc_shared(dev, 10ULL * sc0);
+        me->b_mtp_K_cache  = alloc_shared(dev, kv0);
+        me->b_mtp_V_cache  = alloc_shared(dev, kv0);
+        me->b_mtp_K_scales = alloc_shared(dev, sc0);
+        me->b_mtp_V_scales = alloc_shared(dev, sc0);
+        me->b_gdn_S        = alloc_shared(dev, 30ULL * 32ULL * 128ULL * 128ULL * sizeof(uint16_t));
+        me->b_gdn_cstate   = alloc_shared(dev, 30ULL * 3ULL * 8192ULL * sizeof(float));
+        me->b_ple_hist     = alloc_shared(dev, 16ULL * 2048ULL * sizeof(float));
+        me->b_mtp_h_pending = alloc_shared(dev, 2048ULL * sizeof(float));
+        me->live_tokens    = (uint32_t *)calloc(me->max_ctx, sizeof(uint32_t));
+        for (uint32_t i = 0; i < 64u; ++i) me->live_tokens[i] = 100u + i;
+        me->live_len = 64u;
+
+        uint64_t meh = (uint64_t)(uintptr_t)(__bridge void *)me;
+        // Without QSA indexer, ms_max_logical_ctx caps at 2048 so 4096 must be rejected
+        assert(ms_ensure_ready_internal(meh, me, 4096u, 1u) == 0);
+        assert(me->last_error_code == MALM_ERR_CTX_EXHAUSTED);
+        // Within cap (2048), preserve_solo_live == 1 keeps live_len intact
+        assert(ms_ensure_ready_internal(meh, me, 2048u, 1u) == 1);
+        assert(me->ms_active == 1u);
+        assert(me->live_len == 64u);
+        ms_teardown_buffers(me);
+        free(me->live_tokens);
+        me->live_tokens = NULL;
+    }
+
+    puts("Wave 1 regressions (F32 ref, MTP stoch dup/NaN, Engram tree parent, Vision BF16+/dev/zero, DiskCache max_match_len=0+corrupt-unlink, ms_ensure_ready preserve_solo_live): ok");
+}
+
+static void test_wave2_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // 1. Sampling setters sanitize NaN/Inf/negative temperature & top_p (R7-2)
+    {
+        MalmQwen4Engine *se = [MalmQwen4Engine new];
+        uint64_t seh = (uint64_t)(uintptr_t)(__bridge void *)se;
+        malm_qwen4_set_sampling(seh, NAN, NAN, 40u, 123u);
+        assert(se->temperature == 0.0f && se->top_p == 1.0f);
+        malm_qwen4_set_sampling(seh, -2.5f, -0.5f, 40u, 0u);
+        assert(se->temperature == 0.0f && se->top_p == 0.0f);
+        malm_qwen4_set_sampling(seh, INFINITY, 5.0f, 40u, 0u);
+        assert(se->temperature == 0.0f && se->top_p == 1.0f);
+
+        malm_qwen4_slot_set_sampling(seh, 0u, NAN, NAN, 40u, 99u);
+        assert(se->ms_slots[0].temperature == 0.0f && se->ms_slots[0].top_p == 1.0f);
+        malm_qwen4_slot_set_sampling(seh, 0u, -1.0f, 2.5f, 40u, 0u);
+        assert(se->ms_slots[0].temperature == 0.0f && se->ms_slots[0].top_p == 1.0f);
+
+        // Per-slot telemetry getter (R5-6)
+        se->ms_slots[1].mtp_drafted = 15u;
+        se->ms_slots[1].mtp_accepted = 11u;
+        se->ms_slots[1].mtp_rounds = 4u;
+        uint64_t dr = 0, ac = 0, rd = 0;
+        malm_qwen4_slot_telemetry(seh, 1u, &dr, &ac, &rd);
+        assert(dr == 15u && ac == 11u && rd == 4u);
+
+        // Prefill invalid args return 0xFFFFFFFFu + MALM_ERR_INVALID_STATE instead of token 0 (R5-4)
+        uint32_t dummy_tok = 42u;
+        uint32_t out_kv = 99u;
+        assert(malm_qwen4_prefill_batch(seh, &dummy_tok, 0u, 0u, 1u) == 0xFFFFFFFFu);
+        assert(malm_qwen4_last_error(seh) == MALM_ERR_INVALID_STATE);
+        assert(malm_qwen4_prefill_cached_ex(seh, NULL, 4u, 0u, 1u) == 0xFFFFFFFFu);
+        assert(malm_qwen4_last_error(seh) == MALM_ERR_INVALID_STATE);
+        assert(malm_qwen4_prefill_multimodal(seh, NULL, 0u, 0u, NULL, 0u, NULL, 0u, 1u, &out_kv) == 0xFFFFFFFFu);
+        assert(out_kv == 0u && malm_qwen4_last_error(seh) == MALM_ERR_INVALID_STATE);
+    }
+
+    // 2. malm_qwen4_attach_dflash2 rejects out-of-bounds tensor offsets (R6-18)
+    {
+        MalmQwen4Engine *de = [MalmQwen4Engine new];
+        de->device = dev;
+        de->queue = queue;
+        de->lib = lib;
+        id<MTLBuffer> tiny_slab = alloc_shared(dev, 4096u);
+        MalmTensorRef bad_refs[MALM_DFLASH2_TOTAL_SLOTS];
+        memset(bad_refs, 0, sizeof(bad_refs));
+        bad_refs[0].elem_type = 12u;
+        bad_refs[0].offset = 8192ULL; // > 4096 slab length!
+        uint64_t deh = (uint64_t)(uintptr_t)(__bridge void *)de;
+        uint64_t sh = (uint64_t)(uintptr_t)(__bridge void *)tiny_slab;
+        assert(malm_qwen4_attach_dflash2(deh, sh, bad_refs, MALM_DFLASH2_TOTAL_SLOTS) == 0u);
+        assert(de->has_dflash2 == 0u);
+    }
+
+    // 3. Vision GGUF parser rejects uint64 klen wraparound & nested array depth > 16 safely (R6-2)
+    {
+        uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
+        char wrap_tmpl[] = "/tmp/malm-wave2-wrap-XXXXXX";
+        int wfd = mkstemp(wrap_tmpl);
+        assert(wfd >= 0);
+        FILE *wf = fdopen(wfd, "wb");
+        assert(wf != NULL);
+        write_u32_le(wf, 0x46554747u);
+        write_u32_le(wf, 3u);
+        write_u64_le(wf, 0ULL);
+        write_u64_le(wf, 1ULL);
+        write_u64_le(wf, UINT64_MAX - 1ULL); // klen + 4 would wrap!
+        uint8_t zpad[1024];
+        memset(zpad, 0, sizeof(zpad));
+        fwrite(zpad, 1, sizeof(zpad), wf);
+        fclose(wf);
+        assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, wrap_tmpl) == 0ULL);
+        unlink(wrap_tmpl);
+
+        char nest_tmpl[] = "/tmp/malm-wave2-nest-XXXXXX";
+        int nfd = mkstemp(nest_tmpl);
+        assert(nfd >= 0);
+        FILE *nf = fdopen(nfd, "wb");
+        assert(nf != NULL);
+        write_u32_le(nf, 0x46554747u);
+        write_u32_le(nf, 3u);
+        write_u64_le(nf, 0ULL);
+        write_u64_le(nf, 1ULL);
+        write_u64_le(nf, 1ULL);
+        fwrite("k", 1, 1, nf);
+        write_u32_le(nf, 9u); // array
+        for (int d = 0; d < 40; ++d) {
+            write_u32_le(nf, 9u); // nested array
+            write_u64_le(nf, 1ULL);
+        }
+        fwrite(zpad, 1, sizeof(zpad), nf);
+        fclose(nf);
+        assert(malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, nest_tmpl) == 0ULL);
+        unlink(nest_tmpl);
+    }
+
+    // 4. Multislot can_admit skips corrupt sibling slots (R7-1)
+    {
+        MalmQwen4Engine *ce = [MalmQwen4Engine new];
+        ce->device = dev;
+        ce->queue = queue;
+        ce->max_ctx = 1024u;
+        ce->has_indexer = 1u;
+        ce->ms_active = 1u;
+        malm_pkv_init(&ce->ms_pool, 4u); // 1024 tokens total (= max_pool_pages 4)
+        assert(malm_pkv_slot_adopt_identity(&ce->ms_pool, 0u, 768u) == 1); // uses 3 of 4 pages
+        ce->ms_slots[0].active = 1u;
+        ce->ms_slots[0].corrupt = 1u; // corrupt sibling must NOT be CoW-shared!
+        ce->ms_slots[0].len = 768u;
+        ce->ms_slots[0].reserved_end = 768u;
+        ce->ms_slots[0].tokens = (uint32_t *)calloc(1024u, sizeof(uint32_t));
+        uint32_t req_toks[800];
+        for (uint32_t i = 0; i < 800u; ++i) {
+            req_toks[i] = 100u + i;
+            if (i < 768u) ce->ms_slots[0].tokens[i] = 100u + i;
+        }
+        uint64_t ceh = (uint64_t)(uintptr_t)(__bridge void *)ce;
+        // 3 pages used + 4 pages needed > 4 pool pages; only fits if CoW-sharing slot 0, which is corrupt -> MUST reject!
+        assert(malm_qwen4_multislot_can_admit(ceh, req_toks, 800u, 800u) == 0u);
+        // Once non-corrupt, same slot 0 IS shareable (saves 3 CoW pages -> 3 + 4 - 3 = 4 <= 4) -> admits!
+        ce->ms_slots[0].corrupt = 0u;
+        assert(malm_qwen4_multislot_can_admit(ceh, req_toks, 800u, 800u) == 1u);
+        free(ce->ms_slots[0].tokens);
+        ce->ms_slots[0].tokens = NULL;
+    }
+
+    puts("Wave 2 regressions (NaN/Inf sampling, slot telemetry, prefill 0xFFFFFFFFu, DF2 OOB ref, Vision GGUF wrap+nesting, corrupt sibling CoW skip): ok");
+}
+
+static void test_wave3_regressions(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    // 1. DFlash2 NVMe snapshot with len = 2500 (> 2048!) must save, load, and NOT be falsely unlinked (R8-1),
+    //    AND mid-section truncation must return MALM_DISK_CACHE_ERR_CORRUPT and unlink the file (R9-5).
+    {
+        char dir_tmpl[] = "/tmp/malm-wave3-dc-XXXXXX";
+        assert(mkdtemp(dir_tmpl) != NULL);
+        MalmDiskCacheCompat compat;
+        memset(&compat, 0, sizeof(compat));
+        compat.model_fingerprint = 0xCAFEBABE3333ULL;
+        compat.kv_q8 = 1u;
+        compat.gdn_bf16 = 1u;
+        compat.has_indexer = 1u;
+        compat.has_mtp = 1u;
+        compat.ctx_cap = 8192u;
+        compat.n_qsa_layers = 10u;
+        compat.n_gdn_layers = 30u;
+
+        MalmDiskCacheInitOpts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.dir_path = dir_tmpl;
+        opts.max_bytes = 256ULL * 1024ULL * 1024ULL;
+        opts.has_max_bytes = 1u;
+        opts.read_threads = 2u;
+
+        MalmDiskCache *dc = NULL;
+        assert(malm_disk_cache_init(&dc, &compat, &opts) == MALM_DISK_CACHE_OK);
+        malm_disk_cache_set_dflash2_fingerprint(dc, 0xDF2002500ULL);
+
+        uint32_t len = 2500u; // > 2048 physical ring window, <= 8192 logical ceiling!
+        uint32_t cap = malm_dc_round_cap(len);
+        MalmPrefixSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        snap.len = len;
+        snap.cap = cap;
+        snap.mtp_ready = 1u;
+        snap.tokens = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        for (uint32_t i = 0; i < len; ++i) snap.tokens[i] = 1000u + i;
+        snap.gdn_S = calloc(1, malm_dc_gdn_s_bytes(&compat));
+        snap.gdn_cstate = calloc(1, malm_dc_gdn_cstate_bytes(&compat));
+        snap.ple_hist = calloc(1, MALM_DC_PLE_HIST_BYTES);
+        snap.mtp_h_pending = calloc(1, MALM_DC_MTP_HPEND_BYTES);
+        size_t kv_b = (size_t)cap * 512ULL;
+        size_t sc_b = (size_t)cap * 32ULL;
+        size_t pl_b = (size_t)(cap >> 2) * 256ULL;
+        for (uint32_t l = 0; l < 10u; ++l) {
+            snap.K_cache[l] = calloc(1, kv_b);
+            snap.V_cache[l] = calloc(1, kv_b);
+            snap.K_scales[l] = calloc(1, sc_b);
+            snap.V_scales[l] = calloc(1, sc_b);
+        }
+        snap.mtp_K_cache = calloc(1, kv_b);
+        snap.mtp_V_cache = calloc(1, kv_b);
+        snap.mtp_K_scales = calloc(1, sc_b);
+        snap.mtp_V_scales = calloc(1, sc_b);
+        snap.idx_k_raw = calloc(1, MALM_DC_IDX_RAW_TOTAL_BYTES);
+        for (uint32_t l = 0; l < 11u; ++l) snap.idx_k_pool[l] = calloc(1, pl_b);
+        snap.df_valid = 1u;
+        snap.df_ring_len = len;
+        snap.df_K_ring = calloc(1, MALM_DC_DF_RING_BYTES);
+        snap.df_V_ring = calloc(1, MALM_DC_DF_RING_BYTES);
+        ((uint8_t *)snap.df_K_ring)[77] = 0x5Au;
+        ((uint8_t *)snap.df_V_ring)[99] = 0xA5u;
+        snap.bytes_used = malm_prefix_snapshot_bytes_for_cap(&compat, cap, 1u, 1u);
+
+        assert(malm_disk_cache_save(dc, &snap) == MALM_DISK_CACHE_OK);
+        assert(dc->n_entries == 1u);
+        char saved_path[PATH_MAX];
+        snprintf(saved_path, sizeof(saved_path), "%s/%s", dir_tmpl, dc->entries[0].filename);
+
+        MalmPrefixSnapshot loaded;
+        assert(malm_disk_cache_find_and_load_ex(dc, snap.tokens, len, 0u, 0ULL, 1u, &loaded) == MALM_DISK_CACHE_OK);
+        assert(loaded.len == len && loaded.df_valid == 1u && loaded.df_ring_len == len);
+        assert(loaded.df_K_ring != NULL && ((const uint8_t *)loaded.df_K_ring)[77] == 0x5Au);
+        assert(loaded.df_V_ring != NULL && ((const uint8_t *)loaded.df_V_ring)[99] == 0xA5u);
+        malm_prefix_snapshot_free(&loaded);
+        struct stat st;
+        assert(stat(saved_path, &st) == 0 && st.st_size > 8192);
+
+        // R9-5: Truncate saved .mpfx file mid-section -> MUST return CORRUPT and unlink!
+        assert(truncate(saved_path, st.st_size / 2) == 0);
+        int trc = malm_disk_cache_find_and_load_ex(dc, snap.tokens, len, 0u, 0ULL, 1u, &loaded);
+        assert(trc == MALM_DISK_CACHE_ERR_CORRUPT);
+        assert(stat(saved_path, &st) != 0 && errno == ENOENT);
+
+        malm_disk_cache_free(dc);
+        malm_prefix_snapshot_free(&snap);
+        rmdir(dir_tmpl);
+    }
+
+    // 2. top_p == 0.0f with temperature > 0.0f returns top-1 nucleus (keep == 1, prob == 1.0) in both solo & multislot (R8-5)
+    {
+        MalmQwen4Engine *te = [MalmQwen4Engine new];
+        te->temperature = 0.7f;
+        te->top_p = 0.0f;
+        te->top_k = 40u;
+        te->ms_slots[0].temperature = 0.7f;
+        te->ms_slots[0].top_p = 0.0f;
+        te->ms_slots[0].top_k = 40u;
+        float logits[16];
+        for (uint32_t i = 0; i < 16u; ++i) logits[i] = 1.0f;
+        logits[9] = 5.0f;
+        uint32_t ids[16];
+        float probs[16];
+        uint32_t k_solo = build_truncated_dist(te, logits, 16u, 0u, ids, probs);
+        assert(k_solo == 1u && ids[0] == 9u && fabsf(probs[0] - 1.0f) < 1e-6f);
+        uint32_t k_ms = ms_build_truncated_dist_slot(&te->ms_slots[0], logits, 16u, 16u, 16u, ids, probs);
+        assert(k_ms == 1u && ids[0] == 9u && fabsf(probs[0] - 1.0f) < 1e-6f);
+    }
+
+    // 3 & 4. EXIF orientation 6 (90 deg CW) landscape JPEG (320x160 raw) must encode to portrait (ph=10, pw=5) (R8-3),
+    //        AND Vision mmproj reload invalidates cached stat metadata on error so restoring the exact same file reloads cleanly (R9-3).
+    {
+        char mp_tmpl[] = "/tmp/malm-wave3-mmproj-XXXXXX";
+        int mfd = mkstemp(mp_tmpl);
+        assert(mfd >= 0);
+        assert(write_synthetic_mmproj_file(mfd, 0, 0u, 0) > 0);
+        close(mfd);
+
+        uint64_t dev_h = (uint64_t)(uintptr_t)(__bridge void *)dev;
+        uint64_t vh = malm_vision_create(dev_h, (__bridge void *)lib, (__bridge void *)queue, mp_tmpl);
+        assert(vh != 0ULL);
+        uint64_t orig_fp = malm_vision_fingerprint(vh);
+        assert(orig_fp != 0ULL);
+
+        // Build synthetic 320x160 JPEG tagged with EXIF orientation 6 (90 deg CW -> displayed 160x320 portrait)
+        const size_t rawW = 320u, rawH = 160u;
+        uint8_t *px = (uint8_t *)calloc(rawW * rawH * 4u, 1u);
+        assert(px != NULL);
+        for (size_t i = 0; i < rawW * rawH; ++i) {
+            px[i * 4u + 0u] = 200u;
+            px[i * 4u + 1u] = 100u;
+            px[i * 4u + 2u] = 50u;
+            px[i * 4u + 3u] = 255u;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cg = CGBitmapContextCreate(px, rawW, rawH, 8, rawW * 4u, cs,
+                                                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGImageRef img = CGBitmapContextCreateImage(cg);
+        NSMutableData *jpg = [NSMutableData data];
+        CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpg, CFSTR("public.jpeg"), 1, NULL);
+        assert(dest != NULL && img != NULL);
+        NSDictionary *props = @{ (__bridge NSString *)kCGImagePropertyOrientation: @(6) };
+        CGImageDestinationAddImage(dest, img, (__bridge CFDictionaryRef)props);
+        assert(CGImageDestinationFinalize(dest));
+        CFRelease(dest);
+        CGImageRelease(img);
+        CGContextRelease(cg);
+        CGColorSpaceRelease(cs);
+        free(px);
+
+        NSString *b64 = [jpg base64EncodedStringWithOptions:0];
+        NSString *dataUrl = [@"data:image/jpeg;base64," stringByAppendingString:b64];
+        const char *urlUtf8 = dataUrl.UTF8String;
+        float *emb = NULL;
+        uint32_t nt = 0, ph = 0, pw = 0;
+        uint64_t h = 0;
+        assert(malm_vision_encode_url(vh, urlUtf8, strlen(urlUtf8), &emb, &nt, &ph, &pw, &h) == 1);
+        assert(emb != NULL && ph == 10u && pw == 5u && nt == 50u);
+        free(emb);
+        emb = NULL;
+
+        // Move mmproj aside (preserving exact inode + mtime!) -> encode fails and invalidates cached stat/fp
+        char mp_bak[PATH_MAX];
+        snprintf(mp_bak, sizeof(mp_bak), "%s.bak", mp_tmpl);
+        assert(rename(mp_tmpl, mp_bak) == 0);
+        const char *dummy_b64 = "data:image/png;base64,AAAA";
+        assert(malm_vision_encode_url(vh, dummy_b64, strlen(dummy_b64), &emb, &nt, &ph, &pw, &h) == 0);
+        assert(malm_vision_last_error(vh) == MALM_VIS_ERR_IO);
+        assert(malm_vision_fingerprint(vh) == 0ULL);
+
+        // Move exact same file (same inode/size/mtime) back -> next call MUST reload & restore orig_fp!
+        assert(rename(mp_bak, mp_tmpl) == 0);
+        assert(malm_vision_encode_url(vh, dummy_b64, strlen(dummy_b64), &emb, &nt, &ph, &pw, &h) == 0);
+        assert(malm_vision_last_error(vh) == MALM_VIS_ERR_INVALID_INPUT);
+        assert(malm_vision_fingerprint(vh) == orig_fp);
+
+        malm_vision_destroy(vh);
+        unlink(mp_tmpl);
+    }
+
+    puts("Wave 3 regressions (DF2 >2048 NVMe roundtrip + truncation unlink, top_p==0 nucleus, EXIF orientation 6 portrait, Vision mmproj invalidation/reload): ok");
+}
+
 int main(void) {
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
@@ -7377,6 +7950,9 @@ int main(void) {
         test_multislot_promote_live_cow_and_paged_qsa(e, k_q8, v_q8, k_sc, v_sc);
         test_multislot_codex_regressions(e->device, e->queue, e->p_gemv_bf16);
         test_dflash2_attachment_fingerprint(e->device);
+        test_wave1_regressions(e->device, e->queue, e->lib);
+        test_wave2_regressions(e->device, e->queue, e->lib);
+        test_wave3_regressions(e->device, e->queue, e->lib);
 
         // Verify moe_down_q4_k_b8_c12 stays off the <512 occupancy cliff & DFlash2 EWMA alpha converges/clamps
         {

@@ -1,5 +1,6 @@
 #include "engram.h"
 #include <arm_neon.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -171,8 +172,8 @@ struct MalmEngramPager {
     void *on_done_ctx;
     EngramSignalCtx signal_ctx;
 
-    uint64_t hits;
-    uint64_t misses;
+    _Atomic uint64_t hits;
+    _Atomic uint64_t misses;
     _Atomic uint64_t io_errors;
 };
 
@@ -296,6 +297,21 @@ static void cache_insert(MalmEngramPager *p, uint32_t row_id, const uint8_t *raw
     memcpy(way[victim].data, raw72, 72);
 }
 
+static ssize_t engram_pread_all_upto(int fd, void *dst, size_t req_len, off_t file_off) {
+    uint8_t *p = (uint8_t *)dst;
+    size_t done = 0;
+    while (done < req_len) {
+        ssize_t n = pread(fd, p + done, req_len - done, file_off + (off_t)done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    return (ssize_t)done;
+}
+
 static int read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_t *scratch, uint8_t *dst72) {
     uint64_t byte_off = data_offset + (uint64_t)row_id * ENGRAM_ROW_BYTES;
     _Alignas(4096) uint8_t stack_buf[8192];
@@ -303,7 +319,7 @@ static int read_row_direct(int fd, uint64_t data_offset, uint32_t row_id, uint8_
     uint64_t aligned = byte_off & ~4095ULL;
     uint64_t lead = byte_off - aligned;
     size_t read_len = (lead + ENGRAM_ROW_BYTES <= 4096ULL) ? 4096ULL : 8192ULL;
-    ssize_t n = pread(fd, buf, read_len, (off_t)aligned);
+    ssize_t n = engram_pread_all_upto(fd, buf, read_len, (off_t)aligned);
     if (n >= (ssize_t)(lead + ENGRAM_ROW_BYTES)) {
         memcpy(dst72, buf + lead, ENGRAM_ROW_BYTES);
         return 1;
@@ -336,7 +352,7 @@ static void engram_process_worker_slice(MalmEngramPager *p, int worker_id, int n
             }
             if (run_end > u + 1) {
                 size_t read_len = (size_t)(a_end - a_start);
-                ssize_t nr = pread(p->fd, scratch, read_len, (off_t)a_start);
+                ssize_t nr = engram_pread_all_upto(p->fd, scratch, read_len, (off_t)a_start);
                 for (int r = u; r < run_end; ++r) {
                     EngramUniqJob job = p->uniq_jobs[r];
                     uint64_t roff = p->data_offset + (uint64_t)job.row_id * ENGRAM_ROW_BYTES;
@@ -622,12 +638,24 @@ void malm_engram_fetch_batch_async(
     void (*on_done)(void *),
     void *on_done_ctx
 ) {
+    if (!p) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
     malm_engram_wait(p);
     if (count == 0) {
         if (on_done) on_done(on_done_ctx);
         return;
     }
-    if (count > ENGRAM_MAX_BATCH) count = ENGRAM_MAX_BATCH;
+    if (!token_ids || !dst_f32) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+    if (count > ENGRAM_MAX_BATCH) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        count = ENGRAM_MAX_BATCH;
+    }
 
     int mcount = 0;
     for (uint32_t t = 0; t < count; ++t) {
@@ -640,9 +668,9 @@ void malm_engram_fetch_batch_async(
         int base_off = (int)(t * 2048u);
         for (int h = 0; h < ENGRAM_HEADS; ++h) {
             if (cache_lookup(p, rows[h], dst_f32 + base_off + h * 128)) {
-                p->hits++;
+                atomic_fetch_add_explicit(&p->hits, 1ULL, memory_order_relaxed);
             } else {
-                p->misses++;
+                atomic_fetch_add_explicit(&p->misses, 1ULL, memory_order_relaxed);
                 p->miss_items[mcount].row_id  = rows[h];
                 p->miss_items[mcount].dst_off = base_off + h * 128;
                 mcount++;
@@ -672,12 +700,24 @@ void malm_engram_fetch_tree_async(
     void (*on_done)(void *),
     void *on_done_ctx
 ) {
+    if (!p) {
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
     malm_engram_wait(p);
     if (count == 0) {
         if (on_done) on_done(on_done_ctx);
         return;
     }
-    if (count > ENGRAM_MAX_BATCH) count = ENGRAM_MAX_BATCH;
+    if (!token_ids || !parent || !dst_f32) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        if (on_done) on_done(on_done_ctx);
+        return;
+    }
+    if (count > ENGRAM_MAX_BATCH) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        count = ENGRAM_MAX_BATCH;
+    }
 
     int32_t hist0 = p->prev_tok[0];
     int32_t hist1 = p->prev_tok[1];
@@ -690,10 +730,21 @@ void malm_engram_fetch_tree_async(
         if (p1_idx < 0) {
             preds[0] = hist1;
             preds[1] = hist0;
+        } else if (p1_idx >= (int32_t)t) {
+            atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+            preds[0] = hist1;
+            preds[1] = hist0;
         } else {
             preds[0] = (int32_t)token_ids[p1_idx];
             int32_t p2_idx = parent[p1_idx];
-            preds[1] = (p2_idx < 0) ? hist1 : (int32_t)token_ids[p2_idx];
+            if (p2_idx < 0) {
+                preds[1] = hist1;
+            } else if (p2_idx >= p1_idx) {
+                atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+                preds[1] = hist1;
+            } else {
+                preds[1] = (int32_t)token_ids[p2_idx];
+            }
         }
 
         uint32_t rows[ENGRAM_HEADS];
@@ -702,9 +753,9 @@ void malm_engram_fetch_tree_async(
         int base_off = (int)(t * 2048u);
         for (int h = 0; h < ENGRAM_HEADS; ++h) {
             if (cache_lookup(p, rows[h], dst_f32 + base_off + h * 128)) {
-                p->hits++;
+                atomic_fetch_add_explicit(&p->hits, 1ULL, memory_order_relaxed);
             } else {
-                p->misses++;
+                atomic_fetch_add_explicit(&p->misses, 1ULL, memory_order_relaxed);
                 p->miss_items[mcount].row_id  = rows[h];
                 p->miss_items[mcount].dst_off = base_off + h * 128;
                 mcount++;
@@ -733,18 +784,33 @@ void malm_engram_fetch_multislot_async(
         return;
     }
     malm_engram_wait(p);
-    if (B == 0u || n_slots == 0u || !slot_row0 || !slot_cnt || !slot_prev || !tokens || !out_ple_batch) {
+    if (B == 0u || n_slots == 0u) {
         if (shared_event) engram_signal_shared_event(shared_event, signal_value);
         return;
     }
-    if (B > ENGRAM_MAX_BATCH) B = ENGRAM_MAX_BATCH;
+    if (!slot_row0 || !slot_cnt || !slot_prev || !tokens || !out_ple_batch) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        if (shared_event) engram_signal_shared_event(shared_event, signal_value);
+        return;
+    }
+    if (B > ENGRAM_MAX_BATCH) {
+        atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+        B = ENGRAM_MAX_BATCH;
+    }
 
     int mcount = 0;
     for (uint32_t s = 0u; s < n_slots; ++s) {
         uint32_t row0 = slot_row0[s];
         uint32_t cnt  = slot_cnt[s];
-        if (cnt == 0u || row0 >= B) continue;
-        if (cnt > B - row0) cnt = B - row0;
+        if (cnt == 0u) continue;
+        if (row0 >= B) {
+            atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+            continue;
+        }
+        if (cnt > B - row0) {
+            atomic_fetch_add_explicit(&p->io_errors, 1ULL, memory_order_release);
+            cnt = B - row0;
+        }
 
         int32_t cur_prev[2] = { slot_prev[s][0], slot_prev[s][1] };
         for (uint32_t k = 0u; k < cnt; ++k) {
@@ -758,9 +824,9 @@ void malm_engram_fetch_multislot_async(
             int base_off = (int)(row * 2048u);
             for (int h = 0; h < ENGRAM_HEADS; ++h) {
                 if (cache_lookup(p, rows[h], out_ple_batch + base_off + h * 128)) {
-                    p->hits++;
+                    atomic_fetch_add_explicit(&p->hits, 1ULL, memory_order_relaxed);
                 } else {
-                    p->misses++;
+                    atomic_fetch_add_explicit(&p->misses, 1ULL, memory_order_relaxed);
                     if (mcount < ENGRAM_MAX_MISSES) {
                         p->miss_items[mcount].row_id  = rows[h];
                         p->miss_items[mcount].dst_off = base_off + h * 128;
@@ -794,8 +860,8 @@ void malm_engram_stats(MalmEngramPager *p, uint64_t *hits_out, uint64_t *misses_
         if (misses_out) *misses_out = 0;
         return;
     }
-    if (hits_out) *hits_out = p->hits;
-    if (misses_out) *misses_out = p->misses;
+    if (hits_out) *hits_out = atomic_load_explicit(&p->hits, memory_order_relaxed);
+    if (misses_out) *misses_out = atomic_load_explicit(&p->misses, memory_order_relaxed);
 }
 
 uint64_t malm_engram_io_errors(MalmEngramPager *p) {

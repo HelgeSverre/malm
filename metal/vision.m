@@ -18,8 +18,11 @@
 #include <math.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+#define VIS_MAX_IMAGE_BYTES (20u * 1024u * 1024u)
 
 #define VIS_N_LAYERS     27u
 #define VIS_EMBD         1152u
@@ -155,21 +158,67 @@ typedef struct { const uint8_t *p; const uint8_t *end; } VisReader;
 static inline int vr_need(VisReader *r, size_t n) { return (size_t)(r->end - r->p) >= n; }
 static uint32_t vr_u32(VisReader *r) { uint32_t v = 0; if (vr_need(r, 4)) { memcpy(&v, r->p, 4); r->p += 4; } return v; }
 static uint64_t vr_u64(VisReader *r) { uint64_t v = 0; if (vr_need(r, 8)) { memcpy(&v, r->p, 8); r->p += 8; } return v; }
-static int vr_skip_val(VisReader *r, uint32_t t) {
+static int vr_skip_val(VisReader *r, uint32_t t, int depth) {
+    if (depth > 16) return 0;
     switch (t) {
         case 0: case 1: case 7: if (!vr_need(r, 1)) return 0; r->p += 1; return 1;
         case 2: case 3:         if (!vr_need(r, 2)) return 0; r->p += 2; return 1;
         case 4: case 5: case 6: if (!vr_need(r, 4)) return 0; r->p += 4; return 1;
         case 10: case 11: case 12: if (!vr_need(r, 8)) return 0; r->p += 8; return 1;
-        case 8: { uint64_t n = vr_u64(r); if (!vr_need(r, (size_t)n)) return 0; r->p += n; return 1; }
+        case 8: {
+            if (!vr_need(r, 8)) return 0;
+            uint64_t n = vr_u64(r);
+            if (n > (uint64_t)(r->end - r->p)) return 0;
+            r->p += (size_t)n;
+            return 1;
+        }
         case 9: {
+            if (!vr_need(r, 12)) return 0;
             uint32_t et = vr_u32(r);
             uint64_t cnt = vr_u64(r);
-            for (uint64_t i = 0; i < cnt; ++i) if (!vr_skip_val(r, et)) return 0;
+            for (uint64_t i = 0; i < cnt; ++i) {
+                if (!vr_skip_val(r, et, depth + 1)) return 0;
+            }
             return 1;
         }
         default: return 0;
     }
+}
+
+static uint32_t vis_slot_expected_ttype(int sl) {
+    // 1 = GGML_TYPE_F16 (matrix weights), 0 = GGML_TYPE_F32 (norms, biases, pos_embd)
+    if (sl == 0 || sl == 1 || sl == 6 || sl == 8) return 1u;
+    if (sl >= VIS_GLOBAL_SLOTS) {
+        int sub = (sl - VIS_GLOBAL_SLOTS) % VIS_LAYER_STRIDE;
+        if (sub == 2 || sub == 4 || sub == 8 || sub == 10) return 1u;
+    }
+    return 0u;
+}
+
+static uint64_t vis_slot_expected_nelem(int sl) {
+    switch (sl) {
+        case 0: case 1: return 16ULL * 16ULL * 3ULL * (uint64_t)VIS_EMBD;      // 884736
+        case 2: case 4: case 5: return (uint64_t)VIS_EMBD;                     // 1152
+        case 3: return (uint64_t)VIS_EMBD * 2304ULL;                         // 2654208 (48x48 pos grid)
+        case 6: return (uint64_t)(VIS_EMBD * 4) * (uint64_t)(VIS_EMBD * 4);    // 21233664
+        case 7: return (uint64_t)(VIS_EMBD * 4);                               // 4608
+        case 8: return (uint64_t)(VIS_EMBD * 4) * (uint64_t)VIS_OUT_DIM;       // 9437184
+        case 9: return (uint64_t)VIS_OUT_DIM;                                  // 2048
+        default: break;
+    }
+    if (sl >= VIS_GLOBAL_SLOTS && sl < VIS_TOTAL_SLOTS) {
+        int sub = (sl - VIS_GLOBAL_SLOTS) % VIS_LAYER_STRIDE;
+        switch (sub) {
+            case 0: case 1: case 5: case 6: case 7: case 11: return (uint64_t)VIS_EMBD;
+            case 2: return (uint64_t)VIS_EMBD * (uint64_t)(VIS_EMBD * 3);      // 3981312
+            case 3: return (uint64_t)(VIS_EMBD * 3);                           // 3456
+            case 4: return (uint64_t)VIS_EMBD * (uint64_t)VIS_EMBD;            // 1327104
+            case 8: case 10: return (uint64_t)VIS_EMBD * (uint64_t)VIS_FFN;    // 4958208
+            case 9: return (uint64_t)VIS_FFN;                                  // 4304
+            default: break;
+        }
+    }
+    return 0ULL;
 }
 
 static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_TOTAL_SLOTS], uint64_t *out_data_off) {
@@ -183,23 +232,27 @@ static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_T
     if (magic != 0x46554747u || ver < 2u || ver > 3u) return 0;
 
     for (uint64_t i = 0; i < n_kv; ++i) {
+        if (!vr_need(&r, 8)) return 0;
         uint64_t klen = vr_u64(&r);
-        if (!vr_need(&r, (size_t)klen + 4)) return 0;
-        r.p += klen;
+        if (klen > (uint64_t)(r.end - r.p)) return 0;
+        r.p += (size_t)klen;
+        if (!vr_need(&r, 4)) return 0;
         uint32_t vt = vr_u32(&r);
-        if (!vr_skip_val(&r, vt)) return 0;
+        if (!vr_skip_val(&r, vt, 0)) return 0;
     }
 
     int mapped = 0;
     for (uint64_t i = 0; i < n_ten; ++i) {
+        if (!vr_need(&r, 8)) return 0;
         uint64_t nlen = vr_u64(&r);
-        if (!vr_need(&r, (size_t)nlen + 4)) return 0;
+        if (nlen > (uint64_t)(r.end - r.p)) return 0;
         char name[256];
         size_t clen = nlen < 255 ? (size_t)nlen : 255;
         memcpy(name, r.p, clen);
         name[clen] = 0;
-        r.p += nlen;
+        r.p += (size_t)nlen;
 
+        if (!vr_need(&r, 4)) return 0;
         uint32_t nd = vr_u32(&r);
         if (nd == 0u || nd > 8u || !vr_need(&r, (size_t)nd * 8 + 12)) return 0;
         uint64_t nelem = 1u;
@@ -215,7 +268,19 @@ static int vis_parse_gguf(const uint8_t *base, size_t fsize, VisSlot slots[VIS_T
                 fprintf(stderr, "malm_vision: duplicate tensor %s\n", name);
                 return 0;
             }
-            uint64_t esz = (ttype == 0u) ? 4u : ((ttype == 1u || ttype == 30u) ? 2u : 4u);
+            uint32_t expect_tt = vis_slot_expected_ttype(sl);
+            if (ttype != expect_tt) {
+                fprintf(stderr, "malm_vision: unsupported tensor type %u for %s (expected %u; mmproj-F16.gguf required)\n",
+                        ttype, name, expect_tt);
+                return 0;
+            }
+            uint64_t expect_nelem = vis_slot_expected_nelem(sl);
+            if (expect_nelem == 0ULL || nelem != expect_nelem) {
+                fprintf(stderr, "malm_vision: unexpected element count %llu for %s (expected %llu)\n",
+                        (unsigned long long)nelem, name, (unsigned long long)expect_nelem);
+                return 0;
+            }
+            uint64_t esz = (ttype == 0u) ? 4u : 2u;
             uint64_t nbytes = 0u;
             if (__builtin_mul_overflow(nelem, esz, &nbytes) || nbytes == 0u) return 0;
             slots[sl].offset    = off;
@@ -425,29 +490,126 @@ static uint64_t vis_hash_image_content(const void *bytes, size_t len, uint32_t m
     return h ? h : 1ULL;
 }
 
+static NSData *vis_read_regular_file_bounded(const char *cpath, size_t max_bytes) {
+    if (!cpath || !cpath[0]) return nil;
+    int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        close(fd);
+        return nil;
+    }
+    size_t want = (size_t)st.st_size;
+    NSMutableData *buf = [NSMutableData dataWithLength:want];
+    if (!buf) {
+        close(fd);
+        return nil;
+    }
+    uint8_t *dst = (uint8_t *)buf.mutableBytes;
+    size_t done = 0;
+    while (done < want) {
+        ssize_t n = read(fd, dst + done, want - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return nil;
+        }
+        if (n == 0) break;
+        done += (size_t)n;
+    }
+    close(fd);
+    if (done == 0 || done > max_bytes) return nil;
+    if (done < want) [buf setLength:done];
+    return buf;
+}
+
 static NSData *vis_load_image_data(const char *url, size_t url_len) {
     if (!url || url_len == 0) return nil;
+    if (memchr(url, '\0', url_len) != NULL) return nil;
     if (url_len > 5 && strncmp(url, "data:", 5) == 0) {
         const char *comma = memchr(url, ',', url_len);
         if (!comma) return nil;
+        size_t hdr_len = (size_t)(comma - (url + 5));
+        if (hdr_len < 7u || strncasecmp(comma - 7, ";base64", 7) != 0) return nil;
         size_t b64_off = (size_t)(comma - url) + 1u;
         if (b64_off >= url_len) return nil;
-        NSString *b64 = [[NSString alloc] initWithBytes:url + b64_off
-                                                 length:url_len - b64_off
-                                               encoding:NSASCIIStringEncoding];
-        if (!b64) return nil;
-        return [[NSData alloc] initWithBase64EncodedString:b64
-                                                   options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        size_t raw_b64_len = url_len - b64_off;
+        // Max encoded size for VIS_MAX_IMAGE_BYTES is ~26.7 MiB; allow modest whitespace slack.
+        if (raw_b64_len > ((size_t)VIS_MAX_IMAGE_BYTES / 3u + 2u) * 4u + 1024u * 1024u) return nil;
+        char *clean = (char *)malloc(raw_b64_len + 1u);
+        if (!clean) return nil;
+        size_t clen = 0u;
+        for (size_t i = 0; i < raw_b64_len; ++i) {
+            unsigned char c = (unsigned char)url[b64_off + i];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=') {
+                clean[clen++] = (char)c;
+            } else {
+                free(clean);
+                return nil;
+            }
+        }
+        if (clen == 0u || (clen & 3u) != 0u) {
+            free(clean);
+            return nil;
+        }
+        NSString *b64 = [[NSString alloc] initWithBytesNoCopy:clean
+                                                       length:clen
+                                                     encoding:NSASCIIStringEncoding
+                                                 freeWhenDone:YES];
+        if (!b64) {
+            free(clean);
+            return nil;
+        }
+        NSData *dec = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        if (!dec || dec.length == 0 || dec.length > VIS_MAX_IMAGE_BYTES) return nil;
+        return dec;
+    }
+    // Local file paths (file:// or /abs/path) are disabled by default to prevent
+    // untrusted API/browser callers from reading arbitrary local images.
+    // Opt in explicitly with MALM_VISION_ALLOW_LOCAL_FILES=1 when needed.
+    const char *allow_local = getenv("MALM_VISION_ALLOW_LOCAL_FILES");
+    if (!allow_local || strcmp(allow_local, "1") != 0) {
+        return nil;
     }
     if (url_len > 7 && strncmp(url, "file://", 7) == 0) {
-        NSString *path = [[NSString alloc] initWithBytes:url + 7 length:url_len - 7 encoding:NSUTF8StringEncoding];
-        return path ? [NSData dataWithContentsOfFile:path] : nil;
+        NSString *urlStr = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
+        if (!urlStr) return nil;
+        NSURL *u = [NSURL URLWithString:urlStr];
+        if (!u || !u.isFileURL) return nil;
+        NSString *host = u.host;
+        if (host.length > 0 && [host caseInsensitiveCompare:@"localhost"] != NSOrderedSame) return nil;
+        NSString *path = u.path;
+        if (path.length == 0 || [path containsString:@"\0"]) return nil;
+        return vis_read_regular_file_bounded(path.fileSystemRepresentation, VIS_MAX_IMAGE_BYTES);
     }
     if (url[0] == '/') {
+        if (memchr(url, '\0', url_len) != NULL) return nil;
         NSString *path = [[NSString alloc] initWithBytes:url length:url_len encoding:NSUTF8StringEncoding];
-        return path ? [NSData dataWithContentsOfFile:path] : nil;
+        if (path.length == 0) return nil;
+        return vis_read_regular_file_bounded(path.fileSystemRepresentation, VIS_MAX_IMAGE_BYTES);
     }
     return nil;
+}
+
+static int vis_is_allowed_raster_uti(CFStringRef uti) {
+    if (!uti) return 0;
+    static const char *const kAllowed[] = {
+        "public.png",
+        "public.jpeg",
+        "org.webmproject.webp",
+        "public.heic",
+        "public.heif",
+        "com.compuserve.gif",
+        "com.microsoft.bmp",
+        "public.tiff",
+    };
+    NSString *s = (__bridge NSString *)uti;
+    for (size_t i = 0; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
+        if ([s isEqualToString:[NSString stringWithUTF8String:kAllowed[i]]]) return 1;
+    }
+    return 0;
 }
 
 // Decode & resize image via ImageIO/CoreGraphics directly into a shared RGBA8 MTLBuffer (0 CPU copy!)
@@ -464,24 +626,58 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
         if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
         return nil;
     }
-    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)imgData, NULL);
+    NSDictionary *srcOpts = @{ (__bridge NSString *)kCGImageSourceShouldCache : @NO };
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)imgData, (__bridge CFDictionaryRef)srcOpts);
     if (!src) {
         if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
         return nil;
     }
-    CGImageRef cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
-    CFRelease(src);
-    if (!cgImg) {
+    if (!vis_is_allowed_raster_uti(CGImageSourceGetType(src))) {
+        CFRelease(src);
         if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
         return nil;
     }
 
-    size_t orig_w = CGImageGetWidth(cgImg);
-    size_t orig_h = CGImageGetHeight(cgImg);
-    if (orig_w == 0 || orig_h == 0) {
-        CGImageRelease(cgImg);
+    // Preflight dimensions BEFORE decoding pixels to block decompression bombs (e.g. 65536x65536 PNG).
+    // Also read EXIF/TIFF orientation so orientations 5..8 swap (orig_w, orig_h) to match ThumbnailWithTransform!
+    size_t orig_w = 0, orig_h = 0;
+    int exif_orient = 1;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (props) {
+        NSDictionary *pd = (__bridge NSDictionary *)props;
+        NSNumber *pw = pd[(__bridge NSString *)kCGImagePropertyPixelWidth];
+        NSNumber *ph = pd[(__bridge NSString *)kCGImagePropertyPixelHeight];
+        if ([pw isKindOfClass:[NSNumber class]] && [ph isKindOfClass:[NSNumber class]]) {
+            long long wv = pw.longLongValue;
+            long long hv = ph.longLongValue;
+            if (wv > 0 && hv > 0) {
+                orig_w = (size_t)wv;
+                orig_h = (size_t)hv;
+            }
+        }
+        NSNumber *ori = pd[(__bridge NSString *)kCGImagePropertyOrientation];
+        if (![ori isKindOfClass:[NSNumber class]]) {
+            NSDictionary *tiff = pd[(__bridge NSString *)kCGImagePropertyTIFFDictionary];
+            if ([tiff isKindOfClass:[NSDictionary class]]) {
+                ori = tiff[(__bridge NSString *)kCGImagePropertyTIFFOrientation];
+            }
+        }
+        if ([ori isKindOfClass:[NSNumber class]]) {
+            exif_orient = ori.intValue;
+        }
+        CFRelease(props);
+    }
+    if (orig_w == 0 || orig_h == 0 ||
+        orig_w > 16384u || orig_h > 16384u ||
+        (uint64_t)orig_w * (uint64_t)orig_h > 64ULL * 1024ULL * 1024ULL) {
+        CFRelease(src);
         if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
         return nil;
+    }
+    if (exif_orient >= 5 && exif_orient <= 8) {
+        size_t tmp_d = orig_w;
+        orig_w = orig_h;
+        orig_h = tmp_d;
     }
 
     // Dynamic smart_resize (exact Qwen2.5-VL / Qwen3-VL / Qwen4 factor=32 rule!)
@@ -502,12 +698,41 @@ static id<MTLBuffer> vis_decode_to_rgba_buf(
         h = round(h / factor) * factor;
         w = round(w / factor) * factor;
     }
-    uint32_t tw = (w < 32.0) ? 32u : (uint32_t)w;
-    uint32_t th = (h < 32.0) ? 32u : (uint32_t)h;
-    // Clamp strictly <= max_pixels
-    while ((uint64_t)tw * (uint64_t)th > (uint64_t)max_pixels && (tw > 32u || th > 32u)) {
-        if (tw >= th && tw > 32u) tw -= 32u;
-        else if (th > 32u) th -= 32u;
+    double max_side = floor(max_p / factor / factor) * factor;
+    if (max_side < factor) max_side = factor;
+    if (!isfinite(w) || w < factor) w = factor;
+    if (!isfinite(h) || h < factor) h = factor;
+    if (w > max_side) w = max_side;
+    if (h > max_side) h = max_side;
+    uint32_t tw = ((uint32_t)w / 32u) * 32u;
+    uint32_t th = ((uint32_t)h / 32u) * 32u;
+    if (tw < 32u) tw = 32u;
+    if (th < 32u) th = 32u;
+    if ((uint64_t)tw * (uint64_t)th > (uint64_t)max_pixels) {
+        if (tw >= th) {
+            uint32_t cap_w = ((max_pixels / th) / 32u) * 32u;
+            tw = (cap_w >= 32u) ? cap_w : 32u;
+        } else {
+            uint32_t cap_h = ((max_pixels / tw) / 32u) * 32u;
+            th = (cap_h >= 32u) ? cap_h : 32u;
+        }
+    }
+
+    uint32_t thumb_max = (tw > th) ? tw : th;
+    NSDictionary *thumbOpts = @{
+        (__bridge NSString *)kCGImageSourceShouldCache : @NO,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways : @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform : @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize : @(thumb_max),
+    };
+    CGImageRef cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)thumbOpts);
+    if (!cgImg) {
+        cgImg = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)srcOpts);
+    }
+    CFRelease(src);
+    if (!cgImg) {
+        if (out_err) *out_err = MALM_VIS_ERR_INVALID_INPUT;
+        return nil;
     }
 
     id<MTLBuffer> b_rgba = [dev newBufferWithLength:(size_t)tw * (size_t)th * 4u options:MTLResourceStorageModeShared];
@@ -546,7 +771,11 @@ static int vis_pread_all(int fd, void *dst, size_t req_len, size_t min_need, off
     size_t done = 0;
     while (done < min_need) {
         ssize_t n = pread(fd, p + done, req_len - done, file_off + (off_t)done);
-        if (n <= 0) return 0;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
         done += (size_t)n;
     }
     return 1;
@@ -649,6 +878,16 @@ uint64_t malm_vision_content_hash_url(const char *url, size_t url_len, uint32_t 
     }
 }
 
+static void vis_invalidate_mmproj(MalmVisionEncoder *v) {
+    if (!v) return;
+    vis_clear_cache(v);
+    v->mmproj_fingerprint = 0ULL;
+    v->mmproj_size        = 0ULL;
+    v->mmproj_ino         = 0ULL;
+    v->mmproj_mtime_sec   = 0;
+    v->mmproj_mtime_nsec  = 0;
+}
+
 int malm_vision_encode_url(
     uint64_t vis_handle,
     const char *url,
@@ -675,14 +914,14 @@ int malm_vision_encode_url(
         // immediately reloads tensor offsets, flushes stale ViT LRU embeddings, and updates out_hash!
         struct stat cur_st;
         if (stat(v->mmproj_path, &cur_st) != 0) {
-            vis_clear_cache(v);
+            vis_invalidate_mmproj(v);
             v->last_error = MALM_VIS_ERR_IO;
             fprintf(stderr, "malm_vision: failed to stat %s\n", v->mmproj_path);
             return 0;
         }
         if (!vis_stat_matches(v, &cur_st)) {
             if (!vis_reload_mmproj_from_path(v)) {
-                vis_clear_cache(v);
+                vis_invalidate_mmproj(v);
                 v->last_error = MALM_VIS_ERR_IO;
                 fprintf(stderr, "malm_vision: failed to reload updated %s\n", v->mmproj_path);
                 return 0;
@@ -754,7 +993,7 @@ int malm_vision_encode_url(
         }
         if (!vis_stat_matches(v, &fd_st)) {
             if (!vis_reload_mmproj_from_fd(v, mfd, &fd_st)) {
-                vis_clear_cache(v);
+                vis_invalidate_mmproj(v);
                 v->last_error = MALM_VIS_ERR_IO;
                 close(mfd);
                 return 0;
@@ -822,6 +1061,7 @@ int malm_vision_encode_url(
                 if (prev_cb[half_idx].error) {
                     v->last_error = MALM_VIS_ERR_GPU_CB;
                     fprintf(stderr, "malm_vision: async CB error before layer %u: %s\n", il, prev_cb[half_idx].error.localizedDescription.UTF8String);
+                    if (prev_cb[half_idx ^ 1u]) [prev_cb[half_idx ^ 1u] waitUntilCompleted];
                     close(mfd); return 0;
                 }
                 gpu_ms_total += (prev_cb[half_idx].GPUEndTime - prev_cb[half_idx].GPUStartTime) * 1000.0;
@@ -870,18 +1110,22 @@ int malm_vision_encode_url(
         }
 
         // Wait for both in-flight ViT halves before reusing the full 64 MiB b_stg for the 58.6 MiB merger
+        int tail_cb_err = 0;
         for (uint32_t hi = 0u; hi < 2u; ++hi) {
             if (prev_cb[hi]) {
                 [prev_cb[hi] waitUntilCompleted];
-                if (prev_cb[hi].error) {
+                if (prev_cb[hi].error && !tail_cb_err) {
                     v->last_error = MALM_VIS_ERR_GPU_CB;
                     fprintf(stderr, "malm_vision: ViT tail CB error: %s\n", prev_cb[hi].error.localizedDescription.UTF8String);
-                    close(mfd); return 0;
+                    tail_cb_err = 1;
                 }
-                gpu_ms_total += (prev_cb[hi].GPUEndTime - prev_cb[hi].GPUStartTime) * 1000.0;
+                if (!prev_cb[hi].error) {
+                    gpu_ms_total += (prev_cb[hi].GPUEndTime - prev_cb[hi].GPUStartTime) * 1000.0;
+                }
                 prev_cb[hi] = nil;
             }
         }
+        if (tail_cb_err) { close(mfd); return 0; }
 
         // 3. Post-LN -> zero-copy 2x2 merge reshape [n_tokens, 4608] -> mm.0 + GELU -> mm.2 [n_tokens, 2048] FP32
         {

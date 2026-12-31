@@ -492,7 +492,11 @@ struct MenuBarView: View {
     private func dismissPopover() {
         dismiss()
         for win in NSApp.windows where win.isVisible && win.title != "Malm" && win is NSPanel {
-            win.orderOut(nil)
+            if win is NSOpenPanel || win is NSSavePanel { continue }
+            let cls = NSStringFromClass(type(of: win))
+            if cls.contains("MenuBarExtra") || cls.contains("Popover") {
+                win.orderOut(nil)
+            }
         }
     }
 

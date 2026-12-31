@@ -90,6 +90,15 @@ inline void get_scale_min_k4_dev(uint j, device const uchar *q, thread uchar &d_
     }
 }
 
+static inline void malm_device_tg_barrier() {
+#if defined(__HAVE_BARRIER_MEMORY_SCOPE__) && defined(__HAVE_ATOMIC_FENCE__)
+    threadgroup_barrier(mem_flags::mem_device, thread_scope_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#else
+    threadgroup_barrier(mem_flags::mem_device);
+#endif
+}
+
 // ============================================================================
 // 1. Token Embedding Lookup (Q5_K, [2048, vocab]) -> 4-Stream Residual [8192]
 // ============================================================================
@@ -102,11 +111,12 @@ kernel void embed_q5_k_4stream(
     uint tid                      [[thread_position_in_grid]])
 {
     if (tid >= dim) return;
+    uint safe_tok = (tok < 248320u) ? tok : 0u;
     uint nb_per_row = dim / 256;
     uint blk_idx = tid / 256;
     uint in_blk  = tid & 255;
 
-    device const block_q5_K &b = embd[tok * nb_per_row + blk_idx];
+    device const block_q5_K &b = embd[ulong(safe_tok) * ulong(nb_per_row) + ulong(blk_idx)];
     float d = float(b.d);
     float dmin = float(b.dmin);
 
@@ -1433,7 +1443,7 @@ kernel void argmax_vocab_stage2(
         uint  fi = simd_min((sv == fv) ? si : 0xFFFFFFFFu);
         float fs = simd_max((si == fi) ? ss : sv);
         if (lane == 0) {
-            out_tok[0] = fi;
+            out_tok[0] = (fi < 248320u) ? fi : 0u;
             out_tok[1] = as_type<uint>(fv - fs);
         }
     }
@@ -1457,11 +1467,12 @@ kernel void embed_q5_k_4stream_batch(
     uint bi  = gid.y;
     if (tid >= dim) return;
     uint tok = tokens[bi];
+    uint safe_tok = (tok < 248320u) ? tok : 0u;
     uint nb_per_row = dim / 256u;
     uint blk_idx = tid / 256u;
     uint in_blk  = tid & 255u;
 
-    device const block_q5_K &b = embd[tok * nb_per_row + blk_idx];
+    device const block_q5_K &b = embd[ulong(safe_tok) * ulong(nb_per_row) + ulong(blk_idx)];
     float d = float(b.d);
     float dmin = float(b.dmin);
 
@@ -2810,7 +2821,7 @@ kernel void moe_router_gemv_topk8_batch(
         }
     }
 
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
     threadgroup uint is_last[1];
     if (tid == 0u) {
         uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
@@ -2822,7 +2833,7 @@ kernel void moe_router_gemv_topk8_batch(
     if (tid == 0u) {
         atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
         uint base = bi * 256u + lane * 8u;
@@ -2933,7 +2944,7 @@ kernel void moe_router_gemv_topk8_bf16_batch(
         }
     }
 
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
     threadgroup uint is_last[1];
     if (tid == 0u) {
         uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
@@ -2943,7 +2954,7 @@ kernel void moe_router_gemv_topk8_bf16_batch(
     if (is_last[0] == 0u) return;
 
     if (tid == 0u) atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
         uint base = bi * 256u + lane * 8u;
@@ -3047,7 +3058,7 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
         }
     }
 
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
     threadgroup uint is_last[1];
     if (tid == 0u) {
         uint prev = atomic_fetch_add_explicit(&scratch[8u * 256u], 1u, memory_order_relaxed);
@@ -3057,7 +3068,7 @@ kernel void moe_router_gemv_topk8_q8_0_batch(
     if (is_last[0] == 0u) return;
 
     if (tid == 0u) atomic_store_explicit(&scratch[8u * 256u], 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_device);
+    malm_device_tg_barrier();
 
     for (uint bi = simd_gid; bi < B; bi += n_sg) {
         uint base = bi * 256u + lane * 8u;
@@ -3278,7 +3289,7 @@ kernel void argmax_vocab_stage2_batch(
         uint  si = (lane < 8u) ? sh_i[lane] : 0xFFFFFFFFu;
         float fv = simd_max(sv);
         uint  fi = simd_min((sv == fv) ? si : 0xFFFFFFFFu);
-        if (lane == 0u) out_tok[bi] = fi;
+        if (lane == 0u) out_tok[bi] = (fi < 248320u) ? fi : 0u;
     }
 }
 
@@ -3304,6 +3315,7 @@ kernel void mtp_embed_hnorm_concat(
     uint simd_gid                    [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float sh_e[8], sh_h[8];
+    uint safe_tok = (tok < 248320u) ? tok : 0u;
 
     // 1. Dequantize token_embd[tok] (2048 elems -> 8 per thread) and compute e RMS
     float ev[8];
@@ -3313,7 +3325,7 @@ kernel void mtp_embed_hnorm_concat(
         uint idx = k * 256u + tid;
         uint blk_idx = idx >> 8;
         uint in_blk  = idx & 255u;
-        device const block_q5_K &b = embd[tok * 8u + blk_idx];
+        device const block_q5_K &b = embd[ulong(safe_tok) * 8ul + ulong(blk_idx)];
         uint pair = in_blk >> 6;
         uint sub  = (in_blk & 63u) >> 5;
         uint l    = in_blk & 31u;
@@ -3384,6 +3396,7 @@ kernel void mtp_embed_hnorm_concat_batch(
     threadgroup float sh_e[8], sh_h[8];
     uint bi  = tg_id.y;
     uint tok = tokens[bi];
+    uint safe_tok = (tok < 248320u) ? tok : 0u;
     device const float *h_in = (bi == 0u) ? h_pending : (saved_R + (bi - 1u) * 8192u);
 
     float ev[8];
@@ -3393,7 +3406,7 @@ kernel void mtp_embed_hnorm_concat_batch(
         uint idx = k * 256u + tid;
         uint blk_idx = idx >> 8;
         uint in_blk  = idx & 255u;
-        device const block_q5_K &b = embd[tok * 8u + blk_idx];
+        device const block_q5_K &b = embd[ulong(safe_tok) * 8ul + ulong(blk_idx)];
         uint pair = in_blk >> 6;
         uint sub  = (in_blk & 63u) >> 5;
         uint l    = in_blk & 31u;
@@ -5262,7 +5275,7 @@ kernel void cert_lm_xnorm_reset(
         float val = (lane < 8u) ? sh[lane] : 0.0f;
         float tot = simd_sum(val);
         if (lane == 0u) {
-            if (isnan(tot) || isinf(tot) || tot > 9.0e8f) {
+            if (isnan(tot) || isinf(tot) || tot > 9.0e8f || tot < 1.0e-6f) {
                 x_norm[t] = INFINITY;
                 surv_count[t] = cap + 1u;
             } else {
@@ -5524,7 +5537,7 @@ kernel void cert_lm_final_argmax(
         uint  si = (lane < 8u) ? sh_i[lane] : 0xFFFFFFFFu;
         float fv = simd_max(sv);
         uint  fi = simd_min((sv == fv) ? si : 0xFFFFFFFFu);
-        if (lane == 0u) out_tok[bi] = fi;
+        if (lane == 0u) out_tok[bi] = (fi < vocab) ? fi : 0u;
     }
 }
 

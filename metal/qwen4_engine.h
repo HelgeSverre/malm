@@ -221,6 +221,7 @@ uint32_t malm_qwen4_idle_unpin_sec(void);
 #define MALM_ERR_KV_ALLOC      2u
 #define MALM_ERR_CTX_EXHAUSTED 3u
 #define MALM_ERR_INVALID_STATE 4u
+#define MALM_ERR_INVALID_INPUT 5u
 
 uint32_t malm_qwen4_last_error(uint64_t eng_handle);
 
@@ -248,9 +249,10 @@ uint32_t malm_qwen4_slot_acquire(uint64_t eng_handle, uint32_t *out_slot_id);
 // Release an active physical slot, reclaiming unshared KV pages and optionally saving prefix to RAM/NVMe.
 void malm_qwen4_slot_release(uint64_t eng_handle, uint32_t slot_id, uint32_t save_prefix);
 
-// Per-slot sampling, XML tool jump hints, and physical KV pool admission reservation.
+// Per-slot sampling, XML tool jump hints, telemetry, and physical KV pool admission reservation.
 void malm_qwen4_slot_set_sampling(uint64_t eng_handle, uint32_t slot_id, float temperature, float top_p, uint32_t top_k, uint64_t seed);
 void malm_qwen4_slot_set_tool_hints(uint64_t eng_handle, uint32_t slot_id, const uint32_t *packed, uint64_t n_u32);
+void malm_qwen4_slot_telemetry(uint64_t eng_handle, uint32_t slot_id, uint64_t *drafted_out, uint64_t *accepted_out, uint64_t *rounds_out);
 // Zero-allocation admission pre-check: returns 1 if a new slot for `tokens[0..n_tokens)` with
 // total token budget `max_total_toks` can safely coexist with all active slots (accounting for
 // CoW prefix sharing with live siblings) without exhausting the unified paged KV pool.

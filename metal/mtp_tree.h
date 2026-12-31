@@ -346,8 +346,7 @@ static inline uint32_t malm_mtp_tree_step_wave(
                 if (b->nodes[j].parent == (int32_t)u && b->nodes[j].tok == ctok) { dup = 1; break; }
             }
             if (dup) {
-                // Skip duplicate only in greedy mode; in stochastic without-replacement, duplicates never occur.
-                if (!is_stochastic) next_r[w]++;
+                next_r[w]++;
                 continue;
             }
 
@@ -648,17 +647,29 @@ static inline uint32_t malm_mtp_dist_draw(
     uint32_t n,
     float *prob_out
 ) {
+    if (!ids || !probs || n == 0u) {
+        if (prob_out) *prob_out = 0.0f;
+        return 0u;
+    }
     float target = malm_mtp_rng_f32(rng_state);
     float acc = 0.0f;
+    uint32_t last_pos = 0u;
+    int has_pos = 0;
     for (uint32_t i = 0u; i < n; ++i) {
-        acc += probs[i];
-        if (acc >= target) {
-            if (prob_out) *prob_out = probs[i];
-            return ids[i];
+        float p = probs[i];
+        if (p > 0.0f && isfinite(p)) {
+            last_pos = i;
+            has_pos = 1;
+            acc += p;
+            if (acc >= target) {
+                if (prob_out) *prob_out = p;
+                return ids[i];
+            }
         }
     }
-    if (prob_out) *prob_out = probs[n - 1u];
-    return ids[n - 1u];
+    uint32_t fb = has_pos ? last_pos : 0u;
+    if (prob_out) *prob_out = (has_pos ? probs[fb] : 0.0f);
+    return ids[fb];
 }
 
 // Extract top-3 greedy candidates + calibrated top-32 softmax probs, logit margin, and entropy
@@ -840,11 +851,17 @@ static inline void malm_mtp_tree_sample_stoch_cands(
     uint32_t max_draw = (q->keep < 3u) ? q->keep : 3u;
     for (uint32_t r = 0u; r < max_draw; ++r) {
         float sum = 0.0f;
-        for (uint32_t i = 0u; i < q->keep; ++i) sum += cur_p[i];
-        if (sum <= 1e-6f) break;
+        for (uint32_t i = 0u; i < q->keep; ++i) {
+            float p = cur_p[i];
+            if (p > 0.0f && isfinite(p)) sum += p;
+        }
+        if (!(sum > 1e-6f) || !isfinite(sum)) break;
         float inv_s = 1.0f / sum;
         float norm_p[MALM_MTP_TREE_DIST_CAP];
-        for (uint32_t i = 0u; i < q->keep; ++i) norm_p[i] = cur_p[i] * inv_s;
+        for (uint32_t i = 0u; i < q->keep; ++i) {
+            float p = cur_p[i];
+            norm_p[i] = (p > 0.0f && isfinite(p)) ? (p * inv_s) : 0.0f;
+        }
 
         uint32_t tok = malm_mtp_dist_draw(rng_state, q->ids, norm_p, q->keep, NULL);
         out->tok[r]  = tok;
@@ -972,7 +989,7 @@ static inline void malm_mtp_tree_verify_stochastic(
             float q_x = malm_mtp_dist_lookup(qu->ids, q_cur, qu->keep, cand);
             float rv  = malm_mtp_rng_f32(rng_state);
 
-            if (q_x > 0.0f && rv * q_x <= p_x) {
+            if (q_x > 0.0f && rv * q_x < p_x) {
                 accepted_child = (int32_t)v;
                 emitted_tok = cand;
                 break;

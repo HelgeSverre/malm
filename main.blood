@@ -1,27 +1,64 @@
 namespace malm
 
-priv fn parse_port_arg(args: Vec<str>) -> u16 {
-    for i in 0..args.len() {
-        if args[i] == "--port" && i + 1 < args.len() {
-            let p = parse_u64_digits(args[i + 1])
-            if p > 0 && p <= 65535 {
-                return p.to_u16()
-            }
-        }
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    if bs.is_empty() {
+        return .None
     }
-    7420u16
+    let acc: u64 = 0u64
+    let max_u64: u64 = 18446744073709551615u64
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
 }
 
-priv fn parse_ctx_arg(args: Vec<str>) -> u32 {
+pub fn parse_port_arg_strict(args: Vec<str>) -> (Option<u16>, str) {
+    let port: u16 = 7420u16
     for i in 0..args.len() {
-        if args[i] == "--ctx" && i + 1 < args.len() {
-            let v = parse_u64_digits(args[i + 1])
-            if v >= 2048 && v <= 131072 {
-                return v.to_u32()
+        if args[i] == "--port" {
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                return (.None, "malm serve: --port requires an integer between 1 and 65535")
             }
+            let raw = args[i + 1]
+            let .Some(p) = parse_u64_strict(raw) else {
+                return (.None, "malm serve: invalid --port value '$raw' (expected integer 1..65535)")
+            }
+            if p == 0u64 || p > 65535u64 {
+                return (.None, "malm serve: --port value '$raw' out of range (expected 1..65535)")
+            }
+            port = p.to_u16()
         }
     }
-    65536u32
+    (.Some(port), "")
+}
+
+pub fn parse_ctx_arg_strict(args: Vec<str>, default_ctx: u32) -> (Option<u32>, str) {
+    let ctx_val: u32 = default_ctx
+    for i in 0..args.len() {
+        if args[i] == "--ctx" {
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                return (.None, "malm: --ctx requires an integer between 2048 and 131072")
+            }
+            let raw = args[i + 1]
+            let .Some(v) = parse_u64_strict(raw) else {
+                return (.None, "malm: invalid --ctx value '$raw' (expected integer 2048..131072)")
+            }
+            if v < 2048u64 || v > 131072u64 {
+                return (.None, "malm: --ctx value '$raw' out of range (expected 2048..131072)")
+            }
+            ctx_val = v.to_u32()
+        }
+    }
+    (.Some(ctx_val), "")
 }
 
 pub fn parse_reasoning_arg(args: Vec<str>) -> (bool, Option<str>) {
@@ -391,10 +428,23 @@ priv fn try_attach_dflash2(
 }
 
 priv fn run_generate_cmd(dev: MetalDevice, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, MetalSys, IoSys, Qwen4Sys } fails { std.sys.IoError } {
+    let (ctx_opt, ctx_err) = parse_ctx_arg_strict(args, 8192u32)
+    let .Some(gen_ctx_u32) = ctx_opt else {
+        std.sys.Stdio.eprintln(ctx_err)
+        return 2u8
+    }
     let shard1 = args[1].clone()
     let shard2 = args[2].clone()
     let prompt = args[3].clone()
-    let max_new: u64 = if args.len() > 4 && !args[4].starts_with("--") { parse_u64_digits(args[4]) } else { 24u64 }
+    let max_new: u64 = if args.len() > 4 && !args[4].starts_with("--") {
+        let .Some(mn) = parse_u64_strict(args[4]) else {
+            std.sys.Stdio.eprintln("malm generate: invalid max_tokens '${args[4]}'")
+            return 2u8
+        }
+        mn
+    } else {
+        24u64
+    }
     let tok = load_tokenizer_from_gguf_file(shard1) catch {
             GgufLoadError.OpenFailed | GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
                 std.sys.Stdio.eprintln("malm generate: failed to read shard1 vocab")
@@ -432,7 +482,7 @@ priv fn run_generate_cmd(dev: MetalDevice, args: Vec<str>) -> u8 needs { std.sys
         // 128 MiB 4-way IQ4_NL Engram hot cache (~1.67M rows)
         let cache_bytes: u64 = 128u64 * 1024u64 * 1024u64
         let s1_id = io_file_identity(shard1, SHARD1_IDENTITY_BYTES)
-        let eng = qwen4_engine_create(dev, weights, s1_id, shard2, s2_info.data_offset, 8192u32, cache_bytes) catch {
+        let eng = qwen4_engine_create(dev, weights, s1_id, shard2, s2_info.data_offset, gen_ctx_u32, cache_bytes) catch {
             EngineError.MissingTensor | EngineError.EngineInitFailed => {
                 loaded_weights_free(dev, move weights)
                 std.sys.Stdio.eprintln("malm generate: engine init failed")
@@ -459,7 +509,7 @@ priv fn run_generate_cmd(dev: MetalDevice, args: Vec<str>) -> u8 needs { std.sys
             0u64
         }
 
-        let gen_ctx_cap: u64 = 8192u64
+        let gen_ctx_cap: u64 = gen_ctx_u32.to_u64()
         let gen_ids: Vec<u32> = []
         let spec_buf: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
         let max_draft_cap: u64 = if qwen4_engine_has_dflash2(eng) { 7u64 } else { 6u64 }
@@ -631,8 +681,16 @@ priv fn run_serve_cmd(
     max_buf_mb: u64,
     args: Vec<str>
 ) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Env, MetalSys, IoSys, Qwen4Sys, NetAuxSys, std.tasks.Tasks } fails { std.sys.IoError } {
-    let port = parse_port_arg(args)
-    let ctx_len = parse_ctx_arg(args)
+    let (port_opt, port_err) = parse_port_arg_strict(args)
+    let .Some(port) = port_opt else {
+        std.sys.Stdio.eprintln(port_err)
+        return 2u8
+    }
+    let (ctx_opt, ctx_err) = parse_ctx_arg_strict(args, 65536u32)
+    let .Some(ctx_len) = ctx_opt else {
+        std.sys.Stdio.eprintln(ctx_err)
+        return 2u8
+    }
     let env_reasoning = std.sys.Env.var_non_empty("MALM_REASONING_EFFORT")
     let (reasoning_opt, reasoning_msg) = resolve_serve_reasoning_effort(args, env_reasoning)
     let .Some(default_reasoning) = reasoning_opt else {
@@ -649,8 +707,15 @@ priv fn run_serve_cmd(
 
     if (has_flag(args, "--model-dir") && parse_str_arg(args, "--model-dir") is .None) ||
        (has_flag(args, "--shard1") && parse_str_arg(args, "--shard1") is .None) ||
-       (has_flag(args, "--shard2") && parse_str_arg(args, "--shard2") is .None) {
-        std.sys.Stdio.eprintln("malm serve: --model-dir, --shard1, and --shard2 require a path argument")
+       (has_flag(args, "--shard2") && parse_str_arg(args, "--shard2") is .None) ||
+       (has_flag(args, "--mmproj") && parse_str_arg(args, "--mmproj") is .None) {
+        std.sys.Stdio.eprintln("malm serve: --model-dir, --shard1, --shard2, and --mmproj require a path argument")
+        return 2u8
+    }
+    let has_s1 = has_flag(args, "--shard1") || std.sys.Env.var_non_empty("MALM_SHARD1") is .Some(_)
+    let has_s2 = has_flag(args, "--shard2") || std.sys.Env.var_non_empty("MALM_SHARD2") is .Some(_)
+    if has_s1 != has_s2 {
+        std.sys.Stdio.eprintln("malm serve: --shard1 and --shard2 (or MALM_SHARD1 and MALM_SHARD2) must be specified together")
         return 2u8
     }
 
@@ -724,14 +789,14 @@ priv fn run_serve_cmd(
         let (dflash_weights, dflash_msg) = try_attach_dflash2(dev, eng, args)
         defer free_opt_weights(dev, move dflash_weights)
         defer qwen4_engine_destroy(move eng)
-        let vis_msg = if resolve_mmproj_path(args) is .Some(mp) {
+        let (vis_msg, vis_warn) = if resolve_mmproj_path(args) is .Some(mp) {
             if qwen4_engine_attach_vision(eng, mp) {
-                "malm: attached Qwen4 Vision Encoder (mmproj-F16, 3D IMROPE) from $mp\n"
+                ("malm: attached Qwen4 Vision Encoder (mmproj-F16, 3D IMROPE) from $mp\n", "")
             } else {
-                ""
+                ("", "malm serve: warning: failed to attach vision encoder from $mp (running without vision)")
             }
         } else {
-            ""
+            ("", "")
         }
         let tok_opt = std.tasks.Task.join_ok(move tok_task)
         if !dflash_msg.is_empty() {
@@ -739,6 +804,9 @@ priv fn run_serve_cmd(
         }
         if !vis_msg.is_empty() {
             std.sys.Stdio.write_out(vis_msg)?
+        }
+        if !vis_warn.is_empty() {
+            std.sys.Stdio.eprintln(vis_warn)
         }
         let .Some(tok) = tok_opt else {
             std.sys.Stdio.eprintln("malm serve: failed to load tokenizer vocabulary from $s1")

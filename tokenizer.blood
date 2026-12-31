@@ -23,6 +23,7 @@ pub struct Tokenizer {
     pub byte_to_gpt2: Vec<str>
     pub byte_to_id: Vec<u32>
     pub gpt2_cp_to_byte: Vec<i32>
+    pub special_flags: Vec<u8> = []
 }
 
 pub fn build_byte_to_id(token_to_id: Map<str, u32>, byte_to_gpt2: Vec<str>) -> Vec<u32> {
@@ -138,18 +139,25 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
     let .Some(tok_arr) = gguf.get_array_info(buf, "tokenizer.ggml.tokens") else {
         fail TokenizerError.MissingVocab
     }
+    if !(tok_arr.elem_type is gguf.ValueType.String) || tok_arr.count > 2000000u64 {
+        fail TokenizerError.MalformedVocab
+    }
+    let blen = buf.len()
+    let off = tok_arr.data_offset
     let vocab_len = tok_arr.count
+    // Every GGUF string occupies at least an 8-byte length prefix; validate before pre-allocating.
+    if off > blen || vocab_len > (blen - off) / 8u64 {
+        fail TokenizerError.MalformedVocab
+    }
     let vocab = Vec.with_capacity<str>(vocab_len)
     let token_to_id: Map<str, u32> = Map.new()
-
-    let off = tok_arr.data_offset
     for i in 0..vocab_len {
-        if off + 8 > buf.len() {
+        if off > blen || blen - off < 8u64 {
             fail TokenizerError.MalformedVocab
         }
         let slen = read_u64_le(buf, off)
-        off += 8
-        if off + slen > buf.len() {
+        off += 8u64
+        if slen > blen - off {
             fail TokenizerError.MalformedVocab
         }
         let s = std.text.from_utf8_slice(buf[off..(off + slen)]) catch { std.Malformed => fail TokenizerError.MalformedVocab }
@@ -159,34 +167,47 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
     }
 
     let specials: Vec<SpecialToken> = []
+    let special_flags = Vec.filled<u8>(vocab_len, 0u8)
+    let has_token_types = false
     if gguf.get_array_info(buf, "tokenizer.ggml.token_type") is .Some(tt_arr) {
+        if !(tt_arr.elem_type is gguf.ValueType.Int32) {
+            fail TokenizerError.MalformedVocab
+        }
+        has_token_types = true
         let tt_off = tt_arr.data_offset
         let count = if tt_arr.count < vocab_len { tt_arr.count } else { vocab_len }
         for i in 0..count {
-            if tt_off + 4 > buf.len() {
-                break
+            if tt_off > blen || blen - tt_off < 4u64 {
+                fail TokenizerError.MalformedVocab
             }
             let tt = read_i32_le(buf, tt_off)
-            tt_off += 4
+            tt_off += 4u64
             // 3 = CONTROL, 4 = USER_DEFINED
             if (tt == 3i32 || tt == 4i32) && !vocab[i].is_empty() {
+                special_flags[i] = 1u8
                 insert_special_desc(mut specials, vocab[i].clone(), i.to_u32())
             }
         }
     }
+    if !has_token_types {
+        special_flags = []
+    }
 
     let merges_u64: Map<u64, u64> = Map.new()
     if gguf.get_array_info(buf, "tokenizer.ggml.merges") is .Some(m_arr) {
+        if !(m_arr.elem_type is gguf.ValueType.String) {
+            fail TokenizerError.MalformedVocab
+        }
         let m_off = m_arr.data_offset
         let merge_buf = std.bytes.Bytes.with_capacity(64)
         for i in 0..m_arr.count {
-            if m_off + 8 > buf.len() {
-                break
+            if m_off > blen || blen - m_off < 8u64 {
+                fail TokenizerError.MalformedVocab
             }
             let slen = read_u64_le(buf, m_off)
-            m_off += 8
-            if m_off + slen > buf.len() {
-                break
+            m_off += 8u64
+            if slen > blen - m_off {
+                fail TokenizerError.MalformedVocab
             }
             let entry_start = m_off
             m_off += slen
@@ -240,6 +261,7 @@ pub fn load_tokenizer_from_gguf_bytes(buf: [u8]) -> Tokenizer fails { TokenizerE
         byte_to_gpt2,
         byte_to_id,
         gpt2_cp_to_byte,
+        special_flags,
     }
 }
 
@@ -259,11 +281,22 @@ priv fn is_unicode_number(cp: u32) -> bool {
     (cp >= 0xB2u32 && cp <= 0xB3u32) || cp == 0xB9u32 ||
     (cp >= 0xBCu32 && cp <= 0xBEu32) ||
     (cp >= 0x0660u32 && cp <= 0x0669u32) ||
+    (cp >= 0x06F0u32 && cp <= 0x06F9u32) ||
+    (cp >= 0x0966u32 && cp <= 0x096Fu32) ||
+    (cp >= 0x0E50u32 && cp <= 0x0E59u32) ||
     (cp >= 0xFF10u32 && cp <= 0xFF19u32)
 }
 
 priv fn is_unicode_mark(cp: u32) -> bool {
     (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+    (cp >= 0x0591u32 && cp <= 0x05BDu32) || cp == 0x05BFu32 ||
+    (cp >= 0x0610u32 && cp <= 0x061Au32) ||
+    (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32 ||
+    (cp >= 0x0900u32 && cp <= 0x0903u32) ||
+    (cp >= 0x093Au32 && cp <= 0x094Fu32) ||
+    (cp >= 0x0951u32 && cp <= 0x0957u32) ||
+    cp == 0x0E31u32 || (cp >= 0x0E34u32 && cp <= 0x0E3Au32) ||
+    (cp >= 0x0E47u32 && cp <= 0x0E4Eu32) ||
     (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
     (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
     (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
@@ -279,10 +312,25 @@ priv fn is_unicode_letter(cp: u32) -> bool {
     (cp >= 0xF8u32 && cp <= 0x02FFu32) ||
     (cp >= 0x0370u32 && cp <= 0x03FFu32) ||
     (cp >= 0x0400u32 && cp <= 0x052Fu32) ||
+    (cp >= 0x0531u32 && cp <= 0x058Fu32) ||
+    (cp >= 0x05D0u32 && cp <= 0x05EAu32) ||
+    (cp >= 0x0620u32 && cp <= 0x064Au32) ||
+    (cp >= 0x0671u32 && cp <= 0x06D5u32) ||
+    (cp >= 0x0750u32 && cp <= 0x077Fu32) ||
+    (cp >= 0x08A0u32 && cp <= 0x08FFu32) ||
+    (cp >= 0x0904u32 && cp <= 0x0939u32) ||
+    (cp >= 0x0958u32 && cp <= 0x0961u32) ||
+    (cp >= 0x0985u32 && cp <= 0x0D7Fu32) ||
+    (cp >= 0x0E01u32 && cp <= 0x0E30u32) ||
+    (cp >= 0x0E32u32 && cp <= 0x0E33u32) ||
+    (cp >= 0x0E40u32 && cp <= 0x0E46u32) ||
     (cp >= 0x1E00u32 && cp <= 0x1EFFu32) ||
+    (cp >= 0x2DE0u32 && cp <= 0x2DFFu32) ||
     (cp >= 0x3040u32 && cp <= 0x30FFu32) ||
     (cp >= 0x3400u32 && cp <= 0x9FFFu32) ||
-    (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+    (cp >= 0xA640u32 && cp <= 0xA69Fu32) ||
+    (cp >= 0xAC00u32 && cp <= 0xD7AFu32) ||
+    (cp >= 0x20000u32 && cp <= 0x2FFFFu32)
 }
 
 priv fn ascii_lower_cp(cp: u32) -> u32 {
@@ -508,6 +556,27 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
     if n == 0 {
         return
     }
+    // Bound single-chunk BPE length to <= 256 bytes (aligned on UTF-8 char boundaries)
+    // so adversarial unbroken runs cannot trigger O(n^2) CPU DoS.
+    if n > 256u64 {
+        let pos: u64 = 0u64
+        while pos < n {
+            let lim = if pos + 256u64 < n { pos + 256u64 } else { n }
+            let end = lim
+            if end < n {
+                while end > pos && (bs[end] & 0xC0u8) == 0x80u8 {
+                    end -= 1u64
+                }
+                if end == pos {
+                    end = lim
+                }
+            }
+            let sub = std.text.from_utf8_slice(bs[pos..end]) catch { std.Malformed => chunk[pos..end].clone() }
+            bpe_encode_chunk_fast(tok, sub, mut scratch, mut syms, mut out_ids)
+            pos = end
+        }
+        return
+    }
     // CRITICAL Qwen4 rule (ignore_merges = true): direct whole-chunk lookup FIRST!
     // Fast path 1: pure printable ASCII (33..126) -> direct slice lookup with zero copy.
     let all_direct = for i in 0..n {
@@ -573,7 +642,7 @@ priv fn bpe_encode_chunk_fast(tok: Tokenizer, chunk: str, mut scratch: std.bytes
 
     loop (steps: u64 = 0) {
         let m = syms.len()
-        if m < 2 || steps > 65536 {
+        if m < 2 || steps >= n {
             break
         }
         let best_rank: u32 = 0xFFFFFFFFu32
@@ -734,7 +803,12 @@ pub fn tokenizer_decode_token_bytes(tok: Tokenizer, id_u32: u32, mut out: Vec<u8
     let s = tok.vocab[id]
     let sbs: [u8] = s
     let slen = sbs.len()
-    if id >= 248044u64 {
+    let is_special_raw = if tok.special_flags.len() == tok.vocab.len() {
+        tok.special_flags[id] != 0u8
+    } else {
+        id >= 248044u64
+    }
+    if is_special_raw {
         for j in 0..slen {
             out.push(sbs[j])
         }
@@ -849,7 +923,11 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
                         partial_ok = false
                     }
                 }
-                if partial_ok && !flush_all {
+                if partial_ok {
+                    if flush_all {
+                        push_utf8_replacement(mut out)
+                        i = n
+                    }
                     break
                 }
                 push_utf8_replacement(mut out)
@@ -880,7 +958,11 @@ pub fn stream_utf8_drain(mut dec: StreamUtf8Decoder, flush_all: bool) -> str {
                 if partial_ok && i + 2 < n && !is_utf8_cont(dec.pending[i + 2]) {
                     partial_ok = false
                 }
-                if partial_ok && !flush_all {
+                if partial_ok {
+                    if flush_all {
+                        push_utf8_replacement(mut out)
+                        i = n
+                    }
                     break
                 }
                 push_utf8_replacement(mut out)

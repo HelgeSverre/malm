@@ -126,7 +126,8 @@ kernel void df2_block_embed_q5k(
     uint ib = tg_id.x; // 0..7 (8 blocks of 256 = 2048)
     uint bi = tg_id.y; // 0..7
     uint tok = (bi == 0u) ? params.x : params.y;
-    device const block_q5_K &b = embd[tok * 8u + ib];
+    uint safe_tok = (tok < 248320u) ? tok : 0u;
+    device const block_q5_K &b = embd[ulong(safe_tok) * 8ul + ulong(ib)];
 
     uint sub = tid >> 5;           // 0..7
     uint l   = tid & 31u;          // 0..31
@@ -488,16 +489,22 @@ kernel void df2_selector_tree_extract(
                 float sc = (lane < 16u) ? score_c[lane] : -INFINITY;
                 uint  ci = (lane < 16u) ? cand_idx[lane] : 0xFFFFFFFFu;
                 float max_sc = simd_max(sc);
-                float ex = (lane < 16u) ? fast::exp(sc - max_sc) : 0.0f;
+                bool  valid_max = isfinite(max_sc);
+                float ex = (lane < 16u && valid_max && isfinite(sc)) ? fast::exp(sc - max_sc) : 0.0f;
                 float z  = max(simd_sum(ex), 1e-9f);
-                float prob = ex / z;
+                float prob = valid_max ? (ex / z) : 0.0f;
 
-                float cur_sc = sc;
+                float cur_sc = (lane < 16u && isfinite(sc)) ? sc : -INFINITY;
+                uint  cur_ci = (lane < 16u && isfinite(sc)) ? ci : 0xFFFFFFFFu;
                 for (uint r = 0u; r < 4u; ++r) {
                     float best_sc = simd_max(cur_sc);
-                    uint  best_ci = simd_min((cur_sc == best_sc) ? ci : 0xFFFFFFFFu);
-                    float best_p  = simd_max((ci == best_ci && lane < 16u) ? prob : 0.0f);
-                    if (ci == best_ci) cur_sc = -INFINITY;
+                    bool  ok = isfinite(best_sc);
+                    uint  best_ci = ok ? simd_min((cur_sc == best_sc) ? cur_ci : 0xFFFFFFFFu) : 0xFFFFFFFFu;
+                    float best_p  = (ok && best_ci != 0xFFFFFFFFu) ? simd_max((cur_ci == best_ci && lane < 16u) ? prob : 0.0f) : 0.0f;
+                    if (ok && cur_ci == best_ci) {
+                        cur_sc = -INFINITY;
+                        cur_ci = 0xFFFFFFFFu;
+                    }
                     if (lane == 0u) {
                         uint out_off = ((p * 4u + u) * 4u + r) * 2u;
                         out_tree[out_off + 0u] = (best_ci != 0xFFFFFFFFu) ? df2_narrow_to_full(best_ci) : 0xFFFFFFFFu;

@@ -37,7 +37,9 @@ static inline size_t ms_mtp_h_slot_bytes(void) {
 
 static inline uint32_t ms_max_logical_ctx(const MalmQwen4Engine *e) {
     if (!e) return 0u;
-    uint32_t hard_cap = MALM_MS_MAX_PAGES_SLOT * MALM_MS_PAGE_TOKENS; // 65536
+    uint32_t hard_cap = e->has_indexer
+        ? (MALM_MS_MAX_PAGES_SLOT * MALM_MS_PAGE_TOKENS) // 65536
+        : 2048u; // Without QSA indexer, keep n_vis <= 512 so topk512 uses exact dense path
     uint32_t lim = (e->max_ctx < hard_cap) ? e->max_ctx : hard_cap;
     return lim & ~MALM_MS_PAGE_MASK;
 }
@@ -130,9 +132,14 @@ static void ms_flush_pending_gdn_tapes(MalmQwen4Engine *e, uint32_t slot_mask) {
     if (!e || !e->ms_active) return;
     if (flush_pending_post_cb(e)) {
         for (uint32_t sid = 0u; sid < MALM_MS_MAX_SLOTS; ++sid) {
+            if (e->ms_pool.slot_active[sid] && e->ms_slots[sid].active) {
+                e->ms_slots[sid].corrupt = 1u;
+            }
             e->ms_slots[sid].gdn_pend_cnt = 0u;
             e->ms_slots[sid].gdn_pend_row0 = 0u;
         }
+        e->ms_post_cb_error = 1u;
+        engine_reset_router_scratch(e);
         return;
     }
 
@@ -205,8 +212,13 @@ static void ms_flush_pending_gdn_tapes(MalmQwen4Engine *e, uint32_t slot_mask) {
     if (cb.error) {
         fprintf(stderr, "malm_multislot: flush_pending_gdn_tapes CB error: %s\n",
                 cb.error.localizedDescription.UTF8String);
+        for (uint32_t i = 0u; i < nf; ++i) {
+            e->ms_slots[flush_sids[i]].corrupt = 1u;
+        }
+        e->ms_post_cb_error = 1u;
         e->last_cb_error = 1u;
         if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+        engine_reset_router_scratch(e);
     }
 }
 
@@ -370,7 +382,7 @@ static uint32_t ms_build_truncated_dist_slot(
     uint32_t out_ids[256],
     float out_probs[256]
 ) {
-    uint32_t k = (slot->top_k > 0u && slot->top_k < vocab) ? slot->top_k : 64u;
+    uint32_t k = (slot->top_k > 0u && slot->top_k < vocab) ? slot->top_k : 256u;
     if (k > 256u) k = 256u;
     if (k > vocab) k = vocab;
     ScoreIdx top[256];
@@ -413,12 +425,22 @@ static uint32_t ms_build_truncated_dist_slot(
     float sum = 0.0f;
 #pragma clang loop vectorize(disable)
     for (uint32_t j = 0u; j < k; ++j) {
-        out_probs[j] = expf((top[j].score - max_l) * inv_t);
+        float v = expf((top[j].score - max_l) * inv_t);
+        out_probs[j] = isfinite(v) ? v : 0.0f;
         sum += out_probs[j];
     }
-    float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
+    if (!(sum > 0.0f) || !isfinite(sum)) {
+        uint32_t tid0 = top[0].blk;
+        if (n_base < vocab && tid0 >= n_base) {
+            tid0 = spec_base + (tid0 - n_base);
+        }
+        out_ids[0] = tid0;
+        out_probs[0] = 1.0f;
+        return 1u;
+    }
+    float inv_s = 1.0f / sum;
     float cum = 0.0f;
-    float p_cut = (slot->top_p > 0.0f && slot->top_p < 1.0f) ? slot->top_p : 1.0f;
+    float p_cut = (slot->top_p >= 0.0f && slot->top_p < 1.0f) ? slot->top_p : 1.0f;
     uint32_t keep = 0u;
     for (uint32_t j = 0u; j < k; ++j) {
         out_probs[j] *= inv_s;
@@ -431,7 +453,7 @@ static uint32_t ms_build_truncated_dist_slot(
         keep = j + 1u;
         if (cum >= p_cut) break;
     }
-    float inv_cum = (cum > 0.0f) ? (1.0f / cum) : 1.0f;
+    float inv_cum = (cum > 0.0f && isfinite(cum)) ? (1.0f / cum) : 1.0f;
     for (uint32_t j = 0u; j < keep; ++j) out_probs[j] *= inv_cum;
     return keep;
 }
@@ -443,21 +465,33 @@ static uint32_t ms_draw_from_dist_slot(
     uint32_t n,
     float *prob_out
 ) {
+    if (!ids || !probs || n == 0u) {
+        if (prob_out) *prob_out = 0.0f;
+        return 0u;
+    }
     float target = (float)rng_uniform01(&slot->rng_state);
     float acc = 0.0f;
+    uint32_t last_pos = 0u;
+    int has_pos = 0;
     for (uint32_t i = 0u; i < n; ++i) {
-        acc += probs[i];
-        if (acc >= target) {
-            if (prob_out) *prob_out = probs[i];
-            return ids[i];
+        float p = probs[i];
+        if (p > 0.0f && isfinite(p)) {
+            last_pos = i;
+            has_pos = 1;
+            acc += p;
+            if (acc >= target) {
+                if (prob_out) *prob_out = p;
+                return ids[i];
+            }
         }
     }
-    if (prob_out) *prob_out = probs[n - 1u];
-    return ids[n - 1u];
+    uint32_t fb = has_pos ? last_pos : 0u;
+    if (prob_out) *prob_out = has_pos ? probs[fb] : 0.0f;
+    return ids[fb];
 }
 
 static uint32_t ms_sample_from_logits_slot(MalmSlotState *slot, const float *logits, uint32_t vocab) {
-    if (slot->temperature <= 0.0f) {
+    if (!(slot->temperature > 0.0f)) {
         return ms_argmax_f32(logits, vocab);
     }
     uint32_t ids[256];
@@ -1210,6 +1244,9 @@ static int ms_encode_mtp_kv_catchup_chunk_sync(
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.error) {
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+        engine_reset_router_scratch(e);
         fprintf(stderr, "malm_multislot: prefill blk.40 MTP catch-up CB error: %s\n",
                 cb.error.localizedDescription.UTF8String);
         return 0;
@@ -1511,6 +1548,9 @@ static int ms_run_mtp_wave_sync(
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.error) {
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+        engine_reset_router_scratch(e);
         fprintf(stderr, "malm_multislot: blk.40 wave CB error (B_w=%u): %s\n",
                 B_w, cb.error.localizedDescription.UTF8String);
         return 0;
@@ -1536,6 +1576,7 @@ static void ms_force_exit_for_solo(MalmQwen4Engine *e) {
     }
     ms_teardown_buffers(e);
     ms_invalidate_solo_live_state(e);
+    engine_reset_router_scratch(e);
     if (engine_kv_cap(e) <= 8192u) {
         malm_qwen4_set_df2_shed(e, 0u);
     }
@@ -1613,7 +1654,8 @@ static uint32_t ms_ensure_ready_internal(
                 preserve = (pg + 1u) * MALM_MS_PAGE_TOKENS;
             }
         }
-    } else if (preserve_solo_live) {
+    }
+    if (preserve_solo_live && e->live_len > preserve) {
         preserve = e->live_len;
     }
 
@@ -1874,7 +1916,8 @@ void malm_qwen4_slot_release(uint64_t eng_handle, uint32_t slot_id, uint32_t sav
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         if (!e->ms_active || !e->ms_pool.slot_active[slot_id]) return;
         (void)flush_pending_post_cb(e);
-        if (save_prefix && e->ms_slots[slot_id].len >= 64u && !e->last_cb_error) {
+        if (save_prefix && e->ms_slots[slot_id].len >= 64u &&
+            !e->ms_slots[slot_id].corrupt && !e->last_cb_error && !e->ms_post_cb_error) {
             ms_save_slot_to_prefix_cache(e, slot_id, 0u);
         }
         malm_pkv_slot_release(&e->ms_pool, slot_id);
@@ -1895,11 +1938,40 @@ void malm_qwen4_slot_set_sampling(
     @autoreleasepool {
         MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
         MalmSlotState *sl = &e->ms_slots[slot_id];
-        sl->temperature = temperature;
-        sl->top_p       = top_p;
+        sl->temperature = (!isfinite(temperature) || temperature <= 0.0f) ? 0.0f : temperature;
+        if (!isfinite(top_p)) {
+            sl->top_p = 1.0f;
+        } else if (top_p < 0.0f) {
+            sl->top_p = 0.0f;
+        } else if (top_p > 1.0f) {
+            sl->top_p = 1.0f;
+        } else {
+            sl->top_p = top_p;
+        }
         sl->top_k       = top_k;
         if (seed != 0ULL) sl->rng_state = seed;
     }
+}
+
+void malm_qwen4_slot_telemetry(
+    uint64_t eng_handle,
+    uint32_t slot_id,
+    uint64_t *drafted_out,
+    uint64_t *accepted_out,
+    uint64_t *rounds_out
+) {
+    uint64_t dr = 0ULL, ac = 0ULL, rd = 0ULL;
+    if (eng_handle && slot_id < MALM_MS_MAX_SLOTS) {
+        @autoreleasepool {
+            MalmQwen4Engine *e = (__bridge MalmQwen4Engine *)(void *)(uintptr_t)eng_handle;
+            dr = e->ms_slots[slot_id].mtp_drafted;
+            ac = e->ms_slots[slot_id].mtp_accepted;
+            rd = e->ms_slots[slot_id].mtp_rounds;
+        }
+    }
+    if (drafted_out)  *drafted_out  = dr;
+    if (accepted_out) *accepted_out = ac;
+    if (rounds_out)   *rounds_out   = rd;
 }
 
 void malm_qwen4_slot_set_tool_hints(
@@ -1962,7 +2034,7 @@ uint32_t malm_qwen4_multislot_can_admit(
         // Estimate zero-copy CoW full-page savings against live siblings (exact match OR RAM snapshot match)
         uint32_t cow_full_pages = 0u;
         for (uint32_t other = 0u; other < MALM_MS_MAX_SLOTS; ++other) {
-            if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active || !e->ms_slots[other].tokens) continue;
+            if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active || e->ms_slots[other].corrupt || !e->ms_slots[other].tokens) continue;
             uint32_t olen = e->ms_slots[other].len;
             if (olen < MALM_MS_PAGE_TOKENS || olen != e->ms_pool.slot_len[other]) continue;
             if (e->has_mtp && !e->ms_slots[other].mtp_ready) continue;
@@ -2082,21 +2154,43 @@ uint32_t malm_qwen4_slot_prepare_prefix(
         sl->sys_prefix_len = sys_prefix_len;
         sl->sys_anchored   = 0u;
         sl->len            = 0u;
+        sl->corrupt        = 0u;
         sl->gdn_pend_cnt   = 0u;
         sl->gdn_pend_row0  = 0u;
 
-        // 1. Search RAM prefix cache for longest match strictly < n_tokens
+        // 1. Search RAM prefix cache for longest match strictly < n_tokens,
+        //    and also track the longest RAM match currently held by a live sibling (CoW fallback!).
         int32_t  best_ram = -1;
         uint32_t best_len = 0u;
+        int32_t  best_cow_ram = -1;
+        int32_t  best_cow_sib = -1;
+        uint32_t best_cow_len = 0u;
         uint32_t disk_hit = 0u;
         for (uint32_t i = 0u; i < MALM_PREFIX_SLOTS; ++i) {
             MalmPrefixSlot *s = &e->prefix_slots[i];
-            if (s->len > best_len && s->img_sig == 0ULL && s->rope_pos_delta == 0 &&
+            if (s->len > 0u && s->img_sig == 0ULL && s->rope_pos_delta == 0 &&
                 (uint64_t)s->len < n_tokens && s->len < max_paged_ctx &&
                 (!e->has_mtp || s->mtp_ready) && s->tokens &&
                 memcmp(s->tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
-                best_len = s->len;
-                best_ram = (int32_t)i;
+                if (s->len > best_len) {
+                    best_len = s->len;
+                    best_ram = (int32_t)i;
+                }
+                if (s->len >= MALM_MS_PAGE_TOKENS && s->len > best_cow_len) {
+                    for (uint32_t other = 0u; other < MALM_MS_MAX_SLOTS; ++other) {
+                        if (other == slot_id) continue;
+                        if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active ||
+                            e->ms_slots[other].corrupt || !e->ms_slots[other].tokens) continue;
+                        if (e->ms_slots[other].len >= s->len && e->ms_pool.slot_len[other] >= s->len &&
+                            (!e->has_mtp || e->ms_slots[other].mtp_ready) &&
+                            memcmp(e->ms_slots[other].tokens, tokens, (size_t)s->len * sizeof(uint32_t)) == 0) {
+                            best_cow_ram = (int32_t)i;
+                            best_cow_sib = (int32_t)other;
+                            best_cow_len = s->len;
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -2116,17 +2210,20 @@ uint32_t malm_qwen4_slot_prepare_prefix(
                                                      max_match, 0ULL, req_mtp, &loaded) == MALM_DISK_CACHE_OK &&
                     loaded.len > best_len && loaded.len < max_paged_ctx) {
                     size_t max_bytes = malm_prefix_max_bytes_limit();
-                    int32_t vic = find_lru_victim_slot(e, 1u, -1);
-                    if (vic < 0) vic = find_lru_victim_slot(e, 0u, -1);
+                    int32_t vic = find_lru_victim_slot(e, 1u, best_cow_ram);
+                    if (vic < 0) vic = find_lru_victim_slot(e, 0u, best_cow_ram);
                     if (vic >= 0) {
                         evict_slot(e, (uint32_t)vic);
-                        prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, -1);
-                        e->prefix_slots[vic] = loaded;
-                        e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
-                        e->prefix_cache_bytes += loaded.bytes_used;
-                        best_ram = vic;
-                        best_len = loaded.len;
-                        disk_hit = 1u;
+                        if (prefix_evict_until_fits(e, loaded.bytes_used, max_bytes, loaded.is_sys_anchor, vic, best_cow_ram)) {
+                            e->prefix_slots[vic] = loaded;
+                            e->prefix_slots[vic].last_used = ++e->prefix_lru_tick;
+                            e->prefix_cache_bytes += loaded.bytes_used;
+                            best_ram = vic;
+                            best_len = loaded.len;
+                            disk_hit = 1u;
+                        } else {
+                            malm_prefix_snapshot_free(&loaded);
+                        }
                     } else {
                         malm_prefix_snapshot_free(&loaded);
                     }
@@ -2141,7 +2238,8 @@ uint32_t malm_qwen4_slot_prepare_prefix(
         uint32_t exact_sib_len = 0u;
         for (uint32_t other = 0u; other < MALM_MS_MAX_SLOTS; ++other) {
             if (other == slot_id) continue;
-            if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active || !e->ms_slots[other].tokens) continue;
+            if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active ||
+                e->ms_slots[other].corrupt || !e->ms_slots[other].tokens) continue;
             uint32_t olen = e->ms_slots[other].len;
             if (olen >= MALM_MS_PAGE_TOKENS && olen > exact_sib_len && (uint64_t)olen < n_tokens &&
                 olen == e->ms_pool.slot_len[other] && (!e->has_mtp || e->ms_slots[other].mtp_ready) &&
@@ -2192,7 +2290,7 @@ uint32_t malm_qwen4_slot_prepare_prefix(
             if (best_len >= MALM_MS_PAGE_TOKENS) {
                 for (uint32_t other = 0u; other < MALM_MS_MAX_SLOTS; ++other) {
                     if (other == slot_id) continue;
-                    if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active || !e->ms_slots[other].tokens) continue;
+                    if (!e->ms_pool.slot_active[other] || !e->ms_slots[other].active || e->ms_slots[other].corrupt || !e->ms_slots[other].tokens) continue;
                     if (e->ms_slots[other].len >= best_len && e->ms_pool.slot_len[other] >= best_len &&
                         (!e->has_mtp || e->ms_slots[other].mtp_ready) &&
                         memcmp(e->ms_slots[other].tokens, tokens, (size_t)best_len * sizeof(uint32_t)) == 0) {
@@ -2240,6 +2338,27 @@ uint32_t malm_qwen4_slot_prepare_prefix(
                     src->last_used = ++e->prefix_lru_tick;
                     matched_len  = best_len;
                     cache_source = disk_hit ? 2u : 1u;
+                }
+            }
+            // Case 2b: If Case 2 could not materialize a longer unshared snapshot under tight pool budget,
+            //          fall back to zero-copy CoW share against the longest live-sibling RAM snapshot!
+            if (matched_len == 0u && best_cow_ram >= 0 && best_cow_ram != best_ram && best_cow_sib >= 0) {
+                MalmPrefixSlot *csrc = &e->prefix_slots[best_cow_ram];
+                uint32_t need_free = ((best_cow_len & MALM_MS_PAGE_MASK) > 0u) ? 1u : 0u;
+                if (e->ms_pool.free_count < need_free) {
+                    uint32_t want_toks = (e->ms_pool.total_pages + need_free) << MALM_MS_PAGE_SHIFT;
+                    if (want_toks <= max_paged_ctx) {
+                        (void)malm_qwen4_multislot_ensure_ready(eng_handle, want_toks);
+                    }
+                }
+                MalmPageCopyOp tail_op;
+                uint32_t has_tail = 0u;
+                if (malm_pkv_slot_share_prefix(&e->ms_pool, slot_id, (uint32_t)best_cow_sib, best_cow_len, &tail_op, &has_tail)) {
+                    if (has_tail) ms_exec_page_copy(e, &tail_op);
+                    ms_restore_prefix_state_only(e, slot_id, csrc);
+                    csrc->last_used = ++e->prefix_lru_tick;
+                    matched_len  = best_cow_len;
+                    cache_source = 1u;
                 }
             }
         }
@@ -2320,7 +2439,7 @@ int32_t malm_qwen4_slot_prefill_chunk(
         }
 
         MalmSlotState *slot = &e->ms_slots[slot_id];
-        if (start_pos != slot->len) {
+        if (slot->corrupt || start_pos != slot->len) {
             e->last_error_code = MALM_ERR_INVALID_STATE;
             return -1;
         }
@@ -2492,12 +2611,12 @@ int32_t malm_qwen4_slot_prefill_chunk(
         if (is_last_chunk) {
             encode_hc_mix_batch_after_norm(e, enc, e->refs[2], e->refs[3], 0u, B);
             uint64_t last_cur_off = (uint64_t)(B - 1u) * 2048ULL * sizeof(float);
-            if (e->use_certified_lm && slot->temperature <= 0.0f) {
+            if (e->use_certified_lm && !(slot->temperature > 0.0f)) {
                 encode_certified_lm_head(e, enc, e->b_cur, last_cur_off, 1u);
             } else {
                 encode_gemv(e, enc, e->refs[4], e->b_cur, last_cur_off, e->b_logits, 0, 2048u, 248320u);
                 enc_barrier(enc);
-                if (slot->temperature <= 0.0f) {
+                if (!(slot->temperature > 0.0f)) {
                     uint32_t vocab = 248320u;
                     [enc setComputePipelineState:e->p_argmax1];
                     [enc setBuffer:e->b_logits  offset:0 atIndex:0];
@@ -2531,12 +2650,15 @@ int32_t malm_qwen4_slot_prefill_chunk(
             }
         }
         if (e->last_cb_error || engine_check_engram_io_error(e)) {
+            slot->corrupt = 1u;
+            engine_reset_router_scratch(e);
             return -1;
         }
         if (is_last_chunk && e->use_certified_lm && slot->temperature <= 0.0f) {
             uint64_t last_cur_off = (uint64_t)(B - 1u) * 2048ULL * sizeof(float);
             resolve_certified_lm_overflow(e, e->b_cur, last_cur_off, 1u);
             if (e->last_cb_error) {
+                slot->corrupt = 1u;
                 e->last_error_code = MALM_ERR_GPU_CB;
                 return -1;
             }
@@ -2556,6 +2678,11 @@ int32_t malm_qwen4_slot_prefill_chunk(
                 slot->mtp_ready = 1u;
             } else {
                 slot->mtp_ready = 0u;
+                if (e->last_cb_error) {
+                    slot->corrupt = 1u;
+                    if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+                    return -1;
+                }
             }
         } else {
             memcpy((uint8_t *)e->b_ms_mtp_h_pending.contents + (size_t)slot_id * row_bytes,
@@ -2679,7 +2806,7 @@ static void ms_draft_mtp_waves(
             uint32_t s   = w_idx[bi];
             MalmSlotState *slot = &e->ms_slots[slot_ids[s]];
             const float *row_l = all_l + (size_t)bi * (size_t)vocab;
-            if (slot->temperature <= 0.0f) {
+            if (!(slot->temperature > 0.0f)) {
                 uint32_t raw_tok = ms_argmax_f32(row_l, vocab);
                 if (n_base < vocab && raw_tok >= n_base) {
                     raw_tok = spec_base + (raw_tok - n_base);
@@ -2757,7 +2884,7 @@ uint32_t malm_qwen4_step_batch(
         for (uint32_t s = 0u; s < ns; ++s) {
             uint32_t sid = slot_ids[s];
             if (sid >= MALM_MS_MAX_SLOTS || (batch_mask & (1u << sid)) != 0u ||
-                !e->ms_pool.slot_active[sid] || !e->ms_slots[sid].active) {
+                !e->ms_pool.slot_active[sid] || !e->ms_slots[sid].active || e->ms_slots[sid].corrupt) {
                 e->last_error_code = MALM_ERR_INVALID_STATE;
                 return 0u;
             }
@@ -2878,6 +3005,15 @@ uint32_t malm_qwen4_step_batch(
             draft_toks, draft_q_ids, draft_q_probs, draft_q_keep, draft_q_chosen_p,
             actual_K, ran_mtp_wave0
         );
+        if (e->last_cb_error) {
+            for (uint32_t s = 0u; s < ns; ++s) {
+                e->ms_slots[slot_ids[s]].corrupt = 1u;
+                e->ms_slots[slot_ids[s]].gdn_pend_cnt = 0u;
+                e->ms_slots[slot_ids[s]].gdn_pend_row0 = 0u;
+            }
+            if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
+            return 0u;
+        }
 
         // 5. Pack unified B <= 8 batch across all n_slots for 40-layer trunk forward/verify!
         MalmBatchMeta meta;
@@ -3055,7 +3191,9 @@ uint32_t malm_qwen4_step_batch(
 
         if (cb.error || engine_check_engram_io_error(e)) {
             e->last_cb_error = 1u;
+            engine_reset_router_scratch(e);
             for (uint32_t s = 0u; s < ns; ++s) {
+                e->ms_slots[slot_ids[s]].corrupt       = 1u;
                 e->ms_slots[slot_ids[s]].gdn_pend_cnt  = 0u;
                 e->ms_slots[slot_ids[s]].gdn_pend_row0 = 0u;
             }
@@ -3069,6 +3207,11 @@ uint32_t malm_qwen4_step_batch(
         if (!any_sample && e->use_certified_lm) {
             resolve_certified_lm_overflow(e, e->b_cur, 0ULL, B);
             if (e->last_cb_error) {
+                for (uint32_t s = 0u; s < ns; ++s) {
+                    e->ms_slots[slot_ids[s]].corrupt = 1u;
+                    e->ms_slots[slot_ids[s]].gdn_pend_cnt = 0u;
+                    e->ms_slots[slot_ids[s]].gdn_pend_row0 = 0u;
+                }
                 e->last_error_code = MALM_ERR_GPU_CB;
                 return 0u;
             }
@@ -3093,7 +3236,7 @@ uint32_t malm_qwen4_step_batch(
             uint32_t m  = 0u;
             uint32_t *slot_out = out_toks + (size_t)s * 8ULL;
 
-            if (slot->temperature <= 0.0f) {
+            if (!(slot->temperature > 0.0f)) {
                 const uint32_t *preds = all_preds + r0;
                 while (m < K && preds[m] == draft_toks[s][m + 1u] &&
                        draft_toks[s][m + 1u] != 248046u && draft_toks[s][m + 1u] != 248044u) {
@@ -3114,7 +3257,7 @@ uint32_t malm_qwen4_step_batch(
                     float p_x = lookup_dist_prob(p_ids, p_probs, p_keep, cand);
                     float q_x = draft_q_chosen_p[s][m];
                     float u   = (float)rng_uniform01(&slot->rng_state);
-                    if (q_x > 0.0f && u * q_x <= p_x) {
+                    if (q_x > 0.0f && u * q_x < p_x) {
                         slot_out[m] = cand;
                         if (cand == 248046u || cand == 248044u) {
                             rejected = 1u;
@@ -3170,6 +3313,10 @@ uint32_t malm_qwen4_step_batch(
             }
             slot->len                 = pos0[s] + n_emit;
             e->ms_pool.slot_len[sid]  = pos0[s] + n_emit;
+
+            slot->mtp_drafted  += (uint64_t)K;
+            slot->mtp_accepted += (uint64_t)m;
+            if (K > 0u) slot->mtp_rounds += 1u;
 
             e->mtp_drafted  += (uint64_t)K;
             e->mtp_accepted += (uint64_t)m;

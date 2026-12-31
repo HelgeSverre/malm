@@ -4,6 +4,24 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-31
+
+### Security
+- **Loopback Host & CORS Enforcement (`server.blood`):** Reject non-loopback `Host` headers with `403 Forbidden` (DNS-rebinding protection), enforce required `Host` on HTTP/1.1 per RFC 9112 §3.2, reject bare CR/LF, obs-fold, invalid header names, duplicate `Host`/`Content-Length`/`Transfer-Encoding`, and conflicting `CL+TE`, and restrict `Access-Control-Allow-Origin` (+ `Vary: Origin`) exclusively to loopback origins across JSON, SSE, and error routes.
+- **Vision & Converter Hardening (`metal/vision.m`, `metal/dflash2_convert.m`, `metal/prefix_disk_cache.h`, `metal/bridge.m`):** Disabled local file path image reads by default (opt in via `MALM_VISION_ALLOW_LOCAL_FILES=1`), added raster UTI allowlist and pixel-bomb preflight, moved `HF_TOKEN` off `curl` argv to `-K -` stdin, enforced `O_NOFOLLOW | O_NONBLOCK` + regular-file `fstat` checks, `0700` + `geteuid()` cache directory validation, and bounded GGUF/safetensors header & tensor parsing.
+
+### Added
+- **API Parity & Graceful Shutdown (`server.blood`, `engine.blood`, `metal/bridge.{h,m}`):** Implemented OpenAI `stop` sequences, Anthropic `tool_choice`, `POST /v1/residency {"resident": true}` wake-up, per-slot Mode C1 speculative telemetry (`malm_qwen4_slot_telemetry`), `SO_SNDTIMEO` client send timeouts, and `SIGTERM`/`SIGINT` signal-safe accept wakeup with clean channel/worker teardown.
+
+### Fixed
+- **Metal 3.2 Barriers, Speculative Math & GPU Error Isolation (`metal/kernels.metal`, `metal/gemm_decode.metal`, `metal/dflash2_kernels.metal`, `metal/mtp_tree.h`, `metal/qwen4_engine.m`, `metal/multislot_driver.h`, `metal/dflash2_driver.h`, `justfile`):** Compiled shaders with `-std=metal3.2` and explicit device-scope router barriers; clamped Q5_K embed & argmax indices; fixed duplicate/NaN draft guards, strict `<` rejection sampling, `NaN`/`Inf`/`top_p == 0` sampling sanitization, and `cert_lm_xnorm_reset` tiny-norm fallback; isolated GPU CB errors across `ms_flush_pending_gdn_tapes`, `ms_draft_mtp_waves`, `resolve_certified_lm_overflow`, `slot_prefill_chunk` MTP catch-up, and `Case B` solo-to-multislot promotion; skipped corrupt siblings during CoW admission; and retried CertLM rebuilds after transient allocation/purge failures.
+- **NVMe Prefix Cache, Engram & Vision (`metal/prefix_disk_cache.h`, `metal/engram.c`, `metal/vision.m`):** Fixed a critical bug that rejected and unlinked valid `> 2048`-token DFlash2 `.mpfx` snapshots on load; treated truncated `.mpfx` section reads as corrupt and unlinked them; fixed `clear_gen` save races; made Engram hit/miss stats atomic with `EINTR` handling and DAG validation; fixed EXIF orientation 5–8 portrait rotation dimensions; and invalidated cached `mmproj` metadata on reload errors.
+- **HTTP Streaming, Tokenizer & CLI (`server.blood`, `tokenizer.blood`, `weights.blood`, `gguf_loader.blood`, `main.blood`):** Added O(N) incremental chunked decoding with 30 s read deadline, `PromptTokenCache` byte caps, 256-byte BPE chunk bounds, strict Anthropic `tool_result` & non-user image validation, and strict CLI/GGUF overflow guards.
+- **`Malm.app` Persistence, Attachments & Markdown (`app/Sources/MalmApp/`):** Preserved unreadable `chats.json` without overwriting, fixed EXIF orientation passthrough and opaque white alpha compositing for attached images, enforced `O_NOFOLLOW | O_NONBLOCK` regular-file reads, preserved `<tool_call>` inside fenced code blocks and inline backticks (CommonMark §4.5), stripped non-`http`/`https` Markdown link schemes, and fixed Mode C1 send-button availability.
+
+### Testing
+- Expanded automated test coverage to **54 Blood tests** (`server_tests.blood`), **32 Swift tests** (`app/Tests/MalmAppTests/`), and **Wave 1–3 Metal/CPU white-box regression suites** (`tests/qsa_test.m`).
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

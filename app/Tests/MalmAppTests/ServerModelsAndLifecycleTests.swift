@@ -264,7 +264,7 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
             serverDefaultReasoningEffort: .off,
             idleUnpinSec: -10
         )
-        XCTAssertEqual(clampedLow.arguments, ["serve", "--port", "7420", "--ctx", "1024"])
+        XCTAssertEqual(clampedLow.arguments, ["serve", "--port", "7420", "--ctx", "2048"])
         XCTAssertEqual(clampedLow.envOverrides["MALM_IDLE_UNPIN_SEC"], "0")
         XCTAssertEqual(clampedLow.envOverrides["MALM_REASONING_EFFORT"], "off")
 
@@ -468,6 +468,47 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertEqual(reloaded.configuredCtx, 32768)
         XCTAssertEqual(reloaded.serverDefaultReasoningEffort, .xhigh)
         XCTAssertEqual(reloaded.contextLimit, 32768)
+
+        // estimateDraftTokens counts systemPrompt on Turn 1 only, not double-counted on Turn 2+
+        store.systemPrompt = String(repeating: "s", count: 400) // ~100 tokens
+        store.turns = []
+        let turn1Est = store.estimateDraftTokens(draft: "hello world", files: [])
+        store.turns = [ChatTurn(userPrompt: "hi")]
+        let turn2Est = store.estimateDraftTokens(draft: "hello world", files: [])
+        XCTAssertGreaterThan(turn1Est, turn2Est + 50)
+
+        // Huge UInt64 values from an untrusted/corrupt server JSON MUST clamp safely instead of trapping (R6-9)
+        let hugeStatsJSON = """
+        {
+          "status": "generating",
+          "engine": "malm",
+          "version": "0.9.0",
+          "backend": "qwen4-metal3",
+          "model": "qwen4-35b-a3b",
+          "gpu_name": "Apple M2 Max",
+          "working_set_mib": 24576,
+          "max_buffer_mib": 16384,
+          "idle_unpin_sec": 18446744073709551615,
+          "max_ctx": 18446744073709551615,
+          "decode_tok_s": 160.0,
+          "prefill_tok_s": 390.0,
+          "ttft_ms": 250.0,
+          "engram_hit_rate": 0.0,
+          "mtp_accept_rate": 0.7,
+          "total_requests": 1,
+          "total_tokens": 18446744073709551615,
+          "queued_requests": 18446744073709551615,
+          "active_slots": 18446744073709551615
+        }
+        """
+        let hugeStats = try JSONDecoder().decode(EngineStats.self, from: Data(hugeStatsJSON.utf8))
+        XCTAssertEqual(hugeStats.ctxLimit, Int.max)
+        store.stats = hugeStats
+        store.engineMode = .answering
+        XCTAssertEqual(store.queuedRequestsCount, Int.max)
+        XCTAssertEqual(store.activeSlotsCount, Int.max)
+        XCTAssertEqual(store.activeIdleUnpinSec, Int.max)
+        XCTAssertTrue(store.engineMode.isUp)
     }
 
     @MainActor

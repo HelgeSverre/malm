@@ -73,7 +73,7 @@ jobs:
       - name: Build release engine and Malm.app bundle
         run: |
           mkdir -p target
-          xcrun -sdk macosx metal -std=metal3.1 -O3 -c metal/kernels.metal -o target/kernels.air
+          xcrun -sdk macosx metal -std=metal3.2 -O3 -c metal/kernels.metal -o target/kernels.air
           xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
           BLOOD_CPU=apple-m1 blood build malm.main --opt 3 --lto thin -o target/malm
           swift build --package-path app -c release

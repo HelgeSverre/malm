@@ -1,5 +1,7 @@
 import AppKit
+import Darwin
 import Foundation
+import ImageIO
 import Observation
 import UniformTypeIdentifiers
 
@@ -144,13 +146,15 @@ struct AttachedTextFile: Identifiable, Codable, Equatable, Sendable {
     var estimatedTokens: Int {
         if isImage {
             if let w = imageWidth, let h = imageHeight, w > 0, h > 0 {
-                let gridW = max(1, (w + 31) / 32)
-                let gridH = max(1, (h + 31) / 32)
+                let cw = min(w, 65536)
+                let ch = min(h, 65536)
+                let gridW = max(1, (cw + 31) / 32)
+                let gridH = max(1, (ch + 31) / 32)
                 return max(16, min(1024, gridW * gridH))
             }
             return 256
         }
-        return max(1, Int(ceil(Double(byteCount) / 4.0)))
+        return max(1, Int(ceil(Double(max(0, byteCount)) / 4.0)))
     }
 }
 
@@ -167,6 +171,74 @@ enum TextFileLoader {
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tiff", "tif", "bmp", "ico", "avif",
     ]
 
+    enum RegularFileReadResult {
+        case success(Data)
+        case failure(String)
+    }
+
+    static func readRegularFileData(url: URL, maxBytes: Int) -> RegularFileReadResult {
+        let name = url.lastPathComponent
+        guard url.isFileURL, maxBytes >= 0 else {
+            return .failure("Could not read \(name).")
+        }
+        // Open directly with O_NOFOLLOW | O_NONBLOCK and fstat() the fd to avoid symlink/FIFO TOCTOU hangs.
+        let fd = url.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+            guard let cPath else { return -1 }
+            return Darwin.open(cPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        }
+        guard fd >= 0 else {
+            return .failure("Could not read \(name).")
+        }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure("\(name) is not a regular file.")
+        }
+        if st.st_size < 0 || UInt64(st.st_size) > UInt64(maxBytes) {
+            return .failure("\(name) is too large.")
+        }
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0, (flags & O_NONBLOCK) != 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
+        let expectedCap = Int(st.st_size)
+        var data = Data()
+        data.reserveCapacity(min(expectedCap, maxBytes))
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let remaining = (maxBytes + 1) - data.count
+            if remaining <= 0 {
+                return .failure("\(name) is too large.")
+            }
+            let want = min(buf.count, remaining)
+            let n = buf.withUnsafeMutableBytes { ptr in
+                Darwin.read(fd, ptr.baseAddress, want)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .failure("Could not read \(name).")
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buf[0..<n])
+            if data.count > maxBytes {
+                return .failure("\(name) is too large.")
+            }
+        }
+        return .success(data)
+    }
+
+    private static func hasPNGMagic(_ data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let magic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        return data.prefix(8).elementsEqual(magic)
+    }
+
+    private static func hasJPEGMagic(_ data: Data) -> Bool {
+        guard data.count >= 3 else { return false }
+        let magic: [UInt8] = [0xFF, 0xD8, 0xFF]
+        return data.prefix(3).elementsEqual(magic)
+    }
+
     static func load(url: URL, visionReady: Bool) -> FileAttachmentResult {
         let name = url.lastPathComponent
         let ext = url.pathExtension.lowercased()
@@ -178,18 +250,26 @@ enum TextFileLoader {
             if !visionReady {
                 return .rejected("\(name) is an image, and vision is not loaded.")
             }
-            guard let data = try? Data(contentsOf: url) else {
-                return .rejected("Could not read \(name).")
+            switch readRegularFileData(url: url, maxBytes: maxImageBytes) {
+            case .failure(let reason):
+                if reason.contains("too large") {
+                    return .rejected("\(name) is too large (>20 MB).")
+                }
+                return .rejected(reason)
+            case .success(let data):
+                return loadImageData(data, filename: name, fileExtension: ext, visionReady: visionReady)
             }
-            return loadImageData(data, filename: name, fileExtension: ext, visionReady: visionReady)
         }
 
-        guard let data = try? Data(contentsOf: url) else {
-            return .rejected("Could not read \(name).")
-        }
-
-        if data.count > maxBytes {
-            return .rejected("\(name) is too large for the context.")
+        let data: Data
+        switch readRegularFileData(url: url, maxBytes: maxBytes) {
+        case .failure(let reason):
+            if reason.contains("too large") {
+                return .rejected("\(name) is too large for the context.")
+            }
+            return .rejected(reason)
+        case .success(let readData):
+            data = readData
         }
 
         // Binary check: NUL byte or non-UTF8
@@ -216,23 +296,29 @@ enum TextFileLoader {
         if data.count > maxImageBytes {
             return .rejected("\(filename) is too large (>20 MB).")
         }
-        guard let nsImage = NSImage(data: data),
-              let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        // Preflight pixel dimensions via ImageIO BEFORE decoding to block decompression bombs.
+        let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imgSrc = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(imgSrc, 0, nil) as? [CFString: Any],
+              let origW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let origH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              origW > 0, origH > 0,
+              origW <= 16384, origH <= 16384,
+              UInt64(origW) * UInt64(origH) <= 64_000_000
         else {
             return .rejected("Could not decode image \(filename).")
         }
 
-        let origW = cgImage.width
-        let origH = cgImage.height
-        guard origW > 0, origH > 0 else {
-            return .rejected("Could not decode image \(filename).")
-        }
+        let exifOrient = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue
+            ?? ((props[kCGImagePropertyTIFFDictionary] as? [CFString: Any])?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+            ?? 1
 
-        // Preserve original PNG/JPEG bytes when within dimension & size limits;
-        // otherwise transcode/downscale cleanly to PNG or JPEG so Vision prefill stays fast.
+        // Preserve original PNG/JPEG bytes ONLY when upright (EXIF orientation 1), verified by magic bytes,
+        // and within limits; otherwise transcode/downscale cleanly with EXIF transform applied.
         let needsResize = CGFloat(max(origW, origH)) > maxImageDimension
-        let isDirectPNG = ext == "png" && !needsResize && data.count <= 6_000_000
-        let isDirectJPEG = (ext == "jpg" || ext == "jpeg") && !needsResize && data.count <= 6_000_000
+        let isUpright = (exifOrient == 1)
+        let isDirectPNG = isUpright && hasPNGMagic(data) && !needsResize && data.count <= 6_000_000
+        let isDirectJPEG = isUpright && hasJPEGMagic(data) && !needsResize && data.count <= 6_000_000
 
         if isDirectPNG {
             return .accepted(AttachedTextFile(
@@ -255,9 +341,26 @@ enum TextFileLoader {
             ))
         }
 
-        let scale = needsResize ? (maxImageDimension / CGFloat(max(origW, origH))) : 1.0
-        let outW = max(1, Int(round(CGFloat(origW) * scale)))
-        let outH = max(1, Int(round(CGFloat(origH) * scale)))
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int(maxImageDimension),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(imgSrc, 0, thumbOpts as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(imgSrc, 0, srcOpts as CFDictionary)
+        else {
+            return .rejected("Could not decode image \(filename).")
+        }
+        let decW = cgImage.width
+        let decH = cgImage.height
+        guard decW > 0, decH > 0 else {
+            return .rejected("Could not decode image \(filename).")
+        }
+
+        let scale = (CGFloat(max(decW, decH)) > maxImageDimension) ? (maxImageDimension / CGFloat(max(decW, decH))) : 1.0
+        let outW = max(1, Int(round(CGFloat(decW) * scale)))
+        let outH = max(1, Int(round(CGFloat(decH) * scale)))
 
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -276,13 +379,13 @@ enum TextFileLoader {
         rep.size = NSSize(width: outW, height: outH)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        NSGraphicsContext.current?.imageInterpolation = .high
-        nsImage.draw(
-            in: NSRect(x: 0, y: 0, width: outW, height: outH),
-            from: .zero,
-            operation: .copy,
-            fraction: 1.0
-        )
+        if let cgCtx = NSGraphicsContext.current?.cgContext {
+            // Fill opaque white background before JPEG encoding so transparent PNG/TIFF diagrams never go black-on-black.
+            cgCtx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            cgCtx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+            cgCtx.interpolationQuality = .high
+            cgCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        }
         NSGraphicsContext.restoreGraphicsState()
 
         if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]),
@@ -582,7 +685,7 @@ struct EngineStats: Codable, Sendable {
 
     var ctxLimit: Int? {
         guard let maxCtx, maxCtx > 0 else { return nil }
-        return Int(maxCtx)
+        return Int(clamping: maxCtx)
     }
 
     init(from decoder: Decoder) throws {
@@ -928,9 +1031,12 @@ enum ChatHistoryLoadResult: Equatable, Sendable {
     case loaded([ChatSession])
     case backedUpCorrupt(backupURL: URL, errorDescription: String)
     case backupFailed(errorDescription: String)
+    case readFailed(errorDescription: String)
 }
 
 enum ChatHistoryStorage {
+    static let maxHistoryBytes = 64 * 1024 * 1024
+
     static func load(
         from url: URL,
         fileManager: FileManager = .default,
@@ -939,8 +1045,15 @@ enum ChatHistoryStorage {
         guard fileManager.fileExists(atPath: url.path) else {
             return .empty
         }
+        let data: Data
+        switch TextFileLoader.readRegularFileData(url: url, maxBytes: maxHistoryBytes) {
+        case .success(let readData):
+            data = readData
+        case .failure(let reason):
+            // Do not move/rename chats.json on transient I/O, permission, or special-file errors.
+            return .readFailed(errorDescription: reason)
+        }
         do {
-            let data = try Data(contentsOf: url)
             let decoded = try JSONDecoder().decode([ChatSession].self, from: data)
             return .loaded(decoded.sorted { $0.updatedAt > $1.updatedAt })
         } catch {
@@ -1022,6 +1135,33 @@ struct StreamChunk: Decodable, Equatable, Sendable {
         let message: String?
         let type: String?
         let code: String?
+
+        enum CodingKeys: String, CodingKey {
+            case message
+            case type
+            case code
+        }
+
+        init(message: String? = nil, type: String? = nil, code: String? = nil) {
+            self.message = message
+            self.type = type
+            self.code = code
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.message = try c.decodeIfPresent(String.self, forKey: .message)
+            self.type = try c.decodeIfPresent(String.self, forKey: .type)
+            if let s = try? c.decodeIfPresent(String.self, forKey: .code) {
+                self.code = s
+            } else if let i = try? c.decodeIfPresent(Int.self, forKey: .code) {
+                self.code = String(i)
+            } else if let d = try? c.decodeIfPresent(Double.self, forKey: .code) {
+                self.code = String(d)
+            } else {
+                self.code = nil
+            }
+        }
     }
     let id: String?
     let choices: [Choice]?
@@ -1180,7 +1320,7 @@ final class MalmStore {
         ("64K", 65536),
     ]
     nonisolated static let defaultConfiguredCtx = 65536
-    nonisolated static let minConfiguredCtx = 1024
+    nonisolated static let minConfiguredCtx = 2048
     nonisolated static let maxConfiguredCtx = 65536
 
     nonisolated static func sanitizeConfiguredCtx(_ value: Int) -> Int {
@@ -1346,6 +1486,8 @@ final class MalmStore {
     private var daemonProcess: Process?
     private var stoppingProcess: Process?
     private var didAutoStart = false
+    @ObservationIgnored private var cancelFlushCallback: (() -> Void)?
+    @ObservationIgnored private let persistQueue = DispatchQueue(label: "com.malm.chat-history-persist", qos: .utility)
 
     // MARK: - Computed Properties
 
@@ -1378,12 +1520,12 @@ final class MalmStore {
 
     var queuedRequestsCount: Int {
         guard engineMode.isUp else { return 0 }
-        return Int(stats?.queuedRequests ?? 0)
+        return Int(clamping: stats?.queuedRequests ?? 0)
     }
 
     var activeSlotsCount: Int {
         guard engineMode.isUp else { return 0 }
-        return Int(stats?.activeSlots ?? 0)
+        return Int(clamping: stats?.activeSlots ?? 0)
     }
 
     var aggregateDecodeTokS: Double {
@@ -1415,7 +1557,7 @@ final class MalmStore {
                 base = "Encoding vision…"
             case "prefill":
                 if act.promptTokens > 0 {
-                    base = "Prefilling \(MalmTheme.formatCompactTokens(Int(act.promptTokens)))…"
+                    base = "Prefilling \(MalmTheme.formatCompactTokens(Int(clamping: act.promptTokens)))…"
                 } else {
                     base = "Prefilling…"
                 }
@@ -1458,7 +1600,7 @@ final class MalmStore {
                 base = "Vision…"
             case "prefill":
                 base = act.promptTokens > 0
-                    ? "Prefill \(MalmTheme.formatCompactTokens(Int(act.promptTokens)))…"
+                    ? "Prefill \(MalmTheme.formatCompactTokens(Int(clamping: act.promptTokens)))…"
                     : "Prefill…"
             case "decoding":
                 base = act.liveDecodeTokS > 0
@@ -2039,13 +2181,18 @@ final class MalmStore {
     }
 
     private func ingestRequests(from decoded: EngineStats) {
-        if decoded.totalRequests < lastObservedTotalRequests {
+        let daemonRestarted = decoded.totalRequests < lastObservedTotalRequests
+        if daemonRestarted {
             seenRequestTimes.removeAll()
+            requests.removeAll()
         }
         let now = Date()
         if let recent = decoded.recentRequests {
             if recent.isEmpty {
                 seenRequestTimes.removeAll()
+                if daemonRestarted || (decoded.totalRequests == 0 && lastObservedTotalRequests > 0) {
+                    requests.removeAll()
+                }
                 lastObservedTotalRequests = decoded.totalRequests
                 lastObservedTotalTokens = decoded.totalTokens
                 return
@@ -2060,24 +2207,24 @@ final class MalmStore {
                 updated.append(RequestRecord(
                     id: item.id,
                     seenAt: ts,
-                    promptTokens: Int(item.promptTokens),
-                    outputTokens: Int(item.outputTokens),
+                    promptTokens: Int(clamping: item.promptTokens),
+                    outputTokens: Int(clamping: item.outputTokens),
                     ttftSeconds: item.ttftMs / 1000.0,
                     prefillTokS: item.prefillTokS,
                     decodeTokS: item.decodeTokS,
                     acceptPercent: item.draftingEnabled ? (item.mtpAcceptRate * 100.0) : nil,
                     cacheHitPercent: item.engramHitRate * 100.0,
-                    cachedTokens: Int(item.cachedTokens ?? 0),
+                    cachedTokens: Int(clamping: item.cachedTokens ?? 0),
                     cacheSource: item.cacheSource,
                     coldPrefillTokS: item.coldPrefillTokS ?? 0,
                     tokensPerStep: item.tokensPerStep ?? 0,
                     drafterUsed: item.drafterUsed,
                     finishReason: item.finishReason,
-                    requestedMaxTokens: Int(item.requestedMaxTokens ?? 0),
-                    thinkingTokens: Int(item.thinkingTokens ?? 0),
-                    replyTokens: Int(item.replyTokens ?? 0),
-                    toolCallCount: Int(item.toolCallCount ?? 0),
-                    imageCount: Int(item.imageCount ?? 0),
+                    requestedMaxTokens: Int(clamping: item.requestedMaxTokens ?? 0),
+                    thinkingTokens: Int(clamping: item.thinkingTokens ?? 0),
+                    replyTokens: Int(clamping: item.replyTokens ?? 0),
+                    toolCallCount: Int(clamping: item.toolCallCount ?? 0),
+                    imageCount: Int(clamping: item.imageCount ?? 0),
                     visionMs: item.visionMs ?? 0
                 ))
             }
@@ -2092,11 +2239,17 @@ final class MalmStore {
         if decoded.totalRequests > lastObservedTotalRequests {
             let outputDelta: Int
             if decoded.totalTokens >= lastObservedTotalTokens {
-                outputDelta = Int(decoded.totalTokens - lastObservedTotalTokens)
+                outputDelta = Int(clamping: decoded.totalTokens - lastObservedTotalTokens)
             } else {
-                outputDelta = Int(decoded.totalTokens)
+                outputDelta = Int(clamping: decoded.totalTokens)
             }
-            let promptEst = Int((decoded.prefillTokS * decoded.ttftMs / 1000.0).rounded())
+            let rawPromptEst = decoded.prefillTokS * decoded.ttftMs / 1000.0
+            let promptEst: Int
+            if rawPromptEst.isFinite && rawPromptEst > 0 {
+                promptEst = Int(min(rawPromptEst.rounded(), Double(Int.max / 2)))
+            } else {
+                promptEst = 0
+            }
             let id = decoded.totalRequests
             seenRequestTimes[id] = now
             let rec = RequestRecord(
@@ -2125,7 +2278,7 @@ final class MalmStore {
 
     var activeIdleUnpinSec: Int {
         if isConnected, let srv = stats?.idleUnpinSec {
-            return Int(srv)
+            return Int(clamping: srv)
         }
         return idleUnpinSec
     }
@@ -2387,10 +2540,19 @@ final class MalmStore {
                 }
             }
             await pendingStop?.value
-            while let self, self.stoppingProcess != nil, !Task.isCancelled {
+            let waitDeadline = ContinuousClock.now + .seconds(5)
+            while let self, self.stoppingProcess != nil, ContinuousClock.now < waitDeadline, !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(25))
             }
             guard let self, !Task.isCancelled else { return }
+            if let stillRunning = self.stoppingProcess, stillRunning.isRunning {
+                self.engineMode = .failed("Previous engine process (pid \(stillRunning.processIdentifier)) is still running; cannot restart.")
+                return
+            }
+            if let existing = self.daemonProcess, existing.isRunning {
+                self.engineMode = .failed("Previous engine process (pid \(existing.processIdentifier)) is still running; cannot restart.")
+                return
+            }
             self.startEngine()
         }
     }
@@ -2498,6 +2660,12 @@ final class MalmStore {
                 }
             }
             guard let self else { return }
+            if proc.isRunning {
+                // Keep stoppingProcess/daemonProcess retained so restartEngine/startEngine never spawn a duplicate daemon.
+                self.stopTask = nil
+                self.engineMode = .failed("Engine process (pid \(proc.processIdentifier)) did not exit after SIGKILL.")
+                return
+            }
             self.finishStoppingDaemon(proc)
         }
     }
@@ -2561,14 +2729,33 @@ final class MalmStore {
         isRestartingEngine = false
         stopTask?.cancel()
         stopTask = nil
+        var activeProcs: [Process] = []
         var terminatedPIDs = Set<Int32>()
         for proc in [daemonProcess, stoppingProcess].compactMap({ $0 }) {
             let pid = proc.processIdentifier
             guard pid <= 0 || terminatedPIDs.insert(pid).inserted else { continue }
             if proc.isRunning {
                 proc.terminate()
+                activeProcs.append(proc)
             }
         }
+        if !activeProcs.isEmpty {
+            let termDeadline = ContinuousClock.now + .milliseconds(600)
+            while activeProcs.contains(where: \.isRunning) && ContinuousClock.now < termDeadline {
+                usleep(25_000)
+            }
+            for proc in activeProcs where proc.isRunning {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+            let killDeadline = ContinuousClock.now + .milliseconds(400)
+            while activeProcs.contains(where: \.isRunning) && ContinuousClock.now < killDeadline {
+                usleep(25_000)
+            }
+        }
+        persistQueue.sync {}
         daemonProcess = nil
         stoppingProcess = nil
         isManagingDaemon = false
@@ -2585,12 +2772,16 @@ final class MalmStore {
                 return embedded
             }
         }
-        let candidates = [
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/malm"),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/debug/malm"),
+        var candidates: [URL] = [
             URL(fileURLWithPath: "/opt/homebrew/bin/malm"),
             URL(fileURLWithPath: "/usr/local/bin/malm"),
         ]
+        #if DEBUG
+        candidates.insert(contentsOf: [
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/malm"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appending(path: "target/debug/malm"),
+        ], at: 0)
+        #endif
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
@@ -2629,6 +2820,15 @@ final class MalmStore {
                 pendingStartupToast = msg
             }
             fputs("Malm: unreadable chats.json could not be backed up; disabling chat overwrite (\(errorDescription))\n", stderr)
+        case .readFailed(let errorDescription):
+            chatPersistenceBlocked = true
+            let msg = "Could not read chat history; saving paused"
+            if isMainWindowVisible {
+                showToast(msg)
+            } else {
+                pendingStartupToast = msg
+            }
+            fputs("Malm: could not read chats.json; preserving existing file without overwriting (\(errorDescription))\n", stderr)
         }
     }
 
@@ -2649,11 +2849,18 @@ final class MalmStore {
         if savedChats.count > 30 {
             savedChats = Array(savedChats.prefix(30))
         }
-        do {
-            try ChatHistoryStorage.save(savedChats, to: chatsFileURL, persistenceBlocked: chatPersistenceBlocked)
-        } catch {
-            fputs("Malm: failed to persist chats.json (\(error.localizedDescription))\n", stderr)
-            showToast("Could not save chat history")
+        let snapshot = savedChats
+        let targetURL = chatsFileURL
+        let blocked = chatPersistenceBlocked
+        persistQueue.async { [weak self] in
+            do {
+                try ChatHistoryStorage.save(snapshot, to: targetURL, persistenceBlocked: blocked)
+            } catch {
+                fputs("Malm: failed to persist chats.json (\(error.localizedDescription))\n", stderr)
+                Task { @MainActor [weak self] in
+                    self?.showToast("Could not save chat history")
+                }
+            }
         }
     }
 
@@ -2695,7 +2902,10 @@ final class MalmStore {
     func estimateDraftTokens(draft: String, files: [AttachedTextFile]) -> Int {
         let draftTok = Int(ceil(Double(draft.trimmingCharacters(in: .whitespacesAndNewlines).count) / 4.0))
         let fileTok = files.reduce(0) { $0 + $1.estimatedTokens + 12 }
-        let sysTok = Int(ceil(Double(systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).count) / 4.0))
+        // On Turn 2+, conversationBaseTokens already includes the system prompt from Turn 1's promptTokens.
+        let sysTok = turns.isEmpty
+            ? Int(ceil(Double(systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).count) / 4.0))
+            : 0
         return draftTok + fileTok + sysTok
     }
 
@@ -2705,6 +2915,9 @@ final class MalmStore {
 
     func cancelGeneration() {
         let wasGenerating = isGenerating || activeTurnID != nil
+        // Flush any coalesced SSE deltas and InlineThinkParser tail BEFORE marking cancelled & persisting.
+        cancelFlushCallback?()
+        cancelFlushCallback = nil
         streamTask?.cancel()
         streamTask = nil
         if let tid = activeTurnID, let idx = turns.firstIndex(where: { $0.id == tid }) {
@@ -2729,7 +2942,7 @@ final class MalmStore {
 
     func send(prompt: String, files: [AttachedTextFile]) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !files.isEmpty), !isGenerating, engineMode == .ready else { return }
+        guard (!trimmed.isEmpty || !files.isEmpty), !isGenerating, engineMode.isUp else { return }
 
         let promptEst = conversationBaseTokens + estimateDraftTokens(draft: trimmed, files: files)
         guard promptEst < contextLimit else { return }
@@ -2910,6 +3123,19 @@ final class MalmStore {
                 lastFlush = ContinuousClock.now
             }
 
+            // Register synchronous cancellation flush so cancelGeneration() never drops coalesced deltas or parser tail.
+            cancelFlushCallback = {
+                let tail = inlineParser.flush()
+                if !tail.reasoning.isEmpty { pendingReasoning += tail.reasoning }
+                if !tail.content.isEmpty { pendingContent += tail.content }
+                flushPending(force: true)
+            }
+            defer {
+                if activeTurnID == turnID {
+                    cancelFlushCallback = nil
+                }
+            }
+
             // Live timer while reading prompt / streaming
             let elapsedUpdater = Task { [weak self] in
                 while !Task.isCancelled {
@@ -3078,6 +3304,9 @@ final class MalmStore {
                         if let pt = streamUsagePromptTokens, pt > 0 {
                             updated.promptTokens = pt
                         }
+                        if let ct = streamUsageCompletionTokens, ct > 0, updated.thinkingTokens == 0 {
+                            updated.replyTokens = ct
+                        }
                         if let ts = thinkingStartInstant, !updated.reasoning.isEmpty, updated.thinkingSeconds == nil {
                             updated.thinkingSeconds = secs(since: ts)
                         }
@@ -3153,7 +3382,10 @@ final class MalmStore {
                 let matchedStat: EngineRequestStat?
                 if let reqID = parsedReqID {
                     matchedStat = s.recentRequests?.first(where: { $0.id == reqID })
-                } else if let last = s.recentRequests?.last, last.id > preRequestID {
+                } else if s.totalRequests == preRequestID + 1,
+                          let last = s.recentRequests?.last,
+                          last.id == preRequestID + 1
+                {
                     matchedStat = last
                 } else {
                     matchedStat = nil
@@ -3166,10 +3398,16 @@ final class MalmStore {
                         updated.ttftSeconds = reqStat.ttftMs / 1000.0
                     }
                     if reqStat.promptTokens > 0 {
-                        updated.promptTokens = Int(reqStat.promptTokens)
+                        updated.promptTokens = Int(clamping: reqStat.promptTokens)
+                    }
+                    if let tt = reqStat.thinkingTokens, let rt = reqStat.replyTokens, (tt > 0 || rt > 0) {
+                        updated.thinkingTokens = Int(clamping: tt)
+                        updated.replyTokens = Int(clamping: rt)
+                    } else if reqStat.outputTokens > 0 && updated.thinkingTokens == 0 {
+                        updated.replyTokens = Int(clamping: reqStat.outputTokens)
                     }
                     if reqStat.cacheSource != nil || (reqStat.cachedTokens ?? 0) > 0 {
-                        updated.cachedTokens = Int(reqStat.cachedTokens ?? 0)
+                        updated.cachedTokens = Int(clamping: reqStat.cachedTokens ?? 0)
                         updated.cacheSource = reqStat.cacheSource
                     }
                     if let tps = reqStat.tokensPerStep, tps > 0 {
@@ -3191,11 +3429,11 @@ final class MalmStore {
                         updated.draftingOff = false
                         updated.mtpAcceptRate = reqStat.mtpAcceptRate
                     } else {
-                        updated.draftingOff = false
+                        updated.draftingOff = true
                         updated.mtpAcceptRate = nil
                     }
-                } else if parsedReqID == nil {
-                    if let lastReq = requests.last, lastReq.id > preRequestID {
+                } else if parsedReqID == nil && s.totalRequests == preRequestID + 1 {
+                    if let lastReq = requests.last, lastReq.id == preRequestID + 1 {
                         updated.decodeTokS = lastReq.decodeTokS > 0 ? lastReq.decodeTokS : nil
                         if lastReq.ttftSeconds > 0 {
                             updated.ttftSeconds = lastReq.ttftSeconds
@@ -3203,22 +3441,19 @@ final class MalmStore {
                         if lastReq.promptTokens > 0 {
                             updated.promptTokens = lastReq.promptTokens
                         }
+                        if lastReq.thinkingTokens > 0 || lastReq.replyTokens > 0 {
+                            updated.thinkingTokens = lastReq.thinkingTokens
+                            updated.replyTokens = lastReq.replyTokens
+                        } else if lastReq.outputTokens > 0 && updated.thinkingTokens == 0 {
+                            updated.replyTokens = lastReq.outputTokens
+                        }
                         if let pct = lastReq.acceptPercent {
                             updated.draftingOff = false
                             updated.mtpAcceptRate = pct / 100.0
                         } else {
-                            updated.draftingOff = false
+                            updated.draftingOff = true
                             updated.mtpAcceptRate = nil
                         }
-                    } else {
-                        if s.decodeTokS > 0 {
-                            updated.decodeTokS = s.decodeTokS
-                        }
-                        if s.ttftMs > 0 {
-                            updated.ttftSeconds = s.ttftMs / 1000.0
-                        }
-                        updated.draftingOff = false
-                        updated.mtpAcceptRate = s.mtpAcceptRate
                     }
                 }
                 turns[idx] = updated

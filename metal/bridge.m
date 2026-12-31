@@ -8,7 +8,9 @@
 #include <mach/mach_time.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,7 @@ typedef struct {
     NSMutableArray<id<MTLBuffer>> *rset_bufs;
     NSMutableArray<NSNumber *> *rset_shed;
     void (*set_buf_shed_fn)(void *ctx, void *buf_ptr, uint32_t shed);
+    pthread_mutex_t queue_mu;
 } MalmMetalCtx;
 
 static id<MTLCommandQueue> malm_new_command_queue(id<MTLDevice> dev) {
@@ -51,18 +54,22 @@ static void *malm_metal_set_resident_impl(void *ctx_ptr, uint32_t resident) {
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)ctx_ptr;
         uint32_t want = resident ? 1u : 0u;
+        pthread_mutex_lock(&ctx->queue_mu);
         uint32_t cur = __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE);
         if (cur == want) {
             if (want == 0u) {
                 // Always release any temporary startup command queue so AGX drops its internal
                 // compute spill/CDM pool immediately when idle/unpinned!
                 ctx->queue = nil;
+                pthread_mutex_unlock(&ctx->queue_mu);
                 return NULL;
             }
             if (!ctx->queue) {
                 ctx->queue = malm_new_command_queue(ctx->device);
             }
-            return (__bridge void *)ctx->queue;
+            void *ret = (__bridge void *)ctx->queue;
+            pthread_mutex_unlock(&ctx->queue_mu);
+            return ret;
         }
         if (@available(macOS 15.0, *)) {
             if (want == 0u) {
@@ -110,7 +117,9 @@ static void *malm_metal_set_resident_impl(void *ctx_ptr, uint32_t resident) {
             }
         }
         __atomic_store_n(&ctx->is_resident, want, __ATOMIC_RELEASE);
-        return want ? (__bridge void *)ctx->queue : NULL;
+        void *ret = want ? (__bridge void *)ctx->queue : NULL;
+        pthread_mutex_unlock(&ctx->queue_mu);
+        return ret;
     }
 }
 
@@ -121,6 +130,7 @@ static void malm_metal_set_buf_shed_impl(void *ctx_ptr, void *buf_ptr, uint32_t 
         id<MTLBuffer> target = (__bridge id<MTLBuffer>)buf_ptr;
         uint32_t want_shed = shed ? 1u : 0u;
         if (@available(macOS 15.0, *)) {
+            pthread_mutex_lock(&ctx->queue_mu);
             id<MTLResidencySet> matched = nil;
             uint32_t prev_shed = want_shed;
             if (ctx->rsets && ctx->rset_bufs && ctx->rset_shed) {
@@ -146,6 +156,7 @@ static void malm_metal_set_buf_shed_impl(void *ctx_ptr, void *buf_ptr, uint32_t 
                     if (ctx->queue) [ctx->queue addResidencySet:matched];
                 }
             }
+            pthread_mutex_unlock(&ctx->queue_mu);
         }
     }
 }
@@ -172,6 +183,14 @@ uint64_t malm_metal_init(void) {
         ctx->is_resident = 0u;
         ctx->set_residency_fn = malm_metal_set_resident_impl;
         ctx->set_buf_shed_fn = malm_metal_set_buf_shed_impl;
+        if (pthread_mutex_init(&ctx->queue_mu, NULL) != 0) {
+            ctx->rset_shed = nil;
+            ctx->rset_bufs = nil;
+            ctx->rsets = nil;
+            ctx->device = nil;
+            free(ctx);
+            return 0;
+        }
         return (uint64_t)(uintptr_t)ctx;
     }
 }
@@ -180,11 +199,14 @@ void malm_metal_destroy(uint64_t ctx_handle) {
     if (!ctx_handle) return;
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
+        pthread_mutex_lock(&ctx->queue_mu);
         ctx->rset_shed = nil;
         ctx->rset_bufs = nil;
         ctx->rsets = nil;
         ctx->queue = nil;
         ctx->device = nil;
+        pthread_mutex_unlock(&ctx->queue_mu);
+        pthread_mutex_destroy(&ctx->queue_mu);
         free(ctx);
     }
 }
@@ -331,7 +353,8 @@ int32_t malm_metal_buf_write(uint64_t buf_handle, uint64_t offset, const uint8_t
     if (!buf_handle || (!src && len > 0)) return -1;
     @autoreleasepool {
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
-        if (offset + len > (uint64_t)buf.length) return -2;
+        uint64_t blen = (uint64_t)buf.length;
+        if (offset > blen || len > blen - offset) return -2;
         if (len > 0) memcpy((uint8_t *)buf.contents + offset, src, (size_t)len);
         return 0;
     }
@@ -341,7 +364,8 @@ int32_t malm_metal_buf_read(uint64_t buf_handle, uint64_t offset, uint8_t *dst, 
     if (!buf_handle || (!dst && len > 0)) return -1;
     @autoreleasepool {
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
-        if (offset + len > (uint64_t)buf.length) return -2;
+        uint64_t blen = (uint64_t)buf.length;
+        if (offset > blen || len > blen - offset) return -2;
         if (len > 0) memcpy(dst, (const uint8_t *)buf.contents + offset, (size_t)len);
         return 0;
     }
@@ -353,14 +377,17 @@ double malm_metal_dispatch_1d(
     const uint64_t *buf_handles, uint64_t n_bufs,
     uint32_t grid_x, uint32_t tg_x
 ) {
-    if (!ctx_handle || !pipe_handle || tg_x == 0 || grid_x == 0) return -1.0;
+    if (!ctx_handle || !pipe_handle || tg_x == 0 || grid_x == 0 || (n_bufs > 0 && !buf_handles)) return -1.0;
     @autoreleasepool {
         MalmMetalCtx *ctx = (MalmMetalCtx *)(uintptr_t)ctx_handle;
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)pipe_handle;
 
         double t0 = malm_now_sec();
+        pthread_mutex_lock(&ctx->queue_mu);
         if (!ctx->queue) ctx->queue = malm_new_command_queue(ctx->device);
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandQueue> q = ctx->queue;
+        pthread_mutex_unlock(&ctx->queue_mu);
+        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
         if (!cb) return -2.0;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (!enc) return -3.0;
@@ -375,6 +402,7 @@ double malm_metal_dispatch_1d(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if (cb.error) return -4.0;
 
         double gpu_dt = cb.GPUEndTime - cb.GPUStartTime;
         return (gpu_dt > 0.0) ? gpu_dt : (malm_now_sec() - t0);
@@ -404,7 +432,8 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                 [rbufs addObject:(__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handles[i]];
             }
 
-            __block int failed = 0;
+            _Atomic int failed_val = 0;
+            _Atomic int *failed_ptr = &failed_val;
             id<MTLDevice> dev = ctx->device;
             dispatch_apply((size_t)n_bufs, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
                 @autoreleasepool {
@@ -416,7 +445,7 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                     if (!rs) {
                         fprintf(stderr, "malm_metal: residency set[%zu] failed: %s\n",
                                 idx, err ? err.localizedDescription.UTF8String : "unknown");
-                        failed = 1;
+                        atomic_store_explicit(failed_ptr, 1, memory_order_release);
                         return;
                     }
                     [rs addAllocation:b];
@@ -430,7 +459,7 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                 }
             });
 
-            if (failed) {
+            if (atomic_load_explicit(&failed_val, memory_order_acquire)) {
                 if (pin_now) {
                     for (id item in rsets) {
                         if ([item conformsToProtocol:@protocol(MTLResidencySet)]) {
@@ -440,10 +469,19 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                 }
                 return 0;
             }
-            if (pin_now && ctx->queue) {
-                for (id<MTLResidencySet> rs in rsets) {
-                    [ctx->queue addResidencySet:rs];
+            pthread_mutex_lock(&ctx->queue_mu);
+            uint32_t cur_resident = __atomic_load_n(&ctx->is_resident, __ATOMIC_ACQUIRE);
+            if (cur_resident) {
+                if (!pin_now) {
+                    for (id<MTLResidencySet> rs in rsets) [rs requestResidency];
                 }
+                if (ctx->queue) {
+                    for (id<MTLResidencySet> rs in rsets) {
+                        [ctx->queue addResidencySet:rs];
+                    }
+                }
+            } else if (pin_now) {
+                for (id<MTLResidencySet> rs in rsets) [rs endResidency];
             }
             if (ctx->rsets) {
                 @synchronized(ctx->rsets) {
@@ -454,6 +492,7 @@ uint64_t malm_metal_residency_create(uint64_t ctx_handle, const uint64_t *buf_ha
                     }
                 }
             }
+            pthread_mutex_unlock(&ctx->queue_mu);
             NSArray<id<MTLResidencySet>> *frozen = [rsets copy];
             return (uint64_t)(uintptr_t)(__bridge_retained void *)frozen;
         }
@@ -468,6 +507,7 @@ void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
             NSArray<id<MTLResidencySet>> *rsets =
                 (__bridge_transfer NSArray<id<MTLResidencySet>> *)(void *)(uintptr_t)rset_handle;
             MalmMetalCtx *ctx = ctx_handle ? (MalmMetalCtx *)(uintptr_t)ctx_handle : NULL;
+            if (ctx) pthread_mutex_lock(&ctx->queue_mu);
             if (ctx && ctx->rsets) {
                 @synchronized(ctx->rsets) {
                     for (id<MTLResidencySet> rs in rsets) {
@@ -484,6 +524,7 @@ void malm_metal_residency_free(uint64_t ctx_handle, uint64_t rset_handle) {
                 if (ctx && ctx->queue) [ctx->queue removeResidencySet:rs];
                 [rs endResidency];
             }
+            if (ctx) pthread_mutex_unlock(&ctx->queue_mu);
             (void)rsets;
         }
     }
@@ -513,7 +554,8 @@ int64_t malm_metal_buf_pread_fd(
     if (len == 0) return 0;
     @autoreleasepool {
         id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
-        if (buf_offset + len > (uint64_t)buf.length) return -2;
+        uint64_t blen = (uint64_t)buf.length;
+        if (buf_offset > blen || len > blen - buf_offset) return -2;
         uint8_t *dst = (uint8_t *)buf.contents + buf_offset;
 
         // Allocate a 4 MiB 16 KiB-aligned staging buffer if either file_offset or dst is unaligned
@@ -536,7 +578,11 @@ int64_t malm_metal_buf_pread_fd(
                 uint64_t done = 0;
                 while (done < aligned_want) {
                     ssize_t n = pread(fd, dst + cur_dst + done, (size_t)(aligned_want - done), (off_t)(cur_file + done));
-                    if (n <= 0) { free(stage); return -4; }
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        free(stage); return -4;
+                    }
+                    if (n == 0) { free(stage); return -4; }
                     done += (uint64_t)n;
                 }
                 cur_file += aligned_want;
@@ -549,7 +595,10 @@ int64_t malm_metal_buf_pread_fd(
                 uint64_t done = 0;
                 while (done < read_len) {
                     ssize_t n = pread(fd, (uint8_t *)stage + done, (size_t)(read_len - done), (off_t)(aligned_file + done));
-                    if (n < 0) { free(stage); return -4; }
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        free(stage); return -4;
+                    }
                     if (n == 0) break;
                     done += (uint64_t)n;
                 }
@@ -566,12 +615,19 @@ int64_t malm_metal_buf_pread_fd(
 }
 
 int32_t malm_io_open_ro(const uint8_t *path, uint64_t path_len, uint32_t nocache) {
-    if (!path || path_len == 0 || path_len >= 4096) return -1;
+    if (!path || path_len == 0 || path_len >= 4096 || memchr(path, '\0', (size_t)path_len) != NULL) return -1;
     char cpath[4096];
     memcpy(cpath, path, (size_t)path_len);
     cpath[path_len] = '\0';
-    int fd = open(cpath, O_RDONLY);
+    int fd = open(cpath, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     if (nocache) {
         (void)fcntl(fd, F_NOCACHE, 1);
         (void)fcntl(fd, F_RDAHEAD, 0);
@@ -591,7 +647,10 @@ int64_t malm_io_pread(int32_t fd, uint64_t offset, uint8_t *dst, uint64_t len) {
     uint64_t done = 0;
     while (done < len) {
         ssize_t n = pread(fd, dst + done, (size_t)(len - done), (off_t)(offset + done));
-        if (n < 0) return -1;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
         if (n == 0) break;
         done += (uint64_t)n;
     }
@@ -603,12 +662,19 @@ void malm_io_close(int32_t fd) {
 }
 
 uint64_t malm_io_file_identity(const uint8_t *path, uint64_t path_len, uint64_t max_header_bytes) {
-    if (!path || path_len == 0 || path_len >= 4096) return 0ULL;
+    if (!path || path_len == 0 || path_len >= 4096 || memchr(path, '\0', (size_t)path_len) != NULL) return 0ULL;
     char cpath[4096];
     memcpy(cpath, path, (size_t)path_len);
     cpath[path_len] = '\0';
+    int fd = open(cpath, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return 0ULL;
     struct stat st;
-    if (stat(cpath, &st) != 0) return 0ULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0ULL;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     uint64_t h = 14695981039346656037ULL;
     uint64_t meta[4] = {
         (uint64_t)st.st_size,
@@ -621,30 +687,72 @@ uint64_t malm_io_file_identity(const uint8_t *path, uint64_t path_len, uint64_t 
         h ^= (uint64_t)mp[i];
         h *= 1099511628211ULL;
     }
-    int fd = open(cpath, O_RDONLY);
-    if (fd >= 0) {
-        (void)fcntl(fd, F_NOCACHE, 1);
-        uint64_t lim = (uint64_t)st.st_size;
-        if (max_header_bytes > 0ULL && lim > max_header_bytes) lim = max_header_bytes;
-        uint8_t buf[65536];
-        uint64_t off = 0ULL;
-        while (off < lim) {
-            size_t want = (lim - off < sizeof(buf)) ? (size_t)(lim - off) : sizeof(buf);
-            ssize_t n = pread(fd, buf, want, (off_t)off);
-            if (n <= 0) break;
-            for (ssize_t i = 0; i < n; ++i) {
-                h ^= (uint64_t)buf[i];
-                h *= 1099511628211ULL;
-            }
-            off += (uint64_t)n;
+    (void)fcntl(fd, F_NOCACHE, 1);
+    uint64_t lim = (uint64_t)st.st_size;
+    if (max_header_bytes > 0ULL && lim > max_header_bytes) lim = max_header_bytes;
+    uint8_t buf[65536];
+    uint64_t off = 0ULL;
+    while (off < lim) {
+        size_t want = (lim - off < sizeof(buf)) ? (size_t)(lim - off) : sizeof(buf);
+        ssize_t n = pread(fd, buf, want, (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
         }
-        close(fd);
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; ++i) {
+            h ^= (uint64_t)buf[i];
+            h *= 1099511628211ULL;
+        }
+        off += (uint64_t)n;
     }
+    close(fd);
     return h ? h : 1ULL;
+}
+
+static volatile sig_atomic_t g_malm_shutdown_requested = 0;
+
+static void malm_shutdown_signal_handler(int sig) {
+    (void)sig;
+    g_malm_shutdown_requested = 1;
 }
 
 void malm_io_net_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
+}
+
+void malm_io_net_install_shutdown_signals(void) {
+    g_malm_shutdown_requested = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = malm_shutdown_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not SA_RESTART so blocking syscalls wake cleanly on SIGTERM/SIGINT
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+}
+
+int32_t malm_io_net_shutdown_requested(void) {
+    return g_malm_shutdown_requested ? 1 : 0;
+}
+
+// Wait for incoming connection on listener_fd or shutdown signal:
+// returns 1 if readable (call accept), 0 on timeout/EINTR retry, -1 on shutdown or fatal error.
+int32_t malm_io_net_wait_accept(int32_t listener_fd, uint32_t timeout_ms) {
+    if (g_malm_shutdown_requested) return -1;
+    if (listener_fd < 0) return -1;
+    struct pollfd pfd;
+    pfd.fd = listener_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, (int)timeout_ms);
+    if (g_malm_shutdown_requested) return -1;
+    if (rc < 0) {
+        return (errno == EINTR) ? 0 : -1;
+    }
+    if (rc == 0) return 0;
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+    return (pfd.revents & POLLIN) ? 1 : 0;
 }
 
 int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms) {
@@ -658,6 +766,12 @@ int32_t malm_io_net_configure_client(int32_t fd, uint32_t rcv_timeout_ms) {
     tv.tv_sec = (time_t)(rcv_timeout_ms / 1000u);
     tv.tv_usec = (suseconds_t)((rcv_timeout_ms % 1000u) * 1000u);
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // Also enforce SO_SNDTIMEO so a stalled/zero-window client can never block the single GPU scheduler indefinitely.
+    uint32_t snd_ms = (rcv_timeout_ms < 15000u) ? 15000u : ((rcv_timeout_ms > 30000u) ? 30000u : rcv_timeout_ms);
+    struct timeval stv;
+    stv.tv_sec = (time_t)(snd_ms / 1000u);
+    stv.tv_usec = (suseconds_t)((snd_ms % 1000u) * 1000u);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     return 0;
 }
 

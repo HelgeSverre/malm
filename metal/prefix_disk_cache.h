@@ -578,13 +578,13 @@ static inline int malm_dc_mkdir_p(const char *path) {
     for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+            if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
                 return -1;
             }
             *p = '/';
         }
     }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST) {
         return -1;
     }
     return 0;
@@ -599,7 +599,7 @@ static inline int malm_dc_pread_all(int fd, void *dst, size_t len, uint64_t offs
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) return -2; // unexpected EOF (truncated file -> treat as corrupt)
         done += (size_t)n;
     }
     return 0;
@@ -779,6 +779,8 @@ typedef struct MalmDiskCache {
     size_t              cap_entries;
     uint64_t            lru_tick;
     uint64_t            tmp_seq;
+    uint64_t            clear_gen;
+    uint32_t            sync_saves_active;
 
     // Telemetry / diagnostics
     uint64_t            stats_scan_files;
@@ -918,7 +920,9 @@ static inline void malm_dc_enforce_budget_locked(MalmDiskCache *cache, const cha
     uint64_t total_bytes = 0ULL;
 
     struct dirent *de;
+    uint32_t scanned = 0u;
     while ((de = readdir(d)) != NULL) {
+        if (++scanned > 4096u) break;
         if (de->d_name[0] == '.') continue;
         if (!malm_dc_has_suffix(de->d_name, ".mpfx")) continue;
         if (strlen(de->d_name) >= sizeof(((MalmDiskDirFile *)0)->filename)) continue;
@@ -926,7 +930,7 @@ static inline void malm_dc_enforce_budget_locked(MalmDiskCache *cache, const cha
         int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(full)) continue;
         struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
         if (n_files == cap_files) {
             size_t ncap = cap_files ? cap_files * 2u : 32u;
@@ -1009,8 +1013,9 @@ static inline void malm_dc_cleanup_stale_tmp(const char *dir_path, const char *n
     // Temp file pattern: ".tmp.<pid>.<seq>.mpfx"
     if (strncmp(name, ".tmp.", 5) != 0) return;
     char *endp = NULL;
+    errno = 0;
     long pid_val = strtol(name + 5, &endp, 10);
-    if (!endp || *endp != '.' || pid_val <= 0) return;
+    if (errno != 0 || !endp || *endp != '.' || pid_val <= 0 || pid_val > (long)INT32_MAX) return;
     pid_t pid = (pid_t)pid_val;
     int is_dead = (pid != getpid()) && (kill(pid, 0) != 0 && errno == ESRCH);
     if (!is_dead) return;
@@ -1027,7 +1032,9 @@ static inline void malm_dc_scan_directory_locked(MalmDiskCache *cache) {
     if (!d) return;
 
     struct dirent *de;
+    uint32_t scanned = 0u;
     while ((de = readdir(d)) != NULL) {
+        if (++scanned > 4096u) break;
         if (de->d_name[0] == '.') {
             malm_dc_cleanup_stale_tmp(cache->dir_path, de->d_name);
             continue;
@@ -1040,12 +1047,12 @@ static inline void malm_dc_scan_directory_locked(MalmDiskCache *cache) {
         if (n < 0 || (size_t)n >= sizeof(full)) continue;
 
         struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         cache->stats_scan_files++;
 
         if ((uint64_t)st.st_size < (uint64_t)sizeof(MalmDiskCacheHeader)) continue;
 
-        int fd = open(full, O_RDONLY);
+        int fd = open(full, O_RDONLY | O_NOFOLLOW);
         if (fd < 0) continue;
 
         MalmDiskCacheHeader hdr;
@@ -1288,8 +1295,9 @@ static __attribute__((unused)) void *malm_dc_read_worker(void *arg) {
                 if (__atomic_load_n(&sh->err, __ATOMIC_ACQUIRE) != MALM_DISK_CACHE_OK) break;
                 uint64_t chunk = sd->disk_size - pos;
                 if (chunk > MALM_DISK_CACHE_IO_CHUNK) chunk = MALM_DISK_CACHE_IO_CHUNK;
-                if (malm_dc_pread_all(sh->fd, dp + pos, (size_t)chunk, sd->file_offset + pos) != 0) {
-                    __atomic_store_n(&sh->err, MALM_DISK_CACHE_ERR_IO, __ATOMIC_RELEASE);
+                int prc = malm_dc_pread_all(sh->fd, dp + pos, (size_t)chunk, sd->file_offset + pos);
+                if (prc != 0) {
+                    __atomic_store_n(&sh->err, (prc == -2) ? MALM_DISK_CACHE_ERR_CORRUPT : MALM_DISK_CACHE_ERR_IO, __ATOMIC_RELEASE);
                     break;
                 }
                 malm_xxh64_update(&hst, dp + pos, (size_t)chunk);
@@ -1301,8 +1309,9 @@ static __attribute__((unused)) void *malm_dc_read_worker(void *arg) {
                 if (__atomic_load_n(&sh->err, __ATOMIC_ACQUIRE) != MALM_DISK_CACHE_OK) break;
                 uint64_t chunk = sd->disk_size - pos;
                 if (chunk > MALM_DISK_CACHE_IO_CHUNK) chunk = MALM_DISK_CACHE_IO_CHUNK;
-                if (malm_dc_pread_all(sh->fd, stage, (size_t)chunk, sd->file_offset + pos) != 0) {
-                    __atomic_store_n(&sh->err, MALM_DISK_CACHE_ERR_IO, __ATOMIC_RELEASE);
+                int prc = malm_dc_pread_all(sh->fd, stage, (size_t)chunk, sd->file_offset + pos);
+                if (prc != 0) {
+                    __atomic_store_n(&sh->err, (prc == -2) ? MALM_DISK_CACHE_ERR_CORRUPT : MALM_DISK_CACHE_ERR_IO, __ATOMIC_RELEASE);
                     break;
                 }
                 malm_xxh64_update(&hst, stage, (size_t)chunk);
@@ -1428,18 +1437,37 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
 
     uint64_t seq = 0ULL;
     uint64_t cur_df_fp = 0ULL;
+    uint64_t my_clear_gen = 0ULL;
     pthread_mutex_lock(&cache->mu);
+    if (!cache->enabled) {
+        pthread_mutex_unlock(&cache->mu);
+        return MALM_DISK_CACHE_OK;
+    }
     seq = ++cache->tmp_seq;
     cur_df_fp = cache->df_fingerprint;
+    my_clear_gen = cache->clear_gen;
+    cache->sync_saves_active++;
     pthread_mutex_unlock(&cache->mu);
+
+    int save_rc = MALM_DISK_CACHE_OK;
+    int fd = -1;
+    uint8_t *hdr_block = NULL;
+    int tmp_created = 0;
 
     char tmp_path[PATH_MAX];
     int tn_n = snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp.%ld.%llu.mpfx",
                         cache->dir_path, (long)getpid(), (unsigned long long)seq);
-    if (tn_n < 0 || (size_t)tn_n >= sizeof(tmp_path)) return MALM_DISK_CACHE_ERR_INVALID;
+    if (tn_n < 0 || (size_t)tn_n >= sizeof(tmp_path)) {
+        save_rc = MALM_DISK_CACHE_ERR_INVALID;
+        goto save_abort;
+    }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0) return MALM_DISK_CACHE_ERR_IO;
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+        goto save_abort;
+    }
+    tmp_created = 1;
 #if defined(F_NOCACHE)
     (void)fcntl(fd, F_NOCACHE, 1);
 #endif
@@ -1458,9 +1486,8 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
     }
 #endif
     if (ftruncate(fd, (off_t)total_file_size) != 0) {
-        close(fd);
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_IO;
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+        goto save_abort;
     }
 
     MalmDiskWriteShared wsh;
@@ -1489,17 +1516,15 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
         }
     }
     if (wsh.err != MALM_DISK_CACHE_OK) {
-        close(fd);
-        (void)unlink(tmp_path);
-        return wsh.err;
+        save_rc = wsh.err;
+        goto save_abort;
     }
 
     // Build 4 KiB-aligned header + tokens block
-    uint8_t *hdr_block = (uint8_t *)malm_dc_alloc_aligned((size_t)payload_offset);
+    hdr_block = (uint8_t *)malm_dc_alloc_aligned((size_t)payload_offset);
     if (!hdr_block) {
-        close(fd);
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_OOM;
+        save_rc = MALM_DISK_CACHE_ERR_OOM;
+        goto save_abort;
     }
     memset(hdr_block, 0, (size_t)payload_offset);
 
@@ -1556,36 +1581,57 @@ static inline int malm_dc_save_impl(MalmDiskCache *cache, const MalmPrefixSnapsh
            &hdr.header_checksum, sizeof(hdr.header_checksum));
 
     if (malm_dc_pwrite_all(fd, hdr_block, (size_t)payload_offset, 0ULL) != 0) {
-        free(hdr_block);
-        close(fd);
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_IO;
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+        goto save_abort;
     }
     free(hdr_block);
+    hdr_block = NULL;
 
-    // Atomic durability barrier: fsync temp -> close -> atomic rename
+    // Atomic durability barrier: fsync temp -> close -> lock + generation check -> atomic rename
     if (fsync(fd) != 0) {
-        close(fd);
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_IO;
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+        goto save_abort;
     }
     if (close(fd) != 0) {
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_IO;
+        fd = -1;
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+        goto save_abort;
     }
-    if (rename(tmp_path, final_path) != 0) {
-        (void)unlink(tmp_path);
-        return MALM_DISK_CACHE_ERR_IO;
-    }
+    fd = -1;
 
     uint64_t now_ns = malm_dc_now_realtime_ns();
     pthread_mutex_lock(&cache->mu);
-    (void)malm_dc_index_upsert_locked(cache, final_name, &hdr, snap->tokens, now_ns);
-    cache->stats_saves++;
-    malm_dc_enforce_budget_locked(cache, final_name);
+    if (cache->clear_gen != my_clear_gen || !cache->enabled) {
+        // Concurrent malm_disk_cache_clear() invalidated this in-flight save; discard cleanly.
+        (void)unlink(tmp_path);
+        save_rc = MALM_DISK_CACHE_OK;
+    } else if (rename(tmp_path, final_path) != 0) {
+        (void)unlink(tmp_path);
+        save_rc = MALM_DISK_CACHE_ERR_IO;
+    } else {
+        (void)malm_dc_index_upsert_locked(cache, final_name, &hdr, snap->tokens, now_ns);
+        cache->stats_saves++;
+        malm_dc_enforce_budget_locked(cache, final_name);
+        save_rc = MALM_DISK_CACHE_OK;
+    }
+    if (cache->sync_saves_active > 0u) cache->sync_saves_active--;
+    if (cache->sync_saves_active == 0u && !cache->async_active) {
+        pthread_cond_broadcast(&cache->async_idle_cv);
+    }
     pthread_mutex_unlock(&cache->mu);
+    return save_rc;
 
-    return MALM_DISK_CACHE_OK;
+save_abort:
+    free(hdr_block);
+    if (fd >= 0) close(fd);
+    if (tmp_created) (void)unlink(tmp_path);
+    pthread_mutex_lock(&cache->mu);
+    if (cache->sync_saves_active > 0u) cache->sync_saves_active--;
+    if (cache->sync_saves_active == 0u && !cache->async_active) {
+        pthread_cond_broadcast(&cache->async_idle_cv);
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return save_rc;
 }
 
 // ============================================================================
@@ -1705,7 +1751,7 @@ static __attribute__((unused)) void *malm_dc_async_worker(void *arg) {
         pthread_mutex_lock(&cache->mu);
         cache->async_active = 0u;
         cache->async_active_key = 0ULL;
-        if (cache->async_count == 0u) {
+        if (cache->async_count == 0u || cache->sync_saves_active == 0u) {
             pthread_cond_broadcast(&cache->async_idle_cv);
         }
         pthread_mutex_unlock(&cache->mu);
@@ -1746,11 +1792,21 @@ static inline int malm_disk_cache_init(
     } else {
         const char *env_mb = getenv("MALM_DISK_CACHE_MB");
         if (env_mb && env_mb[0]) {
-            char *endp = NULL;
-            unsigned long long mb = strtoull(env_mb, &endp, 10);
-            cache->max_bytes = (endp && endp != env_mb)
-                ? (uint64_t)mb * 1024ULL * 1024ULL
-                : MALM_DISK_CACHE_DEFAULT_MB * 1024ULL * 1024ULL;
+            const char *s = env_mb;
+            while (*s == ' ' || *s == '\t') s++;
+            if (*s >= '0' && *s <= '9') {
+                char *endp = NULL;
+                errno = 0;
+                unsigned long long mb = strtoull(s, &endp, 10);
+                while (endp && (*endp == ' ' || *endp == '\t')) endp++;
+                if (errno == 0 && endp && *endp == '\0' && mb <= (UINT64_MAX / (1024ULL * 1024ULL))) {
+                    cache->max_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+                } else {
+                    cache->max_bytes = MALM_DISK_CACHE_DEFAULT_MB * 1024ULL * 1024ULL;
+                }
+            } else {
+                cache->max_bytes = MALM_DISK_CACHE_DEFAULT_MB * 1024ULL * 1024ULL;
+            }
         } else {
             cache->max_bytes = MALM_DISK_CACHE_DEFAULT_MB * 1024ULL * 1024ULL;
         }
@@ -1799,7 +1855,13 @@ static inline int malm_disk_cache_init(
             dir = env_dir;
         } else {
             const char *home = getenv("HOME");
-            if (!home || !home[0]) home = "/tmp";
+            if (!home || !home[0]) {
+                pthread_cond_destroy(&cache->async_idle_cv);
+                pthread_cond_destroy(&cache->async_cv);
+                pthread_mutex_destroy(&cache->mu);
+                free(cache);
+                return MALM_DISK_CACHE_ERR_INVALID;
+            }
             int n = snprintf(default_dir, sizeof(default_dir), "%s/Library/Caches/malm/prefix_cache", home);
             if (n < 0 || (size_t)n >= sizeof(default_dir)) {
                 pthread_cond_destroy(&cache->async_idle_cv);
@@ -1821,6 +1883,14 @@ static inline int malm_disk_cache_init(
         return MALM_DISK_CACHE_ERR_INVALID;
     }
     if (malm_dc_mkdir_p(cache->dir_path) != 0) {
+        pthread_cond_destroy(&cache->async_idle_cv);
+        pthread_cond_destroy(&cache->async_cv);
+        pthread_mutex_destroy(&cache->mu);
+        free(cache);
+        return MALM_DISK_CACHE_ERR_IO;
+    }
+    struct stat dst;
+    if (lstat(cache->dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != geteuid()) {
         pthread_cond_destroy(&cache->async_idle_cv);
         pthread_cond_destroy(&cache->async_cv);
         pthread_mutex_destroy(&cache->mu);
@@ -2008,11 +2078,13 @@ static inline int malm_dc_load_file(
 ) {
     memset(out_snap, 0, sizeof(*out_snap));
 
+    uint32_t eff_max = (max_match_len == 0u || max_match_len > query_len) ? query_len : max_match_len;
+
     char full[PATH_MAX];
     int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, filename);
     if (n < 0 || (size_t)n >= sizeof(full)) return MALM_DISK_CACHE_ERR_INVALID;
 
-    int fd = open(full, O_RDONLY);
+    int fd = open(full, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return MALM_DISK_CACHE_ERR_NOT_FOUND;
 #if defined(F_NOCACHE)
     (void)fcntl(fd, F_NOCACHE, 1);
@@ -2050,7 +2122,7 @@ static inline int malm_dc_load_file(
         close(fd);
         return MALM_DISK_CACHE_ERR_INCOMPAT;
     }
-    if (hdr.n_tokens == 0u || hdr.n_tokens > query_len || hdr.n_tokens > max_match_len ||
+    if (hdr.n_tokens == 0u ||
         hdr.n_tokens > cache->compat.ctx_cap ||
         hdr.payload_offset < MALM_DISK_CACHE_PAGE_SIZE ||
         hdr.payload_offset > (uint64_t)st.st_size ||
@@ -2059,7 +2131,7 @@ static inline int malm_dc_load_file(
         close(fd);
         return MALM_DISK_CACHE_ERR_CORRUPT;
     }
-    if (hdr.img_sig != expected_img_sig || (require_mtp_ready && !hdr.mtp_ready)) {
+    if (hdr.n_tokens > eff_max || hdr.img_sig != expected_img_sig || (require_mtp_ready && !hdr.mtp_ready)) {
         free(first_page);
         close(fd);
         return MALM_DISK_CACHE_ERR_NOT_FOUND;
@@ -2256,7 +2328,7 @@ static inline int malm_dc_load_file(
         if (alloc_err == MALM_DISK_CACHE_OK) {
             if ((out_snap->df_K_ring != NULL) != (out_snap->df_V_ring != NULL)) {
                 alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
-            } else if (hdr.df_valid && (hdr.df_ring_len > len || hdr.df_ring_len > 2048u)) {
+            } else if (hdr.df_valid && (hdr.df_ring_len != len || !out_snap->df_K_ring)) {
                 alloc_err = MALM_DISK_CACHE_ERR_CORRUPT;
             }
         }
@@ -2369,17 +2441,19 @@ static inline int malm_disk_cache_find_and_load_ex(
     memset(out_snap, 0, sizeof(*out_snap));
     if (!cache->enabled) return MALM_DISK_CACHE_ERR_NOT_FOUND;
 
+    uint32_t eff_max = (max_match_len == 0u || max_match_len > n_tokens) ? n_tokens : max_match_len;
+
     int last_rc = MALM_DISK_CACHE_ERR_NOT_FOUND;
     for (int attempt = 0; attempt < 4; ++attempt) {
         MalmDiskCacheMatch m;
         if (!malm_disk_cache_find_best_ex(
-                cache, tokens, n_tokens, max_match_len, img_sig,
+                cache, tokens, n_tokens, eff_max, img_sig,
                 require_mtp_ready, &m)) {
             return last_rc;
         }
 
         int rc = malm_dc_load_file(
-            cache, m.filename, tokens, n_tokens, max_match_len, img_sig, require_mtp_ready, out_snap
+            cache, m.filename, tokens, n_tokens, eff_max, img_sig, require_mtp_ready, out_snap
         );
         if (rc == MALM_DISK_CACHE_OK) {
             return MALM_DISK_CACHE_OK;
@@ -2389,7 +2463,14 @@ static inline int malm_disk_cache_find_and_load_ex(
             rc == MALM_DISK_CACHE_ERR_NOT_FOUND ||
             rc == MALM_DISK_CACHE_ERR_INCOMPAT) {
             pthread_mutex_lock(&cache->mu);
-            if (rc == MALM_DISK_CACHE_ERR_CORRUPT) cache->stats_corrupt_rejects++;
+            if (rc == MALM_DISK_CACHE_ERR_CORRUPT) {
+                cache->stats_corrupt_rejects++;
+                char cpath[PATH_MAX];
+                int cn = snprintf(cpath, sizeof(cpath), "%s/%s", cache->dir_path, m.filename);
+                if (cn > 0 && (size_t)cn < sizeof(cpath)) {
+                    (void)unlink(cpath);
+                }
+            }
             malm_dc_index_remove_by_name_locked(cache, m.filename);
             pthread_mutex_unlock(&cache->mu);
             memset(out_snap, 0, sizeof(*out_snap));
@@ -2451,6 +2532,8 @@ static inline int malm_disk_cache_clear(
     }
 
     pthread_mutex_lock(&cache->mu);
+    // Advance clear generation so any in-flight sync or async save discards its temp file on finish.
+    cache->clear_gen++;
     // Drop queued async save jobs that have not started yet.
     for (uint32_t i = 0; i < cache->async_count; ++i) {
         uint32_t slot = (cache->async_head + i) % MALM_DISK_CACHE_ASYNC_QUEUE_MAX;
@@ -2458,8 +2541,8 @@ static inline int malm_disk_cache_clear(
     }
     cache->async_head = 0u;
     cache->async_count = 0u;
-    // Wait for any in-flight background write to finish so it cannot recreate a file after unlink.
-    while (cache->async_active) {
+    // Wait for any in-flight background or sync write to finish so it cannot recreate a file after unlink.
+    while (cache->async_active || cache->sync_saves_active > 0u) {
         pthread_cond_wait(&cache->async_idle_cv, &cache->mu);
     }
 
@@ -2468,11 +2551,10 @@ static inline int malm_disk_cache_clear(
         for (size_t i = 0; i < cache->n_entries; ++i) {
             char full[PATH_MAX];
             int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, cache->entries[i].filename);
-            if (n > 0 && (size_t)n < sizeof(full)) {
-                (void)unlink(full);
+            if (n > 0 && (size_t)n < sizeof(full) && unlink(full) == 0) {
+                freed_entries++;
+                freed_bytes += cache->entries[i].file_size;
             }
-            freed_entries++;
-            freed_bytes += cache->entries[i].file_size;
             malm_dc_entry_free(&cache->entries[i]);
         }
         cache->n_entries = 0;
@@ -2488,7 +2570,7 @@ static inline int malm_disk_cache_clear(
                 int n = snprintf(full, sizeof(full), "%s/%s", cache->dir_path, de->d_name);
                 if (n > 0 && (size_t)n < sizeof(full)) {
                     struct stat st;
-                    uint64_t fsz = (stat(full, &st) == 0 && S_ISREG(st.st_mode)) ? (uint64_t)st.st_size : 0ULL;
+                    uint64_t fsz = (lstat(full, &st) == 0 && S_ISREG(st.st_mode)) ? (uint64_t)st.st_size : 0ULL;
                     if (unlink(full) == 0) {
                         freed_entries++;
                         freed_bytes += fsz;

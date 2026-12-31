@@ -181,4 +181,55 @@ final class SSEAndStreamChunkTests: XCTestCase {
         XCTAssertEqual(tail.reasoning, "")
         XCTAssertEqual(tail.content, "")
     }
+
+    func testStreamErrorDecodesNumericCodeAndMarkdownPreservesFencedToolCall() throws {
+        let json = """
+        {"id":"chatcmpl-malm-88","error":{"message":"Engine error","type":"server_error","code":500}}
+        """
+        let chunk = try JSONDecoder().decode(StreamChunk.self, from: Data(json.utf8))
+        XCTAssertEqual(chunk.error?.code, "500")
+        XCTAssertEqual(chunk.error?.type, "server_error")
+
+        let md = """
+        Example:
+        ```xml
+        <tool_call>
+        <function=demo></function>
+        </tool_call>
+        ```
+        ~~~text
+        <tool_call>inside tilde</tool_call>
+        ~~~
+        """
+        let blocks = MarkdownParser.parse(md)
+        XCTAssertFalse(blocks.contains {
+            if case .toolCall = $0 { return true }
+            return false
+        })
+        let codeBlocks = blocks.compactMap { block -> String? in
+            if case .code(_, let text) = block { return text }
+            return nil
+        }
+        XCTAssertEqual(codeBlocks.count, 2)
+        XCTAssertTrue(codeBlocks[0].contains("<tool_call>"))
+        XCTAssertTrue(codeBlocks[1].contains("inside tilde"))
+    }
+
+    func testMarkdownIgnoresInlineCodeToolCallAndSingleLineBackticks() {
+        let md = """
+        Inline tag `<tool_call><function=fake></function></tool_call>` and ```<tool_call>inline3``` stay text.
+
+        <tool_call>
+        <function=real_tool>
+        <parameter=x>1</parameter>
+        </function>
+        </tool_call>
+        """
+        let blocks = MarkdownParser.parse(md)
+        let toolCalls = blocks.compactMap { block -> String? in
+            if case .toolCall(let tc) = block { return tc.functionName }
+            return nil
+        }
+        XCTAssertEqual(toolCalls, ["real_tool"])
+    }
 }

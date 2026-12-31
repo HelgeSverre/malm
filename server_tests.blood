@@ -24,7 +24,7 @@ test "parse http headers, keep-alive, content-length, and chunked encoding" {
     let .Some((_, _, _, ka_10_ka, _, _, _)) = parse_http_head_bytes(head_10_ka) else { assert false; return }
     assert ka_10_ka
 
-    let head_ch = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue"
+    let head_ch = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue"
     let .Some((_, _, _, ka2, ch2, cl2, exp2)) = parse_http_head_bytes(head_ch) else {
         assert false
         return
@@ -33,30 +33,22 @@ test "parse http headers, keep-alive, content-length, and chunked encoding" {
 
     // Multi-chunk body with chunk extension + trailing header + leftover pipelined bytes
     let chunked_raw: [u8] = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\nNEXT"
-    match decode_chunked_body_to_vec(chunked_raw) {
-        .Complete { body, consumed } => {
-            let s = std.text.from_utf8(body) catch { std.Malformed => "<bad>" }
-            assert s == "hello world"
-            assert consumed + 4u64 == chunked_raw.len()
-        }
-        .Incomplete | .Malformed => {
-            assert false
-        }
-    }
+    let dec_ok = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let consumed_ok = inc_chunked_feed(mut dec_ok, chunked_raw, 0u64)
+    assert dec_ok.stage == CHUNK_STAGE_COMPLETE
+    assert consumed_ok + 4u64 == chunked_raw.len()
+    let s = dec_ok.out.to_str() catch { std.Malformed => "<bad>" }
+    assert s == "hello world"
+
     let bad_chunk: [u8] = "ZZ\r\nabc\r\n0\r\n\r\n"
-    match decode_chunked_body_to_vec(bad_chunk) {
-        .Malformed => {}
-        .Incomplete | .Complete { body: _, consumed: _ } => {
-            assert false
-        }
-    }
+    let dec_bad = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let _ = inc_chunked_feed(mut dec_bad, bad_chunk, 0u64)
+    assert dec_bad.stage == CHUNK_STAGE_MALFORMED
+
     let partial_chunk: [u8] = "a\r\n12345"
-    match decode_chunked_body_to_vec(partial_chunk) {
-        .Incomplete => {}
-        .Malformed | .Complete { body: _, consumed: _ } => {
-            assert false
-        }
-    }
+    let dec_part = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let _ = inc_chunked_feed(mut dec_part, partial_chunk, 0u64)
+    assert dec_part.stage == CHUNK_STAGE_DATA
 }
 
 test "openai endpoints return expected json and stats schema" {
@@ -879,22 +871,27 @@ test "fetch and convert-dflash2 CLI flag parsing" {
 test "residency request parsing, clamping, and strict validation" {
     let b1: [u8] = r#"{"resident":false}"#
     let (u1, i1) = parse_residency_request_bytes(b1) catch { std.json.Bad => { assert false; return } }
-    assert u1
+    assert u1 is .Some(false)
     assert i1 is .None
+
+    let b1t: [u8] = r#"{"resident":true}"#
+    let (u1t, i1t) = parse_residency_request_bytes(b1t) catch { std.json.Bad => { assert false; return } }
+    assert u1t is .Some(true)
+    assert i1t is .None
 
     let b2: [u8] = r#"{"idle_unpin_sec":60}"#
     let (u2, i2) = parse_residency_request_bytes(b2) catch { std.json.Bad => { assert false; return } }
-    assert !u2
+    assert u2 is .None
     assert i2 is .Some(60u64)
 
     let b3: [u8] = r#"{"resident":false,"idle_unpin_sec":999999}"#
     let (u3, i3) = parse_residency_request_bytes(b3) catch { std.json.Bad => { assert false; return } }
-    assert u3
+    assert u3 is .Some(false)
     assert i3 is .Some(86400u64)
 
     let b4: [u8] = r#"{"idle_unpin_sec":0}"#
     let (u4, i4) = parse_residency_request_bytes(b4) catch { std.json.Bad => { assert false; return } }
-    assert !u4
+    assert u4 is .None
     assert i4 is .Some(0u64)
 
     let bad_inputs: Vec<str> = [
@@ -1189,11 +1186,14 @@ test "injected GPU decode errors propagate as HTTP 500, SSE error frames, and er
 
 test "overflow-safe digit, content-length, and chunked body parsers do not trap" {
     let u64_max = 18446744073709551615u64
-    assert parse_u64_digits("0") == 0u64
-    assert parse_u64_digits("18446744073709551615") == u64_max
-    assert parse_u64_digits("18446744073709551616") == u64_max
-    assert parse_u64_digits("99999999999999999999") == u64_max
+    assert parse_u64_strict("0") is .Some(0u64)
+    assert parse_u64_strict("18446744073709551615") is .Some(18446744073709551615u64)
+    assert parse_u64_strict("18446744073709551616") is .None
+    assert parse_u64_strict("99999999999999999999") is .None
+    assert parse_u64_strict("12abc") is .None
+    assert parse_u64_strict("") is .None
 
+    // Valid huge Content-Length saturates to U64_MAX so framing returns 413 Payload Too Large cleanly
     let head_huge = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nContent-Length: 99999999999999999999"
     let .Some((_, _, _, _, _, cl_huge, _)) = parse_http_head_bytes(head_huge) else {
         assert false
@@ -1209,30 +1209,21 @@ test "overflow-safe digit, content-length, and chunked body parsers do not trap"
     assert cl_max == u64_max
 
     let chunk_u64_max: [u8] = "ffffffffffffffff\r\n"
-    match decode_chunked_body_to_vec(chunk_u64_max) {
-        .Malformed => {}
-        .Incomplete | .Complete { body: _, consumed: _ } => {
-            assert false
-        }
-    }
+    let dec_max = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let _ = inc_chunked_feed(mut dec_max, chunk_u64_max, 0u64)
+    assert dec_max.stage == CHUNK_STAGE_TOO_LARGE
 
-    // Chunk larger than 128 MiB cap is rejected as Malformed without overflowing
+    // Chunk larger than 32 MiB cap is rejected as TOO_LARGE without overflowing
     let chunk_over_cap: [u8] = "8000001\r\nabc"
-    match decode_chunked_body_to_vec(chunk_over_cap) {
-        .Malformed => {}
-        .Incomplete | .Complete { body: _, consumed: _ } => {
-            assert false
-        }
-    }
+    let dec_over = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let _ = inc_chunked_feed(mut dec_over, chunk_over_cap, 0u64)
+    assert dec_over.stage == CHUNK_STAGE_TOO_LARGE
 
-    // Chunk within 128 MiB cap with incomplete payload returns Incomplete safely
+    // Chunk within 32 MiB cap with incomplete payload stays in DATA stage safely
     let chunk_valid_incomplete: [u8] = "1000000\r\nabc"
-    match decode_chunked_body_to_vec(chunk_valid_incomplete) {
-        .Incomplete => {}
-        .Malformed | .Complete { body: _, consumed: _ } => {
-            assert false
-        }
-    }
+    let dec_inc = inc_chunked_new(32u64 * 1024u64 * 1024u64)
+    let _ = inc_chunked_feed(mut dec_inc, chunk_valid_incomplete, 0u64)
+    assert dec_inc.stage == CHUNK_STAGE_DATA
 }
 
 test "is_valid_json_value rejects trailing tokens and parse_qwen4_tool_call handles embedded </parameter>" {
@@ -1289,53 +1280,55 @@ test "decode token state counts special tokens toward max_tokens and never drops
     ]
 
     // 1. Special tokens (THINK_START, THINK_END, TOOL_CALL_END) always advance sent
-    let st1 = buffered_decode_new(true)
-    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_START_ID, false)
-    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_END_ID, true)
-    buffered_decode_push_token(mut st1, tok, tools, 1u64, QWEN4_THINK_END_ID, true)
+    let st1 = buffered_decode_new(true, [])
+    let _ = buffered_decode_push_token(mut st1, tok, tools, [], 1u64, QWEN4_THINK_START_ID, false)
+    let _ = buffered_decode_push_token(mut st1, tok, tools, [], 1u64, QWEN4_THINK_END_ID, true)
+    let _ = buffered_decode_push_token(mut st1, tok, tools, [], 1u64, QWEN4_THINK_END_ID, true)
     assert st1.sent == 3u64
     assert st1.thinking_tokens == 2u64
     assert st1.reply_tokens == 1u64
     assert st1.decoded_toks == 2u64
 
     // 2. Malformed <tool_call>...</tool_call> falls back to assistant content instead of dropping
-    let st2 = buffered_decode_new(false)
-    buffered_decode_push_token(mut st2, tok, tools, 2u64, QWEN4_TOOL_CALL_START_ID, false)
+    let st2 = buffered_decode_new(false, [])
+    let _ = buffered_decode_push_token(mut st2, tok, tools, [], 2u64, QWEN4_TOOL_CALL_START_ID, false)
     for id in tokenizer_encode(tok, "oops", false) {
-        buffered_decode_push_token(mut st2, tok, tools, 2u64, id, true)
+        let _ = buffered_decode_push_token(mut st2, tok, tools, [], 2u64, id, true)
     }
-    buffered_decode_push_token(mut st2, tok, tools, 2u64, QWEN4_TOOL_CALL_END_ID, true)
+    let _ = buffered_decode_push_token(mut st2, tok, tools, [], 2u64, QWEN4_TOOL_CALL_END_ID, true)
     assert !st2.in_tool_call
     assert st2.tool_calls_out.len() == 0u64
     assert st2.sent == 6u64
-    assert stream_utf8_flush(mut st2.content_dec) == "<tool_call>oops</tool_call>"
+    let (_, c2) = buffered_decode_finalize(mut st2, [], true)
+    assert c2 == "<tool_call>oops</tool_call>"
 
     // 3. Unclosed <tool_call> at EOS flushes buffered text to assistant content
-    let st3 = buffered_decode_new(false)
-    buffered_decode_push_token(mut st3, tok, tools, 3u64, QWEN4_TOOL_CALL_START_ID, false)
+    let st3 = buffered_decode_new(false, [])
+    let _ = buffered_decode_push_token(mut st3, tok, tools, [], 3u64, QWEN4_TOOL_CALL_START_ID, false)
     for id in tokenizer_encode(tok, "partial", false) {
-        buffered_decode_push_token(mut st3, tok, tools, 3u64, id, true)
+        let _ = buffered_decode_push_token(mut st3, tok, tools, [], 3u64, id, true)
     }
     assert st3.in_tool_call
-    buffered_decode_finish_eos(mut st3)
+    let (_, c3) = buffered_decode_finalize(mut st3, [], true)
     assert !st3.in_tool_call
-    assert stream_utf8_flush(mut st3.content_dec) == "<tool_call>partial"
+    assert c3 == "<tool_call>partial"
 
     // 4. Nested <tool_call> while already in_tool_call flushes prior buffer before starting the next
-    let st4 = buffered_decode_new(false)
-    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_START_ID, false)
+    let st4 = buffered_decode_new(false, [])
+    let _ = buffered_decode_push_token(mut st4, tok, tools, [], 4u64, QWEN4_TOOL_CALL_START_ID, false)
     for id in tokenizer_encode(tok, "\n<function=ping>\n</function>\n", false) {
-        buffered_decode_push_token(mut st4, tok, tools, 4u64, id, true)
+        let _ = buffered_decode_push_token(mut st4, tok, tools, [], 4u64, id, true)
     }
-    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_START_ID, true)
+    let _ = buffered_decode_push_token(mut st4, tok, tools, [], 4u64, QWEN4_TOOL_CALL_START_ID, true)
     for id in tokenizer_encode(tok, "bad2", false) {
-        buffered_decode_push_token(mut st4, tok, tools, 4u64, id, true)
+        let _ = buffered_decode_push_token(mut st4, tok, tools, [], 4u64, id, true)
     }
-    buffered_decode_push_token(mut st4, tok, tools, 4u64, QWEN4_TOOL_CALL_END_ID, true)
+    let _ = buffered_decode_push_token(mut st4, tok, tools, [], 4u64, QWEN4_TOOL_CALL_END_ID, true)
     assert !st4.in_tool_call
     assert st4.tool_calls_out.len() == 1u64
     assert st4.tool_calls_out[0].name == "ping"
-    assert stream_utf8_flush(mut st4.content_dec) == "<tool_call>bad2</tool_call>"
+    let (_, c4) = buffered_decode_finalize(mut st4, [], true)
+    assert c4 == "<tool_call>bad2</tool_call>"
 }
 
 test "no-vision omits vision placeholder tokens while vision_ready includes them" {
@@ -2352,6 +2345,358 @@ test "control commands (/v1/cache/clear and /v1/residency) queue cleanly behind 
             std.tasks.Task.join_ok(move srv_task)
         }
 
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "wave1 strict HTTP framing, incremental chunking, CLI strict args, and Metal range overflow" {
+    // 1. Strict HTTP/1.1 & HTTP/1.0 header rejection (RFC 9112)
+    assert parse_http_head_bytes("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5") is .None
+    assert parse_http_head_bytes("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") is .None
+    assert parse_http_head_bytes("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 5abc") is .None
+    assert parse_http_head_bytes("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: notchunked") is .None
+    assert parse_http_head_bytes("POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: gzip, chunked") is .None
+
+    let h_conn = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:7420\r\nConnection: keep-alive\r\nConnection: close"
+    let .Some((_, _, _, ka_both, _, _, _)) = parse_http_head_bytes(h_conn) else { assert false; return }
+    assert !ka_both
+
+    let h_10_exp = "POST /v1/chat/completions HTTP/1.0\r\nContent-Length: 2\r\nExpect: 100-continue"
+    let .Some((_, _, _, ka_10e, _, _, exp_10)) = parse_http_head_bytes(h_10_exp) else { assert false; return }
+    assert !ka_10e && !exp_10
+
+    // 2. Incremental chunked decoding across byte-by-byte fragments & size cap
+    let frag_src: [u8] = "4\r\nmalm\r\n3\r\n ok\r\n0\r\n\r\n"
+    let dec = inc_chunked_new(1024u64)
+    let acc_buf = std.bytes.Bytes.with_capacity(64u64)
+    let cpos: u64 = 0u64
+    for i in 0..frag_src.len() {
+        acc_buf.push_byte(frag_src[i])
+        cpos = inc_chunked_feed(mut dec, acc_buf.view_of(), cpos)
+    }
+    assert dec.stage == CHUNK_STAGE_COMPLETE
+    let dec_str = dec.out.to_str() catch { std.Malformed => "<bad>" }
+    assert dec_str == "malm ok"
+
+    let dec_lim = inc_chunked_new(5u64)
+    let over_lim: [u8] = "6\r\nabcdef\r\n0\r\n\r\n"
+    let _ = inc_chunked_feed(mut dec_lim, over_lim, 0u64)
+    assert dec_lim.stage == CHUNK_STAGE_TOO_LARGE
+
+    // 3. Strict CLI --port and --ctx validation
+    let (p_ok, _) = parse_port_arg_strict(["serve", "--port", "7421"])
+    assert p_ok is .Some(7421u16)
+    let (p_bad1, _) = parse_port_arg_strict(["serve", "--port", "abc"])
+    assert p_bad1 is .None
+    let (p_bad2, _) = parse_port_arg_strict(["serve", "--port", "0"])
+    assert p_bad2 is .None
+    let (p_bad3, _) = parse_port_arg_strict(["serve", "--port", "70000"])
+    assert p_bad3 is .None
+    let (p_miss, _) = parse_port_arg_strict(["serve", "--port"])
+    assert p_miss is .None
+
+    let (c_ok, _) = parse_ctx_arg_strict(["serve", "--ctx", "32768"], 65536u32)
+    assert c_ok is .Some(32768u32)
+    let (c_bad1, _) = parse_ctx_arg_strict(["serve", "--ctx", "100"], 65536u32)
+    assert c_bad1 is .None
+    let (c_bad2, _) = parse_ctx_arg_strict(["serve", "--ctx", "notanum"], 65536u32)
+    assert c_bad2 is .None
+    let (c_bad3, _) = parse_ctx_arg_strict(["serve", "--ctx", "200000"], 65536u32)
+    assert c_bad3 is .None
+
+    // 4. Metal buf_write/buf_read reject uint64 wraparound offsets
+    let mdev_ok = provide { MetalSys } {
+        let dev_opt: Option<MetalDevice> = try { .Some(metal_init()?) } catch {
+            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => .None
+        }
+        match move dev_opt {
+            .Some(dev) => {
+                let buf_opt: Option<MetalBuffer> = try { .Some(metal_alloc(dev, 64u64)?) } catch {
+                    MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.InvalidRange | MetalError.DispatchFailed => .None
+                }
+                let ok = match move buf_opt {
+                    .Some(buf) => {
+                        let payload: [u8] = "1234567890abcdef"
+                        let wr_rejected = try {
+                            metal_buf_write(buf, 18446744073709551607u64, payload)?
+                            false
+                        } catch {
+                            MetalError.InvalidRange => true
+                            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.DispatchFailed => false
+                        }
+                        let dst = zero_bytes(16u64)
+                        let rd_rejected = try {
+                            metal_buf_read(buf, 18446744073709551607u64, mut dst)?
+                            false
+                        } catch {
+                            MetalError.InvalidRange => true
+                            MetalError.NoDevice | MetalError.CompileFailed | MetalError.AllocFailed | MetalError.DispatchFailed => false
+                        }
+                        metal_buf_free(move buf)
+                        wr_rejected && rd_rejected
+                    }
+                    .None => false
+                }
+                metal_destroy(move dev)
+                ok
+            }
+            .None => false
+        }
+    }
+    assert mdev_ok
+}
+
+test "wave1 OpenAI stop sequences, Anthropic tool_choice, union tool schemas, and residency pin" {
+    let tok = make_test_qwen4_tokenizer()
+    // 1. OpenAI buffered decode respects stop sequences without emitting the stop token text
+    let bst = buffered_decode_new(false, ["STOP"])
+    for id in tokenizer_encode(tok, "hello STOP world", false) {
+        if buffered_decode_push_token(mut bst, tok, [], ["STOP"], 1u64, id, true) {
+            break
+        }
+    }
+    assert bst.hit_stop_sequence
+    let (_, out_s) = buffered_decode_finalize(mut bst, ["STOP"], false)
+    assert out_s == "hello "
+
+    // 2. Anthropic tool_choice {"type":"tool","name":"calc"} filters tools and rejects unknown name
+    let anth_ok: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":32,"tools":[{"name":"calc","input_schema":{"type":"object"}},{"name":"search","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"calc"},"messages":[{"role":"user","content":"hi"}]}"#
+    let req_ok = parse_anthropic_messages_request_bytes(anth_ok) catch {
+        AnthropicParseError => { assert false; return }
+    }
+    assert req_ok.tools.len() == 1u64
+    assert req_ok.tools[0].contains("\"name\":\"calc\"")
+
+    let anth_bad: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":32,"tools":[{"name":"calc","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"missing"},"messages":[{"role":"user","content":"hi"}]}"#
+    let bad_rejected = try {
+        let _ = parse_anthropic_messages_request_bytes(anth_bad)?
+        false
+    } catch {
+        AnthropicParseError => true
+    }
+    assert bad_rejected
+
+    // 3. Tool-call XML parser supports JSON schema union types & rejects invalid function names
+    let union_tools: Vec<str> = [
+        r#"{"type":"function","function":{"name":"set_val","parameters":{"type":"object","properties":{"n":{"type":["integer","null"]},"flag":{"anyOf":[{"type":"boolean"},{"type":"null"}]}}}}}"#,
+    ]
+    let xml_u1 = "\n<function=set_val>\n<parameter=n>\n42\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n</function>\n"
+    let .Some(tcu1) = parse_qwen4_tool_call(xml_u1, union_tools, "c1") else { assert false; return }
+    assert tcu1.arguments == r#"{"n":42,"flag":true}"#
+
+    let xml_u2 = "\n<function=set_val>\n<parameter=n>\nnull\n</parameter>\n<parameter=flag>\nnotabool\n</parameter>\n</function>\n"
+    let .Some(tcu2) = parse_qwen4_tool_call(xml_u2, union_tools, "c2") else { assert false; return }
+    assert tcu2.arguments == r#"{"n":null,"flag":"notabool"}"#
+
+    let xml_bad_fn = "\n<function=bad name\">\n</function>\n"
+    assert parse_qwen4_tool_call(xml_bad_fn, union_tools, "c3") is .None
+
+    // 4. POST /v1/residency {"resident":true} re-pins resident state & streaming stop works in live stub server
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            if port > 0u16 {
+                let b_off = r#"{"resident":false}"#
+                let r_off = http_roundtrip_local(port, "POST /v1/residency HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: ${b_off.len()}\r\n\r\n$b_off")
+                assert r_off.contains("200 OK") && r_off.contains("\"resident\":false")
+
+                let b_on = r#"{"resident":true}"#
+                let r_on = http_roundtrip_local(port, "POST /v1/residency HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: ${b_on.len()}\r\n\r\n$b_on")
+                assert r_on.contains("200 OK") && r_on.contains("\"resident\":true")
+
+                // Streaming OpenAI request with stop sequence terminates before emitting stop string
+                let b_stop = r#"{"model":"qwen4-35b-a3b","stream":true,"stop":["echo"],"messages":[{"role":"user","content":"hello echo world"}]}"#
+                let r_stop = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\nContent-Length: ${b_stop.len()}\r\n\r\n$b_stop")
+                assert r_stop.contains("200 OK") && r_stop.contains("data: [DONE]") && !r_stop.contains("world")
+
+                std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+                let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "wave2 HTTP smuggling, Host DNS-rebinding, loopback CORS, image validation, and PromptTokenCache cap" {
+    // 1. Bare LF / bare CR / obs-fold / invalid header names / duplicate Host rejected (R6-8)
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nHost: localhost\nContent-Length: 5") is .None
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nHost: localhost\rX-Bad: 1") is .None
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nHost: localhost\r\n folded") is .None
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nBad Header: 1") is .None
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nHost: localhost\r\nHost: localhost") is .None
+
+    // 2. OpenAI & Anthropic reject empty/malformed image parts and non-user image blocks (R5-3)
+    let oai_empty_img: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""}}]}]}"#
+    let oai_bad1 = try { let _ = parse_chat_completion_request_bytes(oai_empty_img)?; false } catch { std.json.Bad => true }
+    assert oai_bad1
+
+    let oai_asst_img: [u8] = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA="}}]}]}"#
+    let oai_bad2 = try { let _ = parse_chat_completion_request_bytes(oai_asst_img)?; false } catch { std.json.Bad => true }
+    assert oai_bad2
+
+    let anth_empty_img: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":""}}]}]}"#
+    let anth_bad1 = try { let _ = parse_anthropic_messages_request_bytes(anth_empty_img)?; false } catch { AnthropicParseError => true }
+    assert anth_bad1
+
+    let anth_asst_img: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA="}}]}]}"#
+    let anth_bad2 = try { let _ = parse_anthropic_messages_request_bytes(anth_asst_img)?; false } catch { AnthropicParseError => true }
+    assert anth_bad2
+
+    // 3. Long unbroken ASCII run encodes linearly via 256-byte chunk bound (R6-7) & PromptTokenCache skips >256 KiB (R6-6)
+    let tok = make_test_qwen4_tokenizer()
+    let long_run = std.bytes.Bytes.with_capacity(2048u64)
+    for _ in 0..2048u64 {
+        long_run.push_byte(97u8) // 'a'
+    }
+    let long_s = long_run.to_str() catch { std.Malformed => "a" }
+    let enc_long = tokenizer_encode(tok, long_s, false)
+    assert enc_long.len() > 0u64
+
+    let huge_buf = std.bytes.Bytes.with_capacity(300000u64)
+    for _ in 0..300000u64 {
+        huge_buf.push_byte(98u8) // 'b'
+    }
+    let huge_s = huge_buf.to_str() catch { std.Malformed => "b" }
+    let scaffold = make_prompt_scaffold(tok)
+    let cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let _ = encode_qwen4_chat_prompt_cached(
+        tok, scaffold, cache_mu,
+        [ChatMessage { role: "user", content: huge_s }],
+        [], "off", false
+    )
+    let cached_count = cache_mu.with({ pc => pc.msg_cache.len() })
+    let cached_bytes = cache_mu.with({ pc => pc.total_bytes })
+    let _ = std.sync.Mutex.into_inner(move cache_mu)
+    assert cached_count == 0u64 && cached_bytes == 0u64
+
+    // 4. Host DNS-rebinding rejection (403) & loopback-only CORS on live stub server (R6-1)
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            if port > 0u16 {
+                // Non-loopback Host header MUST be rejected with 403 Forbidden
+                let r_rebind = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: evil.example.com:$port\r\nConnection: close\r\n\r\n")
+                assert r_rebind.contains("403 Forbidden")
+
+                // External Origin gets NO Access-Control-Allow-Origin header (never wildcard *)
+                let r_ext = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: https://evil.example.com\r\nConnection: close\r\n\r\n")
+                assert r_ext.contains("200 OK") && !r_ext.contains("Access-Control-Allow-Origin")
+
+                // Loopback Origin gets echoed cleanly with Vary: Origin
+                let r_loc = http_roundtrip_local(port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n")
+                assert r_loc.contains("204 No Content") && r_loc.contains("Access-Control-Allow-Origin: http://localhost:3000") && r_loc.contains("Vary: Origin")
+
+                std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+                let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        std.sync.Channel.release(move port_ch)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+}
+
+test "wave3 loopback CORS on POST/SSE/stats, HTTP/1.1 Host required, and Anthropic tool_result image validation" {
+    // 1. RFC 9112 §3.2: HTTP/1.1 without Host is rejected; HTTP/1.0 without Host is accepted (R8-2)
+    assert parse_http_head_bytes("GET /health HTTP/1.1\r\nConnection: close") is .None
+    assert parse_http_head_bytes("GET /health HTTP/1.0\r\nConnection: close") is .Some(_)
+
+    // 2. Anthropic tool_result image block with empty base64 data must fail validation (R8-7)
+    let bad_tr: [u8] = r#"{"model":"qwen4-35b-a3b","max_tokens":16,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":""}}]}]}]}"#
+    let bad_tr_err = try { let _ = parse_anthropic_messages_request_bytes(bad_tr)?; false } catch { AnthropicParseError => true }
+    assert bad_tr_err
+
+    // 3. Loopback Origin echoes Access-Control-Allow-Origin + Vary: Origin on POST buffered, POST SSE, and GET /v1/stats;
+    //    external Origin gets NO Access-Control-Allow-Origin header (R8-2).
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, NetAuxSys } {
+        let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv_task = fork {
+                let sflag = stop_flag.share()
+                let listener_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })?)
+                } catch { std.sys.IoError => .None }
+                match move listener_opt {
+                    .Some(listener) => {
+                        let p = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+                        let _ = std.sync.Channel.send(port_ch, p)
+                        let state = make_initial_state("Apple M2 Max", 21845, 16384)
+                        serve_concurrent_stub_on_listener(move listener, move state, 0u32, sflag)
+                    }
+                    .None => {
+                        let _ = std.sync.Channel.send(port_ch, 0u16)
+                    }
+                }
+                std.sync.Shared.release_atomic(move sflag)
+            }
+            let port = std.sync.Channel.recv(port_ch) catch { std.sync.ChannelClosed => 0u16 }
+            assert port > 0u16
+            if port > 0u16 {
+                let r_stats = http_roundtrip_local(port, "GET /v1/stats HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n")
+                assert r_stats.contains("200 OK") && r_stats.contains("Access-Control-Allow-Origin: http://localhost:3000") && r_stats.contains("Vary: Origin")
+
+                let b_buf = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":8}"#
+                let r_buf = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://127.0.0.1:5173\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${b_buf.len()}\r\n\r\n$b_buf")
+                assert r_buf.contains("200 OK") && r_buf.contains("Access-Control-Allow-Origin: http://127.0.0.1:5173") && r_buf.contains("Vary: Origin")
+
+                let b_sse = r#"{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8}"#
+                let r_sse = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${b_sse.len()}\r\n\r\n$b_sse")
+                assert r_sse.contains("text/event-stream") && r_sse.contains("Access-Control-Allow-Origin: http://localhost:3000") && r_sse.contains("Vary: Origin")
+
+                let r_evil = http_roundtrip_local(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: https://evil.example.com\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${b_buf.len()}\r\n\r\n$b_buf")
+                assert r_evil.contains("200 OK") && !r_evil.contains("Access-Control-Allow-Origin")
+
+                std.sync.Shared.with(stop_flag, { atm => atm.store(true, std.sync.Ordering.Release) })
+                let _ = http_roundtrip_local(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+            }
+            std.tasks.Task.join_ok(move srv_task)
+        }
         std.sync.Channel.release(move port_ch)
         std.sync.Shared.release_atomic(move stop_flag)
     }

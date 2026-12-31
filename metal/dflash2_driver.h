@@ -101,8 +101,8 @@ static int dflash2_ensure_tap_cap(MalmQwen4Engine *e, uint32_t need_rows) {
     return dflash2_set_tap_rows(e, cap);
 }
 
-static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
-    if (!e || !e->device) return;
+static int dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
+    if (!e || !e->device) return 0;
     flush_pending_post_cb(e);
     dflash2_reset_live(e);
     if (shed) {
@@ -121,13 +121,37 @@ static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
         e->b_df_V_ring = nil;
         e->b_df_logits = nil;
         e->df_tap_cap  = 0u;
+        return 1;
     } else {
         size_t rb = dflash2_ring_bytes();
-        if (!e->b_df_tap)    e->b_df_tap    = alloc_shared(e->device, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
-        if (!e->b_df_K_ring) e->b_df_K_ring = alloc_shared(e->device, rb);
-        if (!e->b_df_V_ring) e->b_df_V_ring = alloc_shared(e->device, rb);
-        if (!e->b_df_logits) e->b_df_logits = alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float));
-        e->df_tap_cap = e->b_df_tap ? MALM_DF2_TAP_MIN_ROWS : 0u;
+        id<MTLBuffer> tap = e->b_df_tap    ? e->b_df_tap    : alloc_shared(e->device, (size_t)MALM_DF2_TAP_MIN_ROWS * 10240ULL * sizeof(float));
+        id<MTLBuffer> kr  = e->b_df_K_ring ? e->b_df_K_ring : alloc_shared(e->device, rb);
+        id<MTLBuffer> vr  = e->b_df_V_ring ? e->b_df_V_ring : alloc_shared(e->device, rb);
+        id<MTLBuffer> lg  = e->b_df_logits ? e->b_df_logits : alloc_shared(e->device, 7ULL * (size_t)MALM_DF2_NARROW_VOCAB * sizeof(float));
+        if (!tap || !kr || !vr || !lg) {
+            fprintf(stderr, "malm_dflash2: failed to reallocate DFlash2 buffers on unshed; keeping DFlash2 shed\n");
+            if (@available(macOS 15.0, *)) {
+                if (e->engine_rset) {
+                    id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
+                    id<MTLBuffer> drop[] = { e->b_df_tap, e->b_df_K_ring, e->b_df_V_ring, e->b_df_logits };
+                    for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); ++i) {
+                        if (drop[i]) [rset removeAllocation:drop[i]];
+                    }
+                    [rset commit];
+                }
+            }
+            e->b_df_tap    = nil;
+            e->b_df_K_ring = nil;
+            e->b_df_V_ring = nil;
+            e->b_df_logits = nil;
+            e->df_tap_cap  = 0u;
+            return 0;
+        }
+        e->b_df_tap    = tap;
+        e->b_df_K_ring = kr;
+        e->b_df_V_ring = vr;
+        e->b_df_logits = lg;
+        e->df_tap_cap  = MALM_DF2_TAP_MIN_ROWS;
         if (@available(macOS 15.0, *)) {
             if (e->engine_rset) {
                 id<MTLResidencySet> rset = (id<MTLResidencySet>)e->engine_rset;
@@ -141,6 +165,7 @@ static void dflash2_set_shed_buffers(MalmQwen4Engine *e, uint32_t shed) {
                 }
             }
         }
+        return 1;
     }
 }
 
@@ -210,7 +235,12 @@ static void dflash2_encode_ctx_kv_commit_in_cb(
 // Synchronously commit context rows after prefill chunk (or before prefix-cache save)
 static void dflash2_commit_ctx_sync(MalmQwen4Engine *e, uint32_t tap_row0, uint32_t n_rows, uint32_t pos0) {
     if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_tap || !e->b_df_K_ring || !e->b_df_V_ring || n_rows == 0u) return;
-    if (tap_row0 + n_rows > e->df_tap_cap) return;
+    if (n_rows > e->df_tap_cap || tap_row0 > e->df_tap_cap - n_rows) {
+        e->df_ring_len = 0u;
+        e->df_pend_count = 0u;
+        e->df_pend_pos0 = 0u;
+        return;
+    }
     if (e->test_force_df2_commit_err) {
         e->test_force_df2_commit_err = 0u;
         (void)flush_pending_post_cb(e);
@@ -252,11 +282,13 @@ static void dflash2_flush_pending(MalmQwen4Engine *e) {
 static void dflash2_prefix_slot_save(MalmQwen4Engine *e, MalmPrefixSlot *dst) {
     if (!e || !e->has_dflash2 || e->df2_shed || !e->b_df_K_ring || !e->b_df_V_ring) {
         dst->df_valid = 0u;
+        dst->df_ring_len = 0u;
         return;
     }
     dflash2_flush_pending(e);
-    if (e->last_cb_error || e->df_pend_count > 0u) {
+    if (e->last_cb_error || e->df_pend_count > 0u || dst->len == 0u || e->df_ring_len != dst->len) {
         dst->df_valid = 0u;
+        dst->df_ring_len = 0u;
         return;
     }
     size_t rb = dflash2_ring_bytes();
@@ -683,6 +715,8 @@ static int encode_dflash2_draft_round(
         e->df_ring_len = 0u;
         e->df_pend_count = 0u;
         e->df_pend_pos0 = 0u;
+        e->last_cb_error = 1u;
+        if (e->last_error_code == MALM_ERR_NONE) e->last_error_code = MALM_ERR_GPU_CB;
         return 0;
     }
     if (pend_cnt > 0u) {
@@ -893,7 +927,10 @@ static int encode_dflash2_draft_round(
             }
         }
 
-        K = (tr->N > 1u) ? (tr->N - 1u) : 1u;
+        if (tr->N < 2u) {
+            return 0;
+        }
+        K = tr->N - 1u;
         for (uint32_t i = 0u; i < K; ++i) out_draft_toks[i] = tr->tokens[i + 1u];
     } else {
         // Exact lossless speculative sampling from narrow 96K draft logits with cost-optimal adaptive K!

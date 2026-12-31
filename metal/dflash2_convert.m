@@ -63,6 +63,7 @@ static inline float df2_bf16_bits_to_f32(uint16_t bits) {
 }
 
 static inline float df2_clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return 0.0f;
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
@@ -344,7 +345,8 @@ static double df2_verify_q8_0(const float *ref, const uint8_t *raw, uint64_t n_e
             na += av * av;
         }
     }
-    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na)) : 1.0;
+    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na))
+         : ((nr == 0.0 && na == 0.0) ? 1.0 : 0.0);
 }
 
 static double df2_verify_q4_k(const float *ref, const uint8_t *raw, uint64_t n_elems) {
@@ -384,7 +386,8 @@ static double df2_verify_q4_k(const float *ref, const uint8_t *raw, uint64_t n_e
             }
         }
     }
-    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na)) : 1.0;
+    return (nr > 0.0 && na > 0.0) ? (dot / sqrt(nr * na))
+         : ((nr == 0.0 && na == 0.0) ? 1.0 : 0.0);
 }
 
 static BOOL df2_write_all(int fd, const void *buf, size_t len) {
@@ -434,14 +437,16 @@ typedef struct {
 
 // flags:
 //   bit 0 (1): skip accuracy verification
+static BOOL df2_read_exact(int fd, void *dst, size_t len);
+
 int32_t malm_io_convert_dflash2(
     const uint8_t *in_dir_bytes, uint64_t in_dir_len,
     const uint8_t *out_path_bytes, uint64_t out_path_len,
     uint32_t flags
 ) {
     @autoreleasepool {
-        if (!in_dir_bytes || in_dir_len == 0) {
-            fprintf(stderr, "malm convert-dflash2: missing input directory\n");
+        if (!in_dir_bytes || in_dir_len == 0 || memchr(in_dir_bytes, '\0', (size_t)in_dir_len) != NULL) {
+            fprintf(stderr, "malm convert-dflash2: missing or invalid input directory\n");
             return -1;
         }
         BOOL doVerify = ((flags & 1u) == 0u);
@@ -455,6 +460,10 @@ int32_t malm_io_convert_dflash2(
         }
         NSString *outPath = nil;
         if (out_path_bytes && out_path_len > 0) {
+            if (memchr(out_path_bytes, '\0', (size_t)out_path_len) != NULL) {
+                fprintf(stderr, "malm convert-dflash2: invalid output path\n");
+                return -1;
+            }
             outPath = [[NSString alloc] initWithBytes:out_path_bytes
                                                length:(NSUInteger)out_path_len
                                              encoding:NSUTF8StringEncoding];
@@ -470,10 +479,25 @@ int32_t malm_io_convert_dflash2(
         NSString *stPath  = [inDir stringByAppendingPathComponent:@"model.safetensors"];
 
         NSError *err = nil;
-        NSData *cfgData = [NSData dataWithContentsOfFile:cfgPath options:0 error:&err];
+        NSData *cfgData = nil;
+        {
+            int cfgFd = open(cfgPath.UTF8String, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            if (cfgFd >= 0) {
+                struct stat cst;
+                if (fstat(cfgFd, &cst) == 0 && S_ISREG(cst.st_mode) &&
+                    cst.st_size > 0 && cst.st_size <= (off_t)(16ULL * 1024ULL * 1024ULL)) {
+                    int cfl = fcntl(cfgFd, F_GETFL, 0);
+                    if (cfl >= 0 && (cfl & O_NONBLOCK)) (void)fcntl(cfgFd, F_SETFL, cfl & ~O_NONBLOCK);
+                    NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)cst.st_size];
+                    if (buf && df2_read_exact(cfgFd, buf.mutableBytes, (size_t)cst.st_size)) {
+                        cfgData = buf;
+                    }
+                }
+                close(cfgFd);
+            }
+        }
         if (!cfgData) {
-            fprintf(stderr, "malm convert-dflash2: missing %s (%s)\n",
-                    cfgPath.UTF8String, err.localizedDescription.UTF8String);
+            fprintf(stderr, "malm convert-dflash2: missing or unreadable %s\n", cfgPath.UTF8String);
             return -2;
         }
         NSDictionary *cfg = [NSJSONSerialization JSONObjectWithData:cfgData options:0 error:&err];
@@ -482,7 +506,7 @@ int32_t malm_io_convert_dflash2(
             return -3;
         }
 
-        int stFd = open(stPath.UTF8String, O_RDONLY);
+        int stFd = open(stPath.UTF8String, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
         if (stFd < 0) {
             fprintf(stderr, "malm convert-dflash2: cannot open %s: %s\n",
                     stPath.UTF8String, strerror(errno));
@@ -494,6 +518,8 @@ int32_t malm_io_convert_dflash2(
             fprintf(stderr, "malm convert-dflash2: invalid safetensors size\n");
             return -5;
         }
+        int sfl = fcntl(stFd, F_GETFL, 0);
+        if (sfl >= 0 && (sfl & O_NONBLOCK)) (void)fcntl(stFd, F_SETFL, sfl & ~O_NONBLOCK);
         size_t stSize = (size_t)stStat.st_size;
         const uint8_t *stMap = (const uint8_t *)mmap(NULL, stSize, PROT_READ, MAP_SHARED, stFd, 0);
         close(stFd);
@@ -504,9 +530,9 @@ int32_t malm_io_convert_dflash2(
 
         uint64_t hdrLen = 0;
         memcpy(&hdrLen, stMap, sizeof(hdrLen));
-        if (hdrLen == 0u || hdrLen > (uint64_t)stSize - 8u) {
+        if (hdrLen == 0u || hdrLen > (uint64_t)stSize - 8u || hdrLen > 64ULL * 1024ULL * 1024ULL) {
             munmap((void *)stMap, stSize);
-            fprintf(stderr, "malm convert-dflash2: corrupt safetensors header\n");
+            fprintf(stderr, "malm convert-dflash2: corrupt or oversized safetensors header\n");
             return -7;
         }
         uint64_t dataBase = 8u + hdrLen;
@@ -528,6 +554,11 @@ int32_t malm_io_convert_dflash2(
                 return -8;
             }
             NSString *ks = (NSString *)k;
+            if ([ks containsString:@"\0"]) {
+                munmap((void *)stMap, stSize);
+                fprintf(stderr, "malm convert-dflash2: NUL byte in safetensors tensor key\n");
+                return -8;
+            }
             if (![ks isEqualToString:@"__metadata__"]) [names addObject:ks];
         }
         if (names.count == 0) {
@@ -783,15 +814,25 @@ int32_t malm_io_convert_dflash2(
                                                        attributes:nil
                                                             error:nil];
         }
-        NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%d", outPath, (int)getpid()];
-        int outFd = open(tmpPath.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (outFd < 0) {
+        NSString *tmpTmpl = [NSString stringWithFormat:@"%@.tmp.XXXXXX", outPath];
+        char *tmpBuf = strdup(tmpTmpl.UTF8String);
+        if (!tmpBuf) {
             free(plan);
             munmap((void *)stMap, stSize);
-            fprintf(stderr, "malm convert-dflash2: cannot create %s: %s\n",
-                    tmpPath.UTF8String, strerror(errno));
             return -13;
         }
+        int outFd = mkstemp(tmpBuf);
+        if (outFd < 0) {
+            fprintf(stderr, "malm convert-dflash2: cannot create %s: %s\n",
+                    tmpBuf, strerror(errno));
+            free(tmpBuf);
+            free(plan);
+            munmap((void *)stMap, stSize);
+            return -13;
+        }
+        (void)fchmod(outFd, 0644);
+        NSString *tmpPath = [NSString stringWithUTF8String:tmpBuf];
+        free(tmpBuf);
 
         NSDate *t0 = [NSDate date];
         BOOL ok = df2_write_all(outFd, hdr.bytes, hdr.length);
@@ -820,14 +861,20 @@ int32_t malm_io_convert_dflash2(
                     for (uint64_t k = 0; k < nElems; k++) {
                         int64_t v = 0;
                         memcpy(&v, srcRaw + k * sizeof(int64_t), sizeof(v));
+                        if (v < (int64_t)INT32_MIN || v > (int64_t)INT32_MAX) {
+                            fprintf(stderr, "malm convert-dflash2: I64 value %lld out of I32 range on %s\n",
+                                    (long long)v, it->name.UTF8String);
+                            ok = NO;
+                            break;
+                        }
                         outI32[k] = (int32_t)v;
                     }
                 } else {
                     memcpy(outI32, srcRaw, (size_t)(nElems * 4u));
                 }
-                ok = df2_write_all(outFd, outI32, (size_t)(nElems * 4u));
+                if (ok) ok = df2_write_all(outFd, outI32, (size_t)(nElems * 4u));
                 free(outI32);
-                writtenRel += it->byteLen;
+                if (ok) writtenRel += it->byteLen;
                 continue;
             }
 
@@ -928,8 +975,8 @@ int32_t malm_io_convert_dflash2(
                 });
                 if (doVerify) {
                     double cos = df2_verify_q8_0(fbuf, payload, nElems);
-                    if (cos < minCosQ8) minCosQ8 = cos;
-                    if (cos <= 0.9999) {
+                    if (isnan(cos) || cos < minCosQ8) minCosQ8 = cos;
+                    if (!(cos > 0.9999)) {
                         fprintf(stderr, "malm convert-dflash2: Q8_0 verification failed on %s (cos=%.6f)\n",
                                 it->name.UTF8String, cos);
                         ok = NO;
@@ -949,8 +996,8 @@ int32_t malm_io_convert_dflash2(
                 });
                 if (doVerify) {
                     double cos = df2_verify_q4_k(fbuf, payload, nElems);
-                    if (cos < minCosQ4) minCosQ4 = cos;
-                    if (cos <= 0.995) {
+                    if (isnan(cos) || cos < minCosQ4) minCosQ4 = cos;
+                    if (!(cos > 0.995)) {
                         fprintf(stderr, "malm convert-dflash2: Q4_K verification failed on %s (cos=%.6f)\n",
                                 it->name.UTF8String, cos);
                         ok = NO;
@@ -1053,6 +1100,9 @@ static int df2_run_tool_env(NSString *exe, NSArray<NSString *> *args, NSDictiona
         return -1;
     }
     [task waitUntilExit];
+    if (task.terminationReason != NSTaskTerminationReasonExit) {
+        return -128 - (int)task.terminationStatus;
+    }
     return task.terminationStatus;
 }
 
@@ -1103,13 +1153,15 @@ static BOOL df2_read_exact(int fd, void *buf, size_t len) {
 }
 
 static BOOL df2_valid_file_as(NSString *path, Df2FileKind kind) {
-    int fd = open(path.UTF8String, O_RDONLY);
+    int fd = open(path.UTF8String, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return NO;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
         close(fd);
         return NO;
     }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     BOOL ok = YES;
     if (kind == DF2_FILE_GGUF) {
         if (st.st_size < 24) {
@@ -1150,26 +1202,79 @@ static BOOL df2_file_exists(NSString *path) {
 }
 
 static BOOL df2_touch_marker(NSString *path) {
-    int fd = open(path.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(path.UTF8String, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return NO;
     BOOL ok = df2_write_all(fd, "1\n", 2);
     if (close(fd) != 0) ok = NO;
     return ok;
 }
 
-static NSMutableArray<NSString *> *df2_build_curl_args(NSString *url, NSString *partPath, BOOL allowResume) {
+static NSString *df2_escape_curl_config_value(NSString *s) {
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length + 8];
+    for (NSUInteger i = 0; i < s.length; ++i) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '\r' || c == '\n') continue;
+        if (c == '\\' || c == '"') [out appendString:@"\\"];
+        [out appendFormat:@"%C", c];
+    }
+    return out;
+}
+
+static int df2_run_curl(NSString *url, NSString *partPath, BOOL allowResume, int *outHttpCode) {
+    if (outHttpCode) *outHttpCode = 0;
     NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"-fL"];
     if (allowResume) {
         [args addObjectsFromArray:@[@"-C", @"-"]];
     }
-    [args addObjectsFromArray:@[@"--retry", @"3", @"--retry-delay", @"2", @"--progress-bar"]];
+    [args addObjectsFromArray:@[@"--retry", @"3", @"--retry-delay", @"2", @"--progress-bar",
+                                @"-w", @"%{http_code}"]];
     NSString *hfToken = NSProcessInfo.processInfo.environment[@"HF_TOKEN"];
+    NSData *cfgData = nil;
     if (hfToken.length > 0) {
-        [args addObject:@"-H"];
-        [args addObject:[NSString stringWithFormat:@"Authorization: Bearer %@", hfToken]];
+        // Pass HF_TOKEN via curl -K - stdin config so it never appears in process argv (`ps`).
+        NSString *escaped = df2_escape_curl_config_value(hfToken);
+        NSString *cfgLine = [NSString stringWithFormat:@"header = \"Authorization: Bearer %@\"\n", escaped];
+        cfgData = [cfgLine dataUsingEncoding:NSUTF8StringEncoding];
+        [args addObjectsFromArray:@[@"-K", @"-"]];
     }
     [args addObjectsFromArray:@[@"-o", partPath, url]];
-    return args;
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+    task.arguments = args;
+    NSPipe *inPipe = nil;
+    if (cfgData) {
+        inPipe = [NSPipe pipe];
+        task.standardInput = inPipe;
+    } else {
+        task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    }
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithStandardError];
+
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        fprintf(stderr, "malm fetch: failed to launch /usr/bin/curl: %s\n",
+                err.localizedDescription.UTF8String);
+        return -1;
+    }
+    if (inPipe && cfgData) {
+        [inPipe.fileHandleForWriting writeData:cfgData];
+        [inPipe.fileHandleForWriting closeFile];
+    }
+    NSData *statusData = [outPipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (outHttpCode && statusData.length > 0) {
+        NSString *codeStr = [[NSString alloc] initWithData:statusData encoding:NSUTF8StringEncoding];
+        if (codeStr.length > 0) {
+            *outHttpCode = [codeStr intValue];
+        }
+    }
+    if (task.terminationReason != NSTaskTerminationReasonExit) {
+        return -128 - (int)task.terminationStatus;
+    }
+    return task.terminationStatus;
 }
 
 static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
@@ -1192,14 +1297,16 @@ static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
 
     struct stat partSt;
     BOOL partExistedBefore = (lstat(partPath.UTF8String, &partSt) == 0);
-    int rc = df2_run_tool(@"/usr/bin/curl", df2_build_curl_args(url, partPath, YES));
-    if ((rc == 22 || rc == 33) &&
+    int httpCode = 0;
+    int rc = df2_run_curl(url, partPath, YES, &httpCode);
+    if ((rc == 33 || (rc == 22 && httpCode == 416)) &&
         (partExistedBefore || (stat(partPath.UTF8String, &partSt) == 0 && partSt.st_size > 0))) {
         fprintf(stderr,
-                "malm fetch: curl range/resume error (%d) with %s; removing partial file and retrying from byte 0\n",
-                rc, partPath.UTF8String);
+                "malm fetch: curl range/resume error (rc=%d, http=%d) with %s; removing partial file and retrying from byte 0\n",
+                rc, httpCode, partPath.UTF8String);
         unlink(partPath.UTF8String);
-        rc = df2_run_tool(@"/usr/bin/curl", df2_build_curl_args(url, partPath, NO));
+        httpCode = 0;
+        rc = df2_run_curl(url, partPath, NO, &httpCode);
     }
     if (rc != 0) {
         fprintf(stderr, "malm fetch: curl failed (%d) for %s\n", rc, url.UTF8String);
@@ -1236,6 +1343,10 @@ int32_t malm_io_fetch_models(
 
         NSString *destRoot = nil;
         if (dest_dir_bytes && dest_dir_len > 0) {
+            if (memchr(dest_dir_bytes, '\0', (size_t)dest_dir_len) != NULL) {
+                fprintf(stderr, "malm fetch: invalid destination directory\n");
+                return -1;
+            }
             destRoot = [[NSString alloc] initWithBytes:dest_dir_bytes
                                                 length:(NSUInteger)dest_dir_len
                                               encoding:NSUTF8StringEncoding];

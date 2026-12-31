@@ -59,6 +59,9 @@ pub enum EngineError {
 
 pub shareable extern service NetAuxSys {
     fn ignore_sigpipe() = "malm_io_net_ignore_sigpipe"
+    fn install_shutdown_signals() = "malm_io_net_install_shutdown_signals"
+    fn shutdown_requested() -> i32 = "malm_io_net_shutdown_requested"
+    fn wait_accept(listener_fd: i32, timeout_ms: u32) -> i32 = "malm_io_net_wait_accept"
     fn configure_client(fd: i32, rcv_timeout_ms: u32) -> i32 = "malm_io_net_configure_client"
     fn peer_closed(fd: i32) -> i32 = "malm_io_net_peer_closed"
     fn sleep_ms(ms: u32) = "malm_io_sleep_ms"
@@ -117,6 +120,7 @@ priv shareable extern service Qwen4Sys {
     fn slot_release(eng: u64, slot_id: u32, save_prefix: u32) = "malm_qwen4_slot_release"
     fn slot_set_sampling(eng: u64, slot_id: u32, temperature: f32, top_p: f32, top_k: u32, seed: u64) = "malm_qwen4_slot_set_sampling"
     fn slot_set_tool_hints(eng: u64, slot_id: u32, packed: [u32]) = "malm_qwen4_slot_set_tool_hints"
+    fn slot_telemetry(eng: u64, slot_id: u32, mut drafted_out: u64, mut accepted_out: u64, mut rounds_out: u64) = "malm_qwen4_slot_telemetry"
     fn multislot_can_admit(eng: u64, tokens: [u32], max_total_toks: u32) -> u32 = "malm_qwen4_multislot_can_admit"
     fn slot_commit_budget(eng: u64, slot_id: u32, max_total_toks: u32) -> u32 = "malm_qwen4_slot_commit_budget"
     fn slot_prepare_prefix(
@@ -162,6 +166,7 @@ pub const MALM_ERR_GPU_CB: u32 = 1u32
 pub const MALM_ERR_KV_ALLOC: u32 = 2u32
 pub const MALM_ERR_CTX_EXHAUSTED: u32 = 3u32
 pub const MALM_ERR_INVALID_STATE: u32 = 4u32
+pub const MALM_ERR_INVALID_INPUT: u32 = 5u32
 
 priv fn lookup_ref(w: LoadedWeights, name: str) -> TensorRefC fails { EngineError } {
     let .Some(idx) = w.index.get_cloned(name) else {
@@ -564,6 +569,9 @@ pub fn qwen4_engine_set_tool_hints_raw(eng_h: u64, packed: Vec<u32>) needs { Qwe
 }
 
 pub fn qwen4_engine_prefill_cached_raw(eng_h: u64, tokens: Vec<u32>, sys_prefix_len: u32, compute_last_logits: bool) -> u32 needs { Qwen4Sys } {
+    if eng_h == 0u64 || tokens.is_empty() {
+        return 0xFFFFFFFFu32
+    }
     let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
     Qwen4Sys.prefill_cached_ex(eng_h, tokens, sys_prefix_len, flag)
 }
@@ -575,6 +583,9 @@ pub fn qwen4_engine_prefill_multimodal_raw(
     image_urls: Vec<str>,
     compute_last_logits: bool
 ) -> (u32, u32) needs { Qwen4Sys } {
+    if eng_h == 0u64 || tokens.is_empty() {
+        return (0xFFFFFFFFu32, 0u32)
+    }
     let flag: u32 = if compute_last_logits { 1u32 } else { 0u32 }
     if image_urls.len() == 0 {
         let next = Qwen4Sys.prefill_cached_ex(eng_h, tokens, sys_prefix_len, flag)
@@ -752,6 +763,17 @@ pub fn qwen4_engine_slot_prefill_chunk_raw(
     let first_tok: u32 = 0u32
     let rc = Qwen4Sys.slot_prefill_chunk(eng_h, slot_id, tokens, start_pos, chunk_size, mut new_pos, mut first_tok)
     (rc, new_pos, first_tok)
+}
+
+pub fn qwen4_engine_slot_telemetry_raw(eng_h: u64, slot_id: u32) -> (u64, u64, u64) needs { Qwen4Sys } {
+    if eng_h == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+    let dr: u64 = 0u64
+    let ac: u64 = 0u64
+    let rd: u64 = 0u64
+    Qwen4Sys.slot_telemetry(eng_h, slot_id, mut dr, mut ac, mut rd)
+    (dr, ac, rd)
 }
 
 pub fn qwen4_engine_step_batch_raw(

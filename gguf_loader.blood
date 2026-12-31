@@ -143,10 +143,10 @@ pub struct GgufSummary {
 pub const METAL_SLAB_LIMIT_BYTES: u64 = 12u64 * 1024u64 * 1024u64 * 1024u64
 
 pub fn plan_metal_slabs(resident_bytes: u64, slab_limit: u64) -> u64 {
-    if resident_bytes == 0 || slab_limit == 0 {
-        return 0
+    if resident_bytes == 0u64 || slab_limit == 0u64 {
+        return 0u64
     }
-    (resident_bytes + slab_limit - 1) / slab_limit
+    ((resident_bytes - 1u64) / slab_limit) + 1u64
 }
 
 priv fn add_type_bucket(mut buckets: Vec<TypeBucket>, elem_type: u32, byte_len: u64) {
@@ -270,6 +270,9 @@ pub fn read_gguf_header_file(f: MFile, initial_prefix: u64) -> Vec<u8> needs { I
         }
         let buf = zero_bytes(prefix_len)
         let got = mfile_pread(f, 0, mut buf)?
+        if got < prefix_len {
+            fail GgufLoadError.ReadFailed
+        }
         buf.truncate(got)
         let info = gguf.inspect(buf, f.size)
         if info.is_ok() {
