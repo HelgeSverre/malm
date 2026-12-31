@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reject mandatory OpenAI (`required` / named function) and Anthropic (`any` / named tool) choices with an explicit HTTP 400 before generation. These modes require constrained decoding, which is not yet supported; `auto` and `none` remain available.
 - Include tool schemas, encoded tool prompts, and jump hints in the shared 32 MiB prompt-cache budget, evict messages when admitting tools, and skip caching oversized tool entries.
 
+### Testing
+- Add production HTTP pipeline coverage and deterministic boundary/property tests for chunked framing, stop holdback, UTF-8 recovery, pretokenization and cached prompt parity.
+- Add `just test-mutations` and CI checks that require assertions to catch six selected injected regressions.
+- Add `just test-cpu`, require GPU availability for `just test-qsa`, and report native GPU skips explicitly in CI. Document coverage limits and remaining gaps in `docs/testing.md`.
+
 ## [0.6.2] - 2026-12-31
 
 ### Added

@@ -7983,22 +7983,40 @@ static void test_carbon_r1_regressions(id<MTLDevice> dev, id<MTLCommandQueue> qu
     puts("Carbon R1 regressions (!has_mtp NULL restore/delta-save, prefix bytes reconcile, DiskCache df_fingerprint index, Vision idle queue recreate): ok");
 }
 
-int main(void) {
+int main(int argc, const char **argv) {
+    int cpu_only = 0, gpu_only = 0, require_gpu = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--cpu-only") == 0) cpu_only = 1;
+        else if (strcmp(argv[i], "--gpu-only") == 0) gpu_only = 1;
+        else if (strcmp(argv[i], "--require-gpu") == 0) require_gpu = 1;
+        else {
+            fprintf(stderr, "Usage: %s [--cpu-only | --gpu-only] [--require-gpu]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (cpu_only && (gpu_only || require_gpu)) {
+        fputs("--cpu-only cannot be combined with GPU options\n", stderr);
+        return 2;
+    }
     @autoreleasepool {
         // Run CPU-only white-box tests first so headless CI runners without a Metal GPU still verify them!
-        test_prefix_admission();
-        test_multislot_post_error_survives_lifecycle();
-        test_tool_jump_drafter();
-        test_sprint_s_prefix_disk_cache();
-        test_vision_content_hash();
-        test_engram_thread_and_inline_fallback();
-        test_model_content_fingerprint_cpu();
-        test_paged_kv_pool_cow_and_invariants();
+        if (!gpu_only) {
+            test_prefix_admission();
+            test_multislot_post_error_survives_lifecycle();
+            test_tool_jump_drafter();
+            test_sprint_s_prefix_disk_cache();
+            test_vision_content_hash();
+            test_engram_thread_and_inline_fallback();
+            test_model_content_fingerprint_cpu();
+            test_paged_kv_pool_cow_and_invariants();
+            puts("PASS: Native CPU suite (8 test groups)");
+        }
+        if (cpu_only) return 0;
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            puts("CPU white-box tests (tool jump, NVMe prefix disk cache, vision content hash, Engram pool/inline fallback, model fingerprint) passed (no Metal GPU device in this environment; skipping GPU shader tests)");
-            return 0;
+            puts("SKIP: Metal GPU suite (no Metal GPU device in this environment)");
+            return require_gpu ? 1 : (gpu_only ? 77 : 0);
         }
 
         MalmQwen4Engine *e = [MalmQwen4Engine new];
@@ -8163,7 +8181,7 @@ int main(void) {
             assert(de->df_alpha_ema <= 0.96f + 1e-5f && de->df_alpha_ema >= 0.90f);
         }
 
-        puts("MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), Mode C1 multislot (PagedKV CoW + lifecycle/memory budget + promote_live + paged dense/sparse QSA), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
+        puts("PASS: Metal GPU suite: MTP pending row, Q8_0_v2 QSA (kvstore, prefix cache, ring, 128K topk, MMA prefill, shared-KV/tree verify), BF16 GDN + WY-32 + HC, worklist MoE, dense-decode, Sprint U (splash prefill outlier parity + moe-dedup-b8 + AGX micro-opts/DVFS warmup + MTP branching tree), Mode C1 multislot (PagedKV CoW + lifecycle/memory budget + promote_live + paged dense/sparse QSA), certified LM head, vision IMROPE, DF2 Split-K, hybrid spec, NVMe prefix cache, telemetry/cache-clear, scratch heap aliasing, lazy KV growth+shrink+shed (4K<->64K), residency toggle, and MTLBinaryArchive checks passed");
     }
     return 0;
 }

@@ -1,0 +1,107 @@
+namespace malm
+
+test "chunked framing preserves payload and pipelined bytes at every input split" {
+    let fixtures: Vec<(str, str)> = [
+        ("4;foo=bar\r\nmalm\r\n3\r\n ok\r\n0\r\nX-Trace: yes\r\n\r\n", "malm ok"),
+        ("A\r\n0123456789\r\n0\r\n\r\n", "0123456789"),
+        ("4\r\n👋\r\n0\r\n\r\n", "👋"),
+        ("0\r\n\r\n", ""),
+    ]
+    for (body, expected) in fixtures {
+        let wire: [u8] = "${body}GET /next HTTP/1.1\r\n"
+        for split in 0..(wire.len() + 1u64) {
+            let dec = inc_chunked_new(expected.len())
+            let pos = inc_chunked_feed(mut dec, wire[0..split], 0u64)
+            assert pos <= split
+            let end = inc_chunked_feed(mut dec, wire, pos)
+            assert dec.stage == CHUNK_STAGE_COMPLETE
+            assert dec.out.to_str()? == expected
+            assert end == body.len()
+        }
+        let body_bytes: [u8] = body
+        for end in 0..body_bytes.len() {
+            let dec = inc_chunked_new(1024u64)
+            let _ = inc_chunked_feed(mut dec, body_bytes[0..end], 0u64)
+            assert dec.stage != CHUNK_STAGE_COMPLETE
+        }
+    }
+}
+
+test "chunked framing rejects malformed and over-budget bodies at every input split" {
+    let fixtures: Vec<(str, u64, u32)> = [
+        ("Z\r\nx\r\n0\r\n\r\n", 32u64, CHUNK_STAGE_MALFORMED),
+        ("1\r\nxXX0\r\n\r\n", 32u64, CHUNK_STAGE_MALFORMED),
+        ("0\r\n folded: value\r\n\r\n", 32u64, CHUNK_STAGE_MALFORMED),
+        ("0\r\nMissing-Colon\r\n\r\n", 32u64, CHUNK_STAGE_MALFORMED),
+        ("6\r\nabcdef\r\n0\r\n\r\n", 5u64, CHUNK_STAGE_TOO_LARGE),
+        ("3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n", 5u64, CHUNK_STAGE_TOO_LARGE),
+    ]
+    for (wire, cap, expected_stage) in fixtures {
+        let bytes: [u8] = wire
+        for split in 0..(bytes.len() + 1u64) {
+            let dec = inc_chunked_new(cap)
+            let pos = inc_chunked_feed(mut dec, bytes[0..split], 0u64)
+            let _ = inc_chunked_feed(mut dec, bytes, pos)
+            assert dec.stage == expected_stage
+            assert dec.out.len() <= cap
+        }
+    }
+}
+
+test "stop holdback preserves multilingual content at every character split" {
+    let fixtures: Vec<(str, Vec<str>, str, Option<str>)> = [
+        ("Oslo ø 👋 END after", ["END", "STOP"], "Oslo ø 👋 ", .Some("END")),
+        ("startø👋after", ["ø👋"], "start", .Some("ø👋")),
+        ("Start STOP then END", ["END", "STOP"], "Start ", .Some("STOP")),
+        ("a partial EN", ["END"], "a partial EN", .None),
+        ("Oslo ø 👋", [], "Oslo ø 👋", .None),
+    ]
+    for (input, stops, expected, match_expected) in fixtures {
+        for raw_split in 0..(input.len() + 1u64) {
+            let split = input.floor_char_boundary(raw_split)
+            let buf = stop_seq_buffer_new(stops)
+            let (left, _) = stop_seq_buffer_push(mut buf, input[0..split].clone(), stops)
+            let (right, matched) = stop_seq_buffer_push(mut buf, input[split..input.len()].clone(), stops)
+            let tail = stop_seq_buffer_flush(mut buf)
+            assert "$left$right$tail" == expected
+            assert matched == match_expected
+        }
+    }
+}
+
+test "cached prompt tokens match full formatting across roles efforts and cache boundaries" {
+    let tok = make_test_qwen4_tokenizer()
+    tok.specials.push(SpecialToken { text: "<tool_call>", id: QWEN4_TOOL_CALL_START_ID })
+    tok.specials.push(SpecialToken { text: "</tool_call>", id: QWEN4_TOOL_CALL_END_ID })
+    let merged = "${tok.byte_to_gpt2[125]}${tok.byte_to_gpt2[10]}"
+    tok.token_to_id.insert(merged.clone(), 256u32)
+    tok.vocab.push(merged)
+    tok.merges_u64.insert((125u64 << 32u64) | 10u64, 256u64)
+    let scaffold = make_prompt_scaffold(tok)
+    let cache = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    for n in [0u64, 1u64, 63u64, 64u64, 65u64, 255u64, 256u64, 257u64] {
+        let content = ""
+        for _ in 0..n { content.push("a") }
+        let messages: Vec<ChatMessage> = [
+            ChatMessage { role: "system", content: "Instructions ø 👋" },
+            ChatMessage { role: "developer", content: content.clone() },
+            ChatMessage { role: "user", content: "question $content" },
+            ChatMessage { role: "assistant", content: "reply $content", reasoning_content: "discard earlier reasoning", tool_calls: [ToolCall { id: "old", name: "f", arguments: r#"{"x":"ø"}"# }] },
+            ChatMessage { role: "tool", content: "${content}}" },
+            ChatMessage { role: "user", content: "follow up" },
+            ChatMessage { role: "assistant", content: "last $content", reasoning_content: "retain recent reasoning ø" },
+        ]
+        let tool_sets: Vec<Vec<str>> = [[], [r#"{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}}"#]]
+        for tools in tool_sets {
+            for effort in ["off", "low", "high", "xhigh"] {
+                let expected = tokenizer_encode(tok, format_qwen4_chat_prompt_with_tools(messages, tools, effort), true)
+                for _ in 0..2u64 {
+                    let (actual, _, _) = encode_qwen4_chat_prompt_cached(tok, scaffold, cache, messages, tools, effort, false)
+                    assert actual.len() == expected.len()
+                    for i in 0..expected.len() { assert actual[i] == expected[i] }
+                }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move cache)
+}

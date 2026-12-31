@@ -121,11 +121,26 @@ clean:
 @app-test *args:
     swift test --package-path app "$@"
 
-# Compare Metal QSA paths with the per-head reference using synthetic weights.
-[group('test')]
-@test-qsa: metal
+# Build the native white-box tests without requiring the Metal shader compiler.
+[private]
+@test-native-build:
+    mkdir -p target
     xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -o target/test-qsa
-    ./target/test-qsa
+
+# Run the native CPU regressions even on machines without a Metal GPU.
+[group('test')]
+@test-cpu: test-native-build
+    ./target/test-qsa --cpu-only
+
+# Compare Metal QSA paths with the per-head reference; fail if no GPU is available.
+[group('test')]
+@test-qsa: metal test-native-build
+    ./target/test-qsa --require-gpu
+
+# Verify selected regressions fail when the corresponding production behavior is broken.
+[group('test')]
+@test-mutations *args:
+    uv run --no-project python tools/test_mutations.py "$@"
 
 # ── bench ─────────────────────────────────────────────────────────────
 

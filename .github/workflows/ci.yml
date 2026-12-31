@@ -61,18 +61,40 @@ jobs:
           blood lint
           blood test
 
-      - name: Compile Metal 3.1 shader library
+      - name: Check regression sensitivity with isolated mutations
+        run: |
+          if ! command -v uv >/dev/null 2>&1; then
+            brew install uv
+          fi
+          uv run --no-project python tools/test_mutations.py
+
+      - name: Compile Metal 3.2 shader library
         run: |
           mkdir -p target
           xcrun -sdk macosx metal -std=metal3.2 -O3 -c metal/kernels.metal -o target/kernels.air
           xcrun -sdk macosx metallib target/kernels.air -o target/malm.metallib
 
-      - name: Compile and run Metal white-box test binary
+      - name: Compile and run native CPU white-box tests
         run: |
           xcrun clang -O3 -fobjc-arc -Imetal tests/qsa_test.m metal/engram.c metal/vision.m \
             -framework Foundation -framework Metal -framework ImageIO -framework CoreGraphics -framework IOSurface \
             -o target/test-qsa
-          ./target/test-qsa
+          ./target/test-qsa --cpu-only
+
+      - name: Run Metal GPU tests and report hardware skips
+        run: |
+          set +e
+          ./target/test-qsa --gpu-only
+          status=$?
+          set -e
+          if [ "$status" -eq 77 ]; then
+            echo "::warning title=Metal tests skipped::No Metal GPU is available; GPU correctness was not verified."
+            echo "Metal GPU tests: **skipped** (no GPU available)." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          else
+            echo "Metal GPU tests: **passed**." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Run Malm.app Swift unit tests
         run: swift test --package-path app

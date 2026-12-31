@@ -1,0 +1,158 @@
+namespace malm
+
+priv struct PipelineObservation {
+    response: str = ""
+    request: Option<ChatCompletionRequest> = .None
+    prompt_ids: Vec<u32> = []
+    protocol: u32 = 99u32
+    pending: u64 = 0u64
+    unread: u64 = 0u64
+    queued: u64 = 0u64
+    cache_bytes: u64 = 0u64
+}
+
+// Exercise the production HTTP worker. Only the GPU consumer is replaced: capture
+// its actual queued request and return a fixed response so rejected requests and
+// successful admissions both terminate without weights or a Metal dispatch.
+priv fn production_http_request(path: str, body: str, max_ctx: u64, initial_pending: u64) -> PipelineObservation
+    needs { std.sys.Net, std.tasks.Tasks, Qwen4Sys, NetAuxSys } {
+    NetAuxSys.ignore_sigpipe()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8i32 }) catch {
+        std.sys.IoError => return PipelineObservation { response: "ERR:listen" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError => 0u16 }
+    let tok = make_test_qwen4_tokenizer()
+    let scaffold = make_prompt_scaffold(tok)
+    let state = make_initial_state("test", 0u64, 0u64)
+    state.stats.reasoning_effort_default = "high"
+    let state_mu = std.sync.Mutex.new<ServerState>(move state)
+    let cache_mu = std.sync.Mutex.new<PromptTokenCache>(make_prompt_token_cache())
+    let gpu_ch = std.sync.Channel.new<GpuJob>(1u64)
+    let pending = std.sync.Atomic.new<u64>(initial_pending)
+    let unread = std.sync.Atomic.new<u64>(0u64)
+    let queued = std.sync.Atomic.new<u64>(0u64)
+    let ka_active = std.sync.Atomic.new<u64>(0u64)
+    let idle_sec = std.sync.Atomic.new<u64>(3u64)
+    let observed = PipelineObservation {}
+    scope {
+        let worker = fork {
+            let conn_opt: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept(listener)?)
+            } catch { std.sys.IoError => .None }
+            match move conn_opt {
+                .Some(conn) => handle_http_connection(move conn, gpu_ch, pending, unread, state_mu, queued, ka_active, idle_sec, tok, scaffold, cache_mu, max_ctx, 0u64, false)
+                .None => {}
+            }
+        }
+        let client = fork {
+            http_roundtrip_local(port, "POST $path HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:3000\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        }
+        std.tasks.Task.join_ok(move worker)
+        observed.pending = pending.load(std.sync.Ordering.Acquire)
+        observed.unread = unread.load(std.sync.Ordering.Acquire)
+        observed.queued = queued.load(std.sync.Ordering.Acquire)
+        observed.cache_bytes = cache_mu.with({ pc => pc.total_bytes })
+        match std.sync.Channel.try_recv(gpu_ch) {
+            .Ok(job) => {
+                let GpuJob { kind: _, protocol, conn, req, prompt_ids, sys_prefix_len: _, tool_hints: _, clear_disk: _ } = job
+                observed.request = .Some(req)
+                observed.protocol = protocol
+                observed.prompt_ids = prompt_ids
+                match move conn {
+                    .Some(c) => {
+                        let _ = try_send_str(c, http_json_response("200 OK", r#"{"admitted":true}"#))
+                        std.sys.Net.close_quiet(move c)
+                    }
+                    .None => {}
+                }
+            }
+            .Err(_) => {}
+        }
+        observed.response = std.tasks.Task.join_ok(move client)
+    }
+    std.sync.Channel.close_drain(move gpu_ch, drop_gpu_job)
+    let _ = std.sync.Mutex.into_inner(move cache_mu)
+    let _ = std.sync.Mutex.into_inner(move state_mu)
+    observed
+}
+
+test "production HTTP rejects mandatory tool choices before tokenization and admission" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Qwen4Sys, NetAuxSys } {
+        for streaming in ["false", "true"] {
+            for choice in [r#""required""#, r#"{"type":"function","function":{"name":"f"}}"#] {
+                let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":$choice,\"stream\":$streaming}"
+                let result = production_http_request("/v1/chat/completions", body, 65536u64, 0u64)
+                assert result.response.contains("400 Bad Request")
+                assert result.response.contains("\"param\":\"tool_choice\"")
+                assert result.response.contains("Access-Control-Allow-Origin: http://localhost:3000")
+                assert result.request is .None && result.pending == 0u64 && result.unread == 0u64 && result.queued == 0u64
+                assert result.cache_bytes == 0u64
+            }
+            for choice in [r#"{"type":"any"}"#, r#"{"type":"tool","name":"f"}"#] {
+                let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],\"tool_choice\":$choice,\"stream\":$streaming,\"max_tokens\":8}"
+                let result = production_http_request("/v1/messages", body, 65536u64, 0u64)
+                assert result.response.contains("400 Bad Request")
+                assert result.response.contains("Mandatory tool_choice is not supported")
+                assert result.response.contains("\"type\":\"invalid_request_error\"")
+                assert result.request is .None && result.pending == 0u64 && result.unread == 0u64 && result.queued == 0u64
+                assert result.cache_bytes == 0u64
+            }
+        }
+    }
+}
+
+test "production HTTP queues exact prompts and preserves request options" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Qwen4Sys, NetAuxSys } {
+        let tok = make_test_qwen4_tokenizer()
+        for explicit_effort in ["", r#", "reasoning_effort":"off""#] {
+            for choice in ["auto", "none"] {
+                let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello ø 👋\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"$choice\",\"temperature\":0.7,\"top_p\":0.9,\"top_k\":7,\"seed\":42,\"max_tokens\":19$explicit_effort}"
+                let result = production_http_request("/v1/chat/completions", body, 65536u64, 0u64)
+                assert result.response.contains("200 OK") && result.protocol == 0u32
+                assert result.pending == 1u64 && result.unread == 1u64 && result.queued == 1u64
+                let .Some(req) = result.request else { assert false; return }
+                assert req.temperature == 0.7 && req.top_p == 0.9 && req.top_k == 7u64 && req.seed == 42u64 && req.max_tokens == 19u64
+                let effort = if explicit_effort.is_empty() { "high" } else { "off" }
+                assert req.reasoning_effort == effort
+                assert req.messages.len() == 1u64 && req.messages[0].role == "user" && req.messages[0].content == "hello ø 👋"
+                assert (req.tools.is_empty()) == (choice == "none")
+                let expected_messages: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hello ø 👋" }]
+                let expected_tools: Vec<str> = if choice == "none" { [] } else { [r#"{"type":"function","function":{"name":"f"}}"#] }
+                let expected = tokenizer_encode(tok, format_qwen4_chat_prompt_with_tools(expected_messages, expected_tools, effort), true)
+                assert result.prompt_ids.len() == expected.len()
+                for i in 0..expected.len() { assert result.prompt_ids[i] == expected[i] }
+            }
+        }
+        let body = r#"{"messages":[{"role":"user","content":"hello ø 👋"}],"max_tokens":19,"thinking":{"type":"disabled"}}"#
+        let result = production_http_request("/v1/messages", body, 65536u64, 0u64)
+        assert result.response.contains("200 OK") && result.protocol == 1u32
+        let .Some(req) = result.request else { assert false; return }
+        assert req.messages.len() == 1u64 && req.messages[0].content == "hello ø 👋" && req.reasoning_effort == "off"
+        let expected_messages: Vec<ChatMessage> = [ChatMessage { role: "user", content: "hello ø 👋" }]
+        let expected = tokenizer_encode(tok, format_qwen4_chat_prompt_with_tools(expected_messages, [], "off"), true)
+        assert result.prompt_ids.len() == expected.len()
+        for i in 0..expected.len() { assert result.prompt_ids[i] == expected[i] }
+    }
+}
+
+test "production HTTP context failures never enter the GPU queue" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Qwen4Sys, NetAuxSys } {
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let result = production_http_request(path, r#"{"messages":[{"role":"user","content":"too long"}],"max_tokens":8}"#, 16u64, 0u64)
+            assert result.response.contains("400 Bad Request") && result.response.contains("context window")
+            assert result.request is .None && result.pending == 0u64 && result.unread == 0u64 && result.queued == 0u64
+            assert result.response.contains("Access-Control-Allow-Origin: http://localhost:3000")
+        }
+    }
+}
+
+test "production HTTP overload rolls back queue counters" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, Qwen4Sys, NetAuxSys } {
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let result = production_http_request(path, r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8}"#, 65536u64, 128u64)
+            assert result.response.contains("503 Service Unavailable")
+            assert result.request is .None && result.pending == 128u64 && result.unread == 0u64 && result.queued == 0u64
+        }
+    }
+}
