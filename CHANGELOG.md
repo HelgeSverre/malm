@@ -4,6 +4,19 @@ All notable changes to **malm** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.4] - 2027-01-01
+
+### Added
+- **Opt-In `Heretic v3` Model Variant & APFS CoW Delta-Fetch (`metal/dflash2_convert.m`, `main.blood`, `server.blood`):**
+  - Added `--variant <stock|heretic-v3>` (and `MALM_VARIANT`) to both `malm fetch` and `malm serve`, supporting [`OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF`](https://huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF) (`UD-IQ4_XS`, 911/911 matching tensors; shares Stock Shard 2 Engram, `mmproj-F16.gguf`, and `dflash2-q4_k.gguf` unchanged).
+  - Implemented native macOS `clonefile(2)` + 44-tensor HTTP Range-fetch (`~210.4 MiB` instead of `20.5 GB`) with full-file `CC_SHA256` verification against the upstream Hugging Face LFS digest whenever Stock Shard 1 is already present, falling back to full download with free-space checks otherwise.
+  - Updated `GET /v1/models` and `GET /v1/stats` to report `qwen4-35b-a3b-heretic-v3` when active while remaining drop-in compatible with existing API clients.
+- **`Malm.app` One-Click Variant Switcher (`app/Sources/MalmApp/MalmClient.swift`, `SettingsView.swift`, `MenuBarView.swift`, `ChatView.swift`):**
+  - Added `Model variant` (`Stock` | `Heretic v3`) controls in Settings and a compact `Model` (`Stock` | `Heretic`) switcher in the MenuBar popover, with live download progress bars (`Cloning Stock Shard 1` → `Downloading delta` → `Verifying full SHA-256`), automatic daemon restart on idle (~1.1 s), amber `Heretic v3` active badges in the MenuBar & Chat headers, and one-click `Settings → Storage → Heretic v3 → Remove`.
+
+### Testing
+- Added Blood CLI/variant/model-list unit assertions in `server_tests.blood` (**72** Blood tests) and Swift `ModelVariant`, launch-env, fetch-progress parsing, and restart-detection coverage in `app/Tests/MalmAppTests/ServerModelsAndLifecycleTests.swift` (**33** Swift tests).
+
 ## [0.6.3] - 2026-12-31
 
 ### Changed
