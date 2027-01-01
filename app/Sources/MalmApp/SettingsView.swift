@@ -101,61 +101,66 @@ struct SettingsView: View {
                                         label: variant.label,
                                         selected: store.configuredModelVariant == variant
                                     ) {
-                                        store.configuredModelVariant = variant
+                                        store.selectModelVariant(variant)
                                     }
+                                    .disabled(!store.canSwitchModelVariant)
+                                    .opacity(store.canSwitchModelVariant ? 1 : 0.45)
                                 }
                             }
                         }
 
                         if showModelVariantActionRow {
-                            HStack(spacing: 10) {
-                                Text(modelVariantHelpText)
-                                    .font(MalmTheme.sans(11))
-                                    .foregroundStyle(MalmTheme.accentSoft)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: 8)
-                                if needsHereticV3Download {
-                                    Button(store.isFetchingModelVariant ? "Downloading…" : "Download (~210 MB)") {
-                                        store.fetchModelVariant(.hereticV3)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 10) {
+                                    Text(modelVariantHelpText)
+                                        .font(MalmTheme.sans(11))
+                                        .foregroundStyle(store.modelVariantFetchError != nil ? MalmTheme.failedText : MalmTheme.accentSoft)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 8)
+                                    if needsHereticV3Download && !store.isFetchingModelVariant {
+                                        Button(MalmStore.modelVariantDownloadLabel(stockInstalled: store.isStockInstalled)) {
+                                            store.fetchModelVariant(.hereticV3, autoSwitchWhenDone: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .focusEffectDisabled()
+                                        .font(MalmTheme.sans(11, .medium))
+                                        .foregroundStyle(MalmTheme.accentText)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(MalmTheme.amberBadgeBg)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                        )
+                                        .pointingHandCursor()
+                                    } else if store.needsRestartForModelVariant && !store.isFetchingModelVariant {
+                                        Button(store.isRestartingEngine ? "Restarting…" : "Restart") {
+                                            store.restartEngine()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .focusEffectDisabled()
+                                        .font(MalmTheme.sans(11, .medium))
+                                        .foregroundStyle(MalmTheme.accentText)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(MalmTheme.amberBadgeBg)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                        )
+                                        .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                                        .opacity((store.isRestartingEngine || store.engineMode.isLoading) ? 0.5 : 1)
+                                        .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
                                     }
-                                    .buttonStyle(.plain)
-                                    .focusEffectDisabled()
-                                    .font(MalmTheme.sans(11, .medium))
-                                    .foregroundStyle(MalmTheme.accentText)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(MalmTheme.amberBadgeBg)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
-                                    )
-                                    .disabled(store.isFetchingModelVariant)
-                                    .opacity(store.isFetchingModelVariant ? 0.5 : 1)
-                                    .pointingHandCursor(!store.isFetchingModelVariant)
-                                } else {
-                                    Button(store.isRestartingEngine ? "Restarting…" : "Restart") {
-                                        store.restartEngine()
-                                    }
-                                    .buttonStyle(.plain)
-                                    .focusEffectDisabled()
-                                    .font(MalmTheme.sans(11, .medium))
-                                    .foregroundStyle(MalmTheme.accentText)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(MalmTheme.amberBadgeBg)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
-                                    )
-                                    .disabled(store.isRestartingEngine || store.engineMode.isLoading)
-                                    .opacity((store.isRestartingEngine || store.engineMode.isLoading) ? 0.5 : 1)
-                                    .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
+                                }
+                                if store.isFetchingModelVariant, let frac = store.modelVariantFetchProgress {
+                                    MeterBar(fraction: frac, height: 4)
                                 }
                             }
                         }
@@ -347,6 +352,30 @@ struct SettingsView: View {
                         .opacity(store.savedChats.isEmpty ? 0.45 : 1)
                         .pointingHandCursor(!store.savedChats.isEmpty)
                     }
+
+                    if store.isHereticV3Installed {
+                        SettingsRowDivider()
+
+                        SettingsRowView(
+                            title: "Heretic v3",
+                            help: "~210 MB APFS clone · shares Stock Engram & DFlash2."
+                        ) {
+                            Button(store.isRemovingModelVariant ? "Removing…" : "Remove") {
+                                store.removeHereticV3Variant()
+                            }
+                            .buttonStyle(.plain)
+                            .focusEffectDisabled()
+                            .font(MalmTheme.sans(11, .medium))
+                            .foregroundStyle(store.canRemoveHereticV3 ? MalmTheme.failedText : MalmTheme.textFaint)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(MalmTheme.control, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(MalmTheme.controlBorder, lineWidth: 1))
+                            .disabled(!store.canRemoveHereticV3)
+                            .opacity(store.canRemoveHereticV3 ? 1 : 0.45)
+                            .pointingHandCursor(store.canRemoveHereticV3)
+                        }
+                    }
                 }
             }
             .padding(24)
@@ -370,15 +399,26 @@ struct SettingsView: View {
     }
 
     private var showModelVariantActionRow: Bool {
-        needsHereticV3Download || store.isFetchingModelVariant || store.needsRestartForModelVariant
+        needsHereticV3Download
+            || store.isFetchingModelVariant
+            || store.modelVariantFetchError != nil
+            || store.needsRestartForModelVariant
     }
 
     private var modelVariantHelpText: String {
         if store.isFetchingModelVariant {
-            return "Fetching Heretic v3 delta (~210 MB APFS clone + SHA-256 verify)…"
+            return store.modelVariantFetchStatus ?? "Fetching Heretic v3 delta…"
+        }
+        if let err = store.modelVariantFetchError {
+            return err
+        }
+        if store.isConnected && !store.isManagingDaemon {
+            return "External server runs \(store.activeModelVariant.label) — restart externally with --variant heretic-v3."
         }
         if needsHereticV3Download {
-            return "Heretic v3 Shard 1 not downloaded yet (~210 MB APFS delta from Stock)."
+            return store.isStockInstalled
+                ? "Heretic v3 Shard 1 not downloaded yet (~210 MB APFS delta from Stock)."
+                : "Heretic v3 Shard 1 not downloaded yet (20.5 GB full download without Stock)."
         }
         if store.needsRestartForModelVariant {
             return "Active server runs \(store.activeModelVariant.label) — restart to switch to \(store.configuredModelVariant.label)."

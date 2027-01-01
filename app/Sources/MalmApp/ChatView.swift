@@ -104,6 +104,23 @@ struct ChatView: View {
                 .foregroundStyle(MalmTheme.text)
                 .lineLimit(1)
 
+            if store.engineMode.isUp && store.activeModelVariant == .hereticV3 {
+                Text("Heretic v3")
+                    .font(MalmTheme.sans(10, .semibold))
+                    .foregroundStyle(MalmTheme.accentText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(MalmTheme.amberBadgeBg)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                    )
+                    .help("Running uncensored OS-Software Heretic v3 weights")
+            }
+
             Spacer()
 
             NewChatButton {

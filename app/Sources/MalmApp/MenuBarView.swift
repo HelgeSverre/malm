@@ -60,6 +60,7 @@ struct MenuBarView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             store.setPopoverVisible(true)
+            store.refreshInstalledModelVariants()
         }
         .onDisappear {
             store.setPopoverVisible(false)
@@ -98,10 +99,27 @@ struct MenuBarView: View {
             HStack(spacing: 9) {
                 StatusDot(kind: store.footerDotKind, size: 7)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .font(MalmTheme.sans(12, .semibold))
-                        .foregroundStyle(MalmTheme.text)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(MalmTheme.sans(12, .semibold))
+                            .foregroundStyle(MalmTheme.text)
+                            .lineLimit(1)
+                        if store.engineMode.isUp && store.activeModelVariant == .hereticV3 {
+                            Text("Heretic v3")
+                                .font(MalmTheme.sans(9.5, .semibold))
+                                .foregroundStyle(MalmTheme.accentText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(MalmTheme.amberBadgeBg)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                )
+                        }
+                    }
                     Text(subtitle)
                         .font(MalmTheme.mono(10.5))
                         .monospacedDigit()
@@ -273,9 +291,64 @@ struct MenuBarView: View {
                 }
             }
             .padding(.top, 11)
+
+            popoverModelVariantSection
+                .padding(.top, 9)
         }
         .padding(.horizontal, 13)
         .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private var popoverModelVariantSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text("Model")
+                    .font(MalmTheme.sans(11))
+                    .foregroundStyle(MalmTheme.textPairLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                PopoverModelVariantSegment(
+                    selection: store.configuredModelVariant,
+                    disabled: !store.canSwitchModelVariant
+                ) { variant in
+                    store.selectModelVariant(variant)
+                }
+            }
+            .help(
+                store.isConnected && !store.isManagingDaemon
+                    ? "External engine running — restart with --variant heretic-v3"
+                    : "Switch between Stock Qwen4 and uncensored Heretic v3 (~210 MB APFS delta)"
+            )
+
+            if store.isFetchingModelVariant {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(store.modelVariantFetchStatus ?? "Downloading Heretic v3…")
+                        .font(MalmTheme.mono(10))
+                        .foregroundStyle(MalmTheme.accentSoft)
+                        .lineLimit(1)
+                    if let frac = store.modelVariantFetchProgress {
+                        MeterBar(fraction: frac, height: 3)
+                    }
+                }
+            } else if store.needsRestartForModelVariant {
+                HStack(spacing: 6) {
+                    Text("Switch ready after reply")
+                        .font(MalmTheme.sans(10))
+                        .foregroundStyle(MalmTheme.accentSoft)
+                    Spacer(minLength: 4)
+                    Button("Restart") {
+                        store.restartEngine()
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .font(MalmTheme.mono(10, .medium))
+                    .foregroundStyle(MalmTheme.accentText)
+                    .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                    .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -474,6 +547,11 @@ struct MenuBarView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
             }
+
+            if !store.engineMode.isLoading {
+                popoverModelVariantSection
+                    .padding(.top, 10)
+            }
         }
         .padding(.horizontal, 13)
         .padding(.top, 4)
@@ -564,6 +642,56 @@ private struct PopoverReasoningSegment: View {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .strokeBorder(MalmTheme.popoverChipBorder, lineWidth: 1)
         )
+    }
+}
+
+private struct PopoverModelVariantSegment: View {
+    let selection: ModelVariant
+    let disabled: Bool
+    let onSelect: (ModelVariant) -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ModelVariant.allCases) { variant in
+                let active = selection == variant
+                Button {
+                    onSelect(variant)
+                } label: {
+                    Text(variant == .hereticV3 ? "Heretic" : "Stock")
+                        .font(MalmTheme.sans(10, active ? .medium : .regular))
+                        .foregroundStyle(
+                            active
+                                ? (variant == .hereticV3 ? MalmTheme.accentText : MalmTheme.thinkingSelectedText)
+                                : MalmTheme.textMuted
+                        )
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                .fill(
+                                    active
+                                        ? (variant == .hereticV3 ? MalmTheme.amberBadgeBg : MalmTheme.thinkingSelectedBg)
+                                        : Color.clear
+                                )
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .disabled(disabled)
+                .pointingHandCursor(!disabled)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(MalmTheme.popoverChip)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(MalmTheme.popoverChipBorder, lineWidth: 1)
+        )
+        .opacity(disabled ? 0.45 : 1)
     }
 }
 

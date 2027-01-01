@@ -302,6 +302,29 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
                 configuredModelVariant: .hereticV3
             )
         )
+
+        XCTAssertEqual(MalmStore.modelVariantDownloadLabel(stockInstalled: true), "Download (~210 MB)")
+        XCTAssertEqual(MalmStore.modelVariantDownloadLabel(stockInstalled: false), "Download (20.5 GB)")
+
+        let cloneLine = MalmStore.parseFetchProgressLine(
+            "malm fetch: using APFS CoW delta-fetch from stock Shard 1 (~210.4 MiB vs 20.5 GB)..."
+        )
+        XCTAssertEqual(cloneLine?.fraction, 0.05)
+        XCTAssertEqual(cloneLine?.status, "Cloning Stock Shard 1 (~0 MB)…")
+
+        let patchLine = MalmStore.parseFetchProgressLine("malm fetch: patched 105.2 / 210.4 MiB")
+        XCTAssertNotNil(patchLine)
+        XCTAssertEqual(patchLine?.fraction ?? 0, 0.44, accuracy: 0.01)
+        XCTAssertEqual(patchLine?.status, "Downloading delta (105 / 210 MB)…")
+
+        let verifyLine = MalmStore.parseFetchProgressLine("malm fetch: verifying full 20.52 GB SHA-256 against HF LFS digest...")
+        XCTAssertEqual(verifyLine?.fraction, 0.85)
+        XCTAssertEqual(verifyLine?.status, "Verifying full SHA-256…")
+
+        let doneLine = MalmStore.parseFetchProgressLine("malm fetch: verified SHA-256 (40c7...) -> /tmp/x")
+        XCTAssertEqual(doneLine?.fraction, 1.0)
+        XCTAssertEqual(doneLine?.status, "Verified SHA-256")
+        XCTAssertNil(MalmStore.parseFetchProgressLine("   "))
     }
 
     // MARK: - Daemon Lifecycle & State Helpers

@@ -1405,14 +1405,22 @@ final class MalmStore {
         return active != configuredModelVariant
     }
 
-    nonisolated static func isVariantInstalledOnDisk(_ variant: ModelVariant) -> Bool {
+    nonisolated static func variantInstallPath(
+        _ variant: ModelVariant,
+        searchRoots: [String]? = nil
+    ) -> String? {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser.path
-        let roots = [
-            "models",
-            "\(home)/Library/Application Support/Malm/models",
-            "\(home)/.cache/malm/models",
-        ]
+        let roots: [String]
+        if let custom = searchRoots {
+            roots = custom
+        } else {
+            let home = fm.homeDirectoryForCurrentUser.path
+            roots = [
+                "models",
+                "\(home)/Library/Application Support/Malm/models",
+                "\(home)/.cache/malm/models",
+            ]
+        }
         let s1Name = variant.shard1Filename
         let s2Name = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
         for root in roots {
@@ -1422,12 +1430,68 @@ final class MalmStore {
                 "\(root)/Qwen4-35B-A3B/UD-IQ4_XS",
             ]
             for d in dirs {
-                if fm.fileExists(atPath: "\(d)/\(s1Name)") && fm.fileExists(atPath: "\(d)/\(s2Name)") {
-                    return true
+                let s1Path = "\(d)/\(s1Name)"
+                if fm.fileExists(atPath: s1Path) && fm.fileExists(atPath: "\(d)/\(s2Name)") {
+                    return s1Path
                 }
             }
         }
-        return false
+        return nil
+    }
+
+    nonisolated static func isVariantInstalledOnDisk(
+        _ variant: ModelVariant,
+        searchRoots: [String]? = nil
+    ) -> Bool {
+        variantInstallPath(variant, searchRoots: searchRoots) != nil
+    }
+
+    nonisolated static func modelVariantDownloadLabel(stockInstalled: Bool) -> String {
+        stockInstalled ? "Download (~210 MB)" : "Download (20.5 GB)"
+    }
+
+    struct VariantFetchProgressUpdate: Equatable, Sendable {
+        let fraction: Double?
+        let status: String
+    }
+
+    nonisolated static func parseFetchProgressLine(_ rawLine: String) -> VariantFetchProgressUpdate? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return nil }
+        if line.contains("using APFS CoW delta-fetch") {
+            return VariantFetchProgressUpdate(fraction: 0.05, status: "Cloning Stock Shard 1 (~0 MB)…")
+        }
+        if let range = line.range(of: "patched ") {
+            let rest = line[range.upperBound...]
+            let parts = rest.split(separator: "/")
+            if parts.count == 2 {
+                let doneStr = parts[0].trimmingCharacters(in: .whitespaces)
+                let totalStr = parts[1]
+                    .replacingOccurrences(of: "MiB", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if let done = Double(doneStr), let total = Double(totalStr), total > 0 {
+                    let ratio = max(0.0, min(1.0, done / total))
+                    let frac = 0.08 + 0.72 * ratio
+                    return VariantFetchProgressUpdate(
+                        fraction: frac,
+                        status: String(format: "Downloading delta (%.0f / %.0f MB)…", done, total)
+                    )
+                }
+            }
+        }
+        if line.contains("verifying full") && line.contains("SHA-256") {
+            return VariantFetchProgressUpdate(fraction: 0.85, status: "Verifying full SHA-256…")
+        }
+        if line.contains("verified SHA-256") {
+            return VariantFetchProgressUpdate(fraction: 1.0, status: "Verified SHA-256")
+        }
+        if line.contains("already present") {
+            return VariantFetchProgressUpdate(fraction: 1.0, status: "Already installed")
+        }
+        if line.contains("downloading ") {
+            return VariantFetchProgressUpdate(fraction: nil, status: "Downloading model weights…")
+        }
+        return nil
     }
 
     nonisolated static func needsRestartForContextCap(
@@ -1482,6 +1546,11 @@ final class MalmStore {
     var isUpdatingServerConfig = false
     var isRestartingEngine = false
     var isFetchingModelVariant = false
+    var modelVariantFetchStatus: String?
+    var modelVariantFetchProgress: Double?
+    var modelVariantFetchError: String?
+    var isRemovingModelVariant = false
+    var isStockInstalled = false
     var isHereticV3Installed = false
     var engineStartedAt: Date?
     var loadingStartedAt: Date?
@@ -1568,6 +1637,8 @@ final class MalmStore {
     private var configUpdateGeneration: UInt64 = 0
     private var stopTask: Task<Void, Never>?
     private var restartTask: Task<Void, Never>?
+    private var fetchVariantTask: Task<Void, Never>?
+    private var removeVariantTask: Task<Void, Never>?
     @ObservationIgnored private var menuBarAnimTask: Task<Void, Never>?
     private var daemonProcess: Process?
     private var stoppingProcess: Process?
@@ -1720,7 +1791,7 @@ final class MalmStore {
     }
 
     var modelName: String {
-        stats?.model ?? "qwen4-35b-a3b"
+        stats?.model ?? configuredModelVariant.serverModelID
     }
 
     var gpuName: String {
@@ -1984,6 +2055,7 @@ final class MalmStore {
         } else {
             self.configuredModelVariant = .stock
         }
+        self.isStockInstalled = Self.isVariantInstalledOnDisk(.stock)
         self.isHereticV3Installed = Self.isVariantInstalledOnDisk(.hereticV3)
 
         if ud.object(forKey: "malm.lastColdStartSeconds") != nil {
@@ -2720,39 +2792,194 @@ final class MalmStore {
         }
     }
 
+    var canSwitchModelVariant: Bool {
+        if isConnected && !isManagingDaemon { return false }
+        return !isFetchingModelVariant && !isRemovingModelVariant && !isRestartingEngine
+    }
+
+    var canRemoveHereticV3: Bool {
+        guard isHereticV3Installed, !isFetchingModelVariant, !isRemovingModelVariant, !isRestartingEngine else {
+            return false
+        }
+        if isConnected && !isManagingDaemon && activeModelVariant == .hereticV3 {
+            return false
+        }
+        if isBusy || isGenerating {
+            return false
+        }
+        return true
+    }
+
     func refreshInstalledModelVariants() {
+        isStockInstalled = Self.isVariantInstalledOnDisk(.stock)
         isHereticV3Installed = Self.isVariantInstalledOnDisk(.hereticV3)
     }
 
-    func fetchModelVariant(_ variant: ModelVariant) {
+    func selectModelVariant(_ variant: ModelVariant) {
+        guard canSwitchModelVariant else { return }
+        modelVariantFetchError = nil
+        configuredModelVariant = variant
+        refreshInstalledModelVariants()
+
+        let installed = (variant == .stock) ? isStockInstalled : isHereticV3Installed
+        if variant == .hereticV3 && !installed {
+            fetchModelVariant(.hereticV3, autoSwitchWhenDone: true)
+            return
+        }
+
+        if isConnected && isManagingDaemon && !isBusy && !isGenerating && activeModelVariant != variant {
+            restartEngine()
+        }
+    }
+
+    func fetchModelVariant(_ variant: ModelVariant, autoSwitchWhenDone: Bool = true) {
         guard !isFetchingModelVariant else { return }
         guard let binary = locateMalmBinary() else {
+            modelVariantFetchError = "malm binary not found."
             showToast("malm binary not found")
             return
         }
         isFetchingModelVariant = true
-        Task { [weak self] in
-            let rc: Int32 = await Task.detached(priority: .userInitiated) {
+        modelVariantFetchError = nil
+        modelVariantFetchProgress = 0.02
+        modelVariantFetchStatus = isStockInstalled && variant == .hereticV3
+            ? "Preparing APFS delta-fetch…"
+            : "Starting download…"
+
+        fetchVariantTask?.cancel()
+        fetchVariantTask = Task { [weak self] in
+            let result: (rc: Int32, stderrTail: String) = await Task.detached(priority: .userInitiated) { [weak self] in
                 let proc = Process()
                 proc.executableURL = binary
                 proc.arguments = ["fetch", "--variant", variant.rawValue]
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
                 do {
                     try proc.run()
-                    proc.waitUntilExit()
-                    return proc.terminationStatus
                 } catch {
-                    return -1
+                    return (-1, error.localizedDescription)
                 }
+
+                let errReader = Task.detached(priority: .utility) { () -> String in
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    let text = String(decoding: data, as: UTF8.self)
+                    let lines = text.split(whereSeparator: \.isNewline)
+                        .map { String($0).trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                    return lines.last ?? ""
+                }
+
+                var pending = ""
+                let outHandle = outPipe.fileHandleForReading
+                while true {
+                    let chunk = outHandle.availableData
+                    if chunk.isEmpty { break }
+                    pending.append(String(decoding: chunk, as: UTF8.self))
+                    while let nl = pending.firstIndex(of: "\n") {
+                        let line = String(pending[..<nl])
+                        pending.removeSubrange(...nl)
+                        if let update = Self.parseFetchProgressLine(line) {
+                            await MainActor.run { [weak self] in
+                                guard let self else { return }
+                                self.modelVariantFetchStatus = update.status
+                                if let f = update.fraction {
+                                    self.modelVariantFetchProgress = f
+                                }
+                            }
+                        }
+                    }
+                }
+                if !pending.isEmpty, let update = Self.parseFetchProgressLine(pending) {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.modelVariantFetchStatus = update.status
+                        if let f = update.fraction {
+                            self.modelVariantFetchProgress = f
+                        }
+                    }
+                }
+
+                proc.waitUntilExit()
+                let errLine = await errReader.value
+                return (proc.terminationStatus, errLine)
             }.value
+
             guard let self else { return }
+            self.fetchVariantTask = nil
             self.isFetchingModelVariant = false
+            self.modelVariantFetchStatus = nil
+            self.modelVariantFetchProgress = nil
             self.refreshInstalledModelVariants()
-            if rc == 0 {
+
+            if result.rc == 0 {
+                self.modelVariantFetchError = nil
                 self.showToast("\(variant.label) ready")
+                if autoSwitchWhenDone,
+                   self.configuredModelVariant == variant,
+                   self.isConnected,
+                   self.isManagingDaemon,
+                   !self.isBusy,
+                   !self.isGenerating,
+                   !self.isRestartingEngine,
+                   self.activeModelVariant != variant
+                {
+                    self.restartEngine()
+                }
             } else {
-                self.showToast("Failed to fetch \(variant.label) (exit \(rc))")
+                let errMsg = result.stderrTail.isEmpty
+                    ? "Fetch failed (exit \(result.rc))."
+                    : result.stderrTail
+                self.modelVariantFetchError = errMsg
+                self.showToast("Failed to fetch \(variant.label)")
+            }
+        }
+    }
+
+    func removeHereticV3Variant() {
+        guard canRemoveHereticV3 else { return }
+        guard let path = Self.variantInstallPath(.hereticV3) else {
+            refreshInstalledModelVariants()
+            return
+        }
+        isRemovingModelVariant = true
+        modelVariantFetchError = nil
+
+        let wasRunningHeretic = isConnected && isManagingDaemon && activeModelVariant == .hereticV3
+        if configuredModelVariant == .hereticV3 {
+            configuredModelVariant = .stock
+        }
+
+        removeVariantTask?.cancel()
+        removeVariantTask = Task { [weak self] in
+            guard let self else { return }
+            if wasRunningHeretic {
+                self.stopEngine()
+                let deadline = ContinuousClock.now + .seconds(5)
+                while (self.stoppingProcess != nil || self.stopTask != nil) && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    if Task.isCancelled {
+                        self.isRemovingModelVariant = false
+                        return
+                    }
+                }
+            }
+
+            do {
+                try FileManager.default.removeItem(atPath: path)
+                self.refreshInstalledModelVariants()
+                self.showToast("Removed Heretic v3 (~210 MB freed)")
+            } catch {
+                self.refreshInstalledModelVariants()
+                self.showToast("Failed to remove Heretic v3: \(error.localizedDescription)")
+            }
+
+            self.isRemovingModelVariant = false
+            self.removeVariantTask = nil
+
+            if wasRunningHeretic && self.isStockInstalled && !self.isConnected && self.daemonProcess == nil {
+                self.startEngine()
             }
         }
     }
