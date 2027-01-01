@@ -32,6 +32,43 @@ enum ReasoningEffort: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ModelVariant: String, CaseIterable, Identifiable, Sendable {
+    case stock = "stock"
+    case hereticV3 = "heretic-v3"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .stock: "Stock"
+        case .hereticV3: "Heretic v3"
+        }
+    }
+
+    var serverModelID: String {
+        switch self {
+        case .stock: "qwen4-35b-a3b"
+        case .hereticV3: "qwen4-35b-a3b-heretic-v3"
+        }
+    }
+
+    var shard1Filename: String {
+        switch self {
+        case .stock: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        case .hereticV3: "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00001-of-00002.gguf"
+        }
+    }
+
+    static func fromServerModelID(_ raw: String?) -> ModelVariant {
+        guard let raw else { return .stock }
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("heretic") {
+            return .hereticV3
+        }
+        return .stock
+    }
+}
+
 enum StreamingPhase: Equatable, Sendable {
     case readingPrompt
     case thinking
@@ -1339,17 +1376,58 @@ final class MalmStore {
         configuredCtx: Int,
         serverDefaultReasoningEffort: ReasoningEffort,
         idleUnpinSec: Int,
-        port: Int = 7420
+        port: Int = 7420,
+        modelVariant: ModelVariant = .stock
     ) -> DaemonLaunchConfiguration {
         let safeCtx = sanitizeConfiguredCtx(configuredCtx)
         let safeIdle = max(0, min(86400, idleUnpinSec))
+        var envOverrides: [String: String] = [
+            "MALM_IDLE_UNPIN_SEC": "\(safeIdle)",
+            "MALM_REASONING_EFFORT": serverDefaultReasoningEffort.rawValue,
+        ]
+        if modelVariant != .stock {
+            envOverrides["MALM_VARIANT"] = modelVariant.rawValue
+        }
         return DaemonLaunchConfiguration(
             arguments: ["serve", "--port", "\(port)", "--ctx", "\(safeCtx)"],
-            envOverrides: [
-                "MALM_IDLE_UNPIN_SEC": "\(safeIdle)",
-                "MALM_REASONING_EFFORT": serverDefaultReasoningEffort.rawValue,
-            ]
+            envOverrides: envOverrides
         )
+    }
+
+    nonisolated static func needsRestartForModelVariant(
+        isConnected: Bool,
+        isManagingDaemon: Bool,
+        activeServerModelID: String?,
+        configuredModelVariant: ModelVariant
+    ) -> Bool {
+        guard isConnected && isManagingDaemon else { return false }
+        let active = ModelVariant.fromServerModelID(activeServerModelID)
+        return active != configuredModelVariant
+    }
+
+    nonisolated static func isVariantInstalledOnDisk(_ variant: ModelVariant) -> Bool {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let roots = [
+            "models",
+            "\(home)/Library/Application Support/Malm/models",
+            "\(home)/.cache/malm/models",
+        ]
+        let s1Name = variant.shard1Filename
+        let s2Name = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+        for root in roots {
+            let dirs = [
+                root,
+                "\(root)/UD-IQ4_XS",
+                "\(root)/Qwen4-35B-A3B/UD-IQ4_XS",
+            ]
+            for d in dirs {
+                if fm.fileExists(atPath: "\(d)/\(s1Name)") && fm.fileExists(atPath: "\(d)/\(s2Name)") {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     nonisolated static func needsRestartForContextCap(
@@ -1403,6 +1481,8 @@ final class MalmStore {
     var isUpdatingResidency = false
     var isUpdatingServerConfig = false
     var isRestartingEngine = false
+    var isFetchingModelVariant = false
+    var isHereticV3Installed = false
     var engineStartedAt: Date?
     var loadingStartedAt: Date?
     var busyStartedAt: Date?
@@ -1467,6 +1547,12 @@ final class MalmStore {
             userDefaults.set(serverDefaultReasoningEffort.rawValue, forKey: "malm.serverDefaultReasoningEffort")
         }
     }
+    var configuredModelVariant: ModelVariant {
+        didSet {
+            userDefaults.set(configuredModelVariant.rawValue, forKey: "malm.modelVariant")
+            refreshInstalledModelVariants()
+        }
+    }
 
     let hostMemoryMib: UInt64 = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
 
@@ -1501,6 +1587,22 @@ final class MalmStore {
             isManagingDaemon: isManagingDaemon,
             activeServerCtx: stats?.ctxLimit,
             configuredCtx: configuredCtx
+        )
+    }
+
+    var activeModelVariant: ModelVariant {
+        if isConnected, let modelID = stats?.model {
+            return ModelVariant.fromServerModelID(modelID)
+        }
+        return configuredModelVariant
+    }
+
+    var needsRestartForModelVariant: Bool {
+        Self.needsRestartForModelVariant(
+            isConnected: isConnected,
+            isManagingDaemon: isManagingDaemon,
+            activeServerModelID: stats?.model,
+            configuredModelVariant: configuredModelVariant
         )
     }
 
@@ -1874,6 +1976,15 @@ final class MalmStore {
         } else {
             self.serverDefaultReasoningEffort = .off
         }
+
+        if let rawVar = ud.string(forKey: "malm.modelVariant"),
+           let mv = ModelVariant(rawValue: rawVar)
+        {
+            self.configuredModelVariant = mv
+        } else {
+            self.configuredModelVariant = .stock
+        }
+        self.isHereticV3Installed = Self.isVariantInstalledOnDisk(.hereticV3)
 
         if ud.object(forKey: "malm.lastColdStartSeconds") != nil {
             let v = ud.double(forKey: "malm.lastColdStartSeconds")
@@ -2577,7 +2688,8 @@ final class MalmStore {
         let launch = Self.daemonLaunchConfiguration(
             configuredCtx: configuredCtx,
             serverDefaultReasoningEffort: serverDefaultReasoningEffort,
-            idleUnpinSec: idleUnpinSec
+            idleUnpinSec: idleUnpinSec,
+            modelVariant: configuredModelVariant
         )
         let proc = Process()
         proc.executableURL = binary
@@ -2605,6 +2717,43 @@ final class MalmStore {
             startPolling(immediate: false)
         } catch {
             engineMode = .failed("Failed to launch malm: \(error.localizedDescription)")
+        }
+    }
+
+    func refreshInstalledModelVariants() {
+        isHereticV3Installed = Self.isVariantInstalledOnDisk(.hereticV3)
+    }
+
+    func fetchModelVariant(_ variant: ModelVariant) {
+        guard !isFetchingModelVariant else { return }
+        guard let binary = locateMalmBinary() else {
+            showToast("malm binary not found")
+            return
+        }
+        isFetchingModelVariant = true
+        Task { [weak self] in
+            let rc: Int32 = await Task.detached(priority: .userInitiated) {
+                let proc = Process()
+                proc.executableURL = binary
+                proc.arguments = ["fetch", "--variant", variant.rawValue]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    return proc.terminationStatus
+                } catch {
+                    return -1
+                }
+            }.value
+            guard let self else { return }
+            self.isFetchingModelVariant = false
+            self.refreshInstalledModelVariants()
+            if rc == 0 {
+                self.showToast("\(variant.label) ready")
+            } else {
+                self.showToast("Failed to fetch \(variant.label) (exit \(rc))")
+            }
         }
     }
 

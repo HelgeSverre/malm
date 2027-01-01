@@ -101,10 +101,80 @@ pub fn resolve_serve_reasoning_effort(args: Vec<str>, env_val: Option<str>) -> (
 }
 
 priv const SHARD1_FILENAME: str = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+priv const SHARD1_HERETIC_V3_FILENAME: str = "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00001-of-00002.gguf"
 priv const SHARD2_FILENAME: str = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 priv const MMPROJ_FILENAME: str = "mmproj-F16.gguf"
 priv const DFLASH2_FILENAME: str = "dflash2-q4_k.gguf"
 priv const SHARD1_IDENTITY_BYTES: u64 = 12u64 * 1024u64 * 1024u64
+
+pub fn parse_strict_model_variant(raw: str) -> Option<str> {
+    let norm = ascii_lower(raw.trim())
+    if norm == "stock" || norm == "default" || norm == "qwen4" {
+        return .Some("stock")
+    }
+    if norm == "heretic-v3" || norm == "heretic" || norm == "uncensored" {
+        return .Some("heretic-v3")
+    }
+    .None
+}
+
+pub fn parse_variant_arg(args: Vec<str>) -> (bool, Option<str>) {
+    let has_cli = false
+    let found: Option<str> = .None
+    for i in 0..args.len() {
+        if args[i] == "--variant" {
+            has_cli = true
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                found = .Some(args[i + 1].clone())
+            } else {
+                found = .None
+            }
+        } else if args[i].starts_with("--variant=") {
+            has_cli = true
+            let raw = args[i][10..args[i].len()].clone()
+            if raw.is_empty() {
+                found = .None
+            } else {
+                found = .Some(raw)
+            }
+        }
+    }
+    (has_cli, found)
+}
+
+pub fn resolve_model_variant(args: Vec<str>, env_val: Option<str>, cmd_label: str) -> (Option<str>, str) {
+    let (has_cli, cli_opt) = parse_variant_arg(args)
+    if has_cli {
+        let .Some(raw) = cli_opt else {
+            return (.None, "$cmd_label: --variant requires one of: stock, heretic-v3")
+        }
+        if parse_strict_model_variant(raw) is .Some(norm) {
+            return (.Some(norm), "")
+        }
+        return (.None, "$cmd_label: invalid --variant value '$raw' (expected stock or heretic-v3)")
+    }
+    if env_val is .Some(raw_env) {
+        if parse_strict_model_variant(raw_env) is .Some(norm) {
+            return (.Some(norm), "")
+        }
+        return (.Some("stock"), "$cmd_label: warning: ignoring invalid MALM_VARIANT='$raw_env' (expected stock or heretic-v3); defaulting to stock")
+    }
+    (.Some("stock"), "")
+}
+
+pub fn variant_shard1_filename(variant: str) -> str {
+    if variant == "heretic-v3" {
+        return SHARD1_HERETIC_V3_FILENAME
+    }
+    SHARD1_FILENAME
+}
+
+pub fn variant_model_id(variant: str) -> str {
+    if variant == "heretic-v3" {
+        return "qwen4-35b-a3b-heretic-v3"
+    }
+    "qwen4-35b-a3b"
+}
 
 pub fn strip_trailing_slashes(p: str) -> str {
     let raw = std.bytes.of_str(p)
@@ -223,15 +293,18 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn has_explicit_model_config(args: Vec<str>) -> bool needs { std.sys.Env } {
+    let (has_variant_cli, _) = parse_variant_arg(args)
     has_flag(args, "--shard1") ||
     has_flag(args, "--shard2") ||
     has_flag(args, "--model-dir") ||
+    has_variant_cli ||
     std.sys.Env.var_non_empty("MALM_SHARD1") is .Some(_) ||
     std.sys.Env.var_non_empty("MALM_SHARD2") is .Some(_) ||
-    std.sys.Env.var_non_empty("MALM_MODEL_DIR") is .Some(_)
+    std.sys.Env.var_non_empty("MALM_MODEL_DIR") is .Some(_) ||
+    std.sys.Env.var_non_empty("MALM_VARIANT") is .Some(_)
 }
 
-priv fn resolve_model_shards(args: Vec<str>) -> (str, str) needs { IoSys, std.sys.Env } {
+priv fn resolve_model_shards(args: Vec<str>, variant: str) -> (str, str) needs { IoSys, std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME")
     let model_dir_opt = explicit_model_dir(args)
     let dirs: Vec<str> = []
@@ -256,11 +329,12 @@ priv fn resolve_model_shards(args: Vec<str>) -> (str, str) needs { IoSys, std.sy
     } else {
         "models/Qwen4-35B-A3B/UD-IQ4_XS"
     }
-    let s1 = "$fallback_dir/$SHARD1_FILENAME"
+    let s1_name = variant_shard1_filename(variant)
+    let s1 = "$fallback_dir/$s1_name"
     let s2 = "$fallback_dir/$SHARD2_FILENAME"
 
     for d in dirs {
-        let c1 = "$d/$SHARD1_FILENAME"
+        let c1 = "$d/$s1_name"
         let c2 = "$d/$SHARD2_FILENAME"
         if file_exists(c1) && file_exists(c2) {
             s1 = c1
@@ -354,7 +428,7 @@ priv fn resolve_dflash2_path(args: Vec<str>) -> (Option<str>, bool) needs { IoSy
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B (UD-IQ4_XS), vision mmproj, and convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local HTTP/SSE server (OpenAI /v1/chat/completions & Anthropic /v1/messages)\n             [--reasoning <off|low|high|xhigh>] [--model-dir <dir>] [--shard1 <gguf> --shard2 <gguf>]\n             [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
+        "malm $MALM_VERSION — Apple Silicon Metal 3 inference engine for Qwen4-35B-A3B\n\nUsage:\n  malm                                      Print Metal GPU info & compute self-check\n  malm fetch [--dir <dir>] [--quant UD-IQ4_XS] [--variant <stock|heretic-v3>] [--no-vision] [--no-dflash] [--keep-safetensors] [--dry-run]\n                                            Download Qwen4-35B-A3B (UD-IQ4_XS) or Heretic-v3 (APFS ~210 MiB delta when stock present), vision mmproj, and convert DFlash2\n  malm convert-dflash2 <in_dir> [out.gguf] [--no-verify]\n                                            Convert DFlash2 safetensors -> GGUF v3 natively (zero Python)\n  malm serve [--port 7420] [--ctx 65536]    Start local HTTP/SSE server (OpenAI /v1/chat/completions & Anthropic /v1/messages)\n             [--variant <stock|heretic-v3>] [--reasoning <off|low|high|xhigh>] [--model-dir <dir>]\n             [--shard1 <gguf> --shard2 <gguf>] [--mmproj <gguf> | --no-vision] [--dflash [gguf] | --no-dflash] [--stub]\n  malm generate <shard1> <shard2> <prompt> [max_tokens] [--dflash [gguf] | --no-dflash]\n  malm inspect <gguf...>                    Inspect GGUF headers & M2 Max slab plan\n  malm load-check <shard1>                  Measure zero-copy mmap + residency load time\n  malm tokenize <shard1> <text>             Encode + decode round-trip check\n\nModel search order (override with --model-dir or MALM_MODEL_DIR):\n  1. ./models\n  2. ~/Library/Application Support/Malm/models\n  3. ~/.cache/malm/models\n"
     )?
 }
 
@@ -371,6 +445,12 @@ pub fn build_fetch_flags(args: Vec<str>) -> u32 {
     }
     if has_flag(args, "--dry-run") {
         flags = flags | 8u32
+    }
+    let (_, variant_opt) = parse_variant_arg(args)
+    if variant_opt is .Some(raw_v) {
+        if parse_strict_model_variant(raw_v) is .Some(v) && v == "heretic-v3" {
+            flags = flags | 16u32
+        }
     }
     flags
 }
@@ -759,8 +839,18 @@ priv fn run_serve_cmd(
     if !reasoning_msg.is_empty() {
         std.sys.Stdio.eprintln(reasoning_msg)
     }
+    let env_variant = std.sys.Env.var_non_empty("MALM_VARIANT")
+    let (variant_opt, variant_msg) = resolve_model_variant(args, env_variant, "malm serve")
+    let .Some(model_variant) = variant_opt else {
+        std.sys.Stdio.eprintln(variant_msg)
+        return 2u8
+    }
+    if !variant_msg.is_empty() {
+        std.sys.Stdio.eprintln(variant_msg)
+    }
+    let model_id = variant_model_id(model_variant)
     if has_flag(args, "--stub") {
-        run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
+        run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning, model_id)?
         return 0u8
     }
 
@@ -779,15 +869,19 @@ priv fn run_serve_cmd(
     }
 
     let explicit_model = has_explicit_model_config(args)
-    let (s1, s2) = resolve_model_shards(args)
+    let (s1, s2) = resolve_model_shards(args, model_variant)
     let s1_hdr = read_gguf_header_path(s1, SHARD1_IDENTITY_BYTES) catch {
         GgufLoadError.OpenFailed => {
             if !explicit_model {
                 std.sys.Stdio.write_out("malm: Qwen4-35B-A3B shard 1 not found ($s1)\nmalm: download models into ~/Library/Application Support/Malm/models/Qwen4-35B-A3B or pass --model-dir <dir>; starting in stub mode\n")?
-                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
+                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning, model_id)?
                 return 0u8
             }
-            std.sys.Stdio.eprintln("malm serve: shard 1 not found ($s1)")
+            if model_variant == "heretic-v3" && !has_s1 {
+                std.sys.Stdio.eprintln("malm serve: Heretic-v3 shard 1 not found ($s1) — run 'malm fetch --variant heretic-v3' (~210 MiB delta when stock is installed)")
+            } else {
+                std.sys.Stdio.eprintln("malm serve: shard 1 not found ($s1)")
+            }
             return 1u8
         }
         GgufLoadError.ReadFailed | GgufLoadError.HeaderTooLarge | GgufLoadError.InvalidGguf => {
@@ -799,7 +893,7 @@ priv fn run_serve_cmd(
         GgufLoadError.OpenFailed => {
             if !explicit_model {
                 std.sys.Stdio.write_out("malm: Qwen4-35B-A3B shard 2 not found ($s2)\nmalm: download models into ~/Library/Application Support/Malm/models/Qwen4-35B-A3B or pass --model-dir <dir>; starting in stub mode\n")?
-                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning)?
+                run_server_stub(port, name, ws_mb, max_buf_mb, ctx_len.to_u64(), default_reasoning, model_id)?
                 return 0u8
             }
             std.sys.Stdio.eprintln("malm serve: shard 2 not found ($s2)")
@@ -811,7 +905,7 @@ priv fn run_serve_cmd(
         }
     }
 
-    std.sys.Stdio.write_out("malm: loading Qwen4-35B-A3B into 5 Metal slabs + MTLResidencySet...\n")?
+    std.sys.Stdio.write_out("malm: loading $model_id into 5 Metal slabs + MTLResidencySet...\n")?
     // Overlap CPU-bound 248K tokenizer construction with Metal slab mmap, PSO load, DFlash2, and Vision attach.
     scope {
         let tok_task = fork {
@@ -875,7 +969,7 @@ priv fn run_serve_cmd(
         s1_hdr = []
         let alloc_mib = metal_allocated_bytes(dev) / (1024u64 * 1024u64)
         let cache_mib = cache_bytes / (1024u64 * 1024u64)
-        run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), default_reasoning, tok, eng)?
+        run_server_live(port, name, ws_mb, max_buf_mb, alloc_mib, cache_mib, ctx_len.to_u64(), default_reasoning, model_id, tok, eng)?
     }
     0u8
 }
@@ -957,9 +1051,22 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Env } fails { std.sys.
                 provide { std.os.Libc } { std.os.exit(2u8) }
                 return
             }
+            let env_variant = std.sys.Env.var_non_empty("MALM_VARIANT")
+            let (variant_opt, variant_msg) = resolve_model_variant(args, env_variant, "malm fetch")
+            let .Some(fetch_variant) = variant_opt else {
+                std.sys.Stdio.eprintln(variant_msg)
+                provide { std.os.Libc } { std.os.exit(2u8) }
+                return
+            }
+            if !variant_msg.is_empty() {
+                std.sys.Stdio.eprintln(variant_msg)
+            }
             let dest_dir = dir_opt ?? ""
             let quant = quant_opt ?? "UD-IQ4_XS"
             let flags = build_fetch_flags(args)
+            if fetch_variant == "heretic-v3" {
+                flags = flags | 16u32
+            }
             let rc = provide { IoSys } {
                 io_fetch_models(dest_dir, quant, flags)
             }

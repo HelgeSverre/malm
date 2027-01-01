@@ -81,6 +81,92 @@ struct SettingsView: View {
 
                     SettingsRowDivider()
 
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Model variant")
+                                    .font(MalmTheme.sans(12.5, .semibold))
+                                    .foregroundStyle(MalmTheme.text)
+                                if !showModelVariantActionRow {
+                                    Text(modelVariantHelpText)
+                                        .font(MalmTheme.sans(11))
+                                        .foregroundStyle(MalmTheme.textMuted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 10)
+                            HStack(spacing: 4) {
+                                ForEach(ModelVariant.allCases) { variant in
+                                    SettingsPillButton(
+                                        label: variant.label,
+                                        selected: store.configuredModelVariant == variant
+                                    ) {
+                                        store.configuredModelVariant = variant
+                                    }
+                                }
+                            }
+                        }
+
+                        if showModelVariantActionRow {
+                            HStack(spacing: 10) {
+                                Text(modelVariantHelpText)
+                                    .font(MalmTheme.sans(11))
+                                    .foregroundStyle(MalmTheme.accentSoft)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                if needsHereticV3Download {
+                                    Button(store.isFetchingModelVariant ? "Downloading…" : "Download (~210 MB)") {
+                                        store.fetchModelVariant(.hereticV3)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .focusEffectDisabled()
+                                    .font(MalmTheme.sans(11, .medium))
+                                    .foregroundStyle(MalmTheme.accentText)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(MalmTheme.amberBadgeBg)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                    )
+                                    .disabled(store.isFetchingModelVariant)
+                                    .opacity(store.isFetchingModelVariant ? 0.5 : 1)
+                                    .pointingHandCursor(!store.isFetchingModelVariant)
+                                } else {
+                                    Button(store.isRestartingEngine ? "Restarting…" : "Restart") {
+                                        store.restartEngine()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .focusEffectDisabled()
+                                    .font(MalmTheme.sans(11, .medium))
+                                    .foregroundStyle(MalmTheme.accentText)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .fill(MalmTheme.amberBadgeBg)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(MalmTheme.amberBadgeBorder, lineWidth: 1)
+                                    )
+                                    .disabled(store.isRestartingEngine || store.engineMode.isLoading)
+                                    .opacity((store.isRestartingEngine || store.engineMode.isLoading) ? 0.5 : 1)
+                                    .pointingHandCursor(!(store.isRestartingEngine || store.engineMode.isLoading))
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 54)
+                    .onAppear { store.refreshInstalledModelVariants() }
+
+                    SettingsRowDivider()
+
                     SettingsRowView(
                         title: "Default reasoning",
                         help: "Applied to API clients (OpenCode, Pi, Claude) that omit reasoning_effort."
@@ -277,6 +363,32 @@ struct SettingsView: View {
 
     private var showContextRestartRow: Bool {
         store.needsRestartForContextCap || store.isRestartingEngine
+    }
+
+    private var needsHereticV3Download: Bool {
+        store.configuredModelVariant == .hereticV3 && !store.isHereticV3Installed
+    }
+
+    private var showModelVariantActionRow: Bool {
+        needsHereticV3Download || store.isFetchingModelVariant || store.needsRestartForModelVariant
+    }
+
+    private var modelVariantHelpText: String {
+        if store.isFetchingModelVariant {
+            return "Fetching Heretic v3 delta (~210 MB APFS clone + SHA-256 verify)…"
+        }
+        if needsHereticV3Download {
+            return "Heretic v3 Shard 1 not downloaded yet (~210 MB APFS delta from Stock)."
+        }
+        if store.needsRestartForModelVariant {
+            return "Active server runs \(store.activeModelVariant.label) — restart to switch to \(store.configuredModelVariant.label)."
+        }
+        switch store.configuredModelVariant {
+        case .stock:
+            return "Standard Qwen4-35B-A3B (UD-IQ4_XS)."
+        case .hereticV3:
+            return "Uncensored OS-Software Heretic v3 (44 edited Q8_0 tensors; shares Engram & DFlash2)."
+        }
     }
 
     private var isEngineActionDisabled: Bool {

@@ -3430,8 +3430,9 @@ priv fn write_http_cors_preflight_ka(mut out: std.bytes.Bytes, cors_origin: str,
     }
 }
 
-pub fn models_json() -> str {
-    r#"{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model","created":1766865600,"owned_by":"malm"}]}"#
+pub fn models_json(model_id: str) -> str {
+    let mid = json_escape(model_id)
+    "{\"object\":\"list\",\"data\":[{\"id\":\"$mid\",\"object\":\"model\",\"created\":1766865600,\"owned_by\":\"malm\"}]}"
 }
 
 pub fn health_json(state: ServerState) -> str {
@@ -5159,7 +5160,8 @@ priv fn handle_http_connection(
             let body = state_mu.with({ mut st => health_json(st) })
             write_http_json_response_ka_cors(mut resp_buf, "200 OK", body, frame.cors_origin, grant_ka)
         } else if frame.method == "GET" && frame.path == "/v1/models" {
-            write_http_json_response_ka_cors(mut resp_buf, "200 OK", models_json(), frame.cors_origin, grant_ka)
+            let body = state_mu.with({ mut st => models_json(st.stats.model) })
+            write_http_json_response_ka_cors(mut resp_buf, "200 OK", body, frame.cors_origin, grant_ka)
         } else if frame.method == "GET" && frame.path == "/v1/stats" {
             let body = build_live_stats_json(state_mu, queued, eng_raw)
             write_http_json_response_ka_cors(mut resp_buf, "200 OK", body, frame.cors_origin, grant_ka)
@@ -5487,7 +5489,8 @@ priv fn handle_http_connection_stub(
             let body = state_mu.with({ mut st => health_json(st) })
             write_http_json_response_ka_cors(mut resp_buf, "200 OK", body, frame.cors_origin, grant_ka)
         } else if frame.method == "GET" && frame.path == "/v1/models" {
-            write_http_json_response_ka_cors(mut resp_buf, "200 OK", models_json(), frame.cors_origin, grant_ka)
+            let body = state_mu.with({ mut st => models_json(st.stats.model) })
+            write_http_json_response_ka_cors(mut resp_buf, "200 OK", body, frame.cors_origin, grant_ka)
         } else if frame.method == "GET" && frame.path == "/v1/stats" {
             let q = queued.load(std.sync.Ordering.Acquire)
             let now_ns = std.perf.now_ns()
@@ -8544,7 +8547,8 @@ pub fn run_server_stub(
     working_set_mib: u64,
     max_buffer_mib: u64,
     max_ctx: u64,
-    default_reasoning: str
+    default_reasoning: str,
+    model_id: str
 ) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, NetAuxSys } fails { std.sys.IoError } {
     NetAuxSys.install_shutdown_signals()
     let addr = std.sys.SocketAddr.localhost(port)
@@ -8552,9 +8556,10 @@ pub fn run_server_stub(
     errdefer std.sys.Net.close_quiet(move listener)
 
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
+    state.stats.model = model_id.clone()
     state.stats.max_ctx = max_ctx
     state.stats.reasoning_effort_default = default_reasoning.clone()
-    std.sys.Stdio.write_out("malm server (stub) listening on http://127.0.0.1:$port\n")?
+    std.sys.Stdio.write_out("malm server (stub, model: $model_id) listening on http://127.0.0.1:$port\n")?
 
     let stop_flag = std.sync.Shared.new_atomic<bool>(false)
     serve_concurrent_stub_on_listener(move listener, move state, 0u32, stop_flag)
@@ -9511,6 +9516,7 @@ pub fn run_server_live(
     engram_cache_mib: u64,
     max_ctx: u64,
     default_reasoning: str,
+    model_id: str,
     tok: Tokenizer,
     eng: Qwen4EngineHandle
 ) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks, Qwen4Sys, NetAuxSys } fails { std.sys.IoError } {
@@ -9523,6 +9529,7 @@ pub fn run_server_live(
     let eng_raw = qwen4_engine_raw_handle(eng)
     let state = make_initial_state(gpu_name, working_set_mib, max_buffer_mib)
     state.stats.backend = "qwen4-metal3"
+    state.stats.model = model_id.clone()
     state.stats.allocated_mib = allocated_mib
     state.stats.resident = qwen4_engine_is_resident_raw(eng_raw)
     state.stats.engram_cache_mib = engram_cache_mib
@@ -9539,7 +9546,7 @@ pub fn run_server_live(
     let init_prog = qwen4_engine_prefill_progress_raw(eng_raw)
     apply_engine_telemetry_to_state(mut state, init_snap, init_prog, 0u64, std.perf.now_ns(), true)
     let vis_label = if state.stats.vision_ready { "enabled" } else { "disabled" }
-    std.sys.Stdio.write_out("malm server (qwen4-metal3) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
+    std.sys.Stdio.write_out("malm server (qwen4-metal3, model: $model_id) listening on http://127.0.0.1:$port (GPU: ${state.stats.gpu_name}, working set: ${state.stats.working_set_mib} MiB, allocated: ${state.stats.allocated_mib} MiB, vision: $vis_label)\n")?
 
     let state_mu = std.sync.Mutex.new<ServerState>(move state)
     let scaffold = make_prompt_scaffold(tok)

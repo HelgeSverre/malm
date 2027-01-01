@@ -276,6 +276,32 @@ final class ServerModelsAndLifecycleTests: XCTestCase {
         XCTAssertEqual(clampedZeroAndHigh.arguments, ["serve", "--port", "7420", "--ctx", "65536"])
         XCTAssertEqual(clampedZeroAndHigh.envOverrides["MALM_IDLE_UNPIN_SEC"], "86400")
         XCTAssertEqual(clampedZeroAndHigh.envOverrides["MALM_REASONING_EFFORT"], "xhigh")
+
+        let hereticSpec = MalmStore.daemonLaunchConfiguration(
+            configuredCtx: 65536,
+            serverDefaultReasoningEffort: .off,
+            idleUnpinSec: 60,
+            modelVariant: .hereticV3
+        )
+        XCTAssertEqual(hereticSpec.envOverrides["MALM_VARIANT"], "heretic-v3")
+        XCTAssertEqual(ModelVariant.fromServerModelID("qwen4-35b-a3b"), .stock)
+        XCTAssertEqual(ModelVariant.fromServerModelID("qwen4-35b-a3b-heretic-v3"), .hereticV3)
+        XCTAssertTrue(
+            MalmStore.needsRestartForModelVariant(
+                isConnected: true,
+                isManagingDaemon: true,
+                activeServerModelID: "qwen4-35b-a3b",
+                configuredModelVariant: .hereticV3
+            )
+        )
+        XCTAssertFalse(
+            MalmStore.needsRestartForModelVariant(
+                isConnected: true,
+                isManagingDaemon: true,
+                activeServerModelID: "qwen4-35b-a3b-heretic-v3",
+                configuredModelVariant: .hereticV3
+            )
+        )
     }
 
     // MARK: - Daemon Lifecycle & State Helpers

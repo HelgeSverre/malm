@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
+#include <CommonCrypto/CommonDigest.h>
 #include "bridge.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -1325,11 +1327,483 @@ static int df2_curl_file(NSString *repo, NSString *relPath, NSString *destDir) {
     return 0;
 }
 
+// ============================================================================
+// Bit-exact APFS CoW delta-fetch for OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF
+// When stock UD-IQ4_XS Shard 1 is already present, clones it via clonefile(2) (0 extra bytes)
+// and Range-fetches only the 44 modified Q8_0 tensors (~210.4 MiB), then verifies full SHA-256.
+// ============================================================================
+
+#define DF2_HERETIC_V3_S1_SIZE   20516282464ULL
+#define DF2_HERETIC_V3_HDR_PROBE (14ULL * 1024ULL * 1024ULL)
+#define DF2_HERETIC_V3_NTARGETS  44u
+
+static NSString *const DF2_HERETIC_V3_REPO =
+    @"OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF";
+static NSString *const DF2_HERETIC_V3_S1_FILE =
+    @"Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-IQ4_XS-00001-of-00002.gguf";
+static NSString *const DF2_HERETIC_V3_S1_SHA256 =
+    @"40c7bdd2fd62becb73f69e1a2b921892047deff976376091ceba6419f8064e01";
+
+typedef struct {
+    uint64_t abs_offset;
+    uint64_t nbytes;
+} Df2DeltaSlice;
+
+static BOOL df2_heretic_target_name(uint32_t idx, char buf[64]) {
+    if (idx >= DF2_HERETIC_V3_NTARGETS) return NO;
+    uint32_t layer = 18u + (idx / 2u);
+    if ((idx & 1u) == 0u) {
+        snprintf(buf, 64, "blk.%u.ffn_down_shexp.weight", layer);
+    } else if (((layer + 1u) % 4u) == 0u) {
+        snprintf(buf, 64, "blk.%u.attn_output.weight", layer);
+    } else {
+        snprintf(buf, 64, "blk.%u.ssm_out.weight", layer);
+    }
+    return YES;
+}
+
+static BOOL df2_gguf_skip_val(const uint8_t *buf, size_t len, size_t *pos, uint32_t vtype) {
+    static const size_t kScalarSizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+    if (vtype == 8u) {
+        if (*pos + 8 > len) return NO;
+        uint64_t slen = 0;
+        memcpy(&slen, buf + *pos, 8);
+        *pos += 8;
+        if (slen > len - *pos) return NO;
+        *pos += (size_t)slen;
+        return YES;
+    }
+    if (vtype == 9u) {
+        if (*pos + 12 > len) return NO;
+        uint32_t atype = 0;
+        uint64_t alen = 0;
+        memcpy(&atype, buf + *pos, 4);
+        memcpy(&alen, buf + *pos + 4, 8);
+        *pos += 12;
+        if (atype < 13u && kScalarSizes[atype] > 0u) {
+            if (alen > (len - *pos) / kScalarSizes[atype]) return NO;
+            *pos += (size_t)alen * kScalarSizes[atype];
+            return YES;
+        }
+        for (uint64_t i = 0; i < alen; ++i) {
+            if (!df2_gguf_skip_val(buf, len, pos, atype)) return NO;
+        }
+        return YES;
+    }
+    if (vtype >= 13u || kScalarSizes[vtype] == 0u) return NO;
+    if (*pos + kScalarSizes[vtype] > len) return NO;
+    *pos += kScalarSizes[vtype];
+    return YES;
+}
+
+static BOOL df2_parse_heretic_gguf_header(
+    const uint8_t *buf,
+    size_t len,
+    uint64_t *outDataOffset,
+    uint8_t outHdrSha[CC_SHA256_DIGEST_LENGTH],
+    Df2DeltaSlice outSlices[DF2_HERETIC_V3_NTARGETS]
+) {
+    if (len < 24) return NO;
+    uint32_t magic = 0, ver = 0;
+    uint64_t nTensors = 0, nKv = 0;
+    memcpy(&magic, buf, 4);
+    memcpy(&ver, buf + 4, 4);
+    memcpy(&nTensors, buf + 8, 8);
+    memcpy(&nKv, buf + 16, 8);
+    if (magic != DF2_GGUF_MAGIC || ver != DF2_GGUF_VERSION) return NO;
+
+    size_t pos = 24;
+    uint64_t alignment = 32;
+    for (uint64_t i = 0; i < nKv; ++i) {
+        if (pos + 8 > len) return NO;
+        uint64_t klen = 0;
+        memcpy(&klen, buf + pos, 8);
+        pos += 8;
+        if (klen > len - pos) return NO;
+        const uint8_t *kptr = buf + pos;
+        pos += (size_t)klen;
+        if (pos + 4 > len) return NO;
+        uint32_t vtype = 0;
+        memcpy(&vtype, buf + pos, 4);
+        pos += 4;
+        if (klen == 17 && memcmp(kptr, "general.alignment", 17) == 0 && vtype == 4u) {
+            if (pos + 4 > len) return NO;
+            uint32_t al = 32;
+            memcpy(&al, buf + pos, 4);
+            pos += 4;
+            if (al > 0) alignment = al;
+        } else {
+            if (!df2_gguf_skip_val(buf, len, &pos, vtype)) return NO;
+        }
+    }
+
+    char targetNames[DF2_HERETIC_V3_NTARGETS][64];
+    size_t targetLens[DF2_HERETIC_V3_NTARGETS];
+    BOOL found[DF2_HERETIC_V3_NTARGETS];
+    for (uint32_t ti = 0; ti < DF2_HERETIC_V3_NTARGETS; ++ti) {
+        df2_heretic_target_name(ti, targetNames[ti]);
+        targetLens[ti] = strlen(targetNames[ti]);
+        found[ti] = NO;
+        outSlices[ti].abs_offset = 0;
+        outSlices[ti].nbytes = 0;
+    }
+
+    uint64_t relOffsets[DF2_HERETIC_V3_NTARGETS];
+    memset(relOffsets, 0, sizeof(relOffsets));
+
+    for (uint64_t i = 0; i < nTensors; ++i) {
+        if (pos + 8 > len) return NO;
+        uint64_t nlen = 0;
+        memcpy(&nlen, buf + pos, 8);
+        pos += 8;
+        if (nlen > len - pos) return NO;
+        const uint8_t *nptr = buf + pos;
+        pos += (size_t)nlen;
+        if (pos + 4 > len) return NO;
+        uint32_t nd = 0;
+        memcpy(&nd, buf + pos, 4);
+        pos += 4;
+        if (nd > 4u || pos + (size_t)nd * 8 + 12 > len) return NO;
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < nd; ++d) {
+            uint64_t dim = 0;
+            memcpy(&dim, buf + pos + (size_t)d * 8, 8);
+            numel *= dim;
+        }
+        pos += (size_t)nd * 8;
+        uint32_t ttype = 0;
+        uint64_t toff = 0;
+        memcpy(&ttype, buf + pos, 4);
+        memcpy(&toff, buf + pos + 4, 8);
+        pos += 12;
+
+        for (uint32_t ti = 0; ti < DF2_HERETIC_V3_NTARGETS; ++ti) {
+            if (!found[ti] && nlen == targetLens[ti] && memcmp(nptr, targetNames[ti], nlen) == 0) {
+                if (ttype != DF2_GGML_Q8_0 || (numel % 32ULL) != 0ULL) return NO;
+                relOffsets[ti] = toff;
+                outSlices[ti].nbytes = (numel / 32ULL) * 34ULL;
+                found[ti] = YES;
+                break;
+            }
+        }
+    }
+
+    uint64_t dataOffset = df2_align_up((uint64_t)pos, alignment);
+    if (dataOffset > (uint64_t)len) return NO;
+    for (uint32_t ti = 0; ti < DF2_HERETIC_V3_NTARGETS; ++ti) {
+        if (!found[ti]) return NO;
+        outSlices[ti].abs_offset = dataOffset + relOffsets[ti];
+    }
+
+    *outDataOffset = dataOffset;
+    CC_SHA256(buf, (CC_LONG)dataOffset, outHdrSha);
+    return YES;
+}
+
+static NSData *df2_curl_range_data(NSString *url, uint64_t start, uint64_t length) {
+    if (length == 0) return [NSData data];
+    uint64_t end = start + length - 1ULL;
+    NSString *rangeArg = [NSString stringWithFormat:@"%llu-%llu",
+                          (unsigned long long)start, (unsigned long long)end];
+    NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
+        @"-fsSL", @"--retry", @"3", @"--retry-delay", @"2", @"-r", rangeArg, nil];
+    NSString *hfToken = NSProcessInfo.processInfo.environment[@"HF_TOKEN"];
+    NSData *cfgData = nil;
+    if (hfToken.length > 0) {
+        NSString *escaped = df2_escape_curl_config_value(hfToken);
+        NSString *cfgLine = [NSString stringWithFormat:@"header = \"Authorization: Bearer %@\"\n", escaped];
+        cfgData = [cfgLine dataUsingEncoding:NSUTF8StringEncoding];
+        [args addObjectsFromArray:@[@"-K", @"-"]];
+    }
+    [args addObject:url];
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+    task.arguments = args;
+    NSPipe *inPipe = nil;
+    if (cfgData) {
+        inPipe = [NSPipe pipe];
+        task.standardInput = inPipe;
+    } else {
+        task.standardInput = [NSFileHandle fileHandleWithNullDevice];
+    }
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        return nil;
+    }
+    if (inPipe && cfgData) {
+        [inPipe.fileHandleForWriting writeData:cfgData];
+        [inPipe.fileHandleForWriting closeFile];
+    }
+    NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationReason != NSTaskTerminationReasonExit ||
+        task.terminationStatus != 0 ||
+        (uint64_t)data.length != length) {
+        return nil;
+    }
+    return data;
+}
+
+static BOOL df2_sha256_file_hex(NSString *path, char outHex[65]) {
+    int fd = open(path.UTF8String, O_RDONLY);
+    if (fd < 0) return NO;
+    (void)fcntl(fd, F_NOCACHE, 1);
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    size_t bufSz = 16u * 1024u * 1024u;
+    uint8_t *buf = (uint8_t *)malloc(bufSz);
+    if (!buf) {
+        close(fd);
+        return NO;
+    }
+    BOOL ok = YES;
+    for (;;) {
+        ssize_t n = read(fd, buf, bufSz);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = NO;
+            break;
+        }
+        if (n == 0) break;
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    free(buf);
+    close(fd);
+    if (!ok) return NO;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static const char kHex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        outHex[i * 2]     = kHex[(digest[i] >> 4) & 0xf];
+        outHex[i * 2 + 1] = kHex[digest[i] & 0xf];
+    }
+    outHex[64] = '\0';
+    return YES;
+}
+
+static BOOL df2_file_exact_size(NSString *path, uint64_t expectedSize) {
+    struct stat st;
+    return (stat(path.UTF8String, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == expectedSize);
+}
+
+static int df2_curl_url_to_path(NSString *url, NSString *destPath) {
+    Df2FileKind kind = df2_file_kind_for_path(destPath);
+    if (df2_valid_file_as(destPath, kind)) {
+        printf("malm fetch: already present %s\n", destPath.UTF8String);
+        fflush(stdout);
+        return 0;
+    }
+    NSString *parent = [destPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    NSString *partPath = [destPath stringByAppendingString:@".part"];
+    printf("malm fetch: downloading %s -> %s\n", url.UTF8String, destPath.UTF8String);
+    fflush(stdout);
+
+    struct stat partSt;
+    BOOL partExistedBefore = (lstat(partPath.UTF8String, &partSt) == 0);
+    int httpCode = 0;
+    int rc = df2_run_curl(url, partPath, YES, &httpCode);
+    if ((rc == 33 || (rc == 22 && httpCode == 416)) &&
+        (partExistedBefore || (stat(partPath.UTF8String, &partSt) == 0 && partSt.st_size > 0))) {
+        unlink(partPath.UTF8String);
+        httpCode = 0;
+        rc = df2_run_curl(url, partPath, NO, &httpCode);
+    }
+    if (rc != 0) {
+        fprintf(stderr, "malm fetch: curl failed (%d) for %s\n", rc, url.UTF8String);
+        return rc;
+    }
+    if (!df2_valid_file_as(partPath, kind)) {
+        fprintf(stderr, "malm fetch: downloaded file %s failed header validation; removing corrupt file\n",
+                partPath.UTF8String);
+        unlink(partPath.UTF8String);
+        return -22;
+    }
+    if (rename(partPath.UTF8String, destPath.UTF8String) != 0) {
+        fprintf(stderr, "malm fetch: rename failed for %s: %s\n", destPath.UTF8String, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int df2_fetch_heretic_v3_shard1(NSString *stockS1, NSString *hereticS1) {
+    if (df2_file_exact_size(hereticS1, DF2_HERETIC_V3_S1_SIZE) && df2_valid_file(hereticS1)) {
+        printf("malm fetch: Heretic-v3 Shard 1 already present (%s)\n", hereticS1.UTF8String);
+        fflush(stdout);
+        return 0;
+    }
+
+    NSString *url = [NSString stringWithFormat:@"https://huggingface.co/%@/resolve/main/%@",
+                     DF2_HERETIC_V3_REPO, DF2_HERETIC_V3_S1_FILE];
+
+    // Fast path: APFS CoW clone of existing Stock Shard 1 + 44-tensor Range-fetch (~210.4 MiB)
+    if (df2_file_exact_size(stockS1, DF2_HERETIC_V3_S1_SIZE) && df2_valid_file(stockS1)) {
+        printf("malm fetch: using APFS CoW delta-fetch from stock Shard 1 (~210.4 MiB vs 20.5 GB)...\n");
+        fflush(stdout);
+
+        uint8_t *localHdr = (uint8_t *)malloc((size_t)DF2_HERETIC_V3_HDR_PROBE);
+        if (!localHdr) return -1;
+        int lfd = open(stockS1.UTF8String, O_RDONLY);
+        BOOL readOk = (lfd >= 0 && df2_read_exact(lfd, localHdr, (size_t)DF2_HERETIC_V3_HDR_PROBE));
+        if (lfd >= 0) close(lfd);
+        if (!readOk) {
+            free(localHdr);
+            fprintf(stderr, "malm fetch: failed to read stock Shard 1 header\n");
+            return -1;
+        }
+
+        uint64_t lDataOff = 0, rDataOff = 0;
+        uint8_t lHdrSha[CC_SHA256_DIGEST_LENGTH], rHdrSha[CC_SHA256_DIGEST_LENGTH];
+        Df2DeltaSlice lSlices[DF2_HERETIC_V3_NTARGETS], rSlices[DF2_HERETIC_V3_NTARGETS];
+        BOOL lOk = df2_parse_heretic_gguf_header(
+            localHdr, (size_t)DF2_HERETIC_V3_HDR_PROBE, &lDataOff, lHdrSha, lSlices);
+        free(localHdr);
+
+        NSData *rHdrData = lOk ? df2_curl_range_data(url, 0, DF2_HERETIC_V3_HDR_PROBE) : nil;
+        BOOL rOk = (rHdrData != nil && df2_parse_heretic_gguf_header(
+            (const uint8_t *)rHdrData.bytes, (size_t)rHdrData.length, &rDataOff, rHdrSha, rSlices));
+
+        BOOL layoutMatches = (lOk && rOk &&
+                              lDataOff == rDataOff &&
+                              memcmp(lHdrSha, rHdrSha, CC_SHA256_DIGEST_LENGTH) == 0 &&
+                              memcmp(lSlices, rSlices, sizeof(lSlices)) == 0);
+        if (layoutMatches) {
+            NSString *parent = [hereticS1 stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:parent
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            NSString *tmpPath = [hereticS1 stringByAppendingString:@".tmp"];
+            unlink(tmpPath.UTF8String);
+            if (clonefile(stockS1.UTF8String, tmpPath.UTF8String, 0) == 0) {
+                int dstFd = open(tmpPath.UTF8String, O_RDWR);
+                if (dstFd < 0) {
+                    unlink(tmpPath.UTF8String);
+                    fprintf(stderr, "malm fetch: failed to open cloned file %s: %s\n",
+                            tmpPath.UTF8String, strerror(errno));
+                    return -1;
+                }
+
+                __block int32_t patchErr = 0;
+                __block uint64_t totalDone = 0;
+                uint64_t totalBytes = 0;
+                for (uint32_t i = 0; i < DF2_HERETIC_V3_NTARGETS; ++i) totalBytes += lSlices[i].nbytes;
+
+                dispatch_semaphore_t sem = dispatch_semaphore_create(4);
+                dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+                dispatch_group_t grp = dispatch_group_create();
+
+                for (uint32_t i = 0; i < DF2_HERETIC_V3_NTARGETS; ++i) {
+                    uint64_t off = lSlices[i].abs_offset;
+                    uint64_t len = lSlices[i].nbytes;
+                    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                    if (__atomic_load_n(&patchErr, __ATOMIC_ACQUIRE) != 0) {
+                        dispatch_semaphore_signal(sem);
+                        break;
+                    }
+                    dispatch_group_async(grp, q, ^{
+                        @autoreleasepool {
+                            NSData *chunk = df2_curl_range_data(url, off, len);
+                            if (!chunk) {
+                                __atomic_store_n(&patchErr, -23, __ATOMIC_RELEASE);
+                            } else {
+                                const uint8_t *p = (const uint8_t *)chunk.bytes;
+                                size_t rem = (size_t)len;
+                                uint64_t curOff = off;
+                                while (rem > 0) {
+                                    ssize_t nw = pwrite(dstFd, p, rem, (off_t)curOff);
+                                    if (nw < 0) {
+                                        if (errno == EINTR) continue;
+                                        __atomic_store_n(&patchErr, -24, __ATOMIC_RELEASE);
+                                        break;
+                                    }
+                                    p += nw;
+                                    curOff += (uint64_t)nw;
+                                    rem -= (size_t)nw;
+                                }
+                                if (rem == 0) {
+                                    uint64_t done = __atomic_add_fetch(&totalDone, len, __ATOMIC_RELAXED);
+                                    if (done == totalBytes ||
+                                        (done / (40ULL * 1024ULL * 1024ULL)) !=
+                                        ((done - len) / (40ULL * 1024ULL * 1024ULL))) {
+                                        printf("malm fetch: patched %.1f / %.1f MiB\n",
+                                               (double)done / 1048576.0,
+                                               (double)totalBytes / 1048576.0);
+                                        fflush(stdout);
+                                    }
+                                }
+                            }
+                            dispatch_semaphore_signal(sem);
+                        }
+                    });
+                }
+                dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+                if (patchErr == 0) {
+                    (void)fsync(dstFd);
+                }
+                close(dstFd);
+
+                if (patchErr != 0) {
+                    unlink(tmpPath.UTF8String);
+                    fprintf(stderr, "malm fetch: Heretic-v3 delta patch failed (%d)\n", patchErr);
+                    return patchErr;
+                }
+
+                printf("malm fetch: verifying full 20.52 GB SHA-256 against HF LFS digest...\n");
+                fflush(stdout);
+                char hex[65];
+                if (!df2_sha256_file_hex(tmpPath, hex) ||
+                    strcmp(hex, DF2_HERETIC_V3_S1_SHA256.UTF8String) != 0) {
+                    unlink(tmpPath.UTF8String);
+                    fprintf(stderr,
+                            "malm fetch: Heretic-v3 SHA-256 mismatch (got %s, expected %s); removed temp file\n",
+                            hex, DF2_HERETIC_V3_S1_SHA256.UTF8String);
+                    return -25;
+                }
+                if (rename(tmpPath.UTF8String, hereticS1.UTF8String) != 0) {
+                    unlink(tmpPath.UTF8String);
+                    fprintf(stderr, "malm fetch: rename failed for %s: %s\n",
+                            hereticS1.UTF8String, strerror(errno));
+                    return -1;
+                }
+                printf("malm fetch: verified SHA-256 (%s) -> %s\n", hex, hereticS1.UTF8String);
+                fflush(stdout);
+                return 0;
+            }
+            fprintf(stderr,
+                    "malm fetch: clonefile() unavailable (%s); falling back to full Heretic-v3 Shard 1 download\n",
+                    strerror(errno));
+        } else {
+            fprintf(stderr,
+                    "malm fetch: stock Shard 1 header differs from upstream Heretic-v3; falling back to full download\n");
+        }
+    }
+
+    // Fallback when stock Shard 1 is not present (or non-APFS volume): full download with free-space check.
+    uint64_t avail = df2_available_bytes([hereticS1 stringByDeletingLastPathComponent]);
+    if (avail > 0u && avail < DF2_HERETIC_V3_S1_SIZE + (512ULL * 1024ULL * 1024ULL)) {
+        fprintf(stderr,
+                "malm fetch: insufficient disk space for full Heretic-v3 Shard 1 (%.1f GiB free, %.1f GiB required)\n",
+                (double)avail / 1073741824.0, (double)DF2_HERETIC_V3_S1_SIZE / 1073741824.0);
+        return -28;
+    }
+    return df2_curl_url_to_path(url, hereticS1);
+}
+
 // flags:
 //   bit 0 (1): skip Vision (mmproj-F16.gguf)
 //   bit 1 (2): skip DFlash2
 //   bit 2 (4): keep model.safetensors after converting dflash2-q4_k.gguf
 //   bit 3 (8): dry-run (print plan without downloading or converting)
+//   bit 4 (16): fetch OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF (APFS delta-clone when stock present)
 int32_t malm_io_fetch_models(
     const uint8_t *dest_dir_bytes, uint64_t dest_dir_len,
     const uint8_t *quant_bytes, uint64_t quant_len,
@@ -1340,6 +1814,7 @@ int32_t malm_io_fetch_models(
         BOOL noDflash        = ((flags & 2u) != 0u);
         BOOL keepSafetensors = ((flags & 4u) != 0u);
         BOOL dryRun          = ((flags & 8u) != 0u);
+        BOOL hereticV3       = ((flags & 16u) != 0u);
 
         NSString *destRoot = nil;
         if (dest_dir_bytes && dest_dir_len > 0) {
@@ -1400,19 +1875,32 @@ int32_t malm_io_fetch_models(
         };
 
         printf("malm fetch: destination = %s\n", destRoot.UTF8String);
-        printf("malm fetch: downloader  = %s | quant = %s | vision = %s | dflash2 = %s\n",
+        printf("malm fetch: variant     = %s | downloader = %s | quant = %s | vision = %s | dflash2 = %s\n",
+               hereticV3 ? "heretic-v3" : "stock",
                backend, quant.UTF8String, noVision ? "off" : "on", noDflash ? "off" : "on");
         fflush(stdout);
+
+        NSString *stockS1 = [modelDir stringByAppendingPathComponent:
+                             @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"];
+        NSString *hereticS1 = [modelDir stringByAppendingPathComponent:
+                               [@"UD-IQ4_XS" stringByAppendingPathComponent:DF2_HERETIC_V3_S1_FILE]];
+        NSString *sharedS2 = [modelDir stringByAppendingPathComponent:
+                              @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"];
+        BOOL canDeltaClone = (hereticV3 &&
+                              df2_file_exact_size(stockS1, DF2_HERETIC_V3_S1_SIZE) &&
+                              df2_valid_file(stockS1));
 
         // Estimate remaining bytes to download & warn early if free disk space is tight.
         uint64_t needBytes = 0u;
         if ([quant isEqualToString:@"UD-IQ4_XS"]) {
-            NSString *s1 = [modelDir stringByAppendingPathComponent:
-                            @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"];
-            NSString *s2 = [modelDir stringByAppendingPathComponent:
-                            @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"];
-            if (!df2_valid_file(s1)) needBytes += 20500000000ull;
-            if (!df2_valid_file(s2)) needBytes += 11500000000ull;
+            if (hereticV3) {
+                if (!(df2_file_exact_size(hereticS1, DF2_HERETIC_V3_S1_SIZE) && df2_valid_file(hereticS1))) {
+                    needBytes += canDeltaClone ? 230000000ull : DF2_HERETIC_V3_S1_SIZE;
+                }
+            } else if (!df2_valid_file(stockS1)) {
+                needBytes += 20500000000ull;
+            }
+            if (!df2_valid_file(sharedS2)) needBytes += 11500000000ull;
         }
         if (!noVision && !df2_valid_file([modelDir stringByAppendingPathComponent:@"mmproj-F16.gguf"])) {
             needBytes += 900000000ull;
@@ -1427,8 +1915,26 @@ int32_t malm_io_fetch_models(
         }
 
         if (dryRun) {
-            printf("  [1] unsloth/Qwen4-35B-A3B-GGUF (%s/*.gguf%s) -> %s\n",
-                   quant.UTF8String, noVision ? "" : ", mmproj-F16.gguf", modelDir.UTF8String);
+            if (hereticV3) {
+                if (df2_file_exact_size(hereticS1, DF2_HERETIC_V3_S1_SIZE) && df2_valid_file(hereticS1)) {
+                    printf("  [1] Heretic-v3 Shard 1 already present at %s (would skip)\n", hereticS1.UTF8String);
+                } else if (canDeltaClone) {
+                    printf("  [1] %s (APFS CoW clone of stock Shard 1 + 44-tensor Range-fetch ~210.4 MiB + SHA-256 verify) -> %s\n",
+                           DF2_HERETIC_V3_REPO.UTF8String, hereticS1.UTF8String);
+                } else {
+                    printf("  [1] %s (%s, 20.5 GB) -> %s\n",
+                           DF2_HERETIC_V3_REPO.UTF8String, DF2_HERETIC_V3_S1_FILE.UTF8String, hereticS1.UTF8String);
+                }
+                if (!df2_valid_file(sharedS2)) {
+                    printf("  [1b] unsloth/Qwen4-35B-A3B-GGUF (UD-IQ4_XS Shard 2 Engram) -> %s\n", sharedS2.UTF8String);
+                }
+                if (!noVision && !df2_valid_file([modelDir stringByAppendingPathComponent:@"mmproj-F16.gguf"])) {
+                    printf("  [1c] unsloth/Qwen4-35B-A3B-GGUF (mmproj-F16.gguf) -> %s\n", modelDir.UTF8String);
+                }
+            } else {
+                printf("  [1] unsloth/Qwen4-35B-A3B-GGUF (%s/*.gguf%s) -> %s\n",
+                       quant.UTF8String, noVision ? "" : ", mmproj-F16.gguf", modelDir.UTF8String);
+            }
             if (!noDflash) {
                 if (df2_valid_file(dflashOut)) {
                     printf("  [2] DFlash2 already present at %s (would skip)\n", dflashOut.UTF8String);
@@ -1451,7 +1957,18 @@ int32_t malm_io_fetch_models(
         [fm createDirectoryAtPath:modelDir withIntermediateDirectories:YES attributes:nil error:nil];
 
         // 1. Download main Qwen4-35B-A3B shards (+ optional mmproj-F16.gguf)
-        if (hfExe) {
+        if (hereticV3) {
+            int rc = df2_fetch_heretic_v3_shard1(stockS1, hereticS1);
+            if (rc != 0) return rc;
+            rc = df2_curl_file(@"unsloth/Qwen4-35B-A3B-GGUF",
+                               @"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+                               modelDir);
+            if (rc != 0) return rc;
+            if (!noVision) {
+                rc = df2_curl_file(@"unsloth/Qwen4-35B-A3B-GGUF", @"mmproj-F16.gguf", modelDir);
+                if (rc != 0) return rc;
+            }
+        } else if (hfExe) {
             NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[
                 @"download", @"unsloth/Qwen4-35B-A3B-GGUF",
                 @"--include", [NSString stringWithFormat:@"%@/*.gguf", quant]
