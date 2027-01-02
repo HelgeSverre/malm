@@ -2,7 +2,7 @@
 
 Every benchmark run committed here follows a single standardized format so regressions and speedups against `llama.cpp` / `mlx-lm` are directly comparable across commits.
 
-Current reference baseline (`v0.5.0`): [`2026-12-29-sprint-u.md`](2026-12-29-sprint-u.md) (default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`, auto-DFlash2 + Hybrid branching MTP tree, `B=4..8` deduplicated MoE, zero-copy async post-verify, unconditional `Q8_0_v2` KV, 165 Metal 3.1 kernels; prior `v0.3.0`/`v0.4.0` baseline: [`2026-12-29-sprint-t-v0.3.0.md`](2026-12-29-sprint-t-v0.3.0.md)).
+Current reference baseline (`v0.6.4`, Homebrew binary + full system/process/SSD telemetry): [`2027-01-02-v0.6.4-reproducibility.md`](2027-01-02-v0.6.4-reproducibility.md) (reproducible via [`tools/bench_gorilla6.py`](../../tools/bench_gorilla6.py), default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`, 177 Metal 3.2 kernels). Earlier milestones: [`2026-12-30-continuous-batching.md`](2026-12-30-continuous-batching.md) (`v0.6.0` Mode C1 `S=1..4`), [`2026-12-29-sprint-u.md`](2026-12-29-sprint-u.md) (`v0.5.0` idle-desktop reference), [`2026-12-29-sprint-t-v0.3.0.md`](2026-12-29-sprint-t-v0.3.0.md).
 
 ## Naming
 

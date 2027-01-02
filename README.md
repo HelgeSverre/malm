@@ -5,16 +5,16 @@
 <p align="center">
   <a href="https://github.com/anomalyco/blood"><img src="assets/badge-blood.svg" alt="Blood 0.0.28" /></a>
   <a href="https://huggingface.co/Qwen"><img src="https://img.shields.io/badge/Qwen-4--35B--A3B-615CED?style=flat-square&labelColor=18181B&logo=qwen&logoColor=white" alt="Qwen4-35B-A3B" /></a>
-  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.1%20%C2%B7%20177%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.1 · 177 kernels" /></a>
-  <a href="docs/benchmarks/2026-12-29-sprint-u.md"><img src="https://img.shields.io/badge/decode-204%20mean%20%C2%B7%20326%20peak%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode 204 mean · 326 peak tok/s" /></a>
-  <a href="docs/benchmarks/2026-12-29-sprint-u.md"><img src="https://img.shields.io/badge/prefill-1%2C282%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 1,282 tok/s" /></a>
-  <a href="docs/benchmarks/2026-12-29-sprint-u.md"><img src="https://img.shields.io/badge/context-64K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 64K QSA" /></a>
+  <a href="metal/kernels.metal"><img src="https://img.shields.io/badge/Metal-3.2%20%C2%B7%20177%20kernels-3F3F46?style=flat-square&labelColor=18181B&logo=apple&logoColor=white" alt="Metal 3.2 · 177 kernels" /></a>
+  <a href="docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md"><img src="https://img.shields.io/badge/decode-187%E2%80%93204%20greedy%20%C2%B7%20154%20sampled%20tok%2Fs-16A34A?style=flat-square&labelColor=18181B" alt="Decode 187–204 greedy · 154 sampled tok/s" /></a>
+  <a href="docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md"><img src="https://img.shields.io/badge/prefill-1%2C220%E2%80%931%2C282%20tok%2Fs-0D9488?style=flat-square&labelColor=18181B" alt="Prefill 1,220–1,282 tok/s" /></a>
+  <a href="docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md"><img src="https://img.shields.io/badge/context-64K%20QSA-0284C7?style=flat-square&labelColor=18181B" alt="Context 64K QSA" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square&labelColor=18181B" alt="MIT License" /></a>
 </p>
 
 Local Metal 3 LLM inference engine and native macOS app for **`Qwen/Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS` 2-shard GGUF), built for the unified memory, NVMe SSD, and 38-core GPU of an **Apple M2 Max (32 GB LPDDR5 @ 400 GB/s)**.
 
-- **Stack:** [Blood](https://github.com/anomalyco/blood) host and continuous-batching OpenAI + Anthropic HTTP/SSE server, thin ObjC/C Metal bridge, **177 hand-written Metal 3.1 compute shaders** across 10 modules, and a native SwiftUI menubar & chat app (`Malm.app`).
+- **Stack:** [Blood](https://github.com/anomalyco/blood) host and continuous-batching OpenAI + Anthropic HTTP/SSE server, thin ObjC/C Metal bridge, **177 hand-written Metal 3.2 compute shaders** across 10 modules, and a native SwiftUI menubar & chat app (`Malm.app`).
 - **Model support:** Full Qwen4-35B-A3B architecture — 40-layer 3:1 Gated DeltaNet + Qwen Sparse Attention (64K `Q8_0_v2` KV + Lightning Indexer), 256-expert MoE (8+1 active), 4-stream Hyper-Connections, NVMe-paged 20.5B Engram PLE table, hybrid `DFlash2` + branching `blk.40` MTP tree speculation, and Qwen3-VL ViT + 3D Interleaved M-RoPE vision.
 - **Zero-flag defaults:** `Malm.app` and `malm serve` auto-discover weights, `mmproj-F16.gguf`, and `dflash2-q4_k.gguf`, start unpinned with 0 MiB wired GPU RAM, release `~20.6 GiB` back to macOS after `60 s` idle, and serve a 64K context over `http://127.0.0.1:7420`.
 
@@ -40,10 +40,10 @@ Or run headless from the terminal and verify readiness:
 ```sh
 malm serve --port 7420
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.6.0","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.6.4","gpu":"Apple M2 Max"}
 ```
 
-`malm fetch` streams directly into `~/Library/Application Support/Malm/models/` using macOS's built-in `curl` with resumable atomic downloads and zero duplicate disk cache (set `MALM_FETCH_BACKEND=hf` to use `hf` instead), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 decode from **177** to **204 tok/s** mean / **326 tok/s** peak), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
+`malm fetch` streams directly into `~/Library/Application Support/Malm/models/` using macOS's built-in `curl` with resumable atomic downloads and zero duplicate disk cache (set `MALM_FETCH_BACKEND=hf` to use `hf` instead), converts `DFlash2` to `dflash2-q4_k.gguf` natively with zero Python dependencies (lifting Gorilla-6 greedy decode from **168–177** to **187–204 tok/s**), and removes the temporary safetensors file afterward. Pass `--dry-run`, `--no-dflash`, `--no-vision`, or `--dir <path>` to customize.
 
 <details>
 <summary>Manual download with <code>hf</code> (exact files &amp; paths)</summary>
@@ -56,7 +56,7 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
   --include "UD-IQ4_XS/*.gguf" --include "mmproj-F16.gguf" \
   --local-dir "$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B"
 
-# Optional DFlash2 drafter (+15% short-context decode to 204 tok/s mean / 326 tok/s peak)
+# Optional DFlash2 drafter (+12–15% short-context decode)
 DFLASH_DIR="$HOME/Library/Application Support/Malm/models/Qwen4-35B-A3B-DFlash2"
 hf download incoai/Qwen4-35B-A3B-DFlash2 \
   --include "config.json" --include "model.safetensors" \
@@ -79,18 +79,26 @@ malm convert-dflash2 "$DFLASH_DIR"
 
 ### Head-to-Head on Identical Hardware and GGUF
 
-Measured sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** with the identical `UD-IQ4_XS` shards, `temperature=0`, thinking off, and one Metal process at a time (`v0.5.0` measured under the default `--ctx 65536` on stock `iogpu.wired_limit_mb=0`; earlier rows at `--ctx 24576`):
+Measured sequentially on an **Apple M2 Max (38-core GPU, 32 GB, macOS 15.6)** with the identical `UD-IQ4_XS` shards (`temperature=0` greedy unless noted, thinking off, stock `iogpu.wired_limit_mb=0`, default `--ctx 65536` on `v0.5.0+`, one Metal process at a time). Reproduce directly with [`tools/bench_gorilla6.py`](tools/bench_gorilla6.py):
 
 | Engine & Configuration | Gorilla-6 Mean | `prose` | `code` | `json` | `edit` | `math` | `sql` | **4K Prefill** | **18K Prefill** | **4K Decode** | **18K Decode** | Metal Alloc |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Malm v0.5.0 (default: DFlash2 + Hybrid MTP Tree)** ([source](docs/benchmarks/2026-12-29-sprint-u.md)) | **203.5 tok/s** *(4.44×)* | 103.5 | **200.8** | **213.2** | **241.1** | **240.1** | **222.4** | **1,203** | **1,240–1,282** *(2.70×)* | **117.4*** | **133.3–137.8*** | **20,342 MiB** |
-| **Malm v0.5.0 (`--no-dflash`, `blk.40` MTP Tree)** ([source](docs/benchmarks/2026-12-29-sprint-u.md)) | **176.9 tok/s** *(3.86×)* | **115.7** | 178.8 | 189.4 | 193.0 | 208.4 | 176.4 | — | — | — | — | **20,116 MiB** |
+| **Malm v0.6.4 (Homebrew default, active desktop, R1 / 2-rd med)** ([source](docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md)) | **191.8 / 186.7 tok/s** *(4.19×)* | 105.2 | 181.6 | 190.3 | 240.3 | 221.6 | 181.3 | 1,124 | 1,220 *(2.57×)* | 112.9* | 122.5* | **20,342 MiB** |
+| **Malm v0.6.4 (Homebrew default, `temp=0.6` sampled)** ([source](docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md)) | **154.1 tok/s** *(3.36×)* | 94.0 | 171.3 | 175.6 | 158.4 | 179.5 | 145.6 | — | — | — | — | **20,342 MiB** |
+| **Malm v0.6.4 (`--no-dflash`, `blk.40` MTP Tree, active desktop)** ([source](docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md)) | **167.9 tok/s** *(3.67×)* | 102.9 | 157.0 | 184.9 | 187.7 | 204.3 | 170.7 | — | — | — | — | **20,116 MiB** |
+| Malm v0.5.0 (default, quiet/idle desktop reference) ([source](docs/benchmarks/2026-12-29-sprint-u.md)) | **203.5 tok/s** *(4.44×)* | 103.5 | **200.8** | **213.2** | **241.1** | **240.1** | **222.4** | **1,203** | **1,240–1,282** *(2.70×)* | **117.4*** | **133.3–137.8*** | **20,342 MiB** |
 | Malm v0.4.0 (default: DFlash2 + Hybrid MTP) ([source](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md)) | 187.8 tok/s *(4.10×)* | 106.5 | 180.9 | 192.2 | 240.5 | 190.6 | 216.3 | 1,255 | 1,271 *(2.68×)* | 116.5* | 116.7* | 20,957 MiB |
 | Malm v0.1.0 (`--dflash` Tree `B≤8`) ([source](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md)) | 127.4 tok/s *(2.78×)* | 79.9 | 122.3 | 130.5 | 148.5 | 142.5 | 140.4 | 690 *(878 iso)* | 762 *(1.61×)* | 74.4 | 83.9 | 20,957 MiB |
 | `llama-server 1.2.0` (`--spec-type draft-mtp`) ([source](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md)) | 63.7 tok/s *(1.39×)* | 53.5 | 62.5 | 62.1 | 70.2 | 68.5 | 65.8 | 476 | 458 | 47.7 | 29.0 | — |
 | `llama-server 1.2.0` (Spec OFF, `-fa on`) ([source](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md)) | 45.8 tok/s *(1.00×)* | 53.8 | 44.7 | 44.6 | 43.6 | 44.1 | 43.6 | 462 *(1.00×)* | 474 *(1.00×)* | 42.9 | 40.0 | — |
 
-*\*`v0.5.0` hits `203.5 tok/s` clean 1-round (`204.3 tok/s` 2-round median, `326.1 tok/s` peak) inside `DFlash2`'s 2K window and switches to branching `blk.40` MTP trees (`MALM_MTP_TREE=1`) past `pos > 2048`, reaching `1,240–1,282 tok/s` cold prefill and `133.3–137.8 tok/s` decode at 18K (`1,228–1,272 tok/s` cold prefill at 36K) under `--ctx 65536`.*
+*\*Server `/v1/stats` and client-side SSE wall decode match within `0.1 tok/s`. On a quiet/idle 38-core M2 Max, greedy Gorilla-6 reaches `195–204 tok/s` (`v0.5.0` idle reference: `203.5` R1 / `204.3` 2-round median); on an active 32 GB desktop with Chrome/dev tools open (`~5 GiB` swap), Homebrew `v0.6.4` measures `186.7–191.8 tok/s` greedy and `154.1 tok/s` at `temperature=0.6`, switching from `DFlash2` to branching `blk.40` MTP trees past `pos > 2048` (`1,124 / 1,220 / 1,127 tok/s` cold prefill and `112.9 / 122.5 / 115.6 tok/s` decode at `4K / 18K / 36K` with 3/3 exact needle retrieval).*
+
+Reproduce with the shipped Homebrew binary (records server + client SSE timings, `phys_footprint`, RSS, swap, SSD read bytes, and idle unpin):
+
+```sh
+python3 tools/bench_gorilla6.py --launch /opt/homebrew/bin/malm --port 7429 --ctx 65536 --rounds 2 --long --test-idle-unpin
+```
 
 ### External M2 Max Reference Numbers
 
@@ -98,7 +106,7 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 
 | Engine | Hardware / Quant | Decode tok/s | Cold Prefill tok/s |
 | --- | --- | ---: | ---: |
-| **Malm v0.5.0** ([source](docs/benchmarks/2026-12-29-sprint-u.md)) | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **203–204 mean (326.1 peak) · 133–138 @ 18K** | **1,203–1,260 @ 4K · 1,240–1,282 @ 18K · 1,272 @ 36K** |
+| **Malm v0.6.4 / v0.5.0** ([v0.6.4](docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md), [v0.5.0](docs/benchmarks/2026-12-29-sprint-u.md)) | **M2 Max 38c · 32 GB · macOS 15.6 · `UD-IQ4_XS`** | **187–204 greedy · 154 sampled · 123–138 @ 18K** | **1,124–1,203 @ 4K · 1,220–1,282 @ 18K · 1,127–1,272 @ 36K** |
 | Splash-M1 1.8.2 ([source](https://petersmonoblog.net/1673/)) | M2 Max 64 GB · macOS 26.4+ · modified `UD-Q4_K_M` | 115 avg (21 turns) · 236 peak | 1,003 @ 18.6K |
 | Splash-M1 ([source](https://www.reddit.com/r/oMLX/comments/1yi9ih4/177_toks_with_qwen4_35b_a3b_4bit_splashm1_on_m2/)) | M2 Max 32 GB · MLX 4-bit | ~96–100 median · 177 peak | — |
 | oMLX ([source](https://omlx.ai/benchmarks/performance/lvm1y3s7)) | M2 Max 38c · 64 GB · `oQ4e` | 85.3 @ 4K · 99.2 @ 32K | 1,210 @ 4K |
@@ -116,7 +124,9 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 | Warm weight load (`load=`) | **214–334 ms** | `RO MAP_SHARED` zero-copy mmap + 5× parallel `MTLResidencySet` |
 | Cold NVMe weight load (`19.5 GiB`) | **3.95 s** | ~5.2 GB/s sustained NVMe throughput |
 | `Malm.app` boot to `/health` | **1.1–1.3 s** | Unpinned boot (`resident: false`, `0 MiB` wired GPU RAM, `0` startup jetsam kills) |
-| Idle unpin & warm wake | **~20.6 GiB freed / 232–280 ms wake** | `60 s` idle unpin (`endResidency` + queue drop + purgeable scratch); `0` WindowServer OOMs |
+| Idle unpin & warm wake | **−21.0 GiB wired in 72 ms / 353–396 ms wake** | `60 s` idle unpin drops system `vm_wired` `23.5 → 2.46 GiB` (`endResidency` + queue drop + purgeable scratch); `0` WindowServer OOMs |
+| Process `phys_footprint` / system wired RAM | **147 MiB boot · 736 MiB 4K · 1.90 GiB @ 36K** | Total system `vm_wired` ~`23.5 GiB` active (incl. `19.5 GiB` `MAP_SHARED` weight slabs); ~`5.0 GiB` swap on active 32 GB desktop |
+| SSD reads (`proc_pid_rusage`) | **19.6 GiB cold fault · 46 KiB / out-tok decode** | `~248 MiB` warm OS-cache wake; `223 MiB` over 4,996 Gorilla-6 tokens; `125 / 185 / 344 MiB` on cold `4K / 18K / 36K` Engram prompts |
 | Multi-turn / `<think>`-stripped TTFT | **183–279 ms** | 6-slot LRU RAM prefix cache (`13,500–14,900 tok/s` effective prefill) |
 | Post-restart 18K follow-up TTFT | **473–742 ms** | `24×–39×` faster than cold prefill via NVMe `.mpfx` v2 snapshots |
 | New 18K OpenCode session TTFT | **871 ms** | `46.5×` faster than cold start via `is_sys_anchor` |
@@ -129,7 +139,7 @@ Published M2 Max results from other engines for context (RAM capacity, quantizat
 | Continuous batching (`S = 2` shared 18K CoW) | **128–151 tok/s** agg · **346–525 ms** C2 TTFT | Unified 256-tok paged KV CoW sharing + Shared-KV MMA union (`20,695–20,761 MiB`, `30×–44×` faster C2 TTFT) |
 | Cold 18K arrival while Client 1 decodes | **318–516 ms** max gap (`302–352 ms` p95) | `C = 256` chunked prefill interleaving eliminates 15–18 s head-of-line freezes; `C = 1024` resumes immediately when solo |
 
-Full methodology and logs: [Mode C1 Continuous Batching (`S = 1..4`)](docs/benchmarks/2026-12-30-continuous-batching.md) · [v0.5.0 (Sprint U) Benchmarks](docs/benchmarks/2026-12-29-sprint-u.md) · [Sprint T (`v0.3.0`) Benchmarks](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md) · [Sprint S Long-Context](docs/benchmarks/2026-12-28-sprint-s-long-context.md) · [v0.1.0 Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md) · [M2 Max Hardware Research](docs/research/) · [All Benchmarks](docs/benchmarks/).
+Full methodology and logs: [`v0.6.4` Reproducibility & Full Telemetry](docs/benchmarks/2027-01-02-v0.6.4-reproducibility.md) · [Mode C1 Continuous Batching (`S = 1..4`)](docs/benchmarks/2026-12-30-continuous-batching.md) · [v0.5.0 (Sprint U) Benchmarks](docs/benchmarks/2026-12-29-sprint-u.md) · [Sprint T (`v0.3.0`) Benchmarks](docs/benchmarks/2026-12-29-sprint-t-v0.3.0.md) · [Sprint S Long-Context](docs/benchmarks/2026-12-28-sprint-s-long-context.md) · [v0.1.0 Leaderboard](docs/benchmarks/2026-12-28-v0.1.0-leaderboard.md) · [M2 Max Hardware Research](docs/research/) · [All Benchmarks](docs/benchmarks/).
 
 ---
 
@@ -139,7 +149,7 @@ Verify `Malm.app` or `malm serve` is listening on `127.0.0.1:7420`:
 
 ```sh
 curl -s http://127.0.0.1:7420/health
-# {"status":"ready","engine":"malm","version":"0.6.0","gpu":"Apple M2 Max"}
+# {"status":"ready","engine":"malm","version":"0.6.4","gpu":"Apple M2 Max"}
 ```
 
 ### `pi` (`~/.pi/agent/models.json`)
@@ -361,12 +371,12 @@ Without `--model-dir` or `MALM_MODEL_DIR`, `malm serve` searches `./models`, `~/
 
 ### Building from Source
 
-Requires macOS 15+, Xcode Command Line Tools (`metal` 3.1 + Swift), [Blood](https://github.com/anomalyco/blood) `0.0.28`, and [`just`](https://github.com/casey/just).
+Requires macOS 15+, Xcode Command Line Tools (`metal` 3.2 + Swift), [Blood](https://github.com/anomalyco/blood) `0.0.28`, and [`just`](https://github.com/casey/just).
 
 ```sh
 git clone https://github.com/HelgeSverre/malm.git && cd malm
 just fetch-model              # build engine, download Qwen4-35B-A3B + vision mmproj, and natively convert DFlash2 into ./models
-just install                  # compile Metal 3.1 shaders + opt-3 Blood binary + Malm.app -> ~/Applications/Malm.app
+just install                  # compile Metal 3.2 shaders + opt-3 Blood binary + Malm.app -> ~/Applications/Malm.app
 open ~/Applications/Malm.app  # or run headless via `just serve`
 ```
 
@@ -381,7 +391,7 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 | `just uninstall` | Remove `~/Applications/Malm.app` |
 | `just serve [port]` | Run optimized `./target/malm serve` in the foreground (default port `7420`) |
 | `just dev` | Build and launch debug `dist/Malm.app` |
-| `just metal` | Compile Metal 3.1 shaders → `target/malm.metallib` (`-std=metal3.1 -O3`) |
+| `just metal` | Compile Metal 3.2 shaders → `target/malm.metallib` (`-std=metal3.2 -O3`) |
 | `just build` | Build dev Blood binary → `target/debug/malm` |
 | `just release-build` | Build M2-native optimized binary (`BLOOD_CPU=native --opt 3 --lto thin`) → `target/malm` |
 | `just app-build` / `just app-release-build` | Build and bundle `dist/Malm.app` (debug or release) |
@@ -394,9 +404,10 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 | Command | Description |
 | --- | --- |
 | `just check` / `just lint` | Run `blood check` and `blood lint` |
-| `just test` | Run the Blood unit test suite (`49` tests: `VERSION` sync, model discovery, `fetch`/`convert-dflash2`, OpenAI + Anthropic `/v1/messages` & `/v1/config`, Mode C1 continuous batching + disconnect isolation + control-queue drain, `/v1/residency`, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
-| `just app-test` | Run the native `Malm.app` Swift unit test suite (`28` tests: SSE parsing, `StreamChunk`, backward-compatible chat storage + corruption backup, config/stats/multi-slot pill/number formatting, and daemon lifecycle) |
-| `just test-qsa` | Run white-box Metal numerical parity and memory/residency tests without model weights |
+| `just test` | Run the Blood unit test suite (`72` tests: `VERSION` sync, model discovery, `fetch`/`convert-dflash2`, OpenAI + Anthropic `/v1/messages` & `/v1/config`, production HTTP pipeline & property tests, Mode C1 continuous batching, `/v1/residency`, Keep-Alive, chunked, `u64` BPE, stats cache, & `PromptTokenCache`) |
+| `just app-test` | Run the native `Malm.app` Swift unit test suite (`33` tests: SSE parsing, `StreamChunk`, backward-compatible chat storage + corruption backup, config/stats/multi-slot pill/number formatting, and daemon lifecycle) |
+| `just test-qsa` | Run white-box native CPU + Metal GPU numerical parity and memory/residency tests without model weights |
+| `just test-mutations` | Verify test sensitivity against 6 injected regressions ([`docs/testing.md`](docs/testing.md)) |
 | `just bench` | Run Blood microbenchmarks (`BLOOD_CPU=native blood bench`) |
 | `just bench-qsa <baseline.metallib>` | Benchmark 108 `Q8_0_v2` attention workloads against a baseline metallib |
 | `just profile` | Profile `malm.main` with Blood's profiler |
@@ -410,7 +421,7 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 ### Repository Layout
 
 - `VERSION`, `CHANGELOG.md`, `package.blood`, `main.blood`, `server.blood`, `tokenizer.blood`, `gguf_loader.blood`, `weights.blood`, `engine.blood`, `metal.blood` — version source of truth (`just bump`), release history, Blood engine host, GGUF loader & slab planner, BPE + streaming UTF-8 tokenizer, concurrent OpenAI HTTP/SSE server, telemetry, and XML tool-call parser
-- `metal/` — **177** Metal 3.1 compute shaders across 10 modules:
+- `metal/` — **177** Metal 3.2 compute shaders across 10 modules:
   - `kernels.metal` — shader hub + core `B=1` quantized GEMV/GEMM, GDN, QSA, MoE, and Certified LM Head (90 kernels)
   - `gemm_prefill.metal` — Apple7/8 `sgmatrix` `BM=32, BN=64` prefill GEMMs (5 kernels)
   - `gemm_decode.metal` — register-direct K-Split `B=2..8` dense decode, magic-bias LM/HC/shexp/router, & expert-deduplicated `B=4..8` MoE kernels (15 kernels)
@@ -425,7 +436,7 @@ open ~/Applications/Malm.app  # or run headless via `just serve`
 - `app/` — Native Swift macOS menubar monitor & multimodal chat app (`no.helgesverre.malm`)
 - `packaging/` — Homebrew cask template (`packaging/malm.rb`)
 - `docs/` — Architecture notes, research (`docs/research/`), ADRs (`docs/adr/`), and benchmarks (`docs/benchmarks/`)
-- `tools/` — `convert_dflash2.py`, `generate_visuals.py`, `bundle.sh`, `release.sh`, and `bench-qsa.{m,sh}`
+- `tools/` — `bench_gorilla6.py`, `test_mutations.py`, `convert_dflash2.py`, `generate_visuals.py`, `bundle.sh`, `release.sh`, and `bench-qsa.{m,sh}`
 - `probes/` — Gitignored scratch directory for isolated GPU/CPU microbenchmarks and tests
 
 ---
